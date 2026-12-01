@@ -1,0 +1,143 @@
+From fe2d21ee1acc113a7803285e020a7451ccf9a521 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:16:27 +0800
+Subject: [PATCH] Encode workspace HTTP responses without an intermediate JSON
+ tree
+
+---
+ .../src/app_server/http/tests/workspace.rs    | 47 +++++++++++++++++++
+ .../src/app_server/http/workspace/routes.rs   | 27 ++++-------
+ 2 files changed, 56 insertions(+), 18 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server/http/tests/workspace.rs b/crates/proteus-core/src/app_server/http/tests/workspace.rs
+index 7f427e1..fc5532f 100644
+--- a/crates/proteus-core/src/app_server/http/tests/workspace.rs
++++ b/crates/proteus-core/src/app_server/http/tests/workspace.rs
+@@ -131,3 +131,50 @@ async fn workspace_reads_are_authenticated_session_scoped_and_bounded() {
+     }
+     server.shutdown().await;
+ }
++
++#[tokio::test]
++async fn workspace_wire_matches_legacy_json_projection() {
++    use super::super::workspace as api;
++
++    let (state, server, root) = test_state().await;
++    let name = "preview.txt".to_owned();
++    let contents = "Кавычки: \"foo\"; слэш: \\; новый ряд\n".repeat(8000);
++    let change = "Файл new.txt";
++    std::fs::write(root.path().join(&name), contents).unwrap();
++    workspace_fixture::init(root.path());
++    workspace_fixture::commit_all(root.path(), "test");
++    std::fs::write(root.path().join(change), "new\n").unwrap();
++    let old = |value: Value| {
++        // Previous path: typed value -> JSON Value -> encoded response.
++        serde_json::to_vec(&value).unwrap()
++    };
++    for (route, expected) in [
++        (
++            "/workspace/list",
++            old(serde_json::to_value(api::list(root.path(), String::new()).unwrap()).unwrap()),
++        ),
++        (
++            "/workspace/file?path=preview.txt",
++            old(serde_json::to_value(api::read(root.path(), name).unwrap()).unwrap()),
++        ),
++        (
++            "/workspace/changes/paths",
++            old(serde_json::to_value(api::git::changes_paths(root.path()).unwrap()).unwrap()),
++        ),
++    ] {
++        let uri = session_uri(route, &server);
++        let response = route_request(state.clone(), authed_get_request(&uri))
++            .await
++            .unwrap();
++        assert_eq!(response.status(), StatusCode::OK, "{route}");
++        assert_eq!(response.headers()["content-type"], "application/json");
++        let body = response_bytes(response).await;
++        assert_eq!(
++            serde_json::from_slice::<Value>(&body).unwrap(),
++            serde_json::from_slice::<Value>(&expected).unwrap(),
++            "{route}"
++        );
++        assert_eq!(body.len(), expected.len(), "{route}");
++    }
++    server.shutdown().await;
++}
+diff --git a/crates/proteus-core/src/app_server/http/workspace/routes.rs b/crates/proteus-core/src/app_server/http/workspace/routes.rs
+index 00ea16c..6334cd2 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/routes.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/routes.rs
+@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
+ use super::{
+     super::{
+         HttpResponse, read_json,
+-        responses::{error_response, json_response},
++        responses::{error_response, response_with_body},
+         sessions::{server_for_query, server_for_session},
+         state::HttpAppState,
+     },
+@@ -26,7 +26,7 @@ pub(crate) async fn get(
+     path: &str,
+     query: Option<&str>,
+ ) -> Result<HttpResponse> {
+-    let value = match path {
++    let body = match path {
+         "/workspace/list" => {
+             let relative = query_path(query)?;
+             in_session_root(server_for_query(state, query).await?, move |root| {
+@@ -103,7 +103,7 @@ pub(crate) async fn get(
+             ));
+         }
+     };
+-    Ok(json_response(StatusCode::OK, &value))
++    Ok(response_with_body(StatusCode::OK, "application/json", body))
+ }
+ 
+ fn log_query(query: Option<&str>) -> Result<git::LogQuery> {
+@@ -218,17 +218,13 @@ where
+         _ => return error_response(StatusCode::NOT_FOUND, "unknown app-server HTTP endpoint"),
+     };
+     match result {
+-        Ok(value) => json_response(StatusCode::OK, &value),
++        Ok(body) => response_with_body(StatusCode::OK, "application/json", body),
+         Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+     }
+ }
+ 
+ /// Parses a strict body, resolves its live session and runs `work` in its cwd.
+-async fn act<R, T, B, F>(
+-    state: &HttpAppState,
+-    request: Request<B>,
+-    work: F,
+-) -> Result<serde_json::Value>
++async fn act<R, T, B, F>(state: &HttpAppState, request: Request<B>, work: F) -> Result<Bytes>
+ where
+     R: DeserializeOwned + Addressed + Send + 'static,
+     T: Serialize,
+@@ -242,18 +238,13 @@ where
+ }
+ 
+ /// Runs blocking filesystem/Git work against the live session cwd.
+-async fn in_session_root<T, F>(
+-    server: crate::app_server::AppServerHandle,
+-    work: F,
+-) -> Result<serde_json::Value>
++async fn in_session_root<T, F>(server: crate::app_server::AppServerHandle, work: F) -> Result<Bytes>
+ where
+     T: Serialize,
+     F: FnOnce(&Path) -> Result<T> + Send + 'static,
+ {
+     let root = server.cwd_path().to_path_buf();
+-    let value = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+-        Ok(serde_json::to_value(work(&root)?)?)
+-    })
+-    .await??;
+-    Ok(value)
++    // Keep both filesystem work and encoding off the async runtime; move
++    // the final bytes directly into the response without a JSON value tree.
++    tokio::task::spawn_blocking(move || Ok(serde_json::to_vec(&work(&root)?)?.into())).await?
+ }
+-- 
+2.56.1
+
