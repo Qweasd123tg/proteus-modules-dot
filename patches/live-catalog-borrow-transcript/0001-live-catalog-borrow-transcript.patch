@@ -1,0 +1,230 @@
+From 725d885669fb5ddbb48b3966fdac40f47cc611e3 Mon Sep 17 00:00:00 2001
+From: Dooter <dot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:34:37 +0800
+Subject: [PATCH] Read live catalog summaries from borrowed transcript rows
+
+---
+ crates/proteus-core/src/app_server.rs         | 44 +++++++++++++++----
+ crates/proteus-core/src/app_server/events.rs  |  2 +-
+ .../src/app_server/events/session.rs          | 12 ++++-
+ .../src/app_server/http/sessions.rs           | 13 +-----
+ .../app_server/http/tests/session_reads.rs    |  8 ++++
+ .../src/session_preview.rs                    | 19 +++++---
+ 6 files changed, 72 insertions(+), 26 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index f0ad3e6..4edfcdb 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -365,6 +365,19 @@ impl AppServerHandle {
+ 
+     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
+         let parts = self.events.transcript_parts()?;
++        if let Some(mut history) = self.archived_transcript(&parts).await? {
++            // The named revision supplies the completed page. Do not clone it
++            // into a temporary session snapshot just to discard it here.
++            parts.append_after(&mut history, 50);
++            return Ok(history);
++        }
++        Ok(parts.into_rows())
++    }
++
++    async fn archived_transcript(
++        &self,
++        parts: &events::TranscriptParts,
++    ) -> Result<Option<Vec<AppTranscriptMessage>>> {
+         #[cfg(unix)]
+         if let Some(cursor) = &parts.history.cursor
+             && cursor.before > 0
+@@ -375,16 +388,31 @@ impl AppServerHandle {
+                 .cloned()
+                 .ok_or_else(|| anyhow!("paged history has no session store"))?;
+             let revision = cursor.revision.clone();
+-            let mut history = tokio::task::spawn_blocking(move || {
+-                read_model::transcript_at_revision(&store, &revision)
++            return tokio::task::spawn_blocking(move || {
++                read_model::transcript_at_revision(&store, &revision).map(Some)
+             })
+-            .await??;
+-            // The named revision supplies the completed page. Do not clone it
+-            // into a temporary session snapshot just to discard it here.
+-            parts.append_after(&mut history, 50);
+-            return Ok(history);
++            .await?;
+         }
+-        Ok(parts.into_rows())
++        #[cfg(not(unix))]
++        let _ = parts;
++        Ok(None)
++    }
++
++    pub(in crate::app_server) async fn transcript_summary(
++        &self,
++    ) -> Result<(usize, Option<String>)> {
++        let parts = self.events.transcript_parts()?;
++        let archive = self.archived_transcript(&parts).await?;
++        // The full archive already contains the completed page.
++        let skip = if archive.is_some() { 50 } else { 0 };
++        let count = archive.as_ref().map_or(0, Vec::len) + parts.len().saturating_sub(skip);
++        let rows = archive.iter().flatten().chain(parts.iter().skip(skip));
++        let preview = proteus_session_semantics::session_preview::from_text_row_iter(
++            rows,
++            |message| message.role == "user",
++            |message| &message.text,
++        );
++        Ok((count, preview))
+     }
+ 
+     pub async fn context_map_snapshot(
+diff --git a/crates/proteus-core/src/app_server/events.rs b/crates/proteus-core/src/app_server/events.rs
+index 1353023..d07e750 100644
+--- a/crates/proteus-core/src/app_server/events.rs
++++ b/crates/proteus-core/src/app_server/events.rs
+@@ -12,7 +12,7 @@ mod binding_refresh;
+ mod session;
+ use crate::{core::QueuedMessagesSnapshot, domain::SessionId};
+ use session::SessionView;
+-pub(super) use session::{RuntimeEventSink, SequencedEvent};
++pub(super) use session::{RuntimeEventSink, SequencedEvent, TranscriptParts};
+ 
+ #[derive(Clone)]
+ pub(super) struct AppEventPublisher(Arc<Inner>);
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index 3635681..16f3d92 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -45,11 +45,21 @@ pub(in crate::app_server) struct TranscriptParts {
+ }
+ 
+ impl TranscriptParts {
++    pub(in crate::app_server) fn iter(
++        &self,
++    ) -> impl Iterator<Item = &AppTranscriptMessage> + Clone {
++        self.history.messages.iter().chain(self.progress.iter())
++    }
++
++    pub(in crate::app_server) fn len(&self) -> usize {
++        self.history.messages.len() + self.progress.len()
++    }
++
+     pub(in crate::app_server) fn into_rows(self) -> Vec<AppTranscriptMessage> {
+         if self.history.messages.is_empty() && self.progress.len() == self.progress.capacity() {
+             self.progress
+         } else {
+-            let mut rows = Vec::with_capacity(self.history.messages.len() + self.progress.len());
++            let mut rows = Vec::with_capacity(self.len());
+             self.append_after(&mut rows, 0);
+             rows
+         }
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index c32f2f6..edf29ad 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -79,15 +79,14 @@ async fn known_session_summary(
+     session_dir: &Path,
+     activity: AppSessionActivity,
+ ) -> Result<AppSessionSummary> {
+-    let transcript = server.transcript().await?;
+-    let message_count = transcript.len();
++    let (message_count, preview) = server.transcript_summary().await?;
+     let mut summary = AppSessionSummary::new(
+         session_dir.to_path_buf(),
+         server.session_id(),
+         server.cwd_path().to_path_buf(),
+         message_count,
+         Some(current_time_ms()),
+-        transcript_preview(&transcript),
++        preview,
+     )
+     .with_activity(activity);
+     summary.parent_session_id = server
+@@ -97,14 +96,6 @@ async fn known_session_summary(
+     Ok(summary)
+ }
+ 
+-fn transcript_preview(transcript: &[AppTranscriptMessage]) -> Option<String> {
+-    proteus_session_semantics::session_preview::from_text_rows(
+-        transcript,
+-        |message| message.role == "user",
+-        |message| &message.text,
+-    )
+-}
+-
+ fn current_time_ms() -> u64 {
+     SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index fe99b6d..6f54c5e 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -52,6 +52,10 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
+     let full = server.transcript().await.unwrap();
+     assert_eq!(full.len(), 121);
+     assert_eq!(full[0].text, "row 0");
++    assert_eq!(
++        server.transcript_summary().await.unwrap(),
++        (121, Some("row 0".into()))
++    );
+     assert!(full.iter().all(|row| row.timestamp_ms.is_some()));
+     let query = format!(
+         "session_dir={}&before=71&revision={}",
+@@ -122,6 +126,10 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
+     let live = server.transcript().await.unwrap();
+     assert_eq!(live.len(), full.len() + 1);
+     assert_eq!(live.last().unwrap().text, "pending live row");
++    assert_eq!(
++        server.transcript_summary().await.unwrap(),
++        (122, Some("row 0".into()))
++    );
+     assert_eq!(
+         serde_json::to_value(&live[..full.len()]).unwrap(),
+         serde_json::to_value(&full).unwrap()
+diff --git a/crates/proteus-session-semantics/src/session_preview.rs b/crates/proteus-session-semantics/src/session_preview.rs
+index 1888c23..4fb43da 100644
+--- a/crates/proteus-session-semantics/src/session_preview.rs
++++ b/crates/proteus-session-semantics/src/session_preview.rs
+@@ -8,7 +8,7 @@ use proteus_contracts::{
+ /// A catalogue excerpt from canonical conversation messages.
+ pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
+     preferred_session_preview(
+-        messages,
++        messages.iter(),
+         |message| message.role == MessageRole::User,
+         |message| {
+             message.parts.iter().find_map(|part| match &part.payload {
+@@ -27,6 +27,15 @@ pub fn from_text_rows<T>(
+     rows: &[T],
+     is_user: impl Fn(&T) -> bool,
+     text: impl Fn(&T) -> &str,
++) -> Option<String> {
++    from_text_row_iter(rows.iter(), is_user, text)
++}
++
++/// The same excerpt policy over a borrowed projection assembled from slices.
++pub fn from_text_row_iter<'a, T: 'a>(
++    rows: impl Iterator<Item = &'a T> + Clone,
++    is_user: impl Fn(&T) -> bool,
++    text: impl Fn(&T) -> &str,
+ ) -> Option<String> {
+     preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
+ }
+@@ -44,15 +53,15 @@ fn preview_tool_result(result: &ToolResult) -> Option<String> {
+ }
+ 
+ /// User text takes precedence; otherwise use the first usable entry in order.
+-fn preferred_session_preview<T>(
+-    messages: &[T],
++fn preferred_session_preview<'a, T: 'a>(
++    messages: impl Iterator<Item = &'a T> + Clone,
+     is_user: impl Fn(&T) -> bool,
+     preview: impl FnMut(&T) -> Option<String>,
+ ) -> Option<String> {
+     messages
+-        .iter()
++        .clone()
+         .filter(|message| is_user(message))
+-        .chain(messages.iter())
++        .chain(messages)
+         .find_map(preview)
+ }
+ 
