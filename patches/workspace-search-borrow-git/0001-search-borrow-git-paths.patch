@@ -1,0 +1,174 @@
+From 845f2d6ab80fda834292c55e16884e61d21bbf65 Mon Sep 17 00:00:00 2001
+From: Dooter <dot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:01:59 +0800
+Subject: [PATCH] Rank workspace search directly from Git listing bytes
+
+---
+ .../src/app_server/http/workspace/git.rs      | 21 +++-
+ .../src/app_server/http/workspace/search.rs   | 99 +++++++++++++++----
+ 2 files changed, 95 insertions(+), 25 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server/http/workspace/git.rs b/crates/proteus-core/src/app_server/http/workspace/git.rs
+index b81fefa..48c2e5c 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/git.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/git.rs
+@@ -100,7 +100,7 @@ fn decode_prefix(bytes: &[u8]) -> Result<String> {
+ /// Files of the workspace that Git does not ignore, relative to `root`:
+ /// tracked and untracked ones. `None` outside a repository; the flag
+ /// reports a listing cut at `limit` bytes.
+-pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<(Vec<String>, bool)>> {
++pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<VisibleFiles>> {
+     if !repository(root)? {
+         return Ok(None);
+     }
+@@ -122,10 +122,21 @@ pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<(Vec<Str
+         output.success || output.truncated,
+         "cannot list workspace files"
+     );
+-    let files = complete_records(&output.bytes)
+-        .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
+-        .collect();
+-    Ok(Some((files, output.truncated)))
++    Ok(Some(VisibleFiles {
++        bytes: output.bytes,
++        truncated: output.truncated,
++    }))
++}
++
++pub(super) struct VisibleFiles {
++    bytes: Vec<u8>,
++    pub(super) truncated: bool,
++}
++
++impl VisibleFiles {
++    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
++        complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
++    }
+ }
+ 
+ /// NUL-terminated records; an incomplete final record cut at the cap is dropped.
+diff --git a/crates/proteus-core/src/app_server/http/workspace/search.rs b/crates/proteus-core/src/app_server/http/workspace/search.rs
+index 3c156eb..85d46b4 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/search.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/search.rs
+@@ -51,22 +51,41 @@ fn terms(query: &str) -> Vec<String> {
+ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+     let terms = terms(&query);
+     let canonical = root.canonicalize()?;
+-    let (files, mut truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
+-        Some(listing) => listing,
+-        None => walk(&canonical),
++    let (entries, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
++        Some(listing) => rank(root, &terms, listing.paths(), listing.truncated),
++        None => {
++            let (files, truncated) = walk(&canonical);
++            rank(root, &terms, files.iter().map(String::as_str), truncated)
++        }
+     };
+-    // Git lists files, not directories. Borrow parent prefixes and use them
+-    // directly in the ranking; only paths in the response need owned strings.
+-    let directories: BTreeSet<&str> = files
+-        .iter()
+-        .flat_map(|path| path.match_indices('/').map(|(index, _)| &path[..index]))
+-        .collect();
+-    let mut scored: Vec<_> = directories
+-        .into_iter()
+-        .map(|path| (path, true))
+-        .chain(files.iter().map(|path| (path.as_str(), false)))
+-        .filter_map(|(path, directory)| Some((score(&terms, path)?, path, directory)))
+-        .collect();
++    Ok(WorkspaceSearch {
++        query,
++        entries,
++        truncated,
++    })
++}
++
++fn rank<'a>(
++    root: &Path,
++    terms: &[String],
++    files: impl Iterator<Item = &'a str>,
++    mut truncated: bool,
++) -> (Vec<WorkspaceEntry>, bool) {
++    // Git lists files, not directories. Collect the unique borrowed parent
++    // prefixes while ranking files; only response paths need owned strings.
++    let mut directories = BTreeSet::new();
++    let mut scored = Vec::new();
++    for path in files {
++        directories.extend(path.match_indices('/').map(|(index, _)| &path[..index]));
++        if let Some(points) = score(terms, path) {
++            scored.push((points, path, false));
++        }
++    }
++    scored.extend(
++        directories
++            .into_iter()
++            .filter_map(|path| Some((score(terms, path)?, path, true))),
++    );
+     // A tracked file can become a directory at the same path. The old
+     // stable ranking put directory candidates first when all keys tied.
+     scored.sort_unstable_by(|(a, x, x_dir), (b, y, y_dir)| {
+@@ -92,11 +111,7 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+             kind: if directory { "directory" } else { "file" },
+         });
+     }
+-    Ok(WorkspaceSearch {
+-        query,
+-        entries,
+-        truncated,
+-    })
++    (entries, truncated)
+ }
+ 
+ /// Non-directory entries below `root`, without following symlinks.
+@@ -202,6 +217,50 @@ fn subsequence(term: &str, path: &str, name_start: usize) -> Option<i64> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn git_workspace_search_keeps_ties_ignores_and_result_cap() {
++        let temp = tempfile::tempdir().unwrap();
++        let root = temp.path();
++        let git = |args: &[&str]| {
++            let output = std::process::Command::new("git")
++                .args(args)
++                .current_dir(root)
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "{:?}: {:?}", args, output.stderr);
++        };
++        git(&["init", "-q"]);
++        fs::write(root.join(".gitignore"), "report-hidden\n").unwrap();
++        fs::write(root.join("report"), "").unwrap();
++        fs::write(root.join("report-missing"), "").unwrap();
++        git(&["add", "--", "report", "report-missing"]);
++        fs::remove_file(root.join("report")).unwrap();
++        fs::remove_file(root.join("report-missing")).unwrap();
++        fs::create_dir(root.join("report")).unwrap();
++        fs::write(root.join("report/data.txt"), "").unwrap();
++        fs::write(root.join("report-hidden"), "").unwrap();
++        for index in 0..205 {
++            fs::write(root.join(format!("report-{index:03}.txt")), "").unwrap();
++        }
++
++        let result = search(root, "REPORT".to_owned()).unwrap();
++        assert!(result.truncated);
++        assert_eq!(result.entries.len(), MAX_RESULTS);
++        assert_eq!(result.entries[0].path, "report");
++        assert_eq!(result.entries[0].kind, "directory");
++        // The index still knows a file at the same path. Preserve the
++        // existing directory-before-file tie and the bounded ranking.
++        assert_eq!(result.entries[1].path, "report");
++        assert_eq!(result.entries[1].kind, "file");
++        for (index, entry) in result.entries[2..].iter().enumerate() {
++            assert_eq!(entry.path, format!("report-{index:03}.txt"));
++            assert_eq!(entry.kind, "file");
++        }
++        let result = search(root, "report-hidden".to_owned()).unwrap();
++        assert!(result.entries.is_empty());
++        assert!(!result.truncated);
++    }
++
+     #[test]
+     fn name_matches_rank_above_scattered_ones() {
+         let query = terms("tree");
