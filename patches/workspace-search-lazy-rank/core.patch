@@ -1,0 +1,148 @@
+From a7eb92c8ea0fa27b479a8f9d4c0ba2acca6572fb Mon Sep 17 00:00:00 2001
+From: Dooter <dot@example.invalid>
+Date: Wed, 2 Dec 2026 13:48:24 +0800
+Subject: [PATCH] Rank workspace search results only as they are consumed
+
+---
+ .../app_server/http/tests/workspace_git.rs    | 23 +++++++
+ .../src/app_server/http/workspace/search.rs   | 63 ++++++++++++++-----
+ 2 files changed, 69 insertions(+), 17 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server/http/tests/workspace_git.rs b/crates/proteus-core/src/app_server/http/tests/workspace_git.rs
+index 0632709..f52b4fe 100644
+--- a/crates/proteus-core/src/app_server/http/tests/workspace_git.rs
++++ b/crates/proteus-core/src/app_server/http/tests/workspace_git.rs
+@@ -410,6 +410,29 @@ fn workspace_search_keeps_ranking_and_result_budget_with_deleted_index_entries()
+     assert_eq!(second["entries"], first["entries"]);
+ }
+ 
++#[test]
++fn workspace_search_keeps_lower_ranked_matches_after_many_missing_index_paths() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = root.path();
++    init(cwd);
++    let missing: Vec<_> = (0..250).map(|n| format!("needle-{n:03}")).collect();
++    for path in &missing {
++        fs::write(cwd.join(path), "").unwrap();
++    }
++    git(cwd, &["add", "."]);
++    for path in &missing {
++        fs::remove_file(cwd.join(path)).unwrap();
++    }
++    for n in (0..220).rev() {
++        fs::write(cwd.join(format!("z-needle-{n:03}")), "").unwrap();
++    }
++
++    let expected: Vec<_> = (0..200)
++        .map(|n| (format!("z-needle-{n:03}"), "file".to_owned()))
++        .collect();
++    assert_eq!(search(cwd, "needle"), expected);
++}
++
+ #[test]
+ fn workspace_git_revisions_track_same_size_edits_and_per_path_index_stages() {
+     let root = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-core/src/app_server/http/workspace/search.rs b/crates/proteus-core/src/app_server/http/workspace/search.rs
+index 3c156eb..4fae172 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/search.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/search.rs
+@@ -2,7 +2,8 @@
+ //! repository the candidates are the files Git does not ignore; elsewhere
+ //! a bounded walk that skips `.git` provides them.
+ use std::{
+-    collections::BTreeSet,
++    cmp::Ordering,
++    collections::{BTreeSet, BinaryHeap},
+     fs,
+     path::{Path, PathBuf},
+ };
+@@ -48,10 +49,35 @@ fn terms(query: &str) -> Vec<String> {
+     query.split_whitespace().map(str::to_lowercase).collect()
+ }
+ 
++#[derive(Eq, PartialEq)]
++struct Ranked<'a> {
++    score: i64,
++    path: &'a str,
++    directory: bool,
++}
++
++impl Ord for Ranked<'_> {
++    fn cmp(&self, other: &Self) -> Ordering {
++        // The heap pops best first: high score, short path, lexical order.
++        self.score
++            .cmp(&other.score)
++            .then_with(|| other.path.len().cmp(&self.path.len()))
++            .then_with(|| other.path.cmp(self.path))
++            // A tracked file can become a directory at an identical path.
++            .then_with(|| self.directory.cmp(&other.directory))
++    }
++}
++
++impl PartialOrd for Ranked<'_> {
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
+ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+     let terms = terms(&query);
+     let canonical = root.canonicalize()?;
+-    let (files, mut truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
++    let (files, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
+         Some(listing) => listing,
+         None => walk(&canonical),
+     };
+@@ -61,26 +87,29 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+         .iter()
+         .flat_map(|path| path.match_indices('/').map(|(index, _)| &path[..index]))
+         .collect();
+-    let mut scored: Vec<_> = directories
++    let scored: Vec<_> = directories
+         .into_iter()
+         .map(|path| (path, true))
+         .chain(files.iter().map(|path| (path.as_str(), false)))
+-        .filter_map(|(path, directory)| Some((score(&terms, path)?, path, directory)))
++        .filter_map(|(path, directory)| {
++            Some(Ranked {
++                score: score(&terms, path)?,
++                path,
++                directory,
++            })
++        })
+         .collect();
+-    // A tracked file can become a directory at the same path. The old
+-    // stable ranking put directory candidates first when all keys tied.
+-    scored.sort_unstable_by(|(a, x, x_dir), (b, y, y_dir)| {
+-        b.cmp(a)
+-            .then(x.len().cmp(&y.len()))
+-            .then(x.cmp(y))
+-            .then(y_dir.cmp(x_dir))
+-    });
++    // Heapify in place, then rank only as many matches as the response needs.
++    // Missing tracked paths can be skipped without losing lower-ranked matches.
++    let mut scored = BinaryHeap::from(scored);
+     let mut entries = Vec::new();
+-    for (_, path, directory) in scored {
+-        if entries.len() == MAX_RESULTS {
+-            truncated = true;
++    while entries.len() < MAX_RESULTS {
++        let Some(Ranked {
++            path, directory, ..
++        }) = scored.pop()
++        else {
+             break;
+-        }
++        };
+         // Tracked files deleted from the work tree are still in the index.
+         if fs::symlink_metadata(root.join(path)).is_err() {
+             continue;
+@@ -95,7 +124,7 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+     Ok(WorkspaceSearch {
+         query,
+         entries,
+-        truncated,
++        truncated: truncated || !scored.is_empty(),
+     })
+ }
+ 
