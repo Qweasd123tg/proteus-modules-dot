@@ -1,0 +1,335 @@
+From 61c25bdf2fe2d2245eb09f777d806b51a71e037e Mon Sep 17 00:00:00 2001
+From: Dooter <dot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:04:53 +0800
+Subject: [PATCH] Verify synthetic process peers without rerunning workflows
+
+---
+ examples/performance/multi-agent/README.md    |  16 ++-
+ examples/performance/multi-agent/run.py       | 116 ++++++++++++------
+ .../performance/multi-agent/test_controls.py  |  52 +++++++-
+ 3 files changed, 142 insertions(+), 42 deletions(-)
+
+diff --git a/examples/performance/multi-agent/README.md b/examples/performance/multi-agent/README.md
+index 391ad1c..2663f41 100644
+--- a/examples/performance/multi-agent/README.md
++++ b/examples/performance/multi-agent/README.md
+@@ -12,12 +12,14 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release -p proteus-core --example mult
+ python3 examples/performance/multi-agent/run.py \
+   --binary /absolute/before/bin/proteus \
+   --module /absolute/before/bin/proteus-reference-module \
++  --storage /absolute/before/bin/proteus-session-storage-module \
+   --output target/performance/multi-agent/before
+ ```
+ 
+-Для `after` передайте другую пару executables и новый `--output`, оставив
+-**тот же driver**, параметры и входные данные. Скрипт сохраняет SHA256 всех трёх
+-executables, полный config, payload, события этапов, выборки и результаты replay.
++Для `after` передайте соответствующие Core, reference и JSONL executables и новый `--output`, оставив
++**тот же driver**, параметры и входные данные. Скрипт сохраняет SHA256 всех четырёх
++executables Core, driver, reference и JSONL, полный config, payload, события этапов и выборки.
++Если `--storage` не задан, JSONL worker ищется рядом с `--module`.
+ Он отказывается перезаписывать существующую папку случая.
+ 
+ По умолчанию запускаются 1, 5 и 10 peers, по три последовательных хода каждого:
+@@ -36,8 +38,10 @@ executables, полный config, payload, события этапов, выбо
+   первого terminal result; event log дополнительно подтверждает максимум
+   одновременно ожидающих model calls и ровно два model calls на ход;
+ - затем измеряются resident idle и teardown. Журнал каждой сессии содержит
+-  ожидаемое число settled turns; каждый ход проходит workflow replay с явным
+-  `--turn-id` без изменения source.
++  ровно ожидаемые открытые и завершённые ходы. Они сверяются по
++  session/thread/turn с исходными событиями Core: два вызова модели, один
++  успешный `read_file` с точным содержимым и окончательный ответ с тем же
++  содержимым. Проверка только читает данные, не повторяет выполнение workflow.
+ 
+ Лимиты global/role выставлены в 10. Resident cap по умолчанию равен числу peers,
+ чтобы все задачи можно было продолжить во втором и третьем ходе. Это **явное
+@@ -63,7 +67,7 @@ python3 examples/performance/multi-agent/run.py \
+ - CPU seconds, minor/major faults и последние наблюдавшиеся `/proc/PID/io`
+   counters всех процессов, включая завершившиеся;
+ - отметки времени до каждого model-produced tool call, полного readiness и settlement;
+-- размер и digest canonical journals, результат replay.
++- размер и digest canonical journals, количество проверенных ходов.
+ 
+ Выборки по умолчанию идут раз в 200 мс. Sampled peak — нижняя оценка пика;
+ последние counters могут пропустить финальные операции короткоживущего процесса.
+diff --git a/examples/performance/multi-agent/run.py b/examples/performance/multi-agent/run.py
+index 2dfea39..c3e70de 100644
+--- a/examples/performance/multi-agent/run.py
++++ b/examples/performance/multi-agent/run.py
+@@ -22,7 +22,7 @@ def digest(path):
+         return hashlib.file_digest(stream, 'sha256').hexdigest()
+ 
+ 
+-def config(module, delay_ms):
++def config(module, delay_ms, storage):
+     command = json.dumps(str(module))
+     return f'''active_provider = "fake"
+ [providers.fake]
+@@ -33,7 +33,11 @@ stream = true
+ workflow = "coding.codex_loop"
+ context = "codex_context"
+ policy = "allow_all"
++session_storage = "jsonl"
+ hooks = ["codex_compact"]
++[components.session-storage]
++command = {json.dumps(str(storage))}
++[components.session-storage.exports.session_storage.jsonl]
+ [components.reference-model]
+ command = {command}
+ [components.reference-model.exports.model.fake]
+@@ -66,50 +70,89 @@ path = ".proteus/events.jsonl"
+ '''
+ 
+ 
+-def verified_journals(binary, work, env, peers, rounds):
++def verified_journals(work, observations, peers, rounds, expected_payload):
+     journals = sorted((work/'config/sessions').rglob('journal.jsonl'))
+     assert len(journals) == peers, f'{len(journals)} journals, expected {peers}'
+-    result = []
+-    for index, journal in enumerate(journals):
+-        before = digest(journal)
+-        records = [json.loads(line) for line in journal.read_text().splitlines()]
+-        settled = [r for r in records if r.get('kind') == 'turn_settled']
+-        assert len(settled) == rounds, f'{len(settled)} settled turns, expected {rounds}'
+-        for turn_index, record in enumerate(settled):
+-            command = [str(binary), '--config', str(work/'config/configs/peer.toml'),
+-                       '--cwd', str(work/'workspace'), 'replay', 'workflow', str(journal),
+-                       '--turn-id', record['turn_id'], '--json']
+-            replay = subprocess.run(command, cwd=work/'workspace', env=env,
+-                                    capture_output=True, text=True, timeout=120)
+-            (work/f'replay-{index}-{turn_index}.log').write_text(replay.stdout+replay.stderr)
+-            assert replay.returncode == 0, f'replay failed: {replay.stderr[-1500:]}'
+-            payload = json.loads(replay.stdout)
+-            assert payload['comparison']['matched'], payload
+-            assert payload['source_journal_unchanged'] and before == digest(journal)
++    result, seen_sessions, verified_turns = [], set(), set()
++    expected_answer = f'Fake final answer after tool result:\n{expected_payload}'
++    for journal in journals:
++        original = hashlib.sha256()
++        opened, settled, owners = set(), set(), set()
++        with journal.open('rb') as stream:
++            for line in stream:
++                original.update(line)
++                record = json.loads(line)
++                owner = (record['session_id'], record['thread_id'])
++                owners.add(owner)
++                key = (*owner, record['turn_id'])
++                if record['kind'] == 'turn_opened':
++                    assert key[-1] and key not in opened, 'duplicate or missing opened turn'
++                    opened.add(key)
++                elif record['kind'] == 'turn_settled':
++                    assert key in opened and key not in settled, 'settlement without one open turn'
++                    # The fixture response is <=128 KiB and the JSONL worker
++                    # stores these bounded settlements inline.
++                    stored = record['payload']
++                    assert stored['storage'] == 'inline', 'expected inline synthetic settlement'
++                    value = stored['value']
++                    assert value['status'] == 'success' and value['error'] is None
++                    assert value['output']['text'] == expected_answer, 'incorrect persisted answer'
++                    settled.add(key)
++        assert len(owners) == 1, 'journal must belong to exactly one peer session and thread'
++        session, _ = owners.pop()
++        assert session not in seen_sessions, 'duplicate peer session'
++        seen_sessions.add(session)
++        assert opened == settled and len(settled) == rounds, f'expected {rounds} settled turns'
++        for key in settled:
++            events = observations.get(key, [])
++            assert [kind for kind, _ in events] == [
++                'ModelRequestPrepared', 'ToolCallRequested', 'ToolFinished',
++                'ModelResponseReceived', 'ModelRequestPrepared', 'ModelResponseReceived', 'TurnFinished',
++            ], 'unexpected model/tool/turn sequence'
++            call = events[1][1]['call']
++            tool = events[2][1]['result']
++            assert call['name'] == 'read_file' and call['args'] == {'path': 'payload.txt'}
++            assert tool['call_id'] == call['id'] and tool['ok'], 'incorrect tool call result'
++            assert tool['output'] == expected_payload, 'incorrect tool payload'
++            assert events[-1][1]['output']['text'] == expected_answer, 'incorrect final answer'
++        verified_turns.update(settled)
++        before = original.hexdigest()
++        assert before == digest(journal), 'verification changed journal bytes'
+         result.append(dict(bytes=journal.stat().st_size, sha256=before,
+-                           settled_turns=len(settled), replay_matched=True))
++                           settled_turns=len(settled), recorded_round_trips=len(settled)))
++    assert verified_turns == observations.keys(), 'runtime turns differ from journal settlements'
+     return result
+ 
+ 
+-def model_overlap(work, peers):
+-    records = [json.loads(line) for line in (work/'config/.proteus/events.jsonl').read_text().splitlines()]
++def runtime_observations(work, peers):
++    observations, model_events = {}, []
++    kinds = {'ModelRequestPrepared', 'ModelResponseReceived', 'ToolCallRequested', 'ToolFinished', 'TurnFinished'}
++    model_kinds = {'ModelRequestPrepared', 'ModelResponseReceived'}
++    # Preserve append order per turn. Only model timestamps are needed for overlap.
++    with (work/'config/.proteus/events.jsonl').open() as stream:
++        for line in stream:
++            record = json.loads(line)
++            kind, value = next(iter(record['event'].items()))
++            if kind in kinds:
++                key = (record['session_id'], record['thread_id'], record['turn_id'])
++                observations.setdefault(key, []).append((kind, value))
++                if kind in model_kinds:
++                    model_events.append((record['timestamp_ms'], key[:2], kind))
+     active = set()
+     maximum = 0
+     calls = 0
+-    # timestamp_ms is wall-clock time shared by the local processes. Preserve
+-    # append order for ties; each individual peer's request/response order holds.
+-    for record in sorted(records,key=lambda record:record['timestamp_ms']):
+-        key = (record['session_id'],record['thread_id'])
+-        if 'ModelRequestPrepared' in record['event']:
++    # Wall-clock time is shared by local processes; keep append order for ties.
++    for _, key, kind in sorted(model_events, key=lambda event: event[0]):
++        if kind == 'ModelRequestPrepared':
+             assert key not in active, 'overlapping requests inside one sequential fake peer'
+             active.add(key)
+             calls += 1
+             maximum = max(maximum,len(active))
+-        elif 'ModelResponseReceived' in record['event']:
++        else:
+             assert key in active, 'response without a request'
+             active.remove(key)
+     assert not active and maximum == peers, f'only {maximum}/{peers} concurrent model calls'
+-    return dict(maximum_in_flight=maximum,model_calls=calls)
++    return observations, dict(maximum_in_flight=maximum,model_calls=calls)
+ 
+ 
+ def cleanup(process, tree):
+@@ -144,7 +187,7 @@ def measure(args, peers, repeat):
+     (workspace/'payload.txt').write_text(payload)
+     (workspace/'AGENTS.md').write_text('Synthetic local resource benchmark.\n')
+     profile = configs/'peer.toml'
+-    profile.write_text(config(args.module, args.delay_ms))
++    profile.write_text(config(args.module, args.delay_ms, args.storage))
+     idle_cap = peers if args.idle_cap is None else args.idle_cap
+     driver_input = dict(binary=str(args.binary),config=str(profile),workspace=str(workspace),
+                         peers=peers,rounds=args.rounds,idle_cap=idle_cap)
+@@ -192,8 +235,8 @@ def measure(args, peers, repeat):
+     assert any(e['phase']=='done' for e in events), 'missing driver completion'
+     last = tree.sample()
+     assert not last['processes'], 'owned descendants survived driver teardown'
+-    verification = verified_journals(args.binary,work,env,peers,args.rounds)
+-    overlap = model_overlap(work,peers)
++    observations, overlap = runtime_observations(work,peers)
++    verification = verified_journals(work,observations,peers,args.rounds,payload)
+     assert overlap['model_calls']==peers*args.rounds*2, overlap
+     resident = [s['pss_swap_kib'] for s in samples if s['phase']=='resident_idle']
+     teardown = [s['pss_swap_kib'] for s in samples if s['phase']=='teardown']
+@@ -212,6 +255,7 @@ def main():
+     parser.add_argument('--driver',type=Path,default=ROOT/'target/release/examples/multiagent_perf')
+     parser.add_argument('--binary',type=Path,required=True)
+     parser.add_argument('--module',type=Path,required=True)
++    parser.add_argument('--storage',type=Path,help='JSONL worker (default: beside --module)')
+     parser.add_argument('--output',type=Path,required=True)
+     parser.add_argument('--counts',type=int,nargs='+',default=[1,5,10])
+     parser.add_argument('--rounds',type=int,default=3)
+@@ -223,9 +267,11 @@ def main():
+     parser.add_argument('--timeout',type=int,default=180)
+     parser.add_argument('--max-pss-mib',type=int,default=4096)
+     args = parser.parse_args()
+-    for key in ('driver','binary','module'):
++    if args.storage is None:
++        args.storage = args.module.parent/'proteus-session-storage-module'
++    for key in ('driver','binary','module','storage'):
+         path = getattr(args,key).resolve()
+-        assert path.is_file(),path
++        assert path.is_file() and os.access(path, os.X_OK),path
+         setattr(args,key,path)
+     args.output=args.output.resolve()
+     assert all(1<=count<=10 for count in args.counts)
+@@ -235,7 +281,7 @@ def main():
+     if args.output.exists() and any(args.output.iterdir()):
+         raise FileExistsError(f"refusing to overwrite evidence: {args.output}")
+     args.output.mkdir(parents=True,exist_ok=True)
+-    manifest={key:dict(path=str(getattr(args,key)),sha256=digest(getattr(args,key))) for key in ('driver','binary','module')}
++    manifest={key:dict(path=str(getattr(args,key)),sha256=digest(getattr(args,key))) for key in ('driver','binary','module','storage')}
+     (args.output/'binaries.json').write_text(json.dumps(manifest,indent=2)+'\n')
+     results=[]
+     for repeat in range(args.repeats):
+diff --git a/examples/performance/multi-agent/test_controls.py b/examples/performance/multi-agent/test_controls.py
+index 9071248..d033a02 100644
+--- a/examples/performance/multi-agent/test_controls.py
++++ b/examples/performance/multi-agent/test_controls.py
+@@ -1,5 +1,6 @@
+ """Synthetic identity and evidence guards; never signal an existing process."""
+ import importlib.util
++import json
+ from pathlib import Path
+ import subprocess
+ import sys
+@@ -12,7 +13,55 @@ spec = importlib.util.spec_from_file_location("legacy_proc", HERE / "proc.py")
+ proc = importlib.util.module_from_spec(spec)
+ spec.loader.exec_module(proc)
+ 
++sys.path.insert(0, str(HERE))
++from run import verified_journals
++
++
+ class ControlsTests(unittest.TestCase):
++    def test_canonical_journal_and_runtime_results_must_agree(self):
++        with tempfile.TemporaryDirectory(dir=HERE) as temporary:
++            work = Path(temporary)
++            journal = work / "config/sessions/peer/journal.jsonl"
++            journal.parent.mkdir(parents=True)
++            key = ("session", "thread", "turn")
++            expected = "SYNTHETIC_PAYLOAD_abc"
++            answer = f"Fake final answer after tool result:\n{expected}"
++            common = dict(session_id=key[0], thread_id=key[1], turn_id=key[2])
++            opened = dict(common, kind="turn_opened")
++            settled = dict(common, kind="turn_settled", payload=dict(storage="inline",
++                value=dict(status="success", error=None, output=dict(text=answer))))
++            source = "".join(json.dumps(entry) + "\n" for entry in (opened, settled))
++            journal.write_text(source)
++            events = [
++                ("ModelRequestPrepared", {}),
++                ("ToolCallRequested", {"call": {"id": "call", "name": "read_file", "args": {"path": "payload.txt"}}}),
++                ("ToolFinished", {"result": {"call_id": "call", "ok": True, "output": expected}}),
++                ("ModelResponseReceived", {}),
++                ("ModelRequestPrepared", {}),
++                ("ModelResponseReceived", {}),
++                ("TurnFinished", {"output": {"text": answer}}),
++            ]
++            observations = {key: events}
++            self.assertEqual(verified_journals(work, observations, 1, 1, expected)[0]["recorded_round_trips"], 1)
++            self.assertEqual(journal.read_text(), source)
++            with self.assertRaisesRegex(AssertionError, "unexpected model/tool/turn sequence"):
++                verified_journals(work, {("other", *key[1:]): events}, 1, 1, expected)
++            events[2][1]["result"]["output"] = "incorrect"
++            with self.assertRaisesRegex(AssertionError, "incorrect tool payload"):
++                verified_journals(work, observations, 1, 1, expected)
++            events[2][1]["result"]["output"] = expected
++            events[-1][1]["output"]["text"] = "incorrect"
++            with self.assertRaisesRegex(AssertionError, "incorrect final answer"):
++                verified_journals(work, observations, 1, 1, expected)
++            settled["payload"]["value"]["output"]["text"] = "incorrect"
++            journal.write_text(json.dumps(opened) + "\n" + json.dumps(settled) + "\n")
++            with self.assertRaisesRegex(AssertionError, "incorrect persisted answer"):
++                verified_journals(work, observations, 1, 1, expected)
++            journal.write_text(source + source.splitlines(keepends=True)[-1])
++            events[-1][1]["output"]["text"] = answer
++            with self.assertRaisesRegex(AssertionError, "settlement without one open turn"):
++                verified_journals(work, observations, 1, 1, expected)
++
+     def test_reused_root_and_its_children_are_never_adopted(self):
+         original = {100: {"start_ticks":10,"parent":1}}
+         replaced = {100: {"start_ticks":99,"parent":1}, 101:{"start_ticks":100,"parent":100}}
+@@ -26,13 +75,14 @@ class ControlsTests(unittest.TestCase):
+             base = Path(temporary)
+             executable = base / "synthetic"
+             executable.write_text("not executed")
++            executable.chmod(0o755)
+             output = base / "evidence"
+             output.mkdir()
+             manifest = output / "binaries.json"
+             manifest.write_bytes(b"original evidence")
+             run = subprocess.run([sys.executable, str(HERE / "run.py"),
+                 "--driver", str(executable), "--binary", str(executable), "--module", str(executable),
+-                "--output", str(output)], capture_output=True, text=True)
++                "--storage", str(executable), "--output", str(output)], capture_output=True, text=True)
+             self.assertNotEqual(run.returncode, 0)
+             self.assertIn("refusing to overwrite evidence", run.stderr)
+             self.assertEqual(manifest.read_bytes(), b"original evidence")
+-- 
+2.56.1
+
