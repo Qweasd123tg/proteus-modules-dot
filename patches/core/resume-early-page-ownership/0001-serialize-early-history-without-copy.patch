@@ -1,0 +1,179 @@
+From ed2655f5ff5a544497842a7df1fd31a8ca1e4ffa Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 19:19:30 +0800
+Subject: [PATCH] Serialize the early resume page without copying transcript
+ rows
+
+---
+ crates/proteus-core/src/app_server.rs         | 27 +++++-------
+ .../src/app_server/http/lifecycle.rs          | 44 +++++++++++++++----
+ .../app_server/http/tests/session_reads.rs    | 12 ++++-
+ 3 files changed, 58 insertions(+), 25 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index d6602bf..2b5339d 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -80,6 +80,8 @@ pub use proteus_contracts::app_protocol::{
+     AppSessionActivity, AppSessionSummary, AppUserInputRequestId, StdioOutput, StdioRequest,
+ };
+ 
++use proteus_contracts::app_protocol::AppTranscriptPage;
++
+ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>>) -> StdioOutput {
+     match result {
+         Ok(output) => StdioOutput::Response {
+@@ -485,8 +487,7 @@ async fn selected_storage(config: Arc<AppConfig>, cwd: &Path) -> Result<Option<S
+ }
+ 
+ pub struct AgentAppServer;
+-type ResumePreview =
+-    tokio::sync::oneshot::Sender<proteus_contracts::app_protocol::http::ResumeUpdate>;
++type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
+ 
+ impl AgentAppServer {
+     pub async fn launch(
+@@ -748,7 +749,7 @@ impl AgentAppServer {
+         }
+         let mut cached_display_source = None;
+         let initial_transcript = if let Some(prepared) = resumed_session {
+-            let (session_store, model, cached_source) = tokio::task::spawn_blocking(move || {
++            let (session_store, mut model, cached_source) = tokio::task::spawn_blocking(move || {
+                 let result = prepared.into_startup_view(journal_transcript_for_startup);
+                 crate::release_unused_allocator_pages();
+                 result
+@@ -756,21 +757,17 @@ impl AgentAppServer {
+             .await
+             .map_err(|error| anyhow!("session transcript task failed: {error}"))??;
+             if let Some(preview) = preview
+-                && !preview.is_closed()
+                 && let Some(cursor) = &model.cursor
+                 && !model.transcript.is_empty()
+             {
+-                use proteus_contracts::app_protocol::{AppTranscriptPage, http::ResumeUpdate};
+-                let _ = preview.send(ResumeUpdate::History {
+-                    session_dir: session_store.session_dir().to_path_buf(),
+-                    page: AppTranscriptPage {
+-                        revision: cursor.revision.clone(),
+-                        start: cursor.before,
+-                        total: cursor.before + model.transcript.len(),
+-                        messages: model.transcript.clone(),
+-                        base: cursor.base.clone(),
+-                    },
+-                });
++                let page = AppTranscriptPage {
++                    revision: cursor.revision.clone(),
++                    start: cursor.before,
++                    total: cursor.before + model.transcript.len(),
++                    messages: model.transcript,
++                    base: cursor.base.clone(),
++                };
++                model.transcript = preview(session_store.session_dir(), page).messages;
+             }
+             cached_display_source = cached_source;
+             builder = builder.resume_from_session_view(
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index 67b12f0..f1633bf 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -1,7 +1,10 @@
+-use std::{path::PathBuf, sync::Arc};
++use std::{
++    path::{Path, PathBuf},
++    sync::Arc,
++};
+ 
+ use anyhow::{Context as _, Result, anyhow};
+-use proteus_contracts::app_protocol::{AppBootstrap, http::SessionOpened};
++use proteus_contracts::app_protocol::{AppBootstrap, AppTranscriptPage, http::SessionOpened};
+ use serde_json::{Value, json};
+ 
+ use super::state::HttpAppState;
+@@ -39,24 +42,22 @@ pub(super) fn stream_resume(
+ 
+     let body = StreamBody::new(async_stream::stream! {
+         let (preview, mut page) = tokio::sync::oneshot::channel();
+-        let resume = resume_session(&state, command.session_dir, Some(preview));
++        let deliver: ResumePreview =
++            Box::new(move |dir, page| send_resume_history(preview, dir, page));
++        let resume = resume_session(&state, command.session_dir, Some(deliver));
+         tokio::pin!(resume);
+         // The same preparation supplies the preview and the live session.
+         // If both are ready, keep the preview before the acknowledgement.
+         let result = tokio::select! {
+             biased;
+             page = &mut page => {
+-                if let Ok(page) = page
+-                    && let Ok(line) = resume_line(&page)
+-                {
++                if let Ok(line) = page {
+                     yield Ok(Frame::data(line));
+                 }
+                 resume.await
+             }
+             result = &mut resume => {
+-                if let Ok(page) = page.try_recv()
+-                    && let Ok(line) = resume_line(&page)
+-                {
++                if let Ok(line) = page.try_recv() {
+                     yield Ok(Frame::data(line));
+                 }
+                 result
+@@ -78,6 +79,31 @@ pub(super) fn stream_resume(
+         .expect("valid streamed resume headers")
+ }
+ 
++fn send_resume_history(
++    sender: tokio::sync::oneshot::Sender<bytes::Bytes>,
++    dir: &Path,
++    page: AppTranscriptPage,
++) -> AppTranscriptPage {
++    use proteus_contracts::app_protocol::http::ResumeUpdate;
++
++    if sender.is_closed() {
++        return page;
++    }
++    // The HTTP frame owns encoded bytes only. The live transcript keeps
++    // the same message allocations after the temporary wire envelope.
++    let update = ResumeUpdate::History {
++        session_dir: dir.to_owned(),
++        page,
++    };
++    if let Ok(line) = resume_line(&update) {
++        let _ = sender.send(line);
++    }
++    let ResumeUpdate::History { page, .. } = update else {
++        unreachable!("only a history envelope was built");
++    };
++    page
++}
++
+ fn resume_line(
+     update: &proteus_contracts::app_protocol::http::ResumeUpdate,
+ ) -> serde_json::Result<bytes::Bytes> {
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index 700ca4b..a2c0856 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -56,7 +56,17 @@ async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
+         } if id == "streamed-open")
+     );
+     assert!(body.frame().await.is_none());
+-    assert!(state.server_for_session_dir(&session_dir).await.is_some());
++    let live = state.server_for_session_dir(&session_dir).await.unwrap();
++    let mut events = live.subscribe_session();
++    let snapshot = loop {
++        if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap() {
++            break snapshot;
++        }
++    };
++    assert_eq!(
++        serde_json::to_vec(&snapshot.transcript).unwrap(),
++        serde_json::to_vec(&page.messages).unwrap(),
++    );
+     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+     shutdown_test_servers(&state).await;
+ }
+-- 
+2.56.1
+
