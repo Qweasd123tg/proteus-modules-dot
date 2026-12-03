@@ -1,0 +1,180 @@
+From 66280d6a0bb1f8d09e497b4722cd84aad47f51d4 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:06:07 +0800
+Subject: [PATCH] Compute only the requested prior-turn model context in cold
+ replay
+
+---
+ storage/session-storage/src/service/views.rs  |   3 +-
+ storage/session-storage/src/snapshot.rs       |  25 +++-
+ .../src/tests/model_context.rs                | 107 ++++++++++++++++++
+ 3 files changed, 128 insertions(+), 7 deletions(-)
+
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index fabc25c..c40dd77 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -171,8 +171,7 @@ impl State {
+             fold.model_context.before_turn(turn_id)
+         } else {
+             self.get_snapshot(&snapshot)?
+-                .fold_model_context()?
+-                .before_turn(turn_id)
++                .model_context_before_turn(turn_id)?
+         }
+         .context("model context requested outside the latest admitted turn")?;
+         Ok(SessionStorageResponse::ModelContext { observations })
+diff --git a/storage/session-storage/src/snapshot.rs b/storage/session-storage/src/snapshot.rs
+index f81eb67..5d8aa59 100644
+--- a/storage/session-storage/src/snapshot.rs
++++ b/storage/session-storage/src/snapshot.rs
+@@ -215,11 +215,26 @@ impl SnapshotState {
+         }
+         Ok(matches)
+     }
+-    pub fn fold_model_context(&mut self) -> Result<ModelContextProjection> {
+-        Ok(self
+-            .fold_with_terminal::<true, false>(false)?
+-            .0
+-            .model_context)
++    pub(crate) fn model_context_before_turn(
++        &mut self,
++        turn_id: proteus_contracts::domain::TurnId,
++    ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
++        let mut context = ModelContextProjection::current_only();
++        let mut observations = None;
++        self.fold_snapshot(false, |state, id, record| {
++            let record: &JournalRecord = std::borrow::Borrow::borrow(&record);
++            state.apply_validated(id, record)?;
++            if let JournalEntry::TurnOpened(_) = &record.entry
++                && let Some(admitted) = record.turn_id
++            {
++                // Keep only the latest admitted turn's prior context, and
++                // only if it is the turn this reader actually requested.
++                observations = (admitted == turn_id).then(|| context.snapshot());
++            }
++            context.apply(record);
++            Ok(())
++        })?;
++        Ok(observations)
+     }
+ 
+     /// Usage has no dependency on the separate model-context projection.
+diff --git a/storage/session-storage/src/tests/model_context.rs b/storage/session-storage/src/tests/model_context.rs
+index 4e2ede4..74eb4de 100644
+--- a/storage/session-storage/src/tests/model_context.rs
++++ b/storage/session-storage/src/tests/model_context.rs
+@@ -179,3 +179,110 @@ fn lease_bound_runtime_context_read_needs_no_snapshot_and_recovers_only_after_hi
+         );
+     }
+ }
++
++#[test]
++fn cold_before_turn_keeps_prior_facts_and_only_the_latest_admitted_turn() {
++    use proteus_contracts::contracts::ModelContextObservation;
++
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        f.append(vec![text("original")]);
++        let fact = |f: &mut Fixture, turn_id, entry| {
++            let request = SessionStorageRequest::Commit {
++                commit: StorageCommit {
++                    lease: f.lease.clone(),
++                    operation_id: new_record_id(),
++                    expected: f.revision,
++                    timestamp_ms: 42,
++                    attribution: StorageRecordAttribution {
++                        execution_id: None,
++                        thread_id: Some(f.thread),
++                        turn_id,
++                    },
++                    entry,
++                },
++            };
++            let SessionStorageResponse::Committed { ack } = f.service.execute(request).unwrap()
++            else {
++                panic!("expected commit");
++            };
++            f.revision = ack.revision;
++        };
++        let replace = |f: &mut Fixture, message, compaction| {
++            let before = f.revision.history_revision;
++            fact(
++                f,
++                None,
++                JournalEntry::HistoryMutated(HistoryMutated {
++                    previous_revision: before,
++                    new_revision: before + 1,
++                    mutation: HistoryMutationKind::Replace,
++                    messages: vec![text(message)],
++                    compaction,
++                    tool_results: vec![],
++                }),
++            );
++        };
++        let mut report = HistoryCompactionReport::unchanged(1, None);
++        report.changed = true;
++        replace(&mut f, "compacted", Some(report));
++        let before_any_turn = f.snapshot();
++        let failed = admit(&mut f);
++        fact(
++            &mut f,
++            Some(failed),
++            JournalEntry::TurnSettled(TurnSettled {
++                status: TurnSettlementStatus::Error,
++                output: None,
++                error: Some("fixture failed".into()),
++            }),
++        );
++        // The current context is now empty; the context before the failed
++        // turn must still describe the preceding compaction.
++        replace(&mut f, "reset", None);
++        let after_failed = f.snapshot();
++        let no_model_call_yet = admit(&mut f);
++        let after_latest = f.snapshot();
++        f.service
++            .execute(SessionStorageRequest::ReleaseWriter {
++                lease: f.lease.clone(),
++            })
++            .unwrap();
++
++        for (snapshot, turn_id, expected) in [
++            (&before_any_turn, failed, None),
++            (
++                &after_failed,
++                failed,
++                Some(vec![ModelContextObservation::HistoryCompacted]),
++            ),
++            (&after_latest, failed, None),
++            (&after_latest, no_model_call_yet, Some(vec![])),
++            (&after_latest, new_turn_id(), None),
++        ] {
++            crate::diagnostics::reset();
++            let request = SessionStorageRequest::ReadModelContextBeforeTurn {
++                snapshot: snapshot.clone(),
++                turn_id,
++            };
++            let response = f.service.execute(request.clone());
++            if let Some(observations) = expected {
++                let response = response.unwrap();
++                request.validate_response(&response).unwrap();
++                assert_eq!(
++                    response,
++                    SessionStorageResponse::ModelContext { observations }
++                );
++            } else {
++                assert_eq!(
++                    response.unwrap_err().to_string(),
++                    "model context requested outside the latest admitted turn"
++                );
++            }
++            assert_eq!(
++                crate::diagnostics::get().decoded,
++                snapshot.revision.session_seq
++            );
++        }
++    }
++}
+-- 
+2.56.1
+
