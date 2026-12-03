@@ -6,5 +6,5 @@
 
 Применение: git am 0001-usage-decode-summary-token-fields-once.patch
 База: f7aaf9b4d7bcee5db27cb82579c9081d83efbaf9
-Коммит: b32e67fe677a083fecb53018db020c7c3d360c97
-Дерево: faa6f21e723bbda10c8812c36093c0794ef9e49f
+Коммит: 5f04a5d8b2d2d370ef9dcbe0bf4f825706f91820
+Дерево: f13034ea1bf30b0dd9c4a3b53d4bd5a3570e3938
