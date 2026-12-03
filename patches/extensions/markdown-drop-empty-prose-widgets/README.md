@@ -10,9 +10,11 @@ Empty prose remains in the retained segment list, preserving source, IDs, prefix
 - Release timing of repeated `Document::root` construction, not parsing or encoding: 512 retained fences median 75.8→10.1 μs, paired ratio 0.149 (middle half 0.136–0.172); 16 retained fences 2.23→0.39 μs, paired ratio 0.189 (0.170–0.214). Four pinned runs of 13 interleaved pairs each. Ordinary cold short text showed no repeatable difference, paired ratio 1.018 (0.917–1.118), with identical measured allocations. No full UI, FPS, or end-to-end latency claim.
 - Applying the existing ten Extensions packets, Batch32–35 Extensions and this patch in both orders produces the same Extensions tree `5427a017b86d8aacd893fa7a8c0a3140085decc3`.
 
-Совместно с новым CI-шагом все десять нативных проверок протокола также прошли на изменённом Markdown и действующем/старом SDK.
+В исходной совместной проверке с ACK-фикстурами все десять нативных проверок протокола также прошли на изменённом Markdown и действующем/старом SDK.
 
 Применение: git am 0001-markdown-drop-empty-prose-widgets.patch
 База: f7aaf9b4d7bcee5db27cb82579c9081d83efbaf9
-Коммит: e41059ec39424e5e14bbd783ff84011d438a9bc2
-Дерево: 639b5175b7f83fda93a99d564dffe2530de62ac2
+Коммит: aa21ac6afbae1ada8c43e74c0e3ca5a2132e3fa8
+Дерево: 0c6ccd2536b6383a71fc7ea7c9f25732c67a5128
+
+Форматирование обновлено rustfmt 1.9.0 (Rust 1.95); изменения исходного патча, тесты и протокол не переписаны.
