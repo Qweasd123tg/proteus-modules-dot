@@ -1,0 +1,381 @@
+From 85833689699e8a1e4b7514e57038af8ebbf33f1c Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:49:34 +0800
+Subject: [PATCH] Fold pinned transcript pages when only a catalogue summary is
+ needed
+
+---
+ crates/proteus-core/src/app_server.rs         | 52 +++++++++++++------
+ .../app_server/http/tests/session_reads.rs    | 10 +++-
+ .../proteus-core/src/app_server/read_model.rs | 20 +++++++
+ .../src/core/session_store/remote/view.rs     |  8 +++
+ .../core/session_store/remote/view/cache.rs   | 16 ++++++
+ .../core/session_store/remote/view/tests.rs   | 24 +++++++++
+ .../remote/view/tests/publishing.rs           | 10 ++++
+ .../session_store/remote/view/text_rows.rs    | 17 ++++++
+ .../src/session_preview.rs                    | 51 ++++++++++++++++++
+ docs/development/memory.md                    |  2 +
+ 10 files changed, 192 insertions(+), 18 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index e77e6c8..5441249 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -372,20 +372,33 @@ impl AppServerHandle {
+         Ok(parts.into_rows())
+     }
+ 
++    #[cfg(unix)]
++    fn archived_source(
++        &self,
++        parts: &events::TranscriptParts,
++    ) -> Result<Option<(crate::core::SessionStore, String)>> {
++        let Some(cursor) = parts
++            .history
++            .cursor
++            .as_ref()
++            .filter(|cursor| cursor.before > 0)
++        else {
++            return Ok(None);
++        };
++        let store = self
++            .runtime
++            .session_store()
++            .cloned()
++            .ok_or_else(|| anyhow!("paged history has no session store"))?;
++        Ok(Some((store, cursor.revision.clone())))
++    }
++
+     async fn archived_transcript(
+         &self,
+         parts: &events::TranscriptParts,
+     ) -> Result<Option<Vec<AppTranscriptMessage>>> {
+         #[cfg(unix)]
+-        if let Some(cursor) = &parts.history.cursor
+-            && cursor.before > 0
+-        {
+-            let store = self
+-                .runtime
+-                .session_store()
+-                .cloned()
+-                .ok_or_else(|| anyhow!("paged history has no session store"))?;
+-            let revision = cursor.revision.clone();
++        if let Some((store, revision)) = self.archived_source(parts)? {
+             return tokio::task::spawn_blocking(move || {
+                 read_model::transcript_at_revision(&store, &revision).map(Some)
+             })
+@@ -400,17 +413,24 @@ impl AppServerHandle {
+         &self,
+     ) -> Result<(usize, Option<String>)> {
+         let parts = self.events.transcript_parts()?;
+-        let archive = self.archived_transcript(&parts).await?;
+-        // The full archive already contains the completed page.
+-        let skip = if archive.is_some() { 50 } else { 0 };
+-        let count = archive.as_ref().map_or(0, Vec::len) + parts.len().saturating_sub(skip);
+-        let rows = archive.iter().flatten().chain(parts.iter().skip(skip));
++        #[cfg(unix)]
++        if let Some((store, revision)) = self.archived_source(&parts)? {
++            let (count, mut preview) = tokio::task::spawn_blocking(move || {
++                read_model::transcript_summary_at_revision(&store, &revision)
++            })
++            .await??;
++            // The named archive already contains the completed tail page.
++            for row in parts.iter().skip(50) {
++                preview.observe(row.role == "user", &row.text);
++            }
++            return Ok((count + parts.len().saturating_sub(50), preview.finish()));
++        }
+         let preview = proteus_session_semantics::session_preview::from_text_row_iter(
+-            rows,
++            parts.iter(),
+             |message| message.role == "user",
+             |message| &message.text,
+         );
+-        Ok((count, preview))
++        Ok((parts.len(), preview))
+     }
+ 
+     pub async fn context_map_snapshot(
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index 6f54c5e..5745221 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -70,7 +70,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
+     // disposable-index failure. Exercise each path independently: the first
+     // recovery must not mask the second by repairing its cache beforehand.
+     for damage in ["missing", "malformed", "checksum", "unwritable"] {
+-        for full_read in [true, false] {
++        for read in ["full", "page", "summary"] {
+             faults.set("none");
+             store
+                 .project_read_model(|source| {
+@@ -78,12 +78,18 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
+                 })
+                 .unwrap();
+             faults.set(damage);
+-            if full_read {
++            if read == "full" {
+                 assert_eq!(
+                     serde_json::to_value(server.transcript().await.unwrap()).unwrap(),
+                     serde_json::to_value(&full).unwrap(),
+                     "{damage}: active full history"
+                 );
++            } else if read == "summary" {
++                assert_eq!(
++                    server.transcript_summary().await.unwrap(),
++                    (121, Some("row 0".into())),
++                    "{damage}: active history summary"
++                );
+             } else {
+                 let recovered = super::super::sessions::history_page_json(&state, Some(&query))
+                     .await
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index d460ca1..81982db 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -35,6 +35,26 @@ pub(super) fn transcript_at_revision(
+     Ok(rebuild_transcript(store, Some(revision))?.1)
+ }
+ 
++#[cfg(unix)]
++pub(super) fn transcript_summary_at_revision(
++    store: &SessionStore,
++    revision: &str,
++) -> anyhow::Result<(
++    usize,
++    proteus_session_semantics::session_preview::TextPreview,
++)> {
++    if let Some(summary) = store.saved_transcript_summary(revision) {
++        return Ok(summary);
++    }
++    let (_, rows) = rebuild_transcript(store, Some(revision))?;
++    let count = rows.len();
++    let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
++    for row in rows {
++        preview.observe(row.role == "user", &row.text);
++    }
++    Ok((count, preview))
++}
++
+ /// Read a bounded page, repairing a missing/corrupt index at most once.
+ #[cfg(unix)]
+ pub(super) fn transcript_page(
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index e39f766..7b8a67a 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -21,6 +21,7 @@ mod incremental;
+ pub(crate) use committed::CommittedDisplay;
+ mod prefix;
+ mod publishing;
++use proteus_session_semantics::session_preview::TextPreview;
+ pub(super) use publishing::PublishingTranscript;
+ mod startup_history;
+ mod text_rows;
+@@ -302,6 +303,13 @@ impl RemoteSessionStore {
+         cache::load_named_transcript(self, revision)
+     }
+ 
++    pub(crate) fn saved_transcript_summary(&self, revision: &str) -> Option<(usize, TextPreview)> {
++        if let Some(pending) = self.publishing_transcript(Some(revision)) {
++            return Some((pending.rows.len(), pending.rows.preview()));
++        }
++        cache::load_named_transcript_summary(self, revision)
++    }
++
+     pub(crate) fn saved_tool_state(&self, name: &str) -> Option<AppLatestToolState> {
+         cache::tool_state(self, name)
+     }
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index a152914..71c466e 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -372,6 +372,22 @@ pub(super) fn load_named_transcript(
+         .read_full(store)
+ }
+ 
++pub(super) fn load_named_transcript_summary(
++    store: &RemoteSessionStore,
++    revision: &str,
++) -> Option<(usize, TextPreview)> {
++    let checked = checked_header_at_revision(store, revision)?;
++    let mut preview = TextPreview::default();
++    // Visit every typed row to preserve the full-read integrity checks.
++    checked
++        .transcript()
++        .visit_full(store, |row: AppTranscriptMessage| {
++            preview.observe(row.role == "user", &row.text);
++            Some(())
++        })?;
++    Some((checked.0.transcript.rows, preview))
++}
++
+ pub(super) fn load_published_view(
+     store: &RemoteSessionStore,
+     expected: &RemoteCacheSource,
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/tests.rs b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+index ea44153..5a35a4b 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/tests.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+@@ -483,3 +483,27 @@ fn full_reprojection_compares_changed_archived_leaf_and_preserves_pinned_history
+ }
+ 
+ mod startup_save;
++
++#[test]
++fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
++    let (backend, store) = Backend::store();
++    backend.append(121);
++    let model = store.project_read_model(full).unwrap();
++    let header = cache::header(&store).unwrap();
++    let revision = header.source.revision().unwrap();
++    let (count, preview) = store.saved_transcript_summary(&revision).unwrap();
++    assert_eq!(count, model.transcript.len());
++    assert_eq!(
++        preview.finish(),
++        proteus_session_semantics::session_preview::from_text_rows(
++            &model.transcript,
++            |row| row.role == "user",
++            |row| &row.text,
++        )
++    );
++    let last = header.transcript.pages.last().unwrap();
++    let key = format!("display-data-{}", last.hash);
++    assert!(backend.0.lock().unwrap().cache.remove(&key).is_some());
++    assert!(store.saved_transcript(&revision).is_none());
++    assert!(store.saved_transcript_summary(&revision).is_none());
++}
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/tests/publishing.rs b/crates/proteus-core/src/core/session_store/remote/view/tests/publishing.rs
+index 3a26344..ce26cd0 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/tests/publishing.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/tests/publishing.rs
+@@ -101,6 +101,16 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
+             wire(&reader.saved_transcript(&cursor.revision).unwrap()),
+             wire(&rows)
+         );
++        let (count, preview) = reader.saved_transcript_summary(&cursor.revision).unwrap();
++        assert_eq!(count, rows.len());
++        assert_eq!(
++            preview.finish(),
++            proteus_session_semantics::session_preview::from_text_rows(
++                &rows,
++                |row| row.role == "user",
++                |row| &row.text,
++            )
++        );
+         let mut before = cursor.before;
+         while before != 0 {
+             let page = reader
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+index b3e2296..a6bdff0 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+@@ -24,6 +24,23 @@ impl DisplayRows {
+         }
+     }
+ 
++    pub(super) fn preview(&self) -> super::TextPreview {
++        let mut preview = super::TextPreview::default();
++        match self {
++            Self::Full(rows) => {
++                for row in rows {
++                    preview.observe(row.role == "user", &row.text);
++                }
++            }
++            Self::Text { rows, .. } => {
++                for row in rows {
++                    preview.observe(row.role == MessageRole::User, &row.text);
++                }
++            }
++        }
++        preview
++    }
++
+     pub(super) fn copy_range(&self, range: std::ops::Range<usize>) -> Vec<AppTranscriptMessage> {
+         match self {
+             Self::Full(rows) => rows[range].to_vec(),
+diff --git a/crates/proteus-session-semantics/src/session_preview.rs b/crates/proteus-session-semantics/src/session_preview.rs
+index 4fb43da..e98baa9 100644
+--- a/crates/proteus-session-semantics/src/session_preview.rs
++++ b/crates/proteus-session-semantics/src/session_preview.rs
+@@ -40,6 +40,30 @@ pub fn from_text_row_iter<'a, T: 'a>(
+     preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
+ }
+ 
++/// Bounded excerpt state for display rows that arrive one page at a time.
++#[derive(Default)]
++pub struct TextPreview {
++    user: Option<String>,
++    fallback: Option<String>,
++}
++
++impl TextPreview {
++    pub fn observe(&mut self, is_user: bool, text: &str) {
++        if self.user.is_some() {
++            return;
++        }
++        if is_user {
++            self.user = session_preview_text(text);
++        } else if self.fallback.is_none() {
++            self.fallback = session_preview_text(text);
++        }
++    }
++
++    pub fn finish(self) -> Option<String> {
++        self.user.or(self.fallback)
++    }
++}
++
+ fn preview_tool_result(result: &ToolResult) -> Option<String> {
+     // text_or_status chooses nonempty fields before formatting compound content.
+     // Borrow the direct value until trimming and truncation.
+@@ -87,6 +111,33 @@ fn session_preview_text(text: &str) -> Option<String> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn streaming_preview_matches_borrowed_rows_across_page_boundaries() {
++        let unicode = "界".repeat(161);
++        let rows = [
++            (false, " old fallback "),
++            (true, "  "),
++            (false, "new fallback"),
++            (true, &unicode),
++            (true, "later user"),
++        ];
++        for end in 0..=rows.len() {
++            for split in 0..=end {
++                let mut preview = TextPreview::default();
++                for &(user, text) in &rows[..split] {
++                    preview.observe(user, text);
++                }
++                for &(user, text) in &rows[split..end] {
++                    preview.observe(user, text);
++                }
++                assert_eq!(
++                    preview.finish(),
++                    from_text_rows(&rows[..end], |row| row.0, |row| row.1)
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn preview_trims_before_testing_the_unicode_limit() {
+         let exact = "a界🙂е\u{301}".repeat(32);
+diff --git a/docs/development/memory.md b/docs/development/memory.md
+index 6b2b7bd..2479e87 100644
+--- a/docs/development/memory.md
++++ b/docs/development/memory.md
+@@ -46,6 +46,8 @@ Move-присваивание в envelope и отправка по ссылке
+ validated prefix. Проверяйте и большие старые hook/request/checkpoint записи,
+ а не только число сообщений. Полная проекция допустима для запрошенного
+ replay/inspection. SQLite page cache не ограничивает heap восстановления.
++Если список чатов собирает резервную сводку из сохранённых страниц, Core
++проверяет и обрабатывает их по очереди, удерживая только счётчик и превью.
+ 
+ Миниатюру декодируйте под требуемый размер; маленький размер на экране сам
+ по себе не уменьшает исходник или bitmap. Лимиты encoded bytes и decoded
+-- 
+2.56.1
+
