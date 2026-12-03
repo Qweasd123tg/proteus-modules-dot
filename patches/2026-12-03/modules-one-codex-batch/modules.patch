@@ -1,0 +1,221 @@
+From fa36b663230b68899ce6805c7711a6db6d3d80ff Mon Sep 17 00:00:00 2001
+From: Dooter <dot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:47:19 +0800
+Subject: [PATCH] Keep a single list of accepted Codex tool calls
+
+---
+ workflow/coding-workflow/src/codex_tools.rs   | 101 ++++++++++--------
+ .../src/tests/codex_tool_dispatch.rs          |  65 +++++++++++
+ 2 files changed, 121 insertions(+), 45 deletions(-)
+
+diff --git a/workflow/coding-workflow/src/codex_tools.rs b/workflow/coding-workflow/src/codex_tools.rs
+index 029e89d..8654253 100644
+--- a/workflow/coding-workflow/src/codex_tools.rs
++++ b/workflow/coding-workflow/src/codex_tools.rs
+@@ -26,7 +26,7 @@ impl CodexToolRun {
+         request_tools: &[ToolSpec],
+     ) -> Result<CodexToolBatch, ProcessModuleError> {
+         let batch = CodexToolBatch::prepare(calls, request_tools);
+-        turn.checkpoint_tools(host, input, &batch.execution_calls(), "codex_loop")?;
++        turn.checkpoint_tools(host, input, &batch.calls, "codex_loop")?;
+         self.executed_tools
+             .extend(calls.iter().map(|call| call.name.clone()));
+         Ok(batch)
+@@ -34,66 +34,77 @@ impl CodexToolRun {
+ }
+ 
+ pub(crate) struct CodexToolBatch {
+-    calls: Vec<Result<ToolCall, ToolResult>>,
++    calls: Vec<ToolCall>,
++    /// Local failures by original position; accepted calls stay in model order.
++    rejected: Vec<(usize, ToolResult)>,
+ }
+ 
+ impl CodexToolBatch {
+     pub(crate) fn prepare(calls: &[ToolCall], request_tools: &[ToolSpec]) -> Self {
+-        Self {
+-            calls: calls
+-                .iter()
+-                .map(|call| {
+-                    // Visibility belongs to the original model request. A hidden
+-                    // shell must not become executable through a visible patch tool.
+-                    if !request_tools.iter().any(|spec| spec.name == call.name) {
+-                        let kind = if call.surface == ToolCallSurface::Freeform {
+-                            "custom tool call"
+-                        } else {
+-                            "call"
+-                        };
+-                        return Err(ToolResult::error(
+-                            call.id.clone(),
+-                            format!("unsupported {kind}: {}", call.name),
+-                        ));
+-                    }
+-                    Ok(intercept_apply_patch_call(call).unwrap_or_else(|| call.clone()))
+-                })
+-                .collect(),
++        let mut batch = Self {
++            calls: Vec::new(),
++            rejected: Vec::new(),
++        };
++        for (index, call) in calls.iter().enumerate() {
++            // Visibility belongs to the original model request. A hidden
++            // shell must not become executable through a visible patch tool.
++            if !request_tools.iter().any(|spec| spec.name == call.name) {
++                let kind = if call.surface == ToolCallSurface::Freeform {
++                    "custom tool call"
++                } else {
++                    "call"
++                };
++                batch.rejected.push((
++                    index,
++                    ToolResult::error(
++                        call.id.clone(),
++                        format!("unsupported {kind}: {}", call.name),
++                    ),
++                ));
++            } else {
++                if batch.calls.is_empty() {
++                    batch.calls.reserve_exact(calls.len() - index);
++                }
++                batch
++                    .calls
++                    .push(intercept_apply_patch_call(call).unwrap_or_else(|| call.clone()));
++            }
+         }
++        batch
+     }
+ 
+     pub(crate) fn permits_parallel(&self, tools: &[ToolSpec]) -> bool {
+-        self.calls.iter().all(|call| match call {
+-            Ok(call) => tools
+-                .iter()
+-                .any(|tool| tool.name == call.name && tool.supports_parallel_tool_calls),
+-            Err(_) => false,
+-        })
+-    }
+-
+-    pub(crate) fn execution_calls(&self) -> Vec<ToolCall> {
+-        self.calls
+-            .iter()
+-            .filter_map(|call| call.as_ref().ok().cloned())
+-            .collect()
++        self.rejected.is_empty()
++            && self.calls.iter().all(|call| {
++                tools
++                    .iter()
++                    .any(|tool| tool.name == call.name && tool.supports_parallel_tool_calls)
++            })
+     }
+ 
+     pub(crate) fn execute(
+-        &self,
++        self,
+         host: &WorkflowModuleHostMut<'_>,
+         input: &WorkflowModuleInput,
+         phase: &str,
+     ) -> Result<Vec<ToolResult>, ProcessModuleError> {
+-        if self.calls.iter().all(Result::is_ok) {
+-            return execute_tools(host, input, &self.execution_calls(), phase);
++        if self.rejected.is_empty() {
++            return execute_tools(host, input, &self.calls, phase);
+         }
+-        self.calls
+-            .iter()
+-            .map(|call| match call {
+-                Ok(call) => execute_or_handle_tool(host, input, call, phase),
+-                Err(result) => Ok(result.clone()),
+-            })
+-            .collect()
++        // Mixed batches stay serial. Insert each local rejection at its
++        // original position without sending it to the host or cloning it.
++        let mut results = Vec::with_capacity(self.calls.len() + self.rejected.len());
++        let mut accepted = self.calls.iter();
++        for (index, rejection) in self.rejected {
++            for call in accepted.by_ref().take(index - results.len()) {
++                results.push(execute_or_handle_tool(host, input, call, phase)?);
++            }
++            results.push(rejection);
++        }
++        for call in accepted {
++            results.push(execute_or_handle_tool(host, input, call, phase)?);
++        }
++        Ok(results)
+     }
+ }
+ 
+diff --git a/workflow/coding-workflow/src/tests/codex_tool_dispatch.rs b/workflow/coding-workflow/src/tests/codex_tool_dispatch.rs
+index 5a3db66..f97fb86 100644
+--- a/workflow/coding-workflow/src/tests/codex_tool_dispatch.rs
++++ b/workflow/coding-workflow/src/tests/codex_tool_dispatch.rs
+@@ -106,3 +106,68 @@ fn invalid_raw_shell_arguments_are_not_repaired_by_patch_adaptation() {
+         .unwrap();
+     assert_eq!(*host.executed_calls.lock().unwrap(), vec![call]);
+ }
++
++#[test]
++fn codex_batch_preserves_rejections_between_checkpointed_calls() {
++    let visible = test_tool("fixture_read", "Read-only fixture", ToolSafety::ReadOnly)
++        .with_parallel_tool_calls(true);
++    let calls: Vec<_> = [
++        ("rejected-first", "unlisted"),
++        ("accepted-a", "fixture_read"),
++        ("rejected-middle-a", "unlisted"),
++        ("rejected-middle-b", "unlisted"),
++        ("accepted-b", "fixture_read"),
++        ("rejected-last", "unlisted"),
++    ]
++    .into_iter()
++    .map(|(id, name)| ToolCall::new(id, name, json!({"path":"fixture.txt"})))
++    .collect();
++    let reply = CanonicalModelResponse::new(
++        CanonicalMessage::new(
++            MessageRole::Assistant,
++            calls
++                .iter()
++                .cloned()
++                .map(|call| ContentPart::ToolCall { call })
++                .collect(),
++        ),
++        calls.clone(),
++        FinishReason::ToolCalls,
++    );
++    let mut host =
++        FakeHost::with_responses(vec![reply]).with_tools(vec![visible.clone()], vec![visible]);
++    let output = CodingCodexLoopWorkflow
++        .run_json(
++            serde_json::to_string(&workflow_input("record inert fixture")).unwrap(),
++            &mut host,
++        )
++        .unwrap();
++    let output: WorkflowModuleOutput = serde_json::from_str(&output).unwrap();
++    let checkpoints = host.checkpoints.lock().unwrap();
++    let bound = checkpoints[0]
++        .tool_results
++        .iter()
++        .map(|b| &b.execution_call)
++        .collect::<Vec<_>>();
++    assert_eq!(bound, [&calls[1], &calls[4]]);
++    assert_eq!(
++        *host.executed_calls.lock().unwrap(),
++        [calls[1].clone(), calls[4].clone()]
++    );
++    let results: Vec<_> = output
++        .new_messages
++        .iter()
++        .flat_map(|m| &m.parts)
++        .filter_map(|p| match &p.payload {
++            ContentPart::ToolResult { result } => Some((result.call_id.as_str(), result.ok)),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(
++        results,
++        calls
++            .iter()
++            .map(|c| (c.id.as_str(), c.name == "fixture_read"))
++            .collect::<Vec<_>>()
++    );
++}
+-- 
+2.56.1
+
