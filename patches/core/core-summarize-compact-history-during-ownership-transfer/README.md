@@ -1,0 +1,14 @@
+# B61: count compact startup context while moving its canonical rows
+
+Exact Core `5f47abc619b0086c0a09ab52d82eb2e65f59977a`. The two owner files are `core/session_store/context_summary.rs` and `core/session_store/remote/view/startup_history.rs`. Neither had a direct active queue owner. Strictly co-applies in both orders with #1596/B58 (tree `931fccac9337f6b58443aaa740c8e7da9dbbd96e`) and B60 archive-tail reserve (tree `5e4b34882679cfcd6593acb2c8c399cb7c6e84f5`).
+
+A certified compact startup already moves each independently validated one-Text canonical row into its compact plain owner. Count role and exact text bytes there, and retain the small derived context summary beside the vector. This replaces the later full pass over the compact vector, not the existing shape validation, hashing, journal work or the arithmetic. The zero/oversized/noneligible or disabled cases keep the original full history owner and its existing summary function. Counting blank and non-conversation/Text parts matches the old canonical statistics, not the display filtering. No new cache read/trust, outdated-summary shortcut, persisted field, schema, source/revision relationship, checksum change or new dependency. The existing typed ownership validation occurs before any row move. The count is ephemeral and is not used to validate any source; publication order is unchanged.
+
+The private native bridge used exact old/new summaries and startup owners, the unchanged plain body encoder and actual message hashes. Its I/O substitute only captures the typed serialized conversation; no physical stores or API were attached. **9 tests passed**, including the three existing history tests on each side and the existing escaped JSON-size test. The comparative scenarios include all five current roles, blank/UTF-8/NUL text, conversation/request/trace scope, zero rows, both 4,096 and 65,536 limits and immediate outsiders, five late shape failures and explicitly disabling compact encoding. Count/preview/ordered fingerprints and typed conversation bytes matched where measured; zero and saturated estimated tokens matched. Existing tests also confirm text pointers survive the move unchanged and late invalid rows leave all donors intact.
+
+At 50,000 eligible messages there is one fewer independent 50,000-row summary traversal. In isolated ownership-move-plus-count tests with 21 alternating pairs, two runs moved in opposite directions (3.181 → 3.114 ms and 3.359 → 3.417 ms); no stable time win is claimed. This is not a full cold startup, live storage read, full Core suite or whole-app RAM measurement. The native test binary was 4.2 MB and was removed. Neither production source nor GitHub was changed by this work.
+
+Применение: git am 0001-core-summarize-compact-history-during-ownership-transfer.patch
+База: 5f47abc619b0086c0a09ab52d82eb2e65f59977a
+Коммит: cd9fde8bf733db421928afe2bbb2cc7c3b66b11c
+Дерево: bb1a233472f287ca116d7931d0856c3ffce86e80
