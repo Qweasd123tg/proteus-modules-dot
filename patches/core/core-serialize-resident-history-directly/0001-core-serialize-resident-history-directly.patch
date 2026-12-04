@@ -1,0 +1,238 @@
+From 953e7437a3cb17f0ef687e8ba9dc8faed7588437 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 01:05:19 +0800
+Subject: [PATCH] Serialize resident history without a deep transcript clone
+
+---
+ crates/proteus-core/src/app_server.rs         | 39 ++++++++++---------
+ .../src/app_server/events/session.rs          |  4 ++
+ .../proteus-core/src/app_server/http/reads.rs |  4 +-
+ .../src/app_server/http/sessions.rs           | 35 +++++++++++++----
+ .../app_server/http/tests/session_reads.rs    | 20 +++++-----
+ 5 files changed, 65 insertions(+), 37 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index 8f7d1bf..1526025 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -110,6 +110,12 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
+ // Completed transcript pages retain this many rows of the named archive.
+ const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
+ 
++enum FullTranscript {
++    Resident(events::TranscriptParts),
++    #[cfg(unix)]
++    Archived(Vec<AppTranscriptMessage>),
++}
++
+ impl AppServerHandle {
+     pub(crate) fn storage_service(&self) -> Result<StorageService> {
+         self.storage
+@@ -378,14 +384,11 @@ impl AppServerHandle {
+     }
+ 
+     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
+-        let parts = self.events.transcript_parts()?;
+-        if let Some(mut history) = self.archived_transcript(&parts).await? {
+-            // The named revision supplies the completed page. Do not clone it
+-            // into a temporary session snapshot just to discard it here.
+-            parts.append_after(&mut history, ARCHIVED_TRANSCRIPT_TAIL);
+-            return Ok(history);
+-        }
+-        Ok(parts.into_rows())
++        Ok(match self.read_transcript().await? {
++            FullTranscript::Resident(parts) => parts.into_rows(),
++            #[cfg(unix)]
++            FullTranscript::Archived(rows) => rows,
++        })
+     }
+ 
+     #[cfg(unix)]
+@@ -404,20 +407,20 @@ impl AppServerHandle {
+         Ok(Some((store, revision.to_owned())))
+     }
+ 
+-    async fn archived_transcript(
+-        &self,
+-        parts: &events::TranscriptParts,
+-    ) -> Result<Option<Vec<AppTranscriptMessage>>> {
++    async fn read_transcript(&self) -> Result<FullTranscript> {
++        let parts = self.events.transcript_parts()?;
+         #[cfg(unix)]
+         if let Some((store, revision)) = self.archived_source(&parts.history)? {
+-            return tokio::task::spawn_blocking(move || {
+-                read_model::transcript_at_revision(&store, &revision).map(Some)
++            let mut rows = tokio::task::spawn_blocking(move || {
++                read_model::transcript_at_revision(&store, &revision)
+             })
+-            .await?;
++            .await??;
++            // The named revision supplies the completed page. Release the
++            // captured view before encoding, including the skipped page rows.
++            parts.append_after(&mut rows, ARCHIVED_TRANSCRIPT_TAIL);
++            return Ok(FullTranscript::Archived(rows));
+         }
+-        #[cfg(not(unix))]
+-        let _ = parts;
+-        Ok(None)
++        Ok(FullTranscript::Resident(parts))
+     }
+ 
+     pub(in crate::app_server) async fn transcript_summary(
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index 4754b0e..d357b37 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -60,6 +60,10 @@ impl TranscriptParts {
+         }
+     }
+ 
++    pub(in crate::app_server) fn rows(&self) -> impl Iterator<Item = &AppTranscriptMessage> {
++        self.history.messages.iter().chain(&self.progress)
++    }
++
+     pub(in crate::app_server) fn append_after(
+         self,
+         rows: &mut Vec<AppTranscriptMessage>,
+diff --git a/crates/proteus-core/src/app_server/http/reads.rs b/crates/proteus-core/src/app_server/http/reads.rs
+index 710b56a..247e162 100644
+--- a/crates/proteus-core/src/app_server/http/reads.rs
++++ b/crates/proteus-core/src/app_server/http/reads.rs
+@@ -7,7 +7,7 @@ use super::{
+     lifecycle::{bootstrap, config_summary_with_activity},
+     responses::{error_response, json_response, text_response},
+     sessions::{
+-        context_map_json, conversation_json, history_json, latest_usage_json, server_for_query,
++        context_map_json, conversation_json, history_response, latest_usage_json, server_for_query,
+         session_summaries, usage_json,
+     },
+     sse::sse_response,
+@@ -56,7 +56,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
+         }
+         "/bootstrap" => json_response(StatusCode::OK, &bootstrap(state).await),
+         "/sessions" => json_response(StatusCode::OK, &session_summaries(state, None).await?),
+-        "/history" => json_response(StatusCode::OK, &history_json(state, query).await?),
++        "/history" => history_response(state, query).await?,
+         "/history/page" => json_response(
+             StatusCode::OK,
+             &super::sessions::history_page_json(state, query).await?,
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index a3670b7..af33772 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -6,6 +6,7 @@ use std::{
+ };
+ 
+ use anyhow::{Result, anyhow};
++use hyper::StatusCode;
+ 
+ use crate::core::{
+     SessionStore, canonicalize_session_dir_path, config_store_root, list_session_summaries,
+@@ -13,13 +14,13 @@ use crate::core::{
+ };
+ 
+ use super::{
+-    HttpAppState,
++    HttpAppState, HttpResponse,
+     query::{query_params, required_session_query},
++    responses::json_response,
+     state::session_key_ref as canonical_session_key,
+ };
+ use crate::app_server::{
+-    AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
+-    AppTranscriptMessage,
++    AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
+ };
+ use proteus_contracts::app_protocol::{AppTranscriptPage, AppTranscriptTurns};
+ 
+@@ -108,25 +109,43 @@ fn current_time_ms() -> u64 {
+         .unwrap_or(0)
+ }
+ 
+-pub(super) async fn history_json(
++pub(super) async fn history_response(
+     state: &HttpAppState,
+     query: Option<&str>,
+-) -> Result<Vec<AppTranscriptMessage>> {
++) -> Result<HttpResponse> {
+     let session_dir = required_session_query(query)?;
+     let session_dir = state
+         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
+         .await?;
+     if let Some(server) = state.server_for_session_dir(&session_dir).await {
+-        return server.transcript().await;
++        return Ok(json_response(
++            StatusCode::OK,
++            &server.read_transcript().await?,
++        ));
+     }
+ 
+     let storage = state.storage_service()?;
+-    tokio::task::spawn_blocking(move || {
++    let history = tokio::task::spawn_blocking(move || {
+         let store = SessionStore::open(storage, session_dir)?;
+         crate::app_server::read_model::current_transcript(&store)
+     })
+     .await
+-    .map_err(|error| anyhow!("cold history task failed: {error}"))?
++    .map_err(|error| anyhow!("cold history task failed: {error}"))??;
++    Ok(json_response(StatusCode::OK, &history))
++}
++
++impl serde::Serialize for FullTranscript {
++    fn serialize<S: serde::Serializer>(
++        &self,
++        serializer: S,
++    ) -> std::result::Result<S::Ok, S::Error> {
++        match self {
++            // The view lock is already released. Encode captured rows directly.
++            Self::Resident(parts) => serializer.collect_seq(parts.rows()),
++            #[cfg(unix)]
++            Self::Archived(rows) => serde::Serialize::serialize(rows, serializer),
++        }
++    }
+ }
+ 
+ pub(super) async fn context_map_json(
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index ae3717b..d8cdb70 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -503,10 +503,14 @@ async fn live_history_matches_cold_journal_after_turn_settlement() {
+         .await
+         .expect("settled turn");
+     let session_dir = server.session_dir_path().expect("session directory");
+-    let query = format!("session_dir={}", session_dir.display());
+-    let live = super::super::sessions::history_json(&state, Some(&query))
++    let uri = format!("/history?session_dir={}", session_dir.display());
++    let live_response = route_request(state.clone(), authed_get_request(&uri))
+         .await
+-        .expect("live history");
++        .unwrap();
++    assert_eq!(live_response.status(), StatusCode::OK);
++    let live_bytes = response_bytes(live_response).await;
++    let live: Vec<crate::app_server::AppTranscriptMessage> =
++        serde_json::from_slice(&live_bytes).expect("live history");
+     assert!(live.iter().any(|message| message.role == "assistant"));
+     assert!(live.iter().all(|message| message.timestamp_ms.is_some()));
+     let journal_path = session_dir.join("journal.jsonl");
+@@ -514,12 +518,10 @@ async fn live_history_matches_cold_journal_after_turn_settlement() {
+ 
+     server.shutdown().await;
+     state.remove_session_server(&session_dir).await;
+-    let cold = super::super::sessions::history_json(&state, Some(&query))
++    let cold = route_request(state.clone(), authed_get_request(&uri))
+         .await
+-        .expect("cold history");
+-    assert_eq!(
+-        serde_json::to_value(live).unwrap(),
+-        serde_json::to_value(cold).unwrap()
+-    );
++        .unwrap();
++    assert_eq!(cold.status(), StatusCode::OK);
++    assert_eq!(live_bytes, response_bytes(cold).await);
+     assert_eq!(std::fs::read(journal_path).unwrap(), journal);
+ }
+-- 
+2.56.1
+
