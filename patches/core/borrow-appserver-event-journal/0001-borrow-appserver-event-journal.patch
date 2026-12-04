@@ -1,0 +1,184 @@
+From 2c84f551db6a8021cc1ff1e2073385a621c2f176 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:48:34 +0800
+Subject: [PATCH] Borrow the event for logging before moving it to the live
+ sink
+
+---
+ crates/proteus-core/src/app_server.rs       | 27 ++++-------
+ crates/proteus-core/src/core/event_store.rs | 53 ++++++++++++++++++---
+ crates/proteus-core/src/core/mod.rs         |  2 +-
+ 3 files changed, 57 insertions(+), 25 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index c0e2cb8..df35de5 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -9,13 +9,13 @@ use anyhow::{Context as _, Result, anyhow};
+ use tokio::sync::{Mutex, RwLock, broadcast};
+ 
+ use crate::{
+-    contracts::{CancellationToken, EventSink, FilteredEventSink, is_streaming_delta},
++    contracts::{CancellationToken, EventSink},
+     core::{
+         AgentRuntime, AgentRuntimeBuilder, AppConfig, AssemblyPlan, ChannelApprovalTransport,
+-        ChannelUserInputTransport, FanoutEventSink, JsonlEventStore, ModuleCatalog,
+-        PreparedAssembly, ReservedRunCompletion, StorageService, TopologySnapshot,
+-        UserMessageReservation, config_store_root, delete_workspace_session,
+-        list_session_summaries, list_workspace_session_summaries,
++        ChannelUserInputTransport, JsonlEventStore, ModuleCatalog, PreparedAssembly,
++        ReservedRunCompletion, StorageService, TopologySnapshot, UserMessageReservation,
++        config_store_root, delete_workspace_session, list_session_summaries,
++        list_workspace_session_summaries,
+     },
+     domain::{AgentOutput, PermissionMode, SessionId, new_thread_id},
+ };
+@@ -739,19 +739,10 @@ impl AgentAppServer {
+         let cwd_snapshot = cwd.clone();
+         let runtime_events = Arc::new(RuntimeEventSink::default());
+         let event_log_path = crate::core::event_log_path(&config.event_log.path, config_path, &cwd);
+-        let jsonl_raw: Arc<dyn EventSink> = Arc::new(JsonlEventStore::new(event_log_path));
+-        // Дельты по умолчанию не пишем в durable log — они нужны UI (broadcast)
+-        // но засоряют файл на длинных ответах. `persist_deltas = true` в конфиге
+-        // включает полную запись.
+-        let jsonl: Arc<dyn EventSink> = if config.event_log.persist_deltas {
+-            jsonl_raw
+-        } else {
+-            Arc::new(FilteredEventSink::new(jsonl_raw, |event| {
+-                !is_streaming_delta(event)
+-            }))
+-        };
+-        let event_sink: Arc<dyn EventSink> =
+-            Arc::new(FanoutEventSink::new(vec![jsonl, runtime_events.clone()]));
++        let event_sink: Arc<dyn EventSink> = Arc::new(
++            JsonlEventStore::new(event_log_path)
++                .with_live_events(config.event_log.persist_deltas, runtime_events.clone()),
++        );
+ 
+         let approval_timeout = Duration::from_millis(config.app_server.approval_timeout_ms);
+         let (approval_transport, approval_rx) = ChannelApprovalTransport::new(32);
+diff --git a/crates/proteus-core/src/core/event_store.rs b/crates/proteus-core/src/core/event_store.rs
+index f0da78c..b1deae7 100644
+--- a/crates/proteus-core/src/core/event_store.rs
++++ b/crates/proteus-core/src/core/event_store.rs
+@@ -1,4 +1,5 @@
+ use std::{
++    borrow::Borrow,
+     path::{Path, PathBuf},
+     sync::{Arc, Mutex as StdMutex, OnceLock},
+ };
+@@ -7,7 +8,7 @@ use anyhow::{Context, Result};
+ use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
+ 
+ use crate::{
+-    contracts::EventSink,
++    contracts::{EventSink, is_streaming_delta},
+     domain::{Event, EventEnvelope},
+     path_gates::PathGates,
+ };
+@@ -25,11 +26,20 @@ impl JsonlEventStore {
+             path,
+         }
+     }
+-}
+ 
+-#[async_trait::async_trait]
+-impl EventSink for JsonlEventStore {
+-    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
++    pub(crate) fn with_live_events(
++        self,
++        persist_deltas: bool,
++        live: Arc<dyn EventSink>,
++    ) -> impl EventSink {
++        LoggedLiveEvents {
++            log: self,
++            persist_deltas,
++            live,
++        }
++    }
++
++    async fn append_record(&self, envelope: impl Borrow<EventEnvelope> + Send) -> Result<()> {
+         let _guard = self.lock.lock().await;
+         if let Some(parent) = self.path.parent() {
+             tokio::fs::create_dir_all(parent)
+@@ -37,7 +47,7 @@ impl EventSink for JsonlEventStore {
+                 .with_context(|| format!("failed to create {}", parent.display()))?;
+         }
+ 
+-        let mut line = serde_json::to_vec(&envelope)?;
++        let mut line = serde_json::to_vec(envelope.borrow())?;
+         // Only the encoded bytes are needed across the asynchronous file operations.
+         drop(envelope);
+         line.push(b'\n');
+@@ -54,6 +64,34 @@ impl EventSink for JsonlEventStore {
+     }
+ }
+ 
++#[async_trait::async_trait]
++impl EventSink for JsonlEventStore {
++    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
++        self.append_record(envelope).await
++    }
++}
++
++struct LoggedLiveEvents {
++    log: JsonlEventStore,
++    persist_deltas: bool,
++    live: Arc<dyn EventSink>,
++}
++
++#[async_trait::async_trait]
++impl EventSink for LoggedLiveEvents {
++    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
++        // The durable writer only reads the event. Keep the original owner
++        // for the live sink, including when this delta is not persisted.
++        let logged = if self.persist_deltas || !is_streaming_delta(&envelope.event) {
++            self.log.append_record(&envelope).await
++        } else {
++            Ok(())
++        };
++        // Deliver live even after a durable failure, reporting the first error.
++        logged.and(self.live.append(envelope).await)
++    }
++}
++
+ fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
+     static LOCKS: OnceLock<StdMutex<PathGates>> = OnceLock::new();
+     let key = canonicalize_lock_path(path);
+@@ -117,17 +155,20 @@ impl From<InMemoryEventStore> for Arc<dyn EventSink> {
+ /// Fan-out sink: forwards every event to an ordered list of inner sinks.
+ /// If any inner sink fails, the first error is returned — but all inner
+ /// sinks still receive the event first (best-effort delivery).
++#[cfg(test)]
+ #[derive(Clone)]
+ pub struct FanoutEventSink {
+     sinks: Vec<Arc<dyn EventSink>>,
+ }
+ 
++#[cfg(test)]
+ impl FanoutEventSink {
+     pub fn new(sinks: Vec<Arc<dyn EventSink>>) -> Self {
+         Self { sinks }
+     }
+ }
+ 
++#[cfg(test)]
+ #[async_trait::async_trait]
+ impl EventSink for FanoutEventSink {
+     async fn append(&self, envelope: EventEnvelope) -> Result<()> {
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index 9cf31c1..266d399 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -111,7 +111,7 @@ pub use user_input::HeadlessUserInputTransport;
+ pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, PendingApproval};
+ pub(crate) use assembly::catalog_module_source;
+ pub(crate) use bound_tools::ToolExecutionObserver;
+-pub(crate) use event_store::{FanoutEventSink, JsonlEventStore};
++pub(crate) use event_store::JsonlEventStore;
+ pub(crate) use model_service::ModelService;
+ pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext};
+ pub(crate) use permission_mode::ModeAwarePolicy;
+-- 
+2.56.1
+
