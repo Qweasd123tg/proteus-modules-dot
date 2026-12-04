@@ -1,0 +1,18 @@
+# Desktop: keep the prompt index when assistant text changes
+
+Owner Desktop, exact afe983453c216e8da50f6e935be5c788995b8ee4. Queue preflight proves scroller.rs had only the separate B98 frame-scheduler hunk (#1728); pump.rs was pristine. Strict apply and combined reverse-order apply two files, all trees in queue.log.
+
+The scroller formerly invalidated the Timeline's prompt membership revision on every remeasurement. A typed AssistantTextDelta run can only modify an existing Assistant row's text/streaming flag/timestamp: both singleton and grouped paths check message ID and role before updating. Creating a reply still splices, and all generic replacements, role changes, splices, async view resizing, Codex updates, history/range/index invalidation retain the prior revision behavior. Pass the typed source fact to the scroller only for streaming updates of an existing row. The list and scrollbar still invalidate the same geometry and request the same draw. Timeline still recomputes active marks from live bounds, and reads latest prompt/reply text when the tooltip opens. No new owner, cache, snapshots, scheduling, protocol or renderer-admission change.
+
+## Verification
+
+- Native headless true GPUI window/ListState and precise wheel input (retention off/on), actual candidate and baseline remeasure/update dispatch plus production Timeline row projection (including existing shorter B95 index scan). Inert rectangular rows and prompt markers, delivered synthetic text and role changes at the real layout dispatch; no whole Chat/SSE or final Markdown/render test. Eight A/B mounted scenarios per retention: visible reflow/stable pending height, scroll/no scroll, no-index/covered-prefix reader. 36 streamed revisions and two generic edits per case, ten actual measured wheel moves where enabled. All anchors/active ranges/marker order/click targets identical. Saved index scope remains intentionally authoritative across covered-prefix roles, as before. Range offset, index-rebuild flag and append revision also tested.
+- During the 36 stream revisions, no-index 200-row resident scan goes 7,200→0; saved-prefix scenario with 7 uncovered rows goes 252→0. Whole fixture totals 7,600→400 and 266→14 because both general replacements still rebuild. Marker rebuilds and deferred notifications were unchanged in all mounted samples (including stable-height controls); **no display latency/FPS claim**.
+- Isolated projection-only paired medians for 200 no-index rows 1,031–1,046→4 ns; seven uncovered after saved index 75–81→4 ns; 2,048 no-index synthetic rows 9.64–9.83 µs→6 ns. This stage rebuilds resident turn membership; timings are not whole-window render times. 3 tests in each native retention cell. Warm locked Desktop native test metadata before final release link also passed; no complete product tests, compositor, GPU, app RSS, or source changes beyond the two listed files.
+- Separate stream diagnosis: no reliable committed prefix exists in the present transport (latest revision + full Node tree). An old formatted tree plus arbitrary raw suffix cannot maintain coherence across open paragraphs, fences, references, table reparsing, or Unicode edits. Next real solution needs explicit same-view/session source identity and rewrite boundary, immutable committed prefix plus current coherent provisional tail, and normal full-render fallback on corrections/rehost/unsupported renderers. This patch does not alter stale acceptance or resolve the demonstrated long renderer gap.
+
+Применение: git am 0001-desktop-timeline-preserve-stream-index.patch
+База: afe983453c216e8da50f6e935be5c788995b8ee4
+Коммит: e0498a792976d6777432c150f719dbd59ba52325
+Дерево: 0d8de41839cdcea4401238ef004cf1e69902eda4
+Компонент комплекта: desktop
