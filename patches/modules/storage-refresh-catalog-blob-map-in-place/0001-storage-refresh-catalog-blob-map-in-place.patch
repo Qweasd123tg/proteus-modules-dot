@@ -1,0 +1,276 @@
+From eab9c11d852372dec9df10852da50f5e5640fa38 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:51:52 +0800
+Subject: [PATCH] Storage: reuse the catalog blob map across the verification
+ walk
+
+---
+ .../session-storage/src/service/catalog.rs    |  23 ++-
+ .../src/service/catalog/durable.rs            | 161 +++++++++++++++++-
+ .../src/service/catalog/tests.rs              |  31 ++++
+ 3 files changed, 211 insertions(+), 4 deletions(-)
+
+diff --git a/storage/session-storage/src/service/catalog.rs b/storage/session-storage/src/service/catalog.rs
+index 4315f88..9b96144 100644
+--- a/storage/session-storage/src/service/catalog.rs
++++ b/storage/session-storage/src/service/catalog.rs
+@@ -385,14 +385,31 @@ impl StorageService {
+             "catalog session incarnation changed"
+         );
+         let stamps = source_stamp(dir, self.kind)?;
+-        let blobs = durable::blob_stamps(dir);
+-        if stamps != read.stamps || blobs != read.blobs {
++        let unchanged = if stamps == read.stamps {
++            match read.blobs.as_mut() {
++                Some(previous) => match durable::refresh_blob_stamps(dir, previous) {
++                    Some(unchanged) => unchanged,
++                    None => {
++                        read.blobs = None;
++                        false
++                    }
++                },
++                None => {
++                    read.blobs = durable::blob_stamps(dir);
++                    read.blobs.is_none()
++                }
++            }
++        } else {
++            read.blobs = durable::blob_stamps(dir);
++            false
++        };
++        if !unchanged {
+             // The same session changed during replay. Re-read this candidate
+             // once under the ordinary writer fence, never the entire catalog.
+             let current = CatalogRead {
+                 descriptor,
+                 stamps,
+-                blobs,
++                blobs: read.blobs,
+             };
+             let result = current.replay(self.kind, dir)?;
+             return Ok(current.publish(&mut state, dir, result, audit));
+diff --git a/storage/session-storage/src/service/catalog/durable.rs b/storage/session-storage/src/service/catalog/durable.rs
+index e604317..24ac213 100644
+--- a/storage/session-storage/src/service/catalog/durable.rs
++++ b/storage/session-storage/src/service/catalog/durable.rs
+@@ -1,7 +1,7 @@
+ //! A disposable catalog index over a previously validated journal and blobs.
+ use super::*;
+ use std::{
+-    collections::{BTreeMap, BTreeSet},
++    collections::{BTreeMap, BTreeSet, HashMap},
+     fs::OpenOptions,
+     io::{self, BufWriter, Write},
+ };
+@@ -137,6 +137,83 @@ pub(in crate::service) fn matches_blob_stamps(dir: &Path, expected: &BlobStamps)
+     Some(seen.matches())
+ }
+ 
++/// A second observation borrows all unchanged keys and stores only differences.
++struct BlobRefresh<'a> {
++    known: HashMap<&'a Path, (&'a FileStamp, Option<bool>)>,
++    changed: BlobStamps,
++    seen: usize,
++    extra: usize,
++}
++
++impl<'a> BlobRefresh<'a> {
++    fn new(previous: &'a BlobStamps) -> Self {
++        Self {
++            known: previous
++                .iter()
++                .map(|(p, s)| (p.as_path(), (s, None)))
++                .collect(),
++            changed: BlobStamps::new(),
++            seen: 0,
++            extra: 0,
++        }
++    }
++
++    fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
++        if let Some((expected, last)) = self.known.get_mut(path) {
++            self.seen += usize::from(last.is_none());
++            let equal = **expected == stamp;
++            if equal {
++                if *last == Some(false) {
++                    self.changed.remove(path);
++                }
++            } else if let Some(previous) = self.changed.get_mut(path) {
++                *previous = stamp;
++            } else {
++                self.changed.insert(path.to_owned(), stamp);
++            }
++            *last = Some(equal);
++        } else if let Some(previous) = self.changed.get_mut(path) {
++            *previous = stamp;
++        } else {
++            self.extra += 1;
++            self.changed.insert(path.to_owned(), stamp);
++        }
++        self.seen + self.extra
++    }
++
++    fn finish(self) -> Option<(Vec<PathBuf>, BlobStamps)> {
++        if self.seen == self.known.len() && self.changed.is_empty() {
++            return None;
++        }
++        let missing = if self.seen == self.known.len() {
++            Vec::new()
++        } else {
++            self.known
++                .into_iter()
++                .filter(|(_, (_, last))| last.is_none())
++                .map(|(path, _)| path.to_owned())
++                .collect()
++        };
++        Some((missing, self.changed))
++    }
++}
++
++/// Reuse the owned inventory on a complete walk. A failed scan leaves it intact.
++pub(super) fn refresh_blob_stamps(dir: &Path, previous: &mut BlobStamps) -> Option<bool> {
++    let mut refresh = BlobRefresh::new(previous);
++    walk_blob_stamps(dir, |path, stamp| refresh.observe(path, stamp))?;
++    let Some((missing, changed)) = refresh.finish() else {
++        return Some(true);
++    };
++    for path in missing {
++        previous.remove(&path);
++    }
++    for (path, stamp) in changed {
++        previous.insert(path, stamp);
++    }
++    Some(false)
++}
++
+ /// Keep only a fixed-size proof in the in-process catalog, including for
+ /// archives with thousands of payload files.
+ pub(in crate::service) fn blob_stamp_digest(stamps: &BlobStamps) -> BlobStampDigest {
+@@ -517,3 +594,85 @@ mod tests {
+         check_rejected(None);
+     }
+ }
++
++#[cfg(test)]
++mod refresh_tests {
++    use super::*;
++
++    fn stamp(n: u64) -> FileStamp {
++        FileStamp {
++            len: n,
++            modified: u128::from(n),
++            device: 0,
++            inode: n,
++            changed: (0, 0),
++        }
++    }
++
++    #[test]
++    fn refresh_tracks_the_last_observation_and_distinct_inventory() {
++        let previous: BlobStamps = [("a", 1), ("b", 2), ("c", 3)]
++            .into_iter()
++            .map(|(path, n)| (path.into(), stamp(n)))
++            .collect();
++        for (observations, distinct, unchanged) in [
++            (
++                vec![("a", 9), ("b", 2), ("a", 1), ("c", 3), ("c", 3)],
++                vec![1, 2, 2, 3, 3],
++                true,
++            ),
++            (
++                vec![("a", 1), ("b", 9), ("x", 7), ("x", 8), ("a", 4), ("b", 2)],
++                vec![1, 2, 3, 3, 3, 3],
++                false,
++            ),
++        ] {
++            let mut refresh = BlobRefresh::new(&previous);
++            let mut expected = BlobStamps::new();
++            for ((path, n), count) in observations.into_iter().zip(distinct) {
++                assert_eq!(refresh.observe(Path::new(path), stamp(n)), count);
++                expected.insert(path.into(), stamp(n));
++                assert_eq!(expected.len(), count);
++            }
++            let mut updated = previous.clone();
++            let delta = refresh.finish();
++            assert_eq!(delta.is_none(), unchanged);
++            if let Some((missing, changed)) = delta {
++                for path in missing {
++                    updated.remove(&path);
++                }
++                for (p, s) in changed {
++                    updated.insert(p, s);
++                }
++            }
++            assert!(updated == expected);
++            assert_eq!(blob_stamp_digest(&updated), blob_stamp_digest(&expected));
++        }
++    }
++
++    #[test]
++    fn refresh_handles_changed_files_and_failed_inventory_without_touching_old_map() {
++        let t = tempfile::tempdir().unwrap();
++        let root = t.path().join("blobs");
++        std::fs::create_dir(&root).unwrap();
++        for name in ["keep", "change", "remove"] {
++            std::fs::write(root.join(name), b"original").unwrap();
++        }
++        let mut previous = blob_stamps(t.path()).unwrap();
++        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
++        std::fs::write(root.join("change"), b"updated longer").unwrap();
++        std::fs::remove_file(root.join("remove")).unwrap();
++        std::fs::write(root.join("insert"), b"new").unwrap();
++        let expected = blob_stamps(t.path()).unwrap();
++        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
++        assert!(previous == expected);
++        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
++        std::fs::remove_dir_all(&root).unwrap();
++        std::fs::write(&root, b"not a directory").unwrap();
++        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), None);
++        assert!(previous == expected);
++        std::fs::remove_file(&root).unwrap();
++        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
++        assert!(previous.is_empty());
++    }
++}
+diff --git a/storage/session-storage/src/service/catalog/tests.rs b/storage/session-storage/src/service/catalog/tests.rs
+index 2c54028..63d9f7f 100644
+--- a/storage/session-storage/src/service/catalog/tests.rs
++++ b/storage/session-storage/src/service/catalog/tests.rs
+@@ -391,3 +391,34 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
+         assert!(durable::load(kind, dir, &descriptor, &stamps).is_none());
+     }
+ }
++
++#[test]
++fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        f.append(vec![text("ordinary retained message")]);
++        let dir = f.descriptor.local_path.as_ref().unwrap();
++        let blobs = dir.join("blobs");
++        std::fs::create_dir_all(&blobs).unwrap();
++        let present = blobs.join("existing");
++        std::fs::write(&present, b"old").unwrap();
++        let (dir, read, previous) = pending(&f);
++        let journal = f.descriptor.record_location.as_ref().unwrap();
++        let bytes = std::fs::read(journal).unwrap();
++
++        std::fs::write(&present, b"updated fixture").unwrap();
++        std::fs::write(blobs.join("new"), b"new").unwrap();
++        crate::diagnostics::reset();
++        let result = f
++            .service
++            .finish_catalog(&dir, read, Ok(previous), false)
++            .unwrap();
++        assert_eq!(result.message_count, 1);
++        assert_eq!(crate::diagnostics::get().decoded, 1);
++        assert_eq!(std::fs::read(journal).unwrap(), bytes);
++        let restarted = StorageService::new(kind);
++        crate::diagnostics::reset();
++        assert_eq!(restarted.catalog_summary(&dir, false).unwrap(), result);
++        assert_eq!(crate::diagnostics::get().decoded, 0);
++    }
++}
+-- 
+2.56.1
+
