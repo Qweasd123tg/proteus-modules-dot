@@ -1,0 +1,480 @@
+From bacc4d27d580f4b5a4f2f404ab66ed91d0c7f3b0 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:50:41 +0800
+Subject: [PATCH] Core: stop projecting recorded completions twice
+
+---
+ crates/proteus-core/src/core/bound_model.rs   | 122 +---------------
+ .../src/core/bound_model/presentation.rs      |  53 +++----
+ .../src/core/bound_model/recording.rs         | 131 ++++++++++++++++++
+ .../bound_model_tests/failure_progress.rs     |  65 +++++++++
+ 4 files changed, 231 insertions(+), 140 deletions(-)
+ create mode 100644 crates/proteus-core/src/core/bound_model/recording.rs
+
+diff --git a/crates/proteus-core/src/core/bound_model.rs b/crates/proteus-core/src/core/bound_model.rs
+index 9df7a60..82a19f4 100644
+--- a/crates/proteus-core/src/core/bound_model.rs
++++ b/crates/proteus-core/src/core/bound_model.rs
+@@ -2,6 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
+ 
+ use anyhow::{Result, anyhow};
+ use async_trait::async_trait;
++#[cfg(test)]
+ use futures_util::StreamExt;
+ 
+ #[path = "bound_model/hooks.rs"]
+@@ -10,8 +11,11 @@ mod hooks;
+ mod presentation;
+ #[path = "bound_model/progress.rs"]
+ mod progress;
++#[path = "bound_model/recording.rs"]
++mod recording;
+ 
+ use progress::CompletedMessageProgress;
++use recording::{RecordedModelStream, bound_recording_stream};
+ 
+ use crate::{
+     contracts::{
+@@ -269,7 +273,7 @@ impl BoundModel {
+         &self,
+         request: CanonicalModelRequest,
+         deadline: Option<tokio::time::Instant>,
+-    ) -> Result<ModelEventStream> {
++    ) -> Result<RecordedModelStream> {
+         let request = self.apply_before_model(request).await?;
+         let exchange_id = new_exchange_id();
+ 
+@@ -365,7 +369,7 @@ impl Model for BoundModel {
+                 .unwrap_or(false);
+         let stream = self.stream_with_deadline(request, deadline).await?;
+         if auxiliary {
+-            return Ok(stream);
++            return Ok(stream.into_inner());
+         }
+         Ok(presentation::present_stream(
+             stream,
+@@ -399,120 +403,6 @@ fn bind_reserved_id(
+     Ok(())
+ }
+ 
+-fn bound_recording_stream(
+-    mut stream: ModelEventStream,
+-    mut progress: CompletedMessageProgress,
+-    recorder: Arc<dyn ExecutionRecorder>,
+-    exchange_id: ExchangeId,
+-    cancellation: crate::contracts::CancellationToken,
+-    deadline: Option<tokio::time::Instant>,
+-    model_timeout_ms: u64,
+-) -> ModelEventStream {
+-    Box::pin(async_stream::try_stream! {
+-        let mut terminal_recorded = false;
+-        loop {
+-            enum Next {
+-                Item(Option<Result<ModelStreamEvent>>),
+-                Cancelled,
+-                Deadline,
+-            }
+-            let next = tokio::select! {
+-                biased;
+-                _ = cancellation.cancelled() => Next::Cancelled,
+-                _ = wait_for_deadline(deadline), if deadline.is_some() => Next::Deadline,
+-                item = stream.next() => Next::Item(item),
+-            };
+-            let item = match next {
+-                Next::Item(item) => item,
+-                Next::Cancelled => {
+-                    drop(stream);
+-                    let failure = progress.attach_to_failure(crate::model_standard::ModelFailure::from_error(&model_cancelled()));
+-                    Err(anyhow::Error::new(record_failure(&recorder, exchange_id, failure).await?))?;
+-                    unreachable!();
+-                },
+-                Next::Deadline => {
+-                    drop(stream);
+-                    let error = model_timeout(model_timeout_ms);
+-                    let failure = progress.attach_to_failure(
+-                        crate::model_standard::ModelFailure::from_error(&error),
+-                    );
+-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                    Err(anyhow::Error::new(failure))?;
+-                    unreachable!();
+-                }
+-            };
+-            let Some(item) = item else {
+-                break;
+-            };
+-            let mut event = match item {
+-                Ok(event) => event,
+-                Err(error) => {
+-                    let failure = progress.attach_to_failure(
+-                        crate::model_standard::ModelFailure::from_error(&error),
+-                    );
+-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                    Err(anyhow::Error::new(failure))?;
+-                    unreachable!();
+-                }
+-            };
+-            match &mut event {
+-                ModelStreamEvent::Response { response } => {
+-                    if let Err(error) =
+-                        progress.reconcile_response(response).and_then(|_| {
+-                            progress.validate_response(response)
+-                        })
+-                    {
+-                        let error = anyhow!("model protocol error: {error}");
+-                        let failure = progress.attach_to_failure(
+-                            crate::model_standard::ModelFailure::from_error(&error),
+-                        );
+-                        let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                        Err(anyhow::Error::new(failure))?;
+-                    }
+-                    recorder
+-                        .model_response_recorded(exchange_id, response)
+-                        .await?;
+-                    terminal_recorded = true;
+-                    yield event;
+-                    break;
+-                }
+-                ModelStreamEvent::Error { failure } => {
+-                    let failure = progress.attach_to_failure(failure.clone());
+-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                    terminal_recorded = true;
+-                    yield ModelStreamEvent::Error { failure };
+-                    break;
+-                }
+-                ModelStreamEvent::MessageCompleted { message } => {
+-                    let accepted = progress.accept(message.clone());
+-                    if let Err(error) = &accepted {
+-                        let failure = progress.attach_to_failure(
+-                            crate::model_standard::ModelFailure::other(format!(
+-                                "model protocol error: {error}"
+-                            )),
+-                        );
+-                        let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                        Err(anyhow::Error::new(failure))?;
+-                    }
+-                    if accepted? {
+-                        recorder.model_stream_event_recorded(exchange_id, &event).await?;
+-                        yield event;
+-                    }
+-                }
+-                _ => yield event,
+-            }
+-        }
+-        if !terminal_recorded {
+-            let message = "model stream ended without Response event".to_owned();
+-            let failure = progress.attach_to_failure(
+-                crate::model_standard::ModelFailure::other(message),
+-            );
+-            let failure = record_failure(&recorder, exchange_id, failure).await?;
+-            Err(anyhow::Error::new(failure))?;
+-        }
+-    })
+-}
+-
+ async fn record_failure(
+     recorder: &Arc<dyn ExecutionRecorder>,
+     exchange_id: ExchangeId,
+diff --git a/crates/proteus-core/src/core/bound_model/presentation.rs b/crates/proteus-core/src/core/bound_model/presentation.rs
+index 048f32e..7daf201 100644
+--- a/crates/proteus-core/src/core/bound_model/presentation.rs
++++ b/crates/proteus-core/src/core/bound_model/presentation.rs
+@@ -1,13 +1,16 @@
+-use super::{Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent};
++use super::{
++    Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent, RecordedModelStream,
++};
+ use futures_util::StreamExt;
+ 
+ pub(super) fn present_stream(
+-    mut stream: ModelEventStream,
++    stream: RecordedModelStream,
+     binding: ModelExecutionBinding,
+     suppress_stream_deltas: bool,
+     deadline: Option<tokio::time::Instant>,
+     cancellation: crate::contracts::CancellationToken,
+ ) -> ModelEventStream {
++    let mut stream = stream.into_inner();
+     Box::pin(async_stream::try_stream! {
+         let mut text_offsets = std::collections::HashMap::new();
+         let mut reasoning_offsets = std::collections::HashMap::new();
+@@ -106,8 +109,8 @@ pub(super) fn present_stream(
+ 
+ #[derive(Default)]
+ struct CompletedMessage {
+-    text: Option<(Option<crate::model_standard::MessagePhase>, String)>,
+-    reasoning: Option<String>,
++    text_projected: bool,
++    reasoning_attempted: bool,
+     reasoning_streamed: bool,
+ }
+ 
+@@ -124,12 +127,11 @@ impl ModelExecutionBinding {
+         // Anonymous summaries have already been published as progress, but cannot
+         // be associated honestly with any canonical item. Identified reasoning
+         // still owns its completion; terminal-only reasoning has no prior progress.
+-        if !anonymous_summary_published || state.reasoning_streamed {
++        if !state.reasoning_attempted && (!anonymous_summary_published || state.reasoning_streamed)
++        {
+             let reasoning = message.reasoning_text();
+-            if (!reasoning.is_empty() || state.reasoning_streamed || state.reasoning.is_some())
+-                && state.reasoning.as_ref() != Some(&reasoning)
+-            {
+-                state.reasoning = Some(reasoning.clone());
++            if !reasoning.is_empty() || state.reasoning_streamed {
++                state.reasoning_attempted = true;
+                 if !self
+                     .emit_delta_before_deadline(
+                         Event::AssistantReasoningMessageCompleted {
+@@ -145,21 +147,24 @@ impl ModelExecutionBinding {
+                 }
+             }
+         }
+-        let text = message.display_text();
+-        let identity = (message.phase, text);
+-        if !identity.1.is_empty() && state.text.as_ref() != Some(&identity) {
+-            state.text = Some(identity.clone());
+-            return self
+-                .emit_delta_before_deadline(
+-                    Event::AssistantMessageCompleted {
+-                        message_id: message.id,
+-                        phase: identity.0,
+-                        text: identity.1,
+-                    },
+-                    deadline,
+-                    cancellation,
+-                )
+-                .await;
++        // A recorded completion and the corresponding terminal item have
++        // identical text and phase, so no flattened copy is needed for dedup.
++        if !state.text_projected {
++            state.text_projected = true;
++            let text = message.display_text();
++            if !text.is_empty() {
++                return self
++                    .emit_delta_before_deadline(
++                        Event::AssistantMessageCompleted {
++                            message_id: message.id,
++                            phase: message.phase,
++                            text,
++                        },
++                        deadline,
++                        cancellation,
++                    )
++                    .await;
++            }
+         }
+         true
+     }
+diff --git a/crates/proteus-core/src/core/bound_model/recording.rs b/crates/proteus-core/src/core/bound_model/recording.rs
+new file mode 100644
+index 0000000..dccfd02
+--- /dev/null
++++ b/crates/proteus-core/src/core/bound_model/recording.rs
+@@ -0,0 +1,131 @@
++//! Validate and journal model progress before publishing it downstream.
++use super::{
++    CompletedMessageProgress, ExchangeId, ExecutionRecorder, ModelEventStream, ModelStreamEvent,
++    Result, anyhow, model_cancelled, model_timeout, record_failure, wait_for_deadline,
++};
++use futures_util::StreamExt;
++use std::sync::Arc;
++
++// This stream accepts each completed message once, and validates/reconciles
++// the terminal response against those same immutable completed messages.
++pub(super) struct RecordedModelStream(ModelEventStream);
++
++impl RecordedModelStream {
++    pub(super) fn into_inner(self) -> ModelEventStream {
++        self.0
++    }
++}
++
++pub(super) fn bound_recording_stream(
++    mut stream: ModelEventStream,
++    mut progress: CompletedMessageProgress,
++    recorder: Arc<dyn ExecutionRecorder>,
++    exchange_id: ExchangeId,
++    cancellation: crate::contracts::CancellationToken,
++    deadline: Option<tokio::time::Instant>,
++    model_timeout_ms: u64,
++) -> RecordedModelStream {
++    RecordedModelStream(Box::pin(async_stream::try_stream! {
++        let mut terminal_recorded = false;
++        loop {
++            enum Next {
++                Item(Option<Result<ModelStreamEvent>>),
++                Cancelled,
++                Deadline,
++            }
++            let next = tokio::select! {
++                biased;
++                _ = cancellation.cancelled() => Next::Cancelled,
++                _ = wait_for_deadline(deadline), if deadline.is_some() => Next::Deadline,
++                item = stream.next() => Next::Item(item),
++            };
++            let item = match next {
++                Next::Item(item) => item,
++                Next::Cancelled => {
++                    drop(stream);
++                    let failure = progress.attach_to_failure(crate::model_standard::ModelFailure::from_error(&model_cancelled()));
++                    Err(anyhow::Error::new(record_failure(&recorder, exchange_id, failure).await?))?;
++                    unreachable!();
++                },
++                Next::Deadline => {
++                    drop(stream);
++                    let error = model_timeout(model_timeout_ms);
++                    let failure = progress.attach_to_failure(
++                        crate::model_standard::ModelFailure::from_error(&error),
++                    );
++                    let failure = record_failure(&recorder, exchange_id, failure).await?;
++                    Err(anyhow::Error::new(failure))?;
++                    unreachable!();
++                }
++            };
++            let Some(item) = item else {
++                break;
++            };
++            let mut event = match item {
++                Ok(event) => event,
++                Err(error) => {
++                    let failure = progress.attach_to_failure(
++                        crate::model_standard::ModelFailure::from_error(&error),
++                    );
++                    let failure = record_failure(&recorder, exchange_id, failure).await?;
++                    Err(anyhow::Error::new(failure))?;
++                    unreachable!();
++                }
++            };
++            match &mut event {
++                ModelStreamEvent::Response { response } => {
++                    if let Err(error) =
++                        progress.reconcile_response(response).and_then(|_| {
++                            progress.validate_response(response)
++                        })
++                    {
++                        let error = anyhow!("model protocol error: {error}");
++                        let failure = progress.attach_to_failure(
++                            crate::model_standard::ModelFailure::from_error(&error),
++                        );
++                        let failure = record_failure(&recorder, exchange_id, failure).await?;
++                        Err(anyhow::Error::new(failure))?;
++                    }
++                    recorder
++                        .model_response_recorded(exchange_id, response)
++                        .await?;
++                    terminal_recorded = true;
++                    yield event;
++                    break;
++                }
++                ModelStreamEvent::Error { failure } => {
++                    let failure = progress.attach_to_failure(failure.clone());
++                    let failure = record_failure(&recorder, exchange_id, failure).await?;
++                    terminal_recorded = true;
++                    yield ModelStreamEvent::Error { failure };
++                    break;
++                }
++                ModelStreamEvent::MessageCompleted { message } => {
++                    let accepted = progress.accept(message.clone());
++                    if let Err(error) = &accepted {
++                        let failure = progress.attach_to_failure(
++                            crate::model_standard::ModelFailure::other(format!(
++                                "model protocol error: {error}"
++                            )),
++                        );
++                        let failure = record_failure(&recorder, exchange_id, failure).await?;
++                        Err(anyhow::Error::new(failure))?;
++                    }
++                    if accepted? {
++                        recorder.model_stream_event_recorded(exchange_id, &event).await?;
++                        yield event;
++                    }
++                }
++                _ => yield event,
++            }
++        }
++        if !terminal_recorded {
++            let message = "model stream ended without Response event".to_owned();
++            let failure = progress.attach_to_failure(
++                crate::model_standard::ModelFailure::other(message),
++            );
++            let failure = record_failure(&recorder, exchange_id, failure).await?;
++            Err(anyhow::Error::new(failure))?;
++        }
++    }))
++}
+diff --git a/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs b/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
+index b93e07a..d20bfa1 100644
+--- a/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
++++ b/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
+@@ -404,3 +404,68 @@ fn completed_tool_calls_validate_surfaces_and_identity_before_acceptance() {
+ 
+ #[path = "terminal_suffix.rs"]
+ mod terminal_suffix;
++
++#[tokio::test]
++async fn recorded_prefix_keeps_late_reasoning_and_terminal_only_text() {
++    let answer = CanonicalMessage::new(
++        MessageRole::Assistant,
++        vec![
++            ContentPart::Reasoning {
++                text: "noted".into(),
++                signature: Some("unused".into()),
++            },
++            ContentPart::Text { text: "one".into() },
++            ContentPart::Text { text: "  ".into() },
++            ContentPart::Text { text: "two".into() },
++        ],
++    )
++    .with_phase(MessagePhase::Commentary);
++    let late = completed("terminal only", MessagePhase::FinalAnswer);
++    let mut response = CanonicalModelResponse::new(answer.clone(), vec![], FinishReason::Stop);
++    response.messages[0].parts[0].part_id = new_part_id();
++    response.messages.push(late.clone());
++    let adapter = ProgressAdapter::new(vec![
++        ModelStreamEvent::ReasoningSummaryDelta {
++            text: "unattributed".into(),
++        },
++        ModelStreamEvent::MessageCompleted {
++            message: answer.clone(),
++        },
++        ModelStreamEvent::ReasoningDelta {
++            message_id: answer.id,
++            text: "noted".into(),
++        },
++        ModelStreamEvent::Response { response },
++    ]);
++    let sink = Arc::new(CollectingSink::default());
++    let model = BoundModel::new(
++        Arc::new(ModelService::new(Arc::new(adapter))),
++        ModelExecutionBinding::for_turn(
++            ExecutionScope::fresh(CancellationToken::new()),
++            Arc::new(EventEmitter::new(sink.clone())),
++            new_session_id(),
++            new_thread_id(),
++            new_turn_id(),
++            Arc::new(NoopExecutionRecorder),
++        ),
++        0,
++    );
++    let response = model
++        .complete(request("failure-progress", "visible completion"))
++        .await
++        .unwrap();
++    assert_eq!(response.messages, [answer.clone(), late.clone()]);
++    let events = sink.events.lock().await;
++    assert!(matches!(
++        &events.iter().map(|envelope| &envelope.event).collect::<Vec<_>>()[..],
++        [
++            Event::AssistantReasoningDelta { text: first },
++            Event::AssistantMessageCompleted { message_id: first_id, phase: Some(MessagePhase::Commentary), text: first_text },
++            Event::AssistantReasoningTextDelta { message_id: reasoning_id, offset: 0, text: delta },
++            Event::AssistantReasoningMessageCompleted { message_id, text: reasoning },
++            Event::AssistantMessageCompleted { message_id: last_id, phase: Some(MessagePhase::FinalAnswer), text: last_text },
++        ] if first == "unattributed" && *first_id == answer.id && first_text == "one\ntwo" &&
++             *reasoning_id == answer.id && delta == "noted" && *message_id == answer.id &&
++             reasoning == "noted" && *last_id == late.id && last_text == "terminal only"
++    ));
++}
+-- 
+2.56.1
+
