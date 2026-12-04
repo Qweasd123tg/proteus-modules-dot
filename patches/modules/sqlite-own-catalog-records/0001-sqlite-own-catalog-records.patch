@@ -1,0 +1,171 @@
+From 9349d6bdb1fc2322faea011186c4e4193d157adc Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:35:13 +0800
+Subject: [PATCH] Replay cold catalog fold without cloning decoded SQLite
+ records
+
+---
+ storage/session-storage/src/backend/jsonl.rs  |  1 +
+ storage/session-storage/src/backend/sqlite.rs | 12 ----
+ storage/session-storage/src/service/views.rs  | 28 +++++---
+ storage/session-storage/src/tests/prefix.rs   | 69 +++++++++++++++++++
+ 4 files changed, 88 insertions(+), 22 deletions(-)
+
+diff --git a/storage/session-storage/src/backend/jsonl.rs b/storage/session-storage/src/backend/jsonl.rs
+index d5fe0e3..ea2dfac 100644
+--- a/storage/session-storage/src/backend/jsonl.rs
++++ b/storage/session-storage/src/backend/jsonl.rs
+@@ -24,6 +24,7 @@ impl Jsonl {
+         }
+     }
+ 
++    #[cfg(all(test, unix))]
+     pub(crate) fn replay_snapshot<T: Default>(
+         dir: &Path,
+         id: SessionId,
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index da5811a..75ba04b 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -111,18 +111,6 @@ fn snapshot_source(
+ }
+ 
+ impl Sqlite {
+-    pub(crate) fn replay_snapshot<T>(
+-        dir: &Path,
+-        id: SessionId,
+-        cut: Option<u64>,
+-        initialize: impl Fn() -> T,
+-        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
+-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+-        Self::replay_snapshot_owned(dir, id, cut, initialize, |state, record, boundary| {
+-            apply(state, &record, boundary)
+-        })
+-    }
+-
+     pub(crate) fn replay_snapshot_owned<T>(
+         dir: &Path,
+         id: SessionId,
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index 56d83dd..528b808 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -77,20 +77,28 @@ impl State {
+                 .prefixes
+                 .get(&session)
+                 .map(|cache| cache.revision.session_seq);
+-            let apply =
+-                |(state, boundary): &mut (Fold, Option<_>), record: &JournalRecord, hash| {
+-                    state.apply_validated(session.session_id, record)?;
+-                    if let Some(hash) = hash {
+-                        *boundary = Some((state.revision(), hash));
+-                    }
+-                    Ok(())
+-                };
++            let apply = |(state, boundary): &mut (Fold, Option<_>),
++                         record: JournalRecord,
++                         hash|
++             -> Result<()> {
++                state.apply_validated_owned(session_id, record)?;
++                if let Some(hash) = hash {
++                    *boundary = Some((state.revision(), hash));
++                }
++                Ok(())
++            };
+             let (source, (state, boundary)) = match self.kind {
+-                BackendKind::Jsonl => Jsonl::replay_snapshot(&dir, session.session_id, cut, apply)?,
++                BackendKind::Jsonl => Jsonl::replay_snapshot_with(
++                    &dir,
++                    session_id,
++                    cut,
++                    |_| Default::default(),
++                    |state, record, hash, _| apply(state, record, hash),
++                )?,
+                 // Reuse the transaction-pinned replay that hashes and validates
+                 // stock rows together, without constructing any display stage.
+                 BackendKind::Sqlite => {
+-                    Sqlite::replay_snapshot(&dir, session_id, cut, Default::default, apply)?
++                    Sqlite::replay_snapshot_owned(&dir, session_id, cut, Default::default, apply)?
+                 }
+             };
+             previous_boundary = boundary.or_else(|| {
+diff --git a/storage/session-storage/src/tests/prefix.rs b/storage/session-storage/src/tests/prefix.rs
+index ef36092..850cb09 100644
+--- a/storage/session-storage/src/tests/prefix.rs
++++ b/storage/session-storage/src/tests/prefix.rs
+@@ -123,3 +123,72 @@ fn strict_snapshot(f: &Fixture) -> StorageSnapshot {
+     };
+     projection.snapshot
+ }
++#[test]
++fn cold_jsonl_snapshot_keeps_known_cut_and_rejects_later_corruption() {
++    let mut f = Fixture::new(BackendKind::Jsonl);
++    let first_text = "A".repeat(128 * 1024);
++    let second_text = "Б".repeat(64 * 1024);
++    let first = text(&first_text);
++    let second = text(&second_text);
++    f.append(vec![first.clone()]);
++    let reader = StorageService::new(BackendKind::Jsonl);
++    let open = || {
++        reader.execute(SessionStorageRequest::OpenSnapshot {
++            session: f.descriptor.session.clone(),
++        })
++    };
++    let SessionStorageResponse::Snapshot { snapshot: old } = open().unwrap() else {
++        panic!("expected old snapshot")
++    };
++    // Preserve the same readonly service across two source versions.
++    let session = f.descriptor.session.clone();
++    f.append(vec![second.clone()]);
++    let open = || {
++        reader.execute(SessionStorageRequest::OpenSnapshot {
++            session: session.clone(),
++        })
++    };
++    let path = f.descriptor.record_location.as_ref().unwrap();
++    let bytes = std::fs::read(path).unwrap();
++    crate::diagnostics::reset();
++    let SessionStorageResponse::Snapshot { snapshot: head } = open().unwrap() else {
++        panic!("expected current snapshot")
++    };
++    assert_eq!(head.revision.session_seq, 2);
++    assert_eq!(head.revision.history_revision, 2);
++    assert_eq!(head.content_sha256, crate::io::sha256_hex(&bytes));
++    assert_eq!(crate::diagnostics::get().decoded, 2);
++    crate::diagnostics::reset();
++    let SessionStorageResponse::SnapshotPrefix { matches } = reader
++        .execute(SessionStorageRequest::CompareSnapshots {
++            snapshot: head.clone(),
++            prefix: old,
++        })
++        .unwrap()
++    else {
++        panic!("expected comparison")
++    };
++    assert!(matches);
++    assert_eq!(crate::diagnostics::get().decoded, 0);
++    let SessionStorageResponse::Conversation { conversation } = reader
++        .execute(SessionStorageRequest::ReadConversation {
++            snapshot: head,
++            point: StorageHistoryPoint::Current,
++        })
++        .unwrap()
++    else {
++        panic!("expected conversation")
++    };
++    assert_eq!(conversation.messages, vec![first, second]);
++    assert_eq!(std::fs::read(path).unwrap(), bytes);
++
++    f.append(vec![text("late record")]);
++    let path = f.descriptor.record_location.as_ref().unwrap();
++    rewrite_text(path, "\"previous_revision\":2", "\"previous_revision\":9");
++    let later = std::fs::read(path).unwrap();
++    assert_eq!(
++        open().unwrap_err().to_string(),
++        "history revision mismatch: record expects 9, current revision is 2"
++    );
++    assert_eq!(std::fs::read(path).unwrap(), later);
++}
+-- 
+2.56.1
+
