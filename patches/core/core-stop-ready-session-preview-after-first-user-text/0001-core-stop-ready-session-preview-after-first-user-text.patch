@@ -1,0 +1,401 @@
+From 5392b07f24e10062c2d7516ed044771ffec0d310 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:48:05 +0800
+Subject: [PATCH] Core: summarize ready and live session rows without copying
+ tool payloads
+
+---
+ crates/proteus-core/src/app_server.rs         | 37 ++++------
+ .../src/app_server/events/session.rs          | 73 +++++++++++++++----
+ .../proteus-core/src/app_server/read_model.rs | 16 +++-
+ .../src/app_server/turn_progress.rs           | 33 +++++++--
+ .../session_store/remote/view/text_rows.rs    | 18 ++---
+ .../src/session_preview.rs                    | 47 ++++++++++++
+ 6 files changed, 168 insertions(+), 56 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index 75409cf..ede57b2 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -99,6 +99,9 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
+     }
+ }
+ 
++// Completed transcript pages retain this many rows of the named archive.
++const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
++
+ impl AppServerHandle {
+     pub(crate) fn storage_service(&self) -> Result<StorageService> {
+         self.storage
+@@ -368,7 +371,7 @@ impl AppServerHandle {
+         if let Some(mut history) = self.archived_transcript(&parts).await? {
+             // The named revision supplies the completed page. Do not clone it
+             // into a temporary session snapshot just to discard it here.
+-            parts.append_after(&mut history, 50);
++            parts.append_after(&mut history, ARCHIVED_TRANSCRIPT_TAIL);
+             return Ok(history);
+         }
+         Ok(parts.into_rows())
+@@ -377,14 +380,9 @@ impl AppServerHandle {
+     #[cfg(unix)]
+     fn archived_source(
+         &self,
+-        parts: &events::TranscriptParts,
++        history: &read_model::CompletedTranscript,
+     ) -> Result<Option<(crate::core::SessionStore, String)>> {
+-        let Some(cursor) = parts
+-            .history
+-            .cursor
+-            .as_ref()
+-            .filter(|cursor| cursor.before > 0)
+-        else {
++        let Some(revision) = history.archived_revision() else {
+             return Ok(None);
+         };
+         let store = self
+@@ -392,7 +390,7 @@ impl AppServerHandle {
+             .session_store()
+             .cloned()
+             .ok_or_else(|| anyhow!("paged history has no session store"))?;
+-        Ok(Some((store, cursor.revision.clone())))
++        Ok(Some((store, revision.to_owned())))
+     }
+ 
+     async fn archived_transcript(
+@@ -400,7 +398,7 @@ impl AppServerHandle {
+         parts: &events::TranscriptParts,
+     ) -> Result<Option<Vec<AppTranscriptMessage>>> {
+         #[cfg(unix)]
+-        if let Some((store, revision)) = self.archived_source(parts)? {
++        if let Some((store, revision)) = self.archived_source(&parts.history)? {
+             return tokio::task::spawn_blocking(move || {
+                 read_model::transcript_at_revision(&store, &revision).map(Some)
+             })
+@@ -414,25 +412,16 @@ impl AppServerHandle {
+     pub(in crate::app_server) async fn transcript_summary(
+         &self,
+     ) -> Result<(usize, Option<String>)> {
+-        let parts = self.events.transcript_parts()?;
++        let parts = self.events.transcript_summary_parts()?;
+         #[cfg(unix)]
+-        if let Some((store, revision)) = self.archived_source(&parts)? {
+-            let (count, mut preview) = tokio::task::spawn_blocking(move || {
++        if let Some((store, revision)) = self.archived_source(&parts.history)? {
++            let archive = tokio::task::spawn_blocking(move || {
+                 read_model::transcript_summary_at_revision(&store, &revision)
+             })
+             .await??;
+-            // The named archive already contains the completed tail page.
+-            for row in parts.iter().skip(50) {
+-                preview.observe(row.role == "user", &row.text);
+-            }
+-            return Ok((count + parts.len().saturating_sub(50), preview.finish()));
++            return Ok(parts.finish(archive));
+         }
+-        let preview = proteus_session_semantics::session_preview::from_text_row_iter(
+-            parts.iter(),
+-            |message| message.role == "user",
+-            |message| &message.text,
+-        );
+-        Ok((parts.len(), preview))
++        Ok(parts.finish(Default::default()))
+     }
+ 
+     pub async fn context_map_snapshot(
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index 16f3d92..0fd5f34 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -10,6 +10,7 @@ use crate::{
+ };
+ use anyhow::{Result, anyhow};
+ use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot};
++use proteus_session_semantics::session_preview::TextPreview;
+ use std::sync::{Arc, OnceLock, Weak};
+ 
+ #[derive(Clone)]
+@@ -45,13 +46,7 @@ pub(in crate::app_server) struct TranscriptParts {
+ }
+ 
+ impl TranscriptParts {
+-    pub(in crate::app_server) fn iter(
+-        &self,
+-    ) -> impl Iterator<Item = &AppTranscriptMessage> + Clone {
+-        self.history.messages.iter().chain(self.progress.iter())
+-    }
+-
+-    pub(in crate::app_server) fn len(&self) -> usize {
++    fn len(&self) -> usize {
+         self.history.messages.len() + self.progress.len()
+     }
+ 
+@@ -80,6 +75,48 @@ impl TranscriptParts {
+     }
+ }
+ 
++pub(in crate::app_server) struct TranscriptSummaryParts {
++    pub history: Arc<CompletedTranscript>,
++    skip: usize,
++    progress_count: usize,
++    progress_preview: TextPreview,
++}
++
++impl TranscriptSummaryParts {
++    fn capture(history: Arc<CompletedTranscript>, progress: &TurnProgress) -> Self {
++        let skip = if cfg!(unix) && history.archived_revision().is_some() {
++            super::super::ARCHIVED_TRANSCRIPT_TAIL
++        } else {
++            0
++        };
++        let (progress_count, progress_preview) =
++            progress.summary_after(skip.saturating_sub(history.messages.len()));
++        Self {
++            history,
++            skip,
++            progress_count,
++            progress_preview,
++        }
++    }
++
++    pub(in crate::app_server) fn finish(
++        self,
++        (archive_count, mut preview): (usize, TextPreview),
++    ) -> (usize, Option<String>) {
++        let completed = &self.history.messages[self.skip.min(self.history.messages.len())..];
++        preview.observe_rows(
++            completed
++                .iter()
++                .map(|row| (row.role == "user", row.text.as_str())),
++        );
++        preview.append(self.progress_preview);
++        (
++            archive_count + completed.len() + self.progress_count,
++            preview.finish(),
++        )
++    }
++}
++
+ impl SnapshotParts {
+     fn into_snapshot(self) -> AppSessionSnapshot {
+         let history = self.transcript.history.cursor.clone();
+@@ -136,14 +173,16 @@ impl SessionView {
+         }
+     }
+ 
+-    fn transcript_parts(&self) -> Result<TranscriptParts> {
+-        let history = self
+-            .history
++    fn transcript_history(&self) -> Result<Arc<CompletedTranscript>> {
++        self.history
+             .as_ref()
+-            .map_err(|error| anyhow!("{error}"))?
+-            .clone();
++            .map(Arc::clone)
++            .map_err(|error| anyhow!("{error}"))
++    }
++
++    fn transcript_parts(&self) -> Result<TranscriptParts> {
+         Ok(TranscriptParts {
+-            history,
++            history: self.transcript_history()?,
+             progress: self.progress.snapshot(),
+         })
+     }
+@@ -229,6 +268,14 @@ impl AppEventPublisher {
+             .transcript_parts()
+     }
+ 
++    pub(in crate::app_server) fn transcript_summary_parts(&self) -> Result<TranscriptSummaryParts> {
++        let view = self.0.view.lock().expect("session view lock");
++        Ok(TranscriptSummaryParts::capture(
++            view.transcript_history()?,
++            &view.progress,
++        ))
++    }
++
+     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
+         let parts = self
+             .0
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 81982db..51dc0b2 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -13,6 +13,15 @@ pub(super) struct CompletedTranscript {
+     pub cursor: Option<AppTranscriptCursor>,
+ }
+ 
++impl CompletedTranscript {
++    pub(super) fn archived_revision(&self) -> Option<&str> {
++        self.cursor
++            .as_ref()
++            .filter(|cursor| cursor.before > 0)
++            .map(|cursor| cursor.revision.as_str())
++    }
++}
++
+ impl From<Vec<AppTranscriptMessage>> for CompletedTranscript {
+     fn from(messages: Vec<AppTranscriptMessage>) -> Self {
+         Self {
+@@ -49,9 +58,10 @@ pub(super) fn transcript_summary_at_revision(
+     let (_, rows) = rebuild_transcript(store, Some(revision))?;
+     let count = rows.len();
+     let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
+-    for row in rows {
+-        preview.observe(row.role == "user", &row.text);
+-    }
++    preview.observe_rows(
++        rows.iter()
++            .map(|row| (row.role == "user", row.text.as_str())),
++    );
+     Ok((count, preview))
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/turn_progress.rs b/crates/proteus-core/src/app_server/turn_progress.rs
+index d7da400..3cbe4cb 100644
+--- a/crates/proteus-core/src/app_server/turn_progress.rs
++++ b/crates/proteus-core/src/app_server/turn_progress.rs
+@@ -1,5 +1,7 @@
+ use std::borrow::Cow;
+ 
++use proteus_session_semantics::session_preview::TextPreview;
++
+ use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
+ 
+ use super::transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
+@@ -297,14 +299,33 @@ impl TurnProgress {
+         }
+     }
+ 
++    fn snapshot_len(&self) -> usize {
++        self.messages.len()
++            + usize::from(self.submitted.is_some())
++            + self.failed_queued_inputs.len()
++            + self.background_subagents.len()
++    }
++
++    pub(super) fn summary_after(&self, skip: usize) -> (usize, TextPreview) {
++        // This is snapshot()'s row order; a submitted prompt is a virtual row.
++        fn row_text(row: &AppTranscriptMessage) -> (bool, &str) {
++            (row.role == "user", &row.text)
++        }
++        let rows = self
++            .messages
++            .iter()
++            .map(row_text)
++            .chain(self.submitted.as_deref().map(|text| (true, text)))
++            .chain(self.failed_queued_inputs.iter().map(row_text))
++            .chain(self.background_subagents.iter().map(row_text));
++        let mut preview = TextPreview::default();
++        preview.observe_rows(rows.skip(skip));
++        (self.snapshot_len().saturating_sub(skip), preview)
++    }
++
+     /// Снимок прогресса для /history с теми же item ids и состоянием завершения.
+     pub(super) fn snapshot(&self) -> Vec<AppTranscriptMessage> {
+-        let mut messages = Vec::with_capacity(
+-            self.messages.len()
+-                + usize::from(self.submitted.is_some())
+-                + self.failed_queued_inputs.len()
+-                + self.background_subagents.len(),
+-        );
++        let mut messages = Vec::with_capacity(self.snapshot_len());
+         messages.extend_from_slice(&self.messages);
+         if let Some(text) = &self.submitted {
+             let mut message = Self::user_message(text.clone(), self.submitted_at);
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+index 2b810e2..9fd833e 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+@@ -27,16 +27,14 @@ impl DisplayRows {
+     pub(super) fn preview(&self) -> super::TextPreview {
+         let mut preview = super::TextPreview::default();
+         match self {
+-            Self::Full(rows) => {
+-                for row in rows {
+-                    preview.observe(row.role == "user", &row.text);
+-                }
+-            }
+-            Self::Text { rows, .. } => {
+-                for row in rows {
+-                    preview.observe(row.role == MessageRole::User, &row.text);
+-                }
+-            }
++            Self::Full(rows) => preview.observe_rows(
++                rows.iter()
++                    .map(|row| (row.role == "user", row.text.as_str())),
++            ),
++            Self::Text { rows, .. } => preview.observe_rows(
++                rows.iter()
++                    .map(|row| (row.role == MessageRole::User, row.text.as_str())),
++            ),
+         }
+         preview
+     }
+diff --git a/crates/proteus-session-semantics/src/session_preview.rs b/crates/proteus-session-semantics/src/session_preview.rs
+index e98baa9..224cbee 100644
+--- a/crates/proteus-session-semantics/src/session_preview.rs
++++ b/crates/proteus-session-semantics/src/session_preview.rs
+@@ -59,6 +59,26 @@ impl TextPreview {
+         }
+     }
+ 
++    /// Already validated rows need not be visited after finding user text.
++    /// Use `observe` with external readers that must still validate the suffix.
++    pub fn observe_rows<'a>(&mut self, rows: impl IntoIterator<Item = (bool, &'a str)>) {
++        if self.user.is_some() {
++            return;
++        }
++        for (is_user, text) in rows {
++            self.observe(is_user, text);
++            if self.user.is_some() {
++                break;
++            }
++        }
++    }
++
++    /// Merge an excerpt from a later consecutive segment in row order.
++    pub fn append(&mut self, later: Self) {
++        self.user = self.user.take().or(later.user);
++        self.fallback = self.fallback.take().or(later.fallback);
++    }
++
+     pub fn finish(self) -> Option<String> {
+         self.user.or(self.fallback)
+     }
+@@ -138,6 +158,33 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ready_rows_stop_before_the_suffix_but_keep_first_user_priority() {
++        let mut preview = TextPreview::default();
++        let visited = std::cell::Cell::new(0);
++        let rows = [
++            (false, " fallback "),
++            (true, "\u{2003}"),
++            (false, "later fallback"),
++            (true, " выбранный "),
++            (true, "ignore suffix"),
++        ];
++        let counted = || {
++            rows.iter()
++                .copied()
++                .inspect(|_| visited.set(visited.get() + 1))
++        };
++        preview.observe_rows(counted());
++        assert_eq!(visited.get(), 4);
++        preview.observe_rows(counted());
++        assert_eq!(visited.get(), 4);
++        assert_eq!(preview.finish().as_deref(), Some("выбранный"));
++
++        let mut no_user = TextPreview::default();
++        no_user.observe_rows(rows[..3].iter().copied());
++        assert_eq!(no_user.finish().as_deref(), Some("fallback"));
++    }
++
+     #[test]
+     fn preview_trims_before_testing_the_unicode_limit() {
+         let exact = "a界🙂е\u{301}".repeat(32);
+-- 
+2.56.1
+
