@@ -1,0 +1,169 @@
+From 45d6043c8688bfe66c3aa08b0007099a2c961930 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:19:12 +0800
+Subject: [PATCH] Share steering delivery generations during read
+
+---
+ .../src/core/runtime/checkpoint.rs            |  4 +-
+ .../proteus-core/src/core/runtime/steering.rs | 44 ++++++++++++++-----
+ .../src/core/runtime/steering/weave.rs        | 11 +++--
+ crates/proteus-core/src/core/runtime/turn.rs  |  2 +-
+ 4 files changed, 44 insertions(+), 17 deletions(-)
+
+diff --git a/crates/proteus-core/src/core/runtime/checkpoint.rs b/crates/proteus-core/src/core/runtime/checkpoint.rs
+index 41c5555..42b2270 100644
+--- a/crates/proteus-core/src/core/runtime/checkpoint.rs
++++ b/crates/proteus-core/src/core/runtime/checkpoint.rs
+@@ -68,7 +68,7 @@ impl TurnHistoryRecorder {
+     ) -> Result<std::collections::HashSet<crate::domain::MessageId>> {
+         let deliveries = match &self.steering {
+             Some(model) => model.delivery_records().await,
+-            None => Vec::new(),
++            None => Default::default(),
+         };
+         weave_deliveries_into_failed_history(history, &deliveries)
+     }
+@@ -100,7 +100,7 @@ impl crate::core::reviewed_workflow::CandidateHistoryNormalizer for TurnHistoryR
+     async fn normalize(&self, output: &mut crate::contracts::WorkflowOutput) -> Result<()> {
+         let deliveries = match &self.steering {
+             Some(model) => model.delivery_records().await,
+-            None => Vec::new(),
++            None => Default::default(),
+         };
+         self.validate_accepted_preparations(&output.compactions)?;
+         weave_deliveries_into_output(output, &deliveries)?;
+diff --git a/crates/proteus-core/src/core/runtime/steering.rs b/crates/proteus-core/src/core/runtime/steering.rs
+index 47a75e9..45d9e7c 100644
+--- a/crates/proteus-core/src/core/runtime/steering.rs
++++ b/crates/proteus-core/src/core/runtime/steering.rs
+@@ -402,6 +402,24 @@ pub(crate) struct SteeringDeliveryRecord {
+     awaiting_anchor: bool,
+ }
+ 
++/// Point-in-time views keep the accepted rows alive without holding the lock.
++#[derive(Clone, Default)]
++pub(crate) struct SteeringDeliveries(Option<Arc<Vec<SteeringDeliveryRecord>>>);
++
++impl SteeringDeliveries {
++    fn make_mut(&mut self) -> &mut Vec<SteeringDeliveryRecord> {
++        Arc::make_mut(self.0.get_or_insert_with(Arc::default))
++    }
++}
++
++impl std::ops::Deref for SteeringDeliveries {
++    type Target = [SteeringDeliveryRecord];
++
++    fn deref(&self) -> &Self::Target {
++        self.0.as_deref().map_or(&[], Vec::as_slice)
++    }
++}
++
+ /// Per-turn model decorator. It keeps runtime-injected user messages visible
+ /// in later requests even though the workflow's private history predates them.
+ #[derive(Clone)]
+@@ -413,7 +431,7 @@ pub(crate) struct SteeringModel {
+     thread_id: ThreadId,
+     turn_id: TurnId,
+     ready_after_tool_response: Arc<AtomicBool>,
+-    deliveries: Arc<Mutex<Vec<SteeringDeliveryRecord>>>,
++    deliveries: Arc<Mutex<SteeringDeliveries>>,
+ }
+ 
+ impl SteeringModel {
+@@ -433,11 +451,11 @@ impl SteeringModel {
+             thread_id,
+             turn_id,
+             ready_after_tool_response: Arc::new(AtomicBool::new(false)),
+-            deliveries: Arc::new(Mutex::new(Vec::new())),
++            deliveries: Arc::new(Mutex::new(SteeringDeliveries::default())),
+         }
+     }
+ 
+-    pub(crate) async fn delivery_records(&self) -> Vec<SteeringDeliveryRecord> {
++    pub(crate) async fn delivery_records(&self) -> SteeringDeliveries {
+         self.deliveries.lock().await.clone()
+     }
+ 
+@@ -457,11 +475,15 @@ impl SteeringModel {
+             let message_id = message.id;
+             let images = message.image_refs().cloned().collect();
+             request.messages.push(message.clone());
+-            self.deliveries.lock().await.push(SteeringDeliveryRecord {
+-                message,
+-                before_message_id: None,
+-                awaiting_anchor: true,
+-            });
++            self.deliveries
++                .lock()
++                .await
++                .make_mut()
++                .push(SteeringDeliveryRecord {
++                    message,
++                    before_message_id: None,
++                    awaiting_anchor: true,
++                });
+             self.events
+                 .emit(
+                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),
+@@ -480,8 +502,10 @@ impl SteeringModel {
+ 
+     async fn observe_response(&self, response: &CanonicalModelResponse) {
+         let mut deliveries = self.deliveries.lock().await;
+-        if let Some(first_message) = response.messages.first() {
+-            for delivery in deliveries
++        if let Some(first_message) = response.messages.first()
++            && let Some(first_pending) = deliveries.iter().position(|item| item.awaiting_anchor)
++        {
++            for delivery in deliveries.make_mut()[first_pending..]
+                 .iter_mut()
+                 .filter(|delivery| delivery.awaiting_anchor)
+             {
+diff --git a/crates/proteus-core/src/core/runtime/steering/weave.rs b/crates/proteus-core/src/core/runtime/steering/weave.rs
+index 49f07e5..46e38f9 100644
+--- a/crates/proteus-core/src/core/runtime/steering/weave.rs
++++ b/crates/proteus-core/src/core/runtime/steering/weave.rs
+@@ -8,13 +8,14 @@ use crate::{
+     model_standard::CanonicalMessage,
+ };
+ 
+-use super::SteeringDeliveryRecord;
++use super::{SteeringDeliveries, SteeringDeliveryRecord};
+ 
+ pub(super) fn weave_deliveries_into_request(
+     messages: &mut Vec<CanonicalMessage>,
+-    deliveries: &mut [SteeringDeliveryRecord],
++    deliveries: &mut SteeringDeliveries,
+ ) {
+-    for delivery in deliveries {
++    for index in 0..deliveries.len() {
++        let delivery = &deliveries[index];
+         if messages
+             .iter()
+             .any(|message| message.id == delivery.message.id)
+@@ -30,7 +31,9 @@ pub(super) fn weave_deliveries_into_request(
+             // Compaction may remove the old anchor without seeing the injected
+             // instruction. Preserve it and await the next response anchor.
+             messages.push(delivery.message.clone());
+-            delivery.awaiting_anchor = true;
++            if !delivery.awaiting_anchor {
++                deliveries.make_mut()[index].awaiting_anchor = true;
++            }
+         }
+     }
+ }
+diff --git a/crates/proteus-core/src/core/runtime/turn.rs b/crates/proteus-core/src/core/runtime/turn.rs
+index 785e669..3b3ade0 100644
+--- a/crates/proteus-core/src/core/runtime/turn.rs
++++ b/crates/proteus-core/src/core/runtime/turn.rs
+@@ -432,7 +432,7 @@ impl AgentRuntime {
+         checkpoint_recorder.settle_in_memory_effects().await?;
+         let delivery_records = match &steering_model {
+             Some(model) => model.delivery_records().await,
+-            None => Vec::new(),
++            None => Default::default(),
+         };
+         let mut workflow_output = match workflow_result {
+             Ok(output) => output,
+-- 
+2.56.1
+
