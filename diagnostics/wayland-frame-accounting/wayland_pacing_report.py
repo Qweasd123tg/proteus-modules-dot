@@ -47,11 +47,13 @@ def niri_callback_timing(rows, refresh_hz):
 
 
 DESKTOP_3F9 = 'desktop-3f9c974'
+DESKTOP_141 = 'desktop-1415796'
+RENDERER_CONTRACTS = (DESKTOP_3F9, DESKTOP_141)
 MARKERS = {'ScrollSurfaceSubmitted', 'ScrollSurfaceFullFrame'}
 
 
 def reduce(path, begin, end, scope, refresh_hz, callback_clock=None, renderer_contract=None):
-    if renderer_contract not in (None, DESKTOP_3F9):
+    if renderer_contract is not None and renderer_contract not in RENDERER_CONTRACTS:
         raise ValueError('unsupported renderer event contract')
     # Source contract: one synchronous draw emits at most one route marker;
     # the selected window's next row must be its terminal render result.
@@ -173,7 +175,7 @@ if __name__ == '__main__':
     p.add_argument('--refresh-hz', type=float, required=True)
     p.add_argument('--callback-clock', choices=(VERIFIED_CLOCK,),
                    help='opt in only after verifying direct niri peer build + shared CLOCK_MONOTONIC namespace')
-    p.add_argument('--renderer-contract', choices=(DESKTOP_3F9,),
+    p.add_argument('--renderer-contract', choices=RENDERER_CONTRACTS,
                    help='verified producer only; one continuous window/surface lifetime')
     a = p.parse_args()
     try:
