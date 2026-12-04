@@ -1,0 +1,316 @@
+From a3b668b184a6701d02924cf5e3ea701147e53eb7 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:20:11 +0800
+Subject: [PATCH] Desktop: reuse progress positions across card and footer
+ lookup
+
+---
+ src/transcript/subagent.rs | 116 ++++++++++++++++++++++++++++++++++++-
+ src/ui/chat/stamp.rs       |  35 +++++++----
+ src/ui/chat/thread.rs      |  36 ++++++++----
+ 3 files changed, 163 insertions(+), 24 deletions(-)
+
+diff --git a/src/transcript/subagent.rs b/src/transcript/subagent.rs
+index c972482..28d0a79 100644
+--- a/src/transcript/subagent.rs
++++ b/src/transcript/subagent.rs
+@@ -1,13 +1,71 @@
+ //! Only reserved, typed Core metadata may turn a tool result into a child link.
+-use proteus_contracts::app_protocol::{AppSubagentSession, AppTranscriptTool};
++use proteus_contracts::app_protocol::{
++    AppSubagentSession, AppTranscriptSubagent, AppTranscriptTool,
++};
+ use serde::Deserialize;
+ 
+ /// The live overlay is the single visual entry while it exists. A conflicting
+ /// durable reference is not silently deduplicated into some other child.
+ pub fn progress_row(entries: &[super::Entry], tool: &AppTranscriptTool) -> Option<usize> {
+     let child = task_child(tool)?;
+-    let mut candidates = entries.iter().enumerate().filter_map(|(row, entry)| {
+-        let agent = entry.subagent.as_ref()?;
++    find_progress(
++        tool,
++        child,
++        entries
++            .iter()
++            .enumerate()
++            .filter_map(|(row, entry)| Some((row, entry.subagent.as_deref()?))),
++    )
++}
++
++/// Reuse the progress rows discovered while drawing one list element.
++/// Keep only indices into that draw's transcript, not session payloads.
++/// All lookups in a pass must use the same row sequence.
++#[derive(Default)]
++pub(crate) struct ProgressRows {
++    scanned: usize,
++    positions: Vec<usize>,
++}
++
++impl ProgressRows {
++    pub(crate) fn row(
++        &mut self,
++        entries: &[super::Entry],
++        tool: &AppTranscriptTool,
++    ) -> Option<usize> {
++        let child = task_child(tool)?;
++        let mut index = 0;
++        let candidates = std::iter::from_fn(|| {
++            let row = match self.positions.get(index) {
++                Some(&known) => known,
++                None => {
++                    // Discover more only if this lookup needs to see them.
++                    let Some(offset) = entries[self.scanned..]
++                        .iter()
++                        .position(|entry| entry.subagent.is_some())
++                    else {
++                        self.scanned = entries.len();
++                        return None;
++                    };
++                    let found = self.scanned + offset;
++                    self.scanned = found + 1;
++                    self.positions.push(found);
++                    found
++                }
++            };
++            index += 1;
++            Some((row, entries[row].subagent.as_deref()?))
++        });
++        find_progress(tool, child, candidates)
++    }
++}
++
++fn find_progress<'a>(
++    tool: &AppTranscriptTool,
++    child: &str,
++    entries: impl Iterator<Item = (usize, &'a AppTranscriptSubagent)>,
++) -> Option<usize> {
++    let mut candidates = entries.filter_map(|(row, agent)| {
+         (agent.child_thread_id == child).then_some((row, &agent.session))
+     });
+     // Saved task cards have no live progress row. Do not deserialize (and
+@@ -108,6 +166,58 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    #[test]
++    fn a_conflicting_overlay_does_not_hide_a_later_compatible_one() {
++        use crate::transcript::{Entry, Role};
++        use std::sync::Arc;
++
++        let bound = AppSubagentSession {
++            session_id: uuid::Uuid::from_u128(2),
++            session_dir: "/fixture/bound".into(),
++        };
++        let make_progress = |key, session| Entry {
++            key,
++            message_id: None,
++            role: Role::System,
++            text: "".into(),
++            images: Vec::new(),
++            tool: None,
++            subagent: Some(Arc::new(AppTranscriptSubagent {
++                child_thread_id: "child".into(),
++                session,
++                role: "worker".into(),
++                description: None,
++                status: "running".into(),
++                iterations: None,
++                tools: Vec::new(),
++            })),
++            streaming: false,
++            time: None,
++        };
++        let mut conflict = bound.clone();
++        conflict.session_dir = "/fixture/conflict".into();
++        let rows = [
++            make_progress(1, Some(conflict)),
++            make_progress(2, Some(bound.clone())),
++        ];
++        let mut tool = AppTranscriptTool {
++            terminal: None,
++            call_id: "call".into(),
++            name: "task".into(),
++            args: json!({}),
++            effective_args: None,
++            status: "done".into(),
++            result: None,
++            metadata: json!({"tool": "task", "child_thread_id": "child"}),
++        };
++        let mut lookup = ProgressRows::default();
++        assert_eq!(lookup.row(&rows, &tool), Some(0));
++        tool.metadata["subagent_session"] = json!(bound);
++        assert_eq!(lookup.row(&rows, &tool), Some(1));
++        tool.metadata["subagent_session"]["session_dir"] = json!("relative");
++        assert_eq!(lookup.row(&rows, &tool), None);
++    }
++
+     #[test]
+     fn canonical_task_link_requires_typed_reserved_metadata_not_name_or_uuid() {
+         let mut tool = AppTranscriptTool {
+diff --git a/src/ui/chat/stamp.rs b/src/ui/chat/stamp.rs
+index ad835ae..97f0204 100644
+--- a/src/ui/chat/stamp.rs
++++ b/src/ui/chat/stamp.rs
+@@ -26,12 +26,17 @@ pub(super) struct TurnEnd {
+ 
+ /// `end` includes the whole represented tool chain. Hidden duplicate progress
+ /// rows do not become separate turns; an unloaded page edge is not an ending.
+-pub(super) fn turn_end(entries: &[Entry], end: usize, complete_tail: bool) -> Option<TurnEnd> {
++pub(super) fn turn_end(
++    entries: &[Entry],
++    end: usize,
++    complete_tail: bool,
++    mut is_hidden: impl FnMut(&Entry) -> bool,
++) -> Option<TurnEnd> {
+     let entry = entries.get(end.checked_sub(1)?)?;
+     if entry.role == Role::User || entry.streaming {
+         return None;
+     }
+-    let next = entries[end..].iter().find(|entry| !hidden(entries, entry));
++    let next = entries[end..].iter().find(|entry| !is_hidden(entry));
+     if !next.map_or(complete_tail, |entry| entry.role == Role::User) {
+         return None;
+     }
+@@ -101,6 +106,16 @@ mod tests {
+ 
+     use super::short;
+ 
++    fn turn_end(
++        entries: &[super::Entry],
++        end: usize,
++        complete_tail: bool,
++    ) -> Option<super::TurnEnd> {
++        super::turn_end(entries, end, complete_tail, |entry| {
++            super::hidden(entries, entry)
++        })
++    }
++
+     fn at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+         Local
+             .with_ymd_and_hms(year, month, day, hour, minute, 5)
+@@ -157,7 +172,7 @@ mod tests {
+         end: usize,
+         complete_tail: bool,
+     ) -> Option<i64> {
+-        super::turn_end(rows, end, complete_tail).and_then(|footer| footer.time)
++        turn_end(rows, end, complete_tail).and_then(|footer| footer.time)
+     }
+ 
+     #[test]
+@@ -199,17 +214,17 @@ mod tests {
+         let transcript = transcript(&["user", "assistant", "system"]);
+         let mut rows = transcript.entries().to_vec();
+         rows[1].text = " \u{202f}\n".into();
+-        let full = super::turn_end(&rows, rows.len(), true).unwrap();
++        let full = turn_end(&rows, rows.len(), true).unwrap();
+         assert_eq!(full.time, Some(102));
+         assert!(!full.copyable);
+ 
+-        let clipped = super::turn_end(&rows[1..], rows.len() - 1, true).unwrap();
++        let clipped = turn_end(&rows[1..], rows.len() - 1, true).unwrap();
+         assert_eq!(clipped.time, full.time);
+         assert!(clipped.copyable);
+ 
+         rows[1].text = "An answer".into();
+         rows[1].time = None;
+-        let full = super::turn_end(&rows, rows.len(), true).unwrap();
++        let full = turn_end(&rows, rows.len(), true).unwrap();
+         assert_eq!(full.time, Some(102));
+         assert!(full.copyable);
+     }
+@@ -260,9 +275,9 @@ mod tests {
+         message.text = "unknown time".into();
+         transcript.reset(vec![message]);
+         let rows = transcript.entries();
+-        assert_eq!(super::turn_end(rows, 1, true).unwrap().time, None);
+-        assert!(super::turn_end(rows, 1, false).is_none());
+-        assert!(super::turn_end(rows, 0, true).is_none());
+-        assert!(super::turn_end(rows, rows.len() + 1, true).is_none());
++        assert_eq!(turn_end(rows, 1, true).unwrap().time, None);
++        assert!(turn_end(rows, 1, false).is_none());
++        assert!(turn_end(rows, 0, true).is_none());
++        assert!(turn_end(rows, rows.len() + 1, true).is_none());
+     }
+ }
+diff --git a/src/ui/chat/thread.rs b/src/ui/chat/thread.rs
+index 4f539fe..416f0fb 100644
+--- a/src/ui/chat/thread.rs
++++ b/src/ui/chat/thread.rs
+@@ -45,20 +45,27 @@ impl ChainRender {
+     }
+ }
+ 
++#[derive(Default)]
++struct RenderPass {
++    chain: Option<ChainRender>,
++    reply_routes: Option<ReplyRoutes>,
++    progress: crate::transcript::subagent::ProgressRows,
++}
++
+ /// The list still measures folded members at zero height. Within this
+ /// layout pass, those members can skip borrowing and rendering the chat.
+ pub(super) fn thread_renderer(
+     chat: Entity<Chat>,
+     frame_at: Instant,
+ ) -> impl FnMut(usize, &mut Window, &mut App) -> AnyElement {
+-    let mut chain: Option<ChainRender> = None;
+-    let mut reply_routes = None;
++    // The list element owns this closure for one layout's stable transcript.
++    let mut pass = RenderPass::default();
+     move |index, window, cx| {
+-        if chain.as_ref().is_some_and(|chain| chain.hides(index)) {
++        if pass.chain.as_ref().is_some_and(|chain| chain.hides(index)) {
+             return Empty.into_any_element();
+         }
+         chat.update(cx, |chat, cx| {
+-            chat.render_row(index, &mut chain, &mut reply_routes, frame_at, window, cx)
++            chat.render_row(index, &mut pass, frame_at, window, cx)
+         })
+     }
+ }
+@@ -166,8 +173,7 @@ impl Chat {
+     fn render_row(
+         &mut self,
+         ix: usize,
+-        last_chain: &mut Option<ChainRender>,
+-        reply_routes: &mut Option<ReplyRoutes>,
++        pass: &mut RenderPass,
+         frame_at: Instant,
+         window: &mut Window,
+         cx: &mut Context<Self>,
+@@ -178,10 +184,18 @@ impl Chat {
+             .and_then(|binding| binding.archive.as_ref())
+             .unwrap_or_else(|| self.history.displayed(&self.session.transcript))
+             .entries();
+-        let Some(entry) = entries
+-            .get(ix)
+-            .filter(|entry| !stamp::hidden(entries, entry))
+-        else {
++        let RenderPass {
++            chain: last_chain,
++            reply_routes,
++            progress,
++        } = pass;
++        let mut is_hidden = |entry: &Entry| {
++            entry
++                .tool
++                .as_ref()
++                .is_some_and(|tool| progress.row(entries, tool).is_some())
++        };
++        let Some(entry) = entries.get(ix).filter(|entry| !is_hidden(entry)) else {
+             return div().w_full().min_w_0().into_any_element();
+         };
+         if !last_chain
+@@ -211,7 +225,7 @@ impl Chat {
+         let end = head_chain
+             .filter(|chain| !chain.open || chain.moving.is_some())
+             .map_or(ix + 1, |chain| chain.rows.end);
+-        let footer = stamp::turn_end(entries, end, self.complete_stamp_tail())
++        let footer = stamp::turn_end(entries, end, self.complete_stamp_tail(), is_hidden)
+             .filter(|ending| ending.copyable || ending.time.is_some());
+         let end_key = entries[end - 1].key;
+         let image_edge = super::images::thumbnail_edge(window, cx);
+-- 
+2.56.1
+
