@@ -1,0 +1,230 @@
+From 9fc994040b3d2bf2689013c9b80035e345ff434b Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:51:48 +0800
+Subject: [PATCH] Core: reuse the context summary already written during a cold
+ read
+
+---
+ .../src/app_server/context_map.rs             |  8 ++--
+ .../proteus-core/src/app_server/read_model.rs | 37 ++++++++++++----
+ .../src/core/session_store/remote/view.rs     | 14 ++++--
+ .../core/session_store/remote/view/cache.rs   | 43 +++++++++----------
+ 4 files changed, 64 insertions(+), 38 deletions(-)
+
+diff --git a/crates/proteus-core/src/app_server/context_map.rs b/crates/proteus-core/src/app_server/context_map.rs
+index 11ff294..f64e490 100644
+--- a/crates/proteus-core/src/app_server/context_map.rs
++++ b/crates/proteus-core/src/app_server/context_map.rs
+@@ -41,9 +41,9 @@ pub(super) fn stored_snapshot(
+     let summary = store.fresh_context_summary();
+     #[cfg(not(unix))]
+     let summary = None;
+-    let history = match summary {
+-        Some(summary) => HistorySource::Summary(summary),
+-        None => HistorySource::Messages(super::read_model::current_conversation(&store)?.messages),
++    let summary = match summary {
++        Some(summary) => summary,
++        None => super::read_model::current_context_summary(&store)?,
+     };
+     let log = event_log_path(event_log_config_path, config_path, &workspace_path);
+     build_context_map_snapshot(ContextMapInput {
+@@ -51,7 +51,7 @@ pub(super) fn stored_snapshot(
+         session_id: Some(store.session_id()),
+         workspace_path: Some(workspace_path),
+         activity,
+-        history,
++        history: HistorySource::Summary(summary),
+         event_log_path: log,
+         diagnostics: Vec::new(),
+     })
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 81982db..7cb248d 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -3,9 +3,14 @@ use super::{
+     AppServerEvent, AppServerHandle, journal_transcript_append_from_source,
+     journal_transcript_from_source,
+ };
+-use crate::{contracts::ConversationSnapshot, core::SessionStore};
++use crate::{
++    contracts::ConversationSnapshot,
++    core::{SessionStore, summarize_context_history},
++};
+ 
+-use proteus_contracts::app_protocol::{AppTranscriptCursor, AppTranscriptMessage};
++use proteus_contracts::app_protocol::{
++    AppContextHistorySummary, AppTranscriptCursor, AppTranscriptMessage,
++};
+ 
+ #[derive(Default)]
+ pub(super) struct CompletedTranscript {
+@@ -113,7 +118,7 @@ fn rebuild_transcript(
+         .project_sourced_read_model(named.as_ref(), |snapshot| {
+             journal_transcript_from_source(snapshot, None)
+         })
+-        .map(|(source, model)| (source, model.transcript))?;
++        .map(|(source, model, _)| (source, model.transcript))?;
+     anyhow::ensure!(
+         SourceFingerprint::try_read(store)? == source,
+         "history source changed during recovery; refresh the session snapshot"
+@@ -128,12 +133,28 @@ fn rebuild_transcript(
+ 
+ /// Read the current conversation without retaining the cached display transcript.
+ pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
+-    match store.fresh_read_conversation() {
+-        Some(conversation) => Ok(conversation),
+-        None => store
+-            .project_read_model(|source| journal_transcript_from_source(source, None))
+-            .map(|model| model.conversation),
++    with_current_conversation(store, |conversation, _| conversation)
++}
++
++pub(super) fn current_context_summary(
++    store: &SessionStore,
++) -> anyhow::Result<AppContextHistorySummary> {
++    with_current_conversation(store, |conversation, published_context| {
++        // A complete projection already wrote the counts for these exact rows.
++        published_context.unwrap_or_else(|| summarize_context_history(&conversation.messages))
++    })
++}
++
++fn with_current_conversation<T>(
++    store: &SessionStore,
++    consume: impl FnOnce(ConversationSnapshot, Option<AppContextHistorySummary>) -> T,
++) -> anyhow::Result<T> {
++    if let Some(conversation) = store.fresh_read_conversation() {
++        return Ok(consume(conversation, None));
+     }
++    let (_, model, published_context) = store
++        .project_sourced_read_model(None, |source| journal_transcript_from_source(source, None))?;
++    Ok(consume(model.conversation, published_context))
+ }
+ 
+ /// Read the current full transcript without retaining unrelated cached sections.
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index ae9b0d0..865ccbf 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -233,16 +233,21 @@ impl RemoteSessionStore {
+         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+     ) -> Result<SessionReadModel> {
+         self.project_sourced_read_model(None, render)
+-            .map(|(_, model)| model)
++            .map(|(_, model, _)| model)
+     }
+ 
+     /// Report the source actually validated and rendered. If the caller is
+     /// repairing a named revision, do not publish a different projection.
++    /// A completed cache write returns the exact context counts it published.
+     pub(crate) fn project_sourced_read_model(
+         &self,
+         expected: Option<&RemoteCacheSource>,
+         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+-    ) -> Result<(RemoteCacheSource, SessionReadModel)> {
++    ) -> Result<(
++        RemoteCacheSource,
++        SessionReadModel,
++        Option<AppContextHistorySummary>,
++    )> {
+         let read = RemoteValidatedRead::open_for_display(self.clone())?;
+         let source = RemoteCacheSource::from_cursor(&read.cursor());
+         anyhow::ensure!(
+@@ -250,10 +255,11 @@ impl RemoteSessionStore {
+             "history source changed during recovery; refresh the session snapshot"
+         );
+         let model = SessionReadModel::from_validated(self, read, render)?;
+-        self.save_read_model(&source, &model);
+-        Ok((source, model))
++        let published_context = cache::save_model(self, &source, &model, None);
++        Ok((source, model, published_context))
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn save_read_model(&self, source: &RemoteCacheSource, model: &SessionReadModel) {
+         let _ = cache::save_model(self, source, model, None);
+     }
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index 46cc799..67130b5 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -535,7 +535,7 @@ pub(super) fn save_model(
+     source: &RemoteCacheSource,
+     model: &SessionReadModel,
+     cursor: Option<&RemoteJournalCursor>,
+-) -> Option<()> {
++) -> Option<AppContextHistorySummary> {
+     save_model_sections(
+         store,
+         source,
+@@ -570,7 +570,7 @@ impl StartupProjection {
+         source: &RemoteCacheSource,
+         usage: &SessionUsageSnapshot,
+         transcript: &impl CacheRows,
+-    ) -> Option<()> {
++    ) -> Option<AppContextHistorySummary> {
+         save_model_sections(
+             store,
+             source,
+@@ -593,7 +593,7 @@ pub(super) fn save_startup_model<T: CacheRows>(
+     store: &RemoteSessionStore,
+     source: &RemoteCacheSource,
+     model: &mut SessionReadModel<T>,
+-) -> Option<()> {
++) -> Option<AppContextHistorySummary> {
+     let history = StartupHistory::Full(std::mem::take(&mut model.conversation.messages));
+     StartupProjection {
+         summary: model.summary.clone(),
+@@ -712,7 +712,7 @@ fn save_model_sections(
+     observations: Cow<'_, [ModelContextObservation]>,
+     rows: RowsRef<'_>,
+     prefix: Option<CachePrefix<'_>>,
+-) -> Option<()> {
++) -> Option<AppContextHistorySummary> {
+     if !SessionReadModel::matches_parts(store, metadata.summary, metadata.usage, messages.len()) {
+         return None;
+     }
+@@ -752,24 +752,23 @@ fn save_model_sections(
+     if let RowsRef::Full(rows) = rows {
+         update_tools(store, source, &mut tools, rows)?;
+     }
+-    publish(
+-        store,
+-        &Header {
+-            format: FORMAT,
+-            source: source.clone(),
+-            summary: metadata.summary.clone(),
+-            revision: metadata.revision,
+-            usage: metadata.usage,
+-            context_summary: context_summary.finish(),
+-            conversation,
+-            transcript,
+-            context,
+-            cursor: cursor.cloned(),
+-            base,
+-            tools,
+-            prefix: prefix.and_then(|index| index.write(store, source)),
+-        },
+-    )
++    let header = Header {
++        format: FORMAT,
++        source: source.clone(),
++        summary: metadata.summary.clone(),
++        revision: metadata.revision,
++        usage: metadata.usage,
++        context_summary: context_summary.finish(),
++        conversation,
++        transcript,
++        context,
++        cursor: cursor.cloned(),
++        base,
++        tools,
++        prefix: prefix.and_then(|index| index.write(store, source)),
++    };
++    publish(store, &header)?;
++    Some(header.context_summary)
+ }
+ 
+ fn common_prefix<T: Serialize>(
+-- 
+2.56.1
+
