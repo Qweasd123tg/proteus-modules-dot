@@ -8,7 +8,14 @@
 
 Проверки: 6 unit-тестов Python runner; обычный родной Linux-запуск `python3 scripts/test.py -p rg-search --lib --offline`: 13 passed, 1 ранее помеченный ignored benchmark. Для model-pack и reference подтверждён выбор команд в тестах Python; полная нативная сборка этих целей не измерялась. Hosted CI, full и Portable не запускались.
 
+
+## Одиночный тест patch_transaction
+
+При единственном буквальном выборе `-p proteus-reference-module --test patch_transaction` сохранена команда Cargo и тесты, но убраны шесть лишних вызовов подготовки: поиск исходников Core, сборка посторонних standalone Modules, два npm и две не относящиеся к цели проверки Python/Node. Cargo предоставляет тесту бинарник самого Reference. Полные, смешанные, широкие или нераспознанные вызовы сохраняют прежнюю подготовку.
+
+8 Python-проверок. Одинаковый план Cargo на 356 узлов для двух написаний. Два нативных теста прошли с готовым Reference-воркером из закреплённого набора как без переменных фикстур, так и с несуществующими значениями этих переменных. Сборку воркера заново и замер общей длительности не делали.
+
 Применение: git am 0001-modules-skip-runtime-fixtures-for-compile-only.patch
 База: f7e3f0b3b656a3a70816d06605504eb021b2f8bd
-Коммит: df754fa1d7b8cb12ba21353f8076adae8b0f8329
-Дерево: b960a015a72b7e259cf13e0dd8df0b2ece4f10b9
+Коммит: 4d705d666a8ecd6fabcbb510bcbcc1be8a6442ac
+Дерево: e567aea803ef9a69a2e51c3bc2addf1497592be9
