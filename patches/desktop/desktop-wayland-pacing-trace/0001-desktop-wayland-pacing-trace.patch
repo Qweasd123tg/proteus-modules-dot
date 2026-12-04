@@ -1,0 +1,609 @@
+From ba6106b592e6fcebe9139f6da9c69858d4a04b4e Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:22:46 +0800
+Subject: [PATCH] Record Wayland wake and base-render outcomes with an opt-in
+ bounded trace
+
+---
+ vendor/gpui-fast-linux/src/linux/platform.rs  |   4 +
+ vendor/gpui-fast-linux/src/linux/wayland.rs   |   1 +
+ .../src/linux/wayland/client.rs               |  96 +++++++---
+ .../src/linux/wayland/pacing_trace.rs         | 176 ++++++++++++++++++
+ .../src/linux/wayland/window.rs               | 121 +++++++++++-
+ 5 files changed, 366 insertions(+), 32 deletions(-)
+ create mode 100644 vendor/gpui-fast-linux/src/linux/wayland/pacing_trace.rs
+
+diff --git a/vendor/gpui-fast-linux/src/linux/platform.rs b/vendor/gpui-fast-linux/src/linux/platform.rs
+index 0c5370d..7cdce02 100644
+--- a/vendor/gpui-fast-linux/src/linux/platform.rs
++++ b/vendor/gpui-fast-linux/src/linux/platform.rs
+@@ -617,6 +617,8 @@ impl Platform for LinuxPlatform {
+     }
+ 
+     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
++        #[cfg(feature = "wayland")]
++        let pacing_capture = super::wayland::pacing_trace::Guard::start();
+         self.connect_initially();
+         on_finish_launching();
+ 
+@@ -628,6 +630,8 @@ impl Platform for LinuxPlatform {
+         event_loop
+             .run(None, &mut (), |_| self.apply_pending_mode())
+             .log_err();
++        #[cfg(feature = "wayland")]
++        drop(pacing_capture);
+ 
+         let quit = self.with_common(|common| common.callbacks.quit.take());
+         if let Some(mut fun) = quit {
+diff --git a/vendor/gpui-fast-linux/src/linux/wayland.rs b/vendor/gpui-fast-linux/src/linux/wayland.rs
+index 332f6ba..5a82d7b 100644
+--- a/vendor/gpui-fast-linux/src/linux/wayland.rs
++++ b/vendor/gpui-fast-linux/src/linux/wayland.rs
+@@ -3,6 +3,7 @@ mod client;
+ mod clipboard;
+ mod cursor;
+ mod display;
++pub(in crate::linux) mod pacing_trace;
+ mod popup;
+ mod serial;
+ pub(crate) mod window;
+diff --git a/vendor/gpui-fast-linux/src/linux/wayland/client.rs b/vendor/gpui-fast-linux/src/linux/wayland/client.rs
+index e0c2514..5a83424 100644
+--- a/vendor/gpui-fast-linux/src/linux/wayland/client.rs
++++ b/vendor/gpui-fast-linux/src/linux/wayland/client.rs
+@@ -82,6 +82,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
+ 
+ use super::{
+     display::{WaylandDisplay, refresh_interval_from_millihertz},
++    pacing_trace::{self, Event as Pace, Scope as PaceScope},
+     window::{ImeInput, WaylandWindowStatePtr},
+ };
+ 
+@@ -638,9 +639,14 @@ impl WaylandClientStatePtr {
+     /// retry would spin against the frame-rate throttle that deferred the draw in the
+     /// first place.
+     pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+-        self.schedule_frame_timer(surface_id, FRAME_RETRY_INTERVAL, |window, deadline| {
+-            window.retry_timer_fired(deadline);
+-        });
++        self.schedule_frame_timer(
++            surface_id,
++            FRAME_RETRY_INTERVAL,
++            false,
++            |window, deadline| {
++                window.retry_timer_fired(deadline);
++            },
++        );
+     }
+ 
+     pub(super) fn schedule_input_frame_retry(
+@@ -652,6 +658,7 @@ impl WaylandClientStatePtr {
+         self.schedule_frame_timer(
+             surface_id,
+             interval.unwrap_or(FRAME_RETRY_INTERVAL),
++            true,
+             move |window, deadline| window.input_frame_retry_fired(&expected_callback, deadline),
+         );
+     }
+@@ -660,25 +667,50 @@ impl WaylandClientStatePtr {
+         &self,
+         surface_id: &ObjectId,
+         delay: Duration,
++        input_retry: bool,
+         tick: impl Fn(&WaylandWindowStatePtr, Instant) + 'static,
+     ) {
+         let client = self.get_client();
+         let state = client.borrow();
+-        let surface_id = surface_id.clone();
++        let timer_surface = surface_id.clone();
+         let this = self.clone();
+-        if let Err(err) = state.loop_handle.insert_source(
+-            Timer::from_duration(delay),
+-            move |deadline, _, _| {
+-                let Some(client) = this.0.upgrade() else {
+-                    return TimeoutAction::Drop;
+-                };
+-                let window = get_window(&mut client.borrow_mut(), &surface_id);
+-                if let Some(window) = window {
+-                    tick(&window, deadline);
+-                }
+-                TimeoutAction::Drop
++        let registration =
++            state
++                .loop_handle
++                .insert_source(Timer::from_duration(delay), move |deadline, _, _| {
++                    let Some(client) = this.0.upgrade() else {
++                        return TimeoutAction::Drop;
++                    };
++                    let window = get_window(&mut client.borrow_mut(), &timer_surface);
++                    if let Some(window) = window {
++                        tick(&window, deadline);
++                    } else {
++                        pacing_trace::record(
++                            if input_retry {
++                                Pace::InputRetryOrphan
++                            } else {
++                                Pace::FrameRetryOrphan
++                            },
++                            || (PaceScope::from_surface(timer_surface.protocol_id()), 0),
++                        );
++                    }
++                    TimeoutAction::Drop
++                });
++        pacing_trace::record(
++            match (input_retry, registration.is_ok()) {
++                (true, true) => Pace::InputRetryRegistered,
++                (true, false) => Pace::InputRetryRegisterFailed,
++                (false, true) => Pace::FrameRetryRegistered,
++                (false, false) => Pace::FrameRetryRegisterFailed,
+             },
+-        ) {
++            || {
++                (
++                    PaceScope::from_surface(surface_id.protocol_id()),
++                    delay.as_nanos().min(u128::from(u64::MAX)) as u64,
++                )
++            },
++        );
++        if let Err(err) = registration {
+             log::error!("Failed to schedule frame retry: {err}");
+         }
+     }
+@@ -1712,23 +1744,33 @@ delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
+     fn event(
+         state: &mut WaylandClientStatePtr,
+-        _: &wl_callback::WlCallback,
++        callback: &wl_callback::WlCallback,
+         event: wl_callback::Event,
+         surface_id: &ObjectId,
+         _: &Connection,
+         _: &QueueHandle<Self>,
+     ) {
+-        let client = state.get_client();
+-        let mut state = client.borrow_mut();
+-        let Some(window) = get_window(&mut state, surface_id) else {
+-            return;
+-        };
+-        drop(state);
+-
+         if let wl_callback::Event::Done { callback_data } = event {
+-            window.frame_callback_fired(PlatformFrameSignal::capture(|| {
+-                frame_callback_signal_at(callback_data)
+-            }));
++            let client = state.get_client();
++            let window = get_window(&mut client.borrow_mut(), surface_id);
++            if let Some(window) = window {
++                window.frame_callback_fired(
++                    callback,
++                    callback_data,
++                    PlatformFrameSignal::capture(|| frame_callback_signal_at(callback_data)),
++                );
++            } else {
++                pacing_trace::record(Pace::CallbackDoneOrphan, || {
++                    (
++                        PaceScope {
++                            surface: surface_id.protocol_id(),
++                            callback: callback.id().protocol_id(),
++                            ..PaceScope::default()
++                        },
++                        u64::from(callback_data),
++                    )
++                });
++            }
+         }
+     }
+ }
+diff --git a/vendor/gpui-fast-linux/src/linux/wayland/pacing_trace.rs b/vendor/gpui-fast-linux/src/linux/wayland/pacing_trace.rs
+new file mode 100644
+index 0000000..d0f5140
+--- /dev/null
++++ b/vendor/gpui-fast-linux/src/linux/wayland/pacing_trace.rs
+@@ -0,0 +1,176 @@
++//! Optional in-process Wayland pacing trace. No display content, no I/O during
++//! event dispatch, and no inference of presentation from a frame callback.
++use std::{
++    cell::RefCell,
++    fs::File,
++    io::{BufWriter, Write},
++    path::PathBuf,
++    sync::atomic::{AtomicBool, Ordering},
++    time::Instant,
++};
++
++const LIMIT: usize = 8192;
++static ENABLED: AtomicBool = AtomicBool::new(false);
++thread_local! { static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) }; }
++
++#[derive(Clone, Copy, Default)]
++pub(super) struct Scope {
++    pub(super) window: u64,
++    pub(super) surface: u32,
++    pub(super) callback: u32,
++    pub(super) pending: u32,
++}
++
++impl Scope {
++    pub(super) fn from_surface(surface: u32) -> Self {
++        Self {
++            surface,
++            ..Self::default()
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(super) enum Event {
++    CallbackRequested,
++    CallbackDoneAccepted,
++    CallbackDoneIgnored,
++    CallbackDoneOrphan,
++    EmptyRetryCommit,
++    LocalPingAccepted,
++    InputRetryArmSuppressed,
++    InputRetryRegistered,
++    InputRetryRegisterFailed,
++    InputRetryAccepted,
++    InputRetryIgnored,
++    InputRetryOrphan,
++    FrameRetryRegistered,
++    FrameRetryRegisterFailed,
++    FrameRetryAccepted,
++    FrameRetryIgnored,
++    FrameRetryOrphan,
++    RendererSucceeded,
++    RendererRejected,
++    RendererRecovery,
++    RendererUnavailable,
++}
++
++struct Record {
++    monotonic_ns: u64,
++    event: Event,
++    scope: Scope,
++    detail: u64,
++}
++
++#[derive(Default)]
++struct Capture {
++    records: Vec<Record>,
++    dropped: u64,
++    clock_misses: u64,
++}
++
++#[must_use]
++pub(in crate::linux) struct Guard(Option<PathBuf>);
++
++impl Guard {
++    pub(in crate::linux) fn start() -> Self {
++        let path = std::env::var_os("GPUI_WAYLAND_PACING_CAPTURE")
++            .filter(|p| !p.is_empty())
++            .map(PathBuf::from);
++        if path.is_some() {
++            CAPTURE.with_borrow_mut(|slot| {
++                *slot = Some(Capture {
++                    records: Vec::with_capacity(LIMIT),
++                    ..Capture::default()
++                });
++            });
++            ENABLED.store(true, Ordering::Relaxed);
++        }
++        Self(path)
++    }
++}
++
++impl Drop for Guard {
++    fn drop(&mut self) {
++        let Some(path) = self.0.take() else { return };
++        ENABLED.store(false, Ordering::Relaxed);
++        let Some(capture) = CAPTURE.with_borrow_mut(Option::take) else {
++            return;
++        };
++        // Explicit opt-in path, never replace another file. This runs after
++        // the Linux event loop stops, not inside a callback or renderer.
++        let result = File::create_new(path).and_then(|file| {
++            let mut output = BufWriter::new(file);
++            writeln!(
++                output,
++                "# gpui_wayland_pacing_v1 clock=CLOCK_MONOTONIC dropped={} clock_misses={}",
++                capture.dropped, capture.clock_misses,
++            )?;
++            writeln!(
++                output,
++                "monotonic_ns,event,window,surface,callback,pending,detail"
++            )?;
++            for row in capture.records {
++                let Scope {
++                    window,
++                    surface,
++                    callback,
++                    pending,
++                } = row.scope;
++                writeln!(
++                    output,
++                    "{},{:?},{window},{surface},{callback},{pending},{}",
++                    row.monotonic_ns, row.event, row.detail,
++                )?;
++            }
++            output.flush()
++        });
++        if let Err(error) = result {
++            eprintln!("GPUI_WAYLAND_PACING_CAPTURE save failed: {error}");
++        }
++    }
++}
++
++pub(super) fn mark_renderer_start() -> Option<Instant> {
++    ENABLED.load(Ordering::Relaxed).then(Instant::now)
++}
++
++fn monotonic_ns() -> Option<u64> {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: this is a writable local timespec for the duration of the call.
++    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    if result != 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
++        return None;
++    }
++    u64::try_from(ts.tv_sec)
++        .ok()?
++        .checked_mul(1_000_000_000)?
++        .checked_add(ts.tv_nsec as u64)
++}
++
++pub(super) fn record(event: Event, fields: impl FnOnce() -> (Scope, u64)) {
++    if !ENABLED.load(Ordering::Relaxed) {
++        return;
++    }
++    CAPTURE.with_borrow_mut(|slot| {
++        let Some(capture) = slot.as_mut() else { return };
++        if capture.records.len() == LIMIT {
++            capture.dropped = capture.dropped.saturating_add(1);
++            return;
++        }
++        let Some(monotonic_ns) = monotonic_ns() else {
++            capture.clock_misses = capture.clock_misses.saturating_add(1);
++            return;
++        };
++        let (scope, detail) = fields();
++        capture.records.push(Record {
++            monotonic_ns,
++            event,
++            scope,
++            detail,
++        });
++    });
++}
+diff --git a/vendor/gpui-fast-linux/src/linux/wayland/window.rs b/vendor/gpui-fast-linux/src/linux/wayland/window.rs
+index 63f6dfc..e50031c 100644
+--- a/vendor/gpui-fast-linux/src/linux/wayland/window.rs
++++ b/vendor/gpui-fast-linux/src/linux/wayland/window.rs
+@@ -47,6 +47,8 @@ use gpui::{
+ };
+ use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+ 
++use super::pacing_trace::{self, Event as Pace, Scope as PaceScope};
++
+ #[derive(Default)]
+ pub(crate) struct Callbacks {
+     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+@@ -569,6 +571,18 @@ pub struct WaylandWindowStatePtr {
+ }
+ 
+ impl WaylandWindowState {
++    fn pace_scope(&self, callback: Option<&ObjectId>) -> PaceScope {
++        PaceScope {
++            window: self.handle.window_id().as_u64(),
++            surface: self.surface.id().protocol_id(),
++            callback: callback.map_or(0, ObjectId::protocol_id),
++            pending: self
++                .pending_frame_callback
++                .as_ref()
++                .map_or(0, |p| p.callback.id().protocol_id()),
++        }
++    }
++
+     pub(crate) fn new(
+         handle: AnyWindowHandle,
+         surface: wl_surface::WlSurface,
+@@ -987,6 +1001,10 @@ impl WaylandWindowStatePtr {
+         self.complete_frame();
+     }
+ 
++    fn pace_scope(&self, callback: Option<&ObjectId>) -> PaceScope {
++        self.state.borrow().pace_scope(callback)
++    }
++
+     fn complete_frame(&self) {
+         let mut state = self.state.borrow_mut();
+ 
+@@ -1005,8 +1023,10 @@ impl WaylandWindowStatePtr {
+                 if state.pending_frame_callback.is_none() {
+                     let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+                     state.pending_frame_callback = Some(PendingFrameCallback::new(callback));
++                    pacing_trace::record(Pace::CallbackRequested, || (state.pace_scope(None), 0));
+                 }
+                 state.surface.commit();
++                pacing_trace::record(Pace::EmptyRetryCommit, || (state.pace_scope(None), 0));
+                 self.frame_loop.set(FrameLoop::AwaitingCallback);
+                 return;
+             }
+@@ -1031,17 +1051,37 @@ impl WaylandWindowStatePtr {
+         self.frame_loop.set(FrameLoop::Parked);
+     }
+ 
+-    pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
++    pub fn frame_callback_fired(
++        &self,
++        callback: &wl_callback::WlCallback,
++        callback_data: u32,
++        signal_at: Option<Instant>,
++    ) {
+         // Another wl_surface commit may have carried this callback while a retry
+         // timer owned the render-loop wakeup.
++        let accepted = self.frame_loop.get() == FrameLoop::AwaitingCallback;
++        pacing_trace::record(
++            if accepted {
++                Pace::CallbackDoneAccepted
++            } else {
++                Pace::CallbackDoneIgnored
++            },
++            || {
++                (
++                    self.pace_scope(Some(&callback.id())),
++                    u64::from(callback_data),
++                )
++            },
++        );
+         self.state.borrow_mut().pending_frame_callback = None;
+-        if self.frame_loop.get() == FrameLoop::AwaitingCallback {
++        if accepted {
+             self.frame(signal_at, FrameRequestSource::NativeCallback);
+         }
+     }
+ 
+     pub fn scheduled_frame_fired(&self) {
+         if self.frame_loop.get() == FrameLoop::Scheduled {
++            pacing_trace::record(Pace::LocalPingAccepted, || (self.pace_scope(None), 0));
+             self.frame(
+                 self.scheduled_frame_at.take(),
+                 FrameRequestSource::LocalSchedule,
+@@ -1050,7 +1090,16 @@ impl WaylandWindowStatePtr {
+     }
+ 
+     pub fn retry_timer_fired(&self, signal_at: Instant) {
+-        if self.frame_loop.get() == FrameLoop::RetryScheduled {
++        let accepted = self.frame_loop.get() == FrameLoop::RetryScheduled;
++        pacing_trace::record(
++            if accepted {
++                Pace::FrameRetryAccepted
++            } else {
++                Pace::FrameRetryIgnored
++            },
++            || (self.pace_scope(None), 0),
++        );
++        if accepted {
+             self.frame(
+                 PlatformFrameSignal::capture(|| signal_at),
+                 FrameRequestSource::LocalSchedule,
+@@ -1060,6 +1109,9 @@ impl WaylandWindowStatePtr {
+ 
+     pub(super) fn input_frame_retry_fired(&self, expected_callback: &ObjectId, signal_at: Instant) {
+         if self.frame_loop.get() != FrameLoop::AwaitingCallback {
++            pacing_trace::record(Pace::InputRetryIgnored, || {
++                (self.pace_scope(Some(expected_callback)), 0)
++            });
+             return;
+         }
+         let state = self.state.borrow();
+@@ -1070,6 +1122,14 @@ impl WaylandWindowStatePtr {
+                 .pending_frame_callback
+                 .as_ref()
+                 .is_some_and(|pending| pending.callback.id() == *expected_callback);
++        pacing_trace::record(
++            if eligible {
++                Pace::InputRetryAccepted
++            } else {
++                Pace::InputRetryIgnored
++            },
++            || (state.pace_scope(Some(expected_callback)), 0),
++        );
+         drop(state);
+         if eligible {
+             self.frame(
+@@ -1108,14 +1168,23 @@ impl WaylandWindowStatePtr {
+             || !state.visibility.is_visible()
+             || state.presentation != PresentationState::Presented
+         {
++            pacing_trace::record(Pace::InputRetryArmSuppressed, || {
++                (state.pace_scope(None), 1)
++            });
+             return;
+         }
+         let Some(pending) = &mut state.pending_frame_callback else {
++            pacing_trace::record(Pace::InputRetryArmSuppressed, || {
++                (state.pace_scope(None), 2)
++            });
+             return;
+         };
+         // Retain the original callback and allow only one extra submission
+         // even if more input arrives before the compositor acknowledges it.
+         if std::mem::replace(&mut pending.input_retry_armed, true) {
++            pacing_trace::record(Pace::InputRetryArmSuppressed, || {
++                (state.pace_scope(None), 3)
++            });
+             return;
+         }
+         let expected_callback = pending.callback.id();
+@@ -2098,10 +2167,21 @@ impl PlatformWindow for WaylandWindow {
+         let mut state = self.borrow_mut();
+         let state = &mut *state;
+         let Some(renderer) = &mut state.renderer else {
++            pacing_trace::record(Pace::RendererUnavailable, || (state.pace_scope(None), 0));
+             return;
+         };
+ 
+         if renderer.device_lost() {
++            pacing_trace::record(Pace::RendererRecovery, || {
++                (
++                    PaceScope {
++                        window: state.handle.window_id().as_u64(),
++                        surface: state.surface.id().protocol_id(),
++                        ..PaceScope::default()
++                    },
++                    0,
++                )
++            });
+             let raw_window = RawWindow {
+                 window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
+                 display: state
+@@ -2129,11 +2209,42 @@ impl PlatformWindow for WaylandWindow {
+ 
+         // Surface state changed during this GPUI tick is included in this presentation.
+         state.redraw_requested = false;
+-        if state.pending_frame_callback.is_none() {
++        let needs_callback = state.pending_frame_callback.is_none();
++        if needs_callback {
+             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+             state.pending_frame_callback = Some(PendingFrameCallback::new(callback));
+         }
+-        if renderer.draw(scene) {
++        let scope = || PaceScope {
++            window: state.handle.window_id().as_u64(),
++            surface: state.surface.id().protocol_id(),
++            pending: state
++                .pending_frame_callback
++                .as_ref()
++                .map_or(0, |p| p.callback.id().protocol_id()),
++            ..PaceScope::default()
++        };
++        if needs_callback {
++            pacing_trace::record(Pace::CallbackRequested, || (scope(), 0));
++        }
++        let entered = pacing_trace::mark_renderer_start();
++        let succeeded = renderer.draw(scene);
++        let duration = entered.map(|start| start.elapsed());
++        pacing_trace::record(
++            if succeeded {
++                Pace::RendererSucceeded
++            } else {
++                Pace::RendererRejected
++            },
++            || {
++                (
++                    scope(),
++                    duration.map_or(0, |duration| {
++                        duration.as_nanos().min(u128::from(u64::MAX)) as u64
++                    }),
++                )
++            },
++        );
++        if succeeded {
+             state.presentation = PresentationState::Presented;
+             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+         } else {
+-- 
+2.56.1
+
