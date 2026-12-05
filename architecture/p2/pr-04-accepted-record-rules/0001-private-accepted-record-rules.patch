@@ -1,0 +1,260 @@
+From 1b1ac6f0a835f4a716a2cd7968930c475e82ca69 Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:00:17 +0800
+Subject: [PATCH] storage: keep private RecordStore accepted-row decisions
+ independent of SQLite
+
+---
+ .../src/backend/accepted_record.rs            | 91 +++++++++++++++++++
+ storage/session-storage/src/backend/mod.rs    |  2 +
+ .../src/backend/sqlite/record_store.rs        | 72 +++------------
+ 3 files changed, 106 insertions(+), 59 deletions(-)
+ create mode 100644 storage/session-storage/src/backend/accepted_record.rs
+
+diff --git a/storage/session-storage/src/backend/accepted_record.rs b/storage/session-storage/src/backend/accepted_record.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..baf7065c2b211eb7a97972fc15f0c1f51828c656
+--- /dev/null
++++ b/storage/session-storage/src/backend/accepted_record.rs
+@@ -0,0 +1,91 @@
++//! Canonical aggregate/v1 accepted payload and decisions for a verified prefix.
++//! Backend code owns prefix verification, locking and durable publication.
++use anyhow::{Result, ensure};
++use proteus_contracts::record_store::{
++    AcceptedRead, AggregateCandidate, AppendAccepted, RecordStoreReceipt,
++};
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++pub(super) const MAX_ROWS: u64 = 4096;
++const MAX_ROW_BYTES: usize = 1024;
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct StoredAccepted {
++    expected_sequence: u64,
++    accepted: AggregateCandidate,
++}
++
++impl StoredAccepted {
++    pub(super) fn decode(bytes: &[u8], previous_sequence: u64) -> Result<Self> {
++        ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
++        let record: Self = serde_json::from_slice(bytes)?;
++        record.accepted.validate().map_err(anyhow::Error::msg)?;
++        ensure!(
++            record.expected_sequence == previous_sequence && serde_json::to_vec(&record)? == bytes,
++            "invalid RecordStore receipt sequence or encoding"
++        );
++        Ok(record)
++    }
++
++    fn receipt(self, operation_id: Uuid, sequence: u64) -> RecordStoreReceipt {
++        RecordStoreReceipt {
++            operation_id,
++            sequence,
++            accepted: self.accepted,
++        }
++    }
++}
++
++pub(super) type AcceptedMatch = Option<(u64, StoredAccepted)>;
++
++pub(super) fn read_status(operation_id: Uuid, found: AcceptedMatch) -> AcceptedRead {
++    match found {
++        Some((sequence, stored)) => AcceptedRead::VerifiedAccepted {
++            receipt: stored.receipt(operation_id, sequence),
++        },
++        None => AcceptedRead::VerifiedAbsent {},
++    }
++}
++
++pub(super) enum Append {
++    Retry(RecordStoreReceipt),
++    /// Return the receipt only after the backend has durably committed the payload.
++    Write {
++        bytes: Vec<u8>,
++        receipt: RecordStoreReceipt,
++    },
++}
++
++/// `request` has passed admission; `existing` and `head` are from the same
++/// complete prefix observed under the writer lock.
++pub(super) fn decide_append(
++    request: AppendAccepted,
++    head: u64,
++    existing: AcceptedMatch,
++) -> Result<Append> {
++    let requested = StoredAccepted {
++        expected_sequence: request.expected_sequence,
++        accepted: request.accepted,
++    };
++    let bytes = serde_json::to_vec(&requested)?;
++    ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
++    if let Some((sequence, stored)) = existing {
++        ensure!(
++            serde_json::to_vec(&stored)? == bytes,
++            "RecordStore retry conflicts with the original accepted result"
++        );
++        return Ok(Append::Retry(
++            stored.receipt(request.operation_id, sequence),
++        ));
++    }
++    ensure!(
++        requested.expected_sequence == head && head < MAX_ROWS,
++        "RecordStore expected sequence conflict or log limit"
++    );
++    Ok(Append::Write {
++        bytes,
++        receipt: requested.receipt(request.operation_id, head + 1),
++    })
++}
+diff --git a/storage/session-storage/src/backend/mod.rs b/storage/session-storage/src/backend/mod.rs
+index b096846739573de127c0d661d63241638b6ac03f..62430cf20cac795cf61705befb00659b88f1685c 100644
+--- a/storage/session-storage/src/backend/mod.rs
++++ b/storage/session-storage/src/backend/mod.rs
+@@ -8,6 +8,8 @@ use std::{
+     path::{Path, PathBuf},
+ };
+ 
++#[cfg(feature = "private-record-store")]
++mod accepted_record;
+ mod jsonl;
+ mod sqlite;
+ pub(crate) use jsonl::Jsonl;
+diff --git a/storage/session-storage/src/backend/sqlite/record_store.rs b/storage/session-storage/src/backend/sqlite/record_store.rs
+index 5637ded9f2511bafb73056eaa1a611d876db47f6..c6565b9eb034b0239739f6dde29282a7e0c98a26 100644
+--- a/storage/session-storage/src/backend/sqlite/record_store.rs
++++ b/storage/session-storage/src/backend/sqlite/record_store.rs
+@@ -6,13 +6,13 @@ use std::{
+ 
+ use anyhow::{Result, ensure};
+ use proteus_contracts::record_store::{
+-    AcceptedRead, AggregateCandidate, AppendAccepted, ReadAccepted, RecordStoreFormat,
+-    RecordStoreInit, RecordStoreMode, RecordStoreReceipt,
++    AcceptedRead, AppendAccepted, ReadAccepted, RecordStoreFormat, RecordStoreInit,
++    RecordStoreMode, RecordStoreReceipt,
+ };
+ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+-use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+ 
++use super::super::accepted_record::{self, Append, MAX_ROWS, StoredAccepted};
+ use super::{WRITER_JOURNAL_SCHEMA, encoded_rows, payload_bytes, writer_journal_for_display};
+ use crate::{
+     io::{create_dir_all_durable, sync_directory},
+@@ -22,16 +22,6 @@ use crate::{
+ const NAMESPACE: &str = "record-store-v1";
+ const DATABASE: &str = "records.sqlite";
+ const FORMAT: &str = "sqlite-aggregate/v1";
+-const MAX_ROWS: u64 = 4096;
+-const MAX_ROW_BYTES: usize = 1024;
+-
+-#[derive(Serialize, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct StoredAccepted {
+-    expected_sequence: u64,
+-    accepted: AggregateCandidate,
+-}
+-
+ /// This type is compiled only into the private build. The root belongs to the
+ /// launcher, never the RPC request. Its filesystem guarantees (no guest can
+ /// mutate it) are part of admission, not inferred from a receipt.
+@@ -186,7 +176,7 @@ impl RecordStore {
+         &self,
+         db: &Connection,
+         operation_id: Uuid,
+-    ) -> Result<(u64, Option<(u64, StoredAccepted)>)> {
++    ) -> Result<(u64, accepted_record::AcceptedMatch)> {
+         let end = self.check_identity(db)?;
+         ensure!(
+             encoded_rows::max_sequence(db)? == end,
+@@ -214,13 +204,7 @@ impl RecordStore {
+                 "invalid stored operation id"
+             );
+             let bytes = payload_bytes(row, 2)?;
+-            ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
+-            let record: StoredAccepted = serde_json::from_slice(bytes)?;
+-            record.accepted.validate().map_err(anyhow::Error::msg)?;
+-            ensure!(
+-                record.expected_sequence == seen && serde_json::to_vec(&record)? == bytes,
+-                "invalid RecordStore receipt sequence or encoding"
+-            );
++            let record = StoredAccepted::decode(bytes, seen)?;
+             if key == operation_id {
+                 ensure!(found.is_none(), "duplicate stored operation id");
+                 found = Some((sequence, record));
+@@ -235,16 +219,7 @@ impl RecordStore {
+         request.validate().map_err(anyhow::Error::msg)?;
+         let db = encoded_rows::open_pinned(&self.path(false)?)?;
+         let (_, found) = self.scan(&db, request.operation_id)?;
+-        Ok(match found {
+-            Some((sequence, stored)) => AcceptedRead::VerifiedAccepted {
+-                receipt: RecordStoreReceipt {
+-                    operation_id: request.operation_id,
+-                    sequence,
+-                    accepted: stored.accepted,
+-                },
+-            },
+-            None => AcceptedRead::VerifiedAbsent {},
+-        })
++        Ok(accepted_record::read_status(request.operation_id, found))
+     }
+ 
+     pub fn append_accepted(&self, request: AppendAccepted) -> Result<RecordStoreReceipt> {
+@@ -257,29 +232,12 @@ impl RecordStore {
+         encoded_rows::configure_writer(&db)?;
+         let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+         let (head, existing) = self.scan(&txn, request.operation_id)?;
+-        let requested = StoredAccepted {
+-            expected_sequence: request.expected_sequence,
+-            accepted: request.accepted,
++        let (bytes, receipt) = match accepted_record::decide_append(request, head, existing)? {
++            Append::Retry(receipt) => return Ok(receipt),
++            Append::Write { bytes, receipt } => (bytes, receipt),
+         };
+-        let bytes = serde_json::to_vec(&requested)?;
+-        ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
+-        if let Some((sequence, stored)) = existing {
+-            ensure!(
+-                serde_json::to_vec(&stored)? == bytes,
+-                "RecordStore retry conflicts with the original accepted result"
+-            );
+-            return Ok(RecordStoreReceipt {
+-                operation_id: request.operation_id,
+-                sequence,
+-                accepted: stored.accepted,
+-            });
+-        }
+-        ensure!(
+-            requested.expected_sequence == head && head < MAX_ROWS,
+-            "RecordStore expected sequence conflict or log limit"
+-        );
+-        let sequence = head + 1;
+-        encoded_rows::insert_next(&txn, sequence, &request.operation_id.to_string(), &bytes)?;
++        let sequence = receipt.sequence;
++        encoded_rows::insert_next(&txn, sequence, &receipt.operation_id.to_string(), &bytes)?;
+         ensure!(
+             txn.execute(
+                 "UPDATE record_store_identity SET head=?1 WHERE singleton=1 AND head=?2",
+@@ -288,11 +246,7 @@ impl RecordStore {
+             "RecordStore committed head moved"
+         );
+         txn.commit()?;
+-        Ok(RecordStoreReceipt {
+-            operation_id: request.operation_id,
+-            sequence,
+-            accepted: requested.accepted,
+-        })
++        Ok(receipt)
+     }
+ }
+ 
+@@ -314,7 +268,7 @@ fn private_directory(metadata: &Metadata) -> bool {
+ #[cfg(all(test, unix))]
+ #[test]
+ fn neither_a_partial_prefix_nor_a_missing_file_is_verified_absence() {
+-    use proteus_contracts::record_store::{AggregateResult, LogId};
++    use proteus_contracts::record_store::{AggregateCandidate, AggregateResult, LogId};
+ 
+     let root = tempfile::tempdir().unwrap();
+     use std::os::unix::fs::PermissionsExt;
