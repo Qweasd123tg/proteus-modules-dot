@@ -16,7 +16,7 @@ Core до патча: `0d1b1c2e75c3115977bec9431ebf14987889c3dd` (05n). Посл
 
 ## Повторить
 
-В двух отдельных копиях Core оставьте указанное дерево до патча и строго примените `core-06a-over-05n.patch` ко второй. Для каждой соберите `cargo +1.95.0 build --locked -p proteus-module-sdk --bin proteus-component-conformance`. В отдельных временных каталогах автора используйте файлы `author/src/main.rs` и `author/Cargo.pre.toml.in` / `author/Cargo.post.toml.in` как `Cargo.toml`, указывая путь к соответствующей копии вместо `@CORE@`. Новый воркер собирается с `--features direct-content`; старый остаётся на прежнем импорте. Полная чистая Cargo-сборка по этой инструкции не запускалась.
+В двух отдельных копиях Core оставьте указанное дерево до патча и строго примените `core-06a-over-05n.patch` ко второй. Для каждой соберите `cargo +1.95.0 build --locked -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance`. В отдельных временных каталогах автора используйте файлы `author/src/main.rs` и `author/Cargo.pre.toml.in` / `author/Cargo.post.toml.in` как `Cargo.toml`, указывая путь к соответствующей копии вместо `@CORE@`. Новый воркер собирается с `--features direct-content`; старый остаётся на прежнем импорте. Полная чистая Cargo-сборка по этой инструкции не запускалась.
 
 ```bash
 python3 -B check_matrix.py "$PRE_HOST" "$PRE_HOST_SHA" "$PRE_WORKER" "$PRE_WORKER_SHA" \
