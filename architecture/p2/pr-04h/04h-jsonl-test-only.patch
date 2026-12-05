@@ -1,0 +1,683 @@
+diff --git a/storage/session-storage/src/backend/jsonl.rs b/storage/session-storage/src/backend/jsonl.rs
+index 2eed041c45be52c36dde2b7f33c9f746ea614b26..1a4ec95b695dc2166f89b497ecd25f52178ded37 100644
+--- a/storage/session-storage/src/backend/jsonl.rs
++++ b/storage/session-storage/src/backend/jsonl.rs
+@@ -8,6 +8,8 @@ use ring::digest::{Context as HashContext, SHA256};
+ use std::{fs::File, path::PathBuf};
+ 
+ mod frames;
++#[cfg(test)]
++pub(super) mod receipt_proof;
+ use frames::{PinnedFrames, ReadFrame};
+ #[cfg(test)]
+ use std::{fs::OpenOptions, io::Write};
+diff --git a/storage/session-storage/src/backend/jsonl/receipt_proof.rs b/storage/session-storage/src/backend/jsonl/receipt_proof.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..22ab93e8202a7b81ccd5afc357aab513903da7c6
+--- /dev/null
++++ b/storage/session-storage/src/backend/jsonl/receipt_proof.rs
+@@ -0,0 +1,471 @@
++//! Test-only JSONL sibling of the bounded SQLite aggregate receipt witness.
++use std::{
++    fs::{self, OpenOptions},
++    io::Write,
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context, Result, bail, ensure};
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++use super::frames::{PinnedFrames, ReadFrame};
++use crate::{
++    backend::sqlite::record_store_proof::{
++        Ack, MAX_PROOF_ROWS, MAX_RECEIPT_BYTES, RESULT_KEY, Receipt, Scope, SlotIdentity,
++        compute_fixture, expected, identity, make_receipt, pause, report, spawn, wait_for,
++    },
++    io::{append_complete_frame, create_dir_all_durable, digest_hex, restore_offset, sha256_hex},
++    lease::SessionWriteOwnership,
++};
++
++const FORMAT: &str = "jsonl-aggregate-receipt/v1";
++const FILE: &str = "records.jsonl";
++const MAX_FRAME: usize = MAX_RECEIPT_BYTES + 256;
++const MAX_FILE: u64 = (MAX_PROOF_ROWS + 2) * MAX_FRAME as u64;
++
++#[derive(Debug, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Header {
++    scope: String,
++    log: Uuid,
++    generation: Uuid,
++    format: String,
++}
++
++impl From<SlotIdentity> for Header {
++    fn from(id: SlotIdentity) -> Self {
++        Self {
++            scope: id.scope.name().into(),
++            log: id.log.0,
++            generation: id.generation,
++            format: id.format.into(),
++        }
++    }
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Row<T> {
++    sequence: u64,
++    record_id: Uuid,
++    receipt: T,
++}
++
++fn canonical<T>(bytes: &[u8]) -> Result<T>
++where
++    T: Serialize + serde::de::DeserializeOwned,
++{
++    ensure!(bytes.len() < MAX_FRAME, "aggregate JSONL frame too large");
++    let item: T = serde_json::from_slice(bytes)?;
++    ensure!(
++        serde_json::to_vec(&item)? == bytes,
++        "noncanonical aggregate JSONL frame"
++    );
++    Ok(item)
++}
++
++fn line(value: &impl Serialize) -> Result<Vec<u8>> {
++    let mut frame = serde_json::to_vec(value)?;
++    ensure!(frame.len() < MAX_FRAME, "aggregate JSONL frame too large");
++    frame.push(b'\n');
++    Ok(frame)
++}
++
++struct Slot {
++    header: Header,
++    dirs: [PathBuf; 3],
++}
++
++struct Scan {
++    extent: u64,
++    rows: Vec<Ack>,
++}
++
++impl Scan {
++    fn status(&self, record: Uuid) -> (usize, Option<Ack>) {
++        (
++            self.rows.len(),
++            self.rows
++                .iter()
++                .find(|ack| ack.record_id == record)
++                .cloned(),
++        )
++    }
++}
++
++fn jsonl_id(scope: Scope) -> SlotIdentity {
++    SlotIdentity {
++        format: FORMAT,
++        ..identity(scope)
++    }
++}
++
++impl Slot {
++    fn new(root: &Path, scope: Scope, id: SlotIdentity) -> Result<Self> {
++        ensure!(
++            id.scope == scope
++                && id.format == FORMAT
++                && !id.log.0.is_nil()
++                && !id.generation.is_nil(),
++            "wrong host JSONL slot identity"
++        );
++        let namespace = root.canonicalize()?.join("aggregate-jsonl-proof");
++        let owner = namespace.join(scope.name());
++        let dir = owner.join(id.log.0.to_string());
++        Ok(Self {
++            header: id.into(),
++            dirs: [namespace, owner, dir],
++        })
++    }
++
++    fn checked_path(&self, creating: bool) -> Result<PathBuf> {
++        for dir in &self.dirs {
++            match fs::symlink_metadata(dir) {
++                Ok(meta) => ensure!(meta.is_dir(), "JSONL slot path is not a directory"),
++                Err(error) if creating && error.kind() == std::io::ErrorKind::NotFound => {}
++                Err(error) => return Err(error.into()),
++            }
++        }
++        let path = self.dirs[2].join(FILE);
++        match fs::symlink_metadata(&path) {
++            Ok(meta) => ensure!(
++                meta.is_file() && meta.len() <= MAX_FILE,
++                "invalid JSONL slot file"
++            ),
++            Err(error) if creating && error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(error) => return Err(error.into()),
++        }
++        Ok(path)
++    }
++
++    fn create(&self) -> Result<()> {
++        self.checked_path(true)?;
++        create_dir_all_durable(&self.dirs[2])?;
++        let _lease = SessionWriteOwnership::acquire_slot(&self.dirs[2])?;
++        let path = self.checked_path(true)?;
++        ensure!(!path.try_exists()?, "JSONL fixture slot already exists");
++        append_complete_frame(&path, 0, &line(&self.header)?)?;
++        Ok(())
++    }
++
++    fn scan(&self, path: &Path) -> Result<Scan> {
++        let (mut frames, version) = PinnedFrames::pin(path, None)?;
++        let mut buffer = Vec::new();
++        let ReadFrame::Decoded(header) = frames.next(&mut buffer, canonical::<Header>)? else {
++            bail!("missing complete JSONL aggregate identity");
++        };
++        ensure!(header == self.header, "foreign JSONL aggregate identity");
++        let mut rows: Vec<Ack> = Vec::new();
++        loop {
++            match frames.next(&mut buffer, canonical::<Row<Receipt>>)? {
++                ReadFrame::Decoded(row) => {
++                    let head = rows.len() as u64;
++                    ensure!(
++                        head < MAX_PROOF_ROWS
++                            && row.sequence == head + 1
++                            && row.receipt.expected_sequence == head
++                            && !row.record_id.is_nil()
++                            && rows.iter().all(|ack| ack.record_id != row.record_id),
++                        "invalid JSONL aggregate row order or identity"
++                    );
++                    row.receipt.validate()?;
++                    let bytes = serde_json::to_vec(&row.receipt)?;
++                    ensure!(bytes.len() <= MAX_RECEIPT_BYTES, "JSONL receipt too large");
++                    rows.push(Ack {
++                        record_id: row.record_id,
++                        sequence: row.sequence,
++                        bytes,
++                    });
++                }
++                ReadFrame::End => break,
++                ReadFrame::Absent => bail!("JSONL slot disappeared during validation"),
++            }
++        }
++        ensure!(
++            version.is_some()
++                && frames.source_version()? == version
++                && frames.hash_fixed_prefix()? == digest_hex(frames.read_hash().finish()),
++            "JSONL slot changed while authenticating the complete prefix"
++        );
++        Ok(Scan {
++            extent: frames.length(),
++            rows,
++        })
++    }
++
++    fn status(&self) -> Result<Scan> {
++        self.scan(&self.checked_path(false)?)
++    }
++
++    fn writer(&self) -> Result<Writer> {
++        self.checked_path(false)?;
++        let lease = SessionWriteOwnership::acquire_slot(&self.dirs[2])?;
++        let path = self.checked_path(false)?;
++        // In particular, never truncate an incomplete tail before rejecting a
++        // foreign identity or corrupt complete row preceding that tail.
++        let scan = self.scan(&path)?;
++        restore_offset(&path, scan.extent)?;
++        Ok(Writer {
++            path,
++            scan,
++            _lease: lease,
++        })
++    }
++}
++
++struct Writer {
++    path: PathBuf,
++    scan: Scan,
++    _lease: SessionWriteOwnership,
++}
++
++impl Writer {
++    fn append(&mut self, key: Uuid, value: &Receipt) -> Result<Ack> {
++        ensure!(!key.is_nil(), "missing JSONL record ID");
++        value.validate()?;
++        let bytes = serde_json::to_vec(value)?;
++        ensure!(bytes.len() <= MAX_RECEIPT_BYTES, "JSONL receipt too large");
++        let (rows, found) = self.scan.status(key);
++        if let Some(ack) = found {
++            ensure!(ack.bytes == bytes, "conflicting aggregate JSONL retry");
++            return Ok(ack);
++        }
++        let head = rows as u64;
++        ensure!(
++            head < MAX_PROOF_ROWS && value.expected_sequence == head,
++            "invalid JSONL aggregate append boundary"
++        );
++        let sequence = head + 1;
++        let frame = line(&Row {
++            sequence,
++            record_id: key,
++            receipt: value,
++        })?;
++        self.scan.extent = append_complete_frame(&self.path, self.scan.extent, &frame)?;
++        let ack = Ack {
++            record_id: key,
++            sequence,
++            bytes,
++        };
++        self.scan.rows.push(ack.clone());
++        Ok(ack)
++    }
++}
++
++pub(in crate::backend) fn child(root: &Path, mode: &str) -> Result<()> {
++    let slot = Slot::new(root, Scope::Primary, jsonl_id(Scope::Primary))?;
++    match mode {
++        "post" => {
++            let mut writer = slot.writer()?;
++            let ack = writer.append(RESULT_KEY, &compute_fixture(root)?)?;
++            // Real production append helper has returned from sync_data.
++            pause(root, mode)?;
++            println!("PROOF_ACK {}", serde_json::to_string(&ack)?);
++        }
++        "torn" => {
++            let writer = slot.writer()?;
++            let receipt = compute_fixture(root)?;
++            let frame = line(&Row {
++                sequence: 1,
++                record_id: RESULT_KEY,
++                receipt,
++            })?;
++            let torn = &frame[..frame.len() / 2];
++            ensure!(!torn.contains(&b'\n'), "torn case must not finish a frame");
++            // Deliberate test fault under the actual slot lock. There is no
++            // promise that a complete but unsynced line disappears on SIGKILL.
++            OpenOptions::new()
++                .append(true)
++                .open(&writer.path)?
++                .write_all(torn)?;
++            pause(root, mode)?;
++            drop(writer);
++        }
++        "cold-post" => {
++            let (count, ack) = slot.status()?.status(RESULT_KEY);
++            let ack = ack.context("synced receipt vanished after kill")?;
++            let result: Receipt = serde_json::from_slice(&ack.bytes)?;
++            ensure!(
++                count == 1
++                    && ack.sequence == 1
++                    && ack.bytes == serde_json::to_vec(&make_receipt(expected()))?
++            );
++            let raw = fs::read(slot.checked_path(false)?)?;
++            let mut writer = slot.writer()?;
++            ensure!(writer.append(RESULT_KEY, &result)? == ack && writer.scan.rows.len() == 1);
++            ensure!(fs::read(&writer.path)? == raw, "retry changed JSONL bytes");
++            println!("PROOF_ACK {}", serde_json::to_string(&ack)?);
++        }
++        "cold-torn" => {
++            let path = slot.checked_path(false)?;
++            let partial = fs::read(&path)?;
++            let header = line(&slot.header)?;
++            ensure!(partial.starts_with(&header) && partial.len() > header.len());
++            ensure!(slot.status()?.status(RESULT_KEY) == (0, None));
++            ensure!(
++                fs::read(&path)? == partial,
++                "read-only lookup repaired the tail"
++            );
++            let writer = slot.writer()?;
++            ensure!(
++                fs::read(&writer.path)? == header,
++                "checked repair altered header"
++            );
++            ensure!(writer.scan.rows.is_empty());
++            println!("PROOF_EMPTY");
++        }
++        _ => bail!("unknown aggregate JSONL child mode"),
++    }
++    Ok(())
++}
++
++#[test]
++fn synced_result_recovers_without_ack_and_torn_frame_is_repaired_only_by_writer() -> Result<()> {
++    for phase in ["post", "torn"] {
++        let temporary = tempfile::tempdir()?;
++        let root = temporary.path();
++        let slot = Slot::new(root, Scope::Primary, jsonl_id(Scope::Primary))?;
++        slot.create()?;
++        let path = slot.checked_path(false)?;
++        let mut first = spawn(root, &format!("jsonl-{phase}"))?;
++        let pid = first.0.id();
++        wait_for(|| {
++            ensure!(
++                first.0.try_wait()?.is_none(),
++                "writer exited before the fault"
++            );
++            Ok(
++                fs::read_to_string(root.join(format!("checkpoint-{phase}"))).ok()
++                    == Some(pid.to_string()),
++            )
++        })?;
++        ensure!(slot.writer().is_err(), "active writer lost its lock");
++        let before_kill = fs::read(&path)?;
++        let observed = slot.status()?.status(RESULT_KEY);
++        let committed = phase == "post";
++        ensure!(observed.0 == usize::from(committed));
++        ensure!(before_kill.ends_with(b"\n") == committed);
++        first.0.kill()?;
++        let status = first.0.wait()?;
++        #[cfg(unix)]
++        {
++            use std::os::unix::process::ExitStatusExt;
++            ensure!(status.signal() == Some(9), "no genuine SIGKILL proof");
++        }
++        #[cfg(not(unix))]
++        ensure!(!status.success());
++        ensure!(!report(&mut first)?.contains("PROOF_ACK "));
++        ensure!(fs::read(&path)? == before_kill && slot.status()?.status(RESULT_KEY) == observed);
++
++        let mut cold = spawn(root, &format!("jsonl-cold-{phase}"))?;
++        ensure!(cold.0.id() != pid, "same pid is not a restart");
++        wait_for(|| match cold.0.try_wait()? {
++            Some(status) => {
++                ensure!(status.success(), "cold JSONL process failed");
++                Ok(true)
++            }
++            None => Ok(false),
++        })?;
++        let output = report(&mut cold)?;
++        let delivered = output
++            .lines()
++            .find_map(|l| l.split_once("PROOF_ACK ").map(|(_, json)| json));
++        if committed {
++            let ack: Ack = serde_json::from_str(delivered.context("missing recovered receipt")?)?;
++            ensure!(
++                observed == (1, Some(ack.clone())) && slot.status()?.status(RESULT_KEY) == observed
++            );
++            ensure!(fs::read(&path)? == before_kill);
++            println!(
++                "JSONL exact receipt: {} bytes sha256 {}",
++                ack.bytes.len(),
++                sha256_hex(&ack.bytes)
++            );
++        } else {
++            ensure!(delivered.is_none() && output.contains("PROOF_EMPTY"));
++            ensure!(fs::read(&path)? == line(&slot.header)?);
++            ensure!(slot.status()?.status(RESULT_KEY) == (0, None));
++        }
++        ensure!(root.join("ran-aggregate").metadata()?.len() == 0);
++        ensure!(
++            !root.join("sessions").try_exists()?,
++            "created a chat session"
++        );
++        println!(
++            "JSONL receipt {phase}: killed {pid}, cold {}, rows {}",
++            cold.0.id(),
++            slot.status()?.rows.len()
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn foreign_identity_and_bad_complete_suffix_never_authorize_tail_repair() -> Result<()> {
++    let root = tempfile::tempdir()?;
++    let scope = Scope::Primary;
++    let id = jsonl_id(scope);
++    let slot = Slot::new(root.path(), scope, id)?;
++    ensure!(!slot.dirs[2].exists() && slot.status().is_err() && !slot.dirs[2].exists());
++    ensure!(Slot::new(root.path(), Scope::Other, id).is_err());
++    ensure!(
++        Slot::new(
++            root.path(),
++            scope,
++            SlotIdentity {
++                format: "sqlite-aggregate-receipt/v1",
++                ..id
++            }
++        )
++        .is_err()
++    );
++    slot.create()?;
++    let path = slot.checked_path(false)?;
++    for header in [
++        Header {
++            scope: "other".into(),
++            ..id.into()
++        },
++        Header {
++            generation: Uuid::from_u128(1),
++            ..id.into()
++        },
++        Header {
++            format: "foreign-codec".into(),
++            ..id.into()
++        },
++        Header {
++            log: Uuid::from_u128(2),
++            ..id.into()
++        },
++    ] {
++        let mut invalid = line(&header)?;
++        invalid.extend_from_slice(b"{incomplete");
++        fs::write(&path, &invalid)?;
++        ensure!(slot.status().is_err() && slot.writer().is_err());
++        ensure!(fs::read(&path)? == invalid, "foreign slot was repaired");
++    }
++    fs::write(&path, b"")?;
++    ensure!(slot.status().is_err() && slot.writer().is_err());
++    fs::write(&path, line(&slot.header)?)?;
++    let original = make_receipt(expected());
++    let valid = slot.writer()?.append(RESULT_KEY, &original)?;
++    ensure!(valid.sequence == 1);
++    let mut conflict = make_receipt(expected());
++    conflict.expected_sequence = 1;
++    let before = fs::read(&path)?;
++    ensure!(slot.writer()?.append(RESULT_KEY, &conflict).is_err());
++    ensure!(fs::read(&path)? == before);
++    // A complete bad line *after* the desired receipt must be examined
++    // before yielding that receipt or truncating the following incomplete tail.
++    let mut corrupt = before;
++    corrupt.extend_from_slice(b"{bad}\n{incomplete");
++    fs::write(&path, &corrupt)?;
++    ensure!(slot.status().is_err() && slot.writer().is_err());
++    ensure!(
++        fs::read(&path)? == corrupt,
++        "invalid suffix was silently repaired"
++    );
++    Ok(())
++}
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index 1abd1bbbef78e5b8fe72df22c51945e4a5a68970..81683499571eb2165f157446c86d22873e3e4195 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
+ mod encoded_rows;
+ mod record;
+ #[cfg(test)]
+-mod record_store_proof;
++pub(super) mod record_store_proof;
+ 
+ // Exact schema text of the built-in writer (SQLite drops IF NOT EXISTS).
+ // Anything else, including hand-built compatible tables, uses the seek reader.
+diff --git a/storage/session-storage/src/backend/sqlite/record_store_proof.rs b/storage/session-storage/src/backend/sqlite/record_store_proof.rs
+index 3b47f5e87e897906c4303b779ef4dfc2411035fa..b6358efc59660b63c4ba88bc219b9aa526d0bbee 100644
+--- a/storage/session-storage/src/backend/sqlite/record_store_proof.rs
++++ b/storage/session-storage/src/backend/sqlite/record_store_proof.rs
+@@ -21,24 +21,24 @@ use crate::{
+ };
+ 
+ const FORMAT: &str = "sqlite-aggregate-receipt/v1";
+-const MAX_PROOF_ROWS: u64 = 16;
+-const MAX_RECEIPT_BYTES: usize = 512;
++pub(in crate::backend) const MAX_PROOF_ROWS: u64 = 16;
++pub(in crate::backend) const MAX_RECEIPT_BYTES: usize = 512;
+ const CHILD_TEST: &str = "backend::sqlite::record_store_proof::record_store_child";
+ const CHILD_MODE: &str = "PROTEUS_RECORD_STORE_PROOF_MODE";
+-const RESULT_KEY: Uuid = Uuid::from_u128(0x401);
++pub(in crate::backend) const RESULT_KEY: Uuid = Uuid::from_u128(0x401);
+ const VALUES: &[i32] = &[5, -4, 10, 0];
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-struct LogId(Uuid);
++pub(in crate::backend) struct LogId(pub(in crate::backend) Uuid);
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-enum Scope {
++pub(in crate::backend) enum Scope {
+     Primary,
+     Other,
+ }
+ 
+ impl Scope {
+-    fn name(self) -> &'static str {
++    pub(in crate::backend) fn name(self) -> &'static str {
+         match self {
+             Self::Primary => "primary",
+             Self::Other => "other",
+@@ -47,14 +47,14 @@ impl Scope {
+ }
+ 
+ #[derive(Clone, Copy)]
+-struct SlotIdentity {
+-    scope: Scope,
+-    log: LogId,
+-    generation: Uuid,
+-    format: &'static str,
++pub(in crate::backend) struct SlotIdentity {
++    pub(in crate::backend) scope: Scope,
++    pub(in crate::backend) log: LogId,
++    pub(in crate::backend) generation: Uuid,
++    pub(in crate::backend) format: &'static str,
+ }
+ 
+-fn identity(scope: Scope) -> SlotIdentity {
++pub(in crate::backend) fn identity(scope: Scope) -> SlotIdentity {
+     SlotIdentity {
+         scope,
+         log: LogId(Uuid::from_u128(0x402)),
+@@ -65,7 +65,7 @@ fn identity(scope: Scope) -> SlotIdentity {
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+-struct AggregateResult {
++pub(in crate::backend) struct AggregateResult {
+     count: u64,
+     sum: i64,
+     minimum: i32,
+@@ -74,15 +74,15 @@ struct AggregateResult {
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+-struct Receipt {
++pub(in crate::backend) struct Receipt {
+     operation: String,
+-    expected_sequence: u64,
++    pub(in crate::backend) expected_sequence: u64,
+     input_sha256: String,
+     result: AggregateResult,
+ }
+ 
+ impl Receipt {
+-    fn validate(&self) -> Result<()> {
++    pub(in crate::backend) fn validate(&self) -> Result<()> {
+         let r = &self.result;
+         ensure!(
+             self.operation == "aggregate/v1"
+@@ -105,10 +105,10 @@ impl Receipt {
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+-struct Ack {
+-    record_id: Uuid,
+-    sequence: u64,
+-    bytes: Vec<u8>,
++pub(in crate::backend) struct Ack {
++    pub(in crate::backend) record_id: Uuid,
++    pub(in crate::backend) sequence: u64,
++    pub(in crate::backend) bytes: Vec<u8>,
+ }
+ 
+ struct VerifiedSlot {
+@@ -320,7 +320,7 @@ impl Writer<'_> {
+     }
+ }
+ 
+-fn make_receipt(result: AggregateResult) -> Receipt {
++pub(in crate::backend) fn make_receipt(result: AggregateResult) -> Receipt {
+     Receipt {
+         operation: "aggregate/v1".to_owned(),
+         expected_sequence: 0,
+@@ -329,7 +329,7 @@ fn make_receipt(result: AggregateResult) -> Receipt {
+     }
+ }
+ 
+-fn expected() -> AggregateResult {
++pub(in crate::backend) fn expected() -> AggregateResult {
+     AggregateResult {
+         count: 4,
+         sum: 11,
+@@ -340,7 +340,7 @@ fn expected() -> AggregateResult {
+ 
+ // A test side channel counts actual pure computation entries. Marker contains
+ // no result/input, and is not read by the adapter, so cannot reconstruct an ACK.
+-fn compute_fixture(root: &Path) -> Result<Receipt> {
++pub(in crate::backend) fn compute_fixture(root: &Path) -> Result<Receipt> {
+     ensure!(
+         (1..=64).contains(&VALUES.len()) && VALUES.iter().all(|value| value.abs() <= 1_000_000),
+         "invalid fixture input"
+@@ -357,7 +357,7 @@ fn compute_fixture(root: &Path) -> Result<Receipt> {
+     }))
+ }
+ 
+-fn pause(root: &Path, kind: &str) -> Result<()> {
++pub(in crate::backend) fn pause(root: &Path, kind: &str) -> Result<()> {
+     fs::write(
+         root.join(format!("checkpoint-{kind}")),
+         std::process::id().to_string(),
+@@ -373,6 +373,9 @@ fn record_store_child() -> Result<()> {
+         return Ok(());
+     };
+     let root = std::env::current_dir()?;
++    if let Some(mode) = mode.strip_prefix("jsonl-") {
++        return super::super::jsonl::receipt_proof::child(&root, mode);
++    }
+     let slot = VerifiedSlot::new(&root, Scope::Primary, identity(Scope::Primary))?;
+     match mode.as_str() {
+         "post" | "pre" => {
+@@ -457,7 +460,7 @@ fn record_store_child() -> Result<()> {
+     Ok(())
+ }
+ 
+-struct FixtureChild(Child);
++pub(in crate::backend) struct FixtureChild(pub(in crate::backend) Child);
+ 
+ impl Drop for FixtureChild {
+     fn drop(&mut self) {
+@@ -468,7 +471,7 @@ impl Drop for FixtureChild {
+     }
+ }
+ 
+-fn spawn(root: &Path, mode: &str) -> Result<FixtureChild> {
++pub(in crate::backend) fn spawn(root: &Path, mode: &str) -> Result<FixtureChild> {
+     Ok(FixtureChild(
+         Command::new(std::env::current_exe()?)
+             .args(["--exact", CHILD_TEST, "--nocapture"])
+@@ -480,14 +483,14 @@ fn spawn(root: &Path, mode: &str) -> Result<FixtureChild> {
+     ))
+ }
+ 
+-fn report(child: &mut FixtureChild) -> Result<String> {
++pub(in crate::backend) fn report(child: &mut FixtureChild) -> Result<String> {
+     let stdout = child.0.stdout.take().context("missing fixture stdout")?;
+     let mut output = String::new();
+     stdout.take(8192).read_to_string(&mut output)?;
+     Ok(output)
+ }
+ 
+-fn wait_for(mut probe: impl FnMut() -> Result<bool>) -> Result<()> {
++pub(in crate::backend) fn wait_for(mut probe: impl FnMut() -> Result<bool>) -> Result<()> {
+     let deadline = Instant::now() + Duration::from_secs(10);
+     while !probe()? {
+         ensure!(
