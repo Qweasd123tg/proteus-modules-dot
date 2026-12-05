@@ -1,0 +1,639 @@
+From b7879d6fe2ebed4371fb261ec06de5b0d1e979ba Mon Sep 17 00:00:00 2001
+From: ProteusReview <review@localhost>
+Date: Sat, 5 Dec 2026 19:56:12 +0800
+Subject: [PATCH] Move the live v21 pinned JSONL physical reader into
+ record-store
+
+---
+ Cargo.lock                                    |   1 +
+ storage/record-store/Cargo.toml               |   2 +
+ storage/record-store/src/jsonl_frames.rs      | 228 ++++++++++++++++++
+ storage/record-store/src/lib.rs               |   2 +
+ storage/session-storage/Cargo.toml            |   2 +-
+ storage/session-storage/src/backend/jsonl.rs  |   3 +-
+ .../src/backend/jsonl/frames.rs               | 218 ++++-------------
+ storage/session-storage/src/io.rs             |  30 +--
+ 8 files changed, 283 insertions(+), 203 deletions(-)
+ create mode 100644 storage/record-store/src/jsonl_frames.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index f10c5e7605fc883bb61cddf1b9a8fb83338ff05b..f3b4805cee57603313a265c6d839753acd1b5630 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2423,6 +2423,7 @@ name = "record-store"
+ version = "0.1.0-alpha.3"
+ dependencies = [
+  "anyhow",
++ "memchr",
+  "rusqlite",
+ ]
+ 
+diff --git a/storage/record-store/Cargo.toml b/storage/record-store/Cargo.toml
+index 27ffa6588fe0d908931ecc706159a8093c113d48..68d79755d5162545daa4ef3256a403fecd01d9e0 100644
+--- a/storage/record-store/Cargo.toml
++++ b/storage/record-store/Cargo.toml
+@@ -6,8 +6,10 @@ license = "MIT"
+ publish = false
+ 
+ [features]
++jsonl-frame-io = ["dep:memchr"]
+ sqlite-row-io = ["dep:rusqlite"]
+ 
+ [dependencies]
+ anyhow = "1"
++memchr = { version = "2", optional = true }
+ rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "cache"], optional = true }
+diff --git a/storage/record-store/src/jsonl_frames.rs b/storage/record-store/src/jsonl_frames.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71dbcaccefb48a251e05c43ef2acee1c0357a341
+--- /dev/null
++++ b/storage/record-store/src/jsonl_frames.rs
+@@ -0,0 +1,228 @@
++//! Physical reader for one pinned sequence of complete LF frames.
++use anyhow::{Result, bail, ensure};
++use std::{
++    fs::{File, Metadata},
++    io::{BufRead, BufReader, Read, Seek, SeekFrom},
++    path::Path,
++};
++
++/// Read-only discovery never repairs an interrupted final JSONL line.
++pub fn complete_jsonl_offset(file: &mut File) -> Result<u64> {
++    let len = file.metadata()?.len();
++    if len == 0 {
++        return Ok(0);
++    }
++    // A completed append ends at a newline. Only a torn tail needs a scan.
++    file.seek(SeekFrom::Start(len - 1))?;
++    let mut last = [0];
++    file.read_exact(&mut last)?;
++    if last == [b'\n'] {
++        return Ok(len);
++    }
++    let mut end = len - 1;
++    let mut block = [0_u8; 8192];
++    while end != 0 {
++        let start = end.saturating_sub(block.len() as u64);
++        file.seek(SeekFrom::Start(start))?;
++        let count = (end - start) as usize;
++        file.read_exact(&mut block[..count])?;
++        if let Some(index) = block[..count].iter().rposition(|b| *b == b'\n') {
++            return Ok(start + index as u64 + 1);
++        }
++        end = start;
++    }
++    Ok(0)
++}
++
++// This is a retention cap, not a journal record limit. Ordinary buffered
++// fallback lines may require two allocations before settling at this size.
++const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
++
++pub enum ReadFrame<T> {
++    /// No file was open when this snapshot was pinned.
++    Absent,
++    /// The present file reached its complete pinned extent.
++    End,
++    Decoded(T),
++}
++
++pub struct PinnedLfFrames {
++    file: Option<BufReader<std::io::Take<File>>>,
++    length: u64,
++    consumed: u64,
++}
++
++impl PinnedLfFrames {
++    pub fn pin<V>(
++        path: &Path,
++        warm_extent: Option<u64>,
++        version_from_metadata: impl FnOnce(&Metadata) -> Result<V>,
++    ) -> Result<(Self, Option<V>)> {
++        let mut file = match File::open(path) {
++            Ok(file) => Some(file),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
++            Err(e) => return Err(e.into()),
++        };
++        let mut version = None;
++        let length = if let Some(file) = &mut file {
++            let metadata = file.metadata()?;
++            ensure!(metadata.is_file(), "journal is not a regular file");
++            version = Some(version_from_metadata(&metadata)?);
++            if let Some(extent) = warm_extent {
++                ensure!(
++                    metadata.len() >= extent,
++                    "journal shortened below cached prefix"
++                );
++                extent
++            } else {
++                complete_jsonl_offset(file)?
++            }
++        } else {
++            0
++        };
++        if let Some(file) = &mut file {
++            file.seek(SeekFrom::Start(0))?;
++        }
++        let file = file.map(|file| {
++            // Even after a rewind this reader cannot leave its pinned extent.
++            BufReader::with_capacity(length.min(64 * 1024) as usize, file.take(length))
++        });
++        let source = Self {
++            file,
++            length,
++            consumed: 0,
++        };
++        Ok((source, version))
++    }
++    /// Visit exactly the pinned extent, preserving the buffered cursor.
++    pub fn visit_fixed_prefix(&self, mut visit: impl FnMut(&[u8])) -> Result<()> {
++        let Some(reader) = &self.file else {
++            return Ok(());
++        };
++        let file = reader.get_ref().get_ref();
++        ensure!(
++            file.metadata()?.len() >= self.length,
++            "journal shortened below snapshot prefix"
++        );
++        let mut offset = 0;
++        let mut block = [0_u8; 64 * 1024];
++        #[cfg(not(unix))]
++        let mut fallback = file.try_clone()?;
++        #[cfg(not(unix))]
++        let saved_position = fallback.stream_position()?;
++        let verification = (|| {
++            while offset < self.length {
++                let count = (self.length - offset).min(block.len() as u64) as usize;
++                #[cfg(unix)]
++                let read = {
++                    use std::os::unix::fs::FileExt;
++                    file.read_at(&mut block[..count], offset)?
++                };
++                #[cfg(not(unix))]
++                let read = {
++                    fallback.seek(SeekFrom::Start(offset))?;
++                    fallback.read(&mut block[..count])?
++                };
++                ensure!(read > 0, "journal shortened during prefix verification");
++                visit(&block[..read]);
++                offset += read as u64;
++            }
++            Ok(())
++        })();
++        #[cfg(not(unix))]
++        fallback.seek(SeekFrom::Start(saved_position))?;
++        verification
++    }
++    /// Rewind or restore a previously recorded position within this pinned extent.
++    pub fn position(&mut self, offset: u64) -> Result<()> {
++        if let Some(reader) = &mut self.file {
++            reader.get_mut().get_mut().seek(SeekFrom::Start(offset))?;
++            reader.consume(reader.buffer().len());
++            reader.get_mut().set_limit(self.length - offset);
++        }
++        self.consumed = offset;
++        Ok(())
++    }
++
++    pub fn length(&self) -> u64 {
++        self.length
++    }
++
++    pub fn offset(&self) -> u64 {
++        self.consumed
++    }
++
++    pub fn at_pinned_end(&self) -> bool {
++        self.consumed == self.length
++    }
++
++    pub fn buffer_capacity(&self) -> Option<usize> {
++        self.file.as_ref().map(BufReader::capacity)
++    }
++
++    pub fn metadata(&self) -> Result<Option<Metadata>> {
++        self.file
++            .as_ref()
++            .map(|reader| reader.get_ref().get_ref().metadata())
++            .transpose()
++            .map_err(Into::into)
++    }
++
++    pub fn next<T>(
++        &mut self,
++        line: &mut Vec<u8>,
++        max_frame_bytes: usize,
++        decode_frame: impl FnOnce(&[u8], &[u8]) -> Result<T>,
++    ) -> Result<ReadFrame<T>> {
++        let Some(reader) = &mut self.file else {
++            return Ok(ReadFrame::Absent);
++        };
++        let decode = |line: &[u8]| -> Result<ReadFrame<T>> {
++            ensure!(
++                line.len() <= max_frame_bytes,
++                "journal line exceeds maximum"
++            );
++            let Some(payload) = line.strip_suffix(b"\n") else {
++                bail!("journal snapshot lost a complete line");
++            };
++            self.consumed += line.len() as u64;
++            decode_frame(line, payload).map(ReadFrame::Decoded)
++        };
++
++        // Borrow only complete lines. The buffered file remains the same pinned
++        // source used by read_until, and no extra storage lives on the snapshot.
++        match reader.fill_buf() {
++            Ok(bytes) => {
++                if let Some(end) = memchr::memchr(b'\n', bytes)
++                    && end < max_frame_bytes
++                {
++                    let count = end + 1;
++                    let result = decode(&bytes[..count]);
++                    reader.consume(count);
++                    return result;
++                }
++            }
++            // read_until already retries interrupted reads.
++            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
++            Err(err) => return Err(err.into()),
++        }
++        line.clear();
++        // Bound even a malicious unterminated line before allocation reaches file size.
++        let count = reader
++            .by_ref()
++            .take(max_frame_bytes.saturating_add(1) as u64)
++            .read_until(b'\n', line)?;
++        if count == 0 {
++            ensure!(
++                self.consumed == self.length && reader.get_ref().limit() == 0,
++                "journal shortened during snapshot read"
++            );
++            return Ok(ReadFrame::End);
++        }
++        let result = decode(line);
++        if line.capacity() > MAX_RETAINED_LINE_CAPACITY {
++            *line = Vec::new();
++        }
++        result
++    }
++}
+diff --git a/storage/record-store/src/lib.rs b/storage/record-store/src/lib.rs
+index 30ba5177c39e846883804be3ac065d20b3adcfb5..f9c3112c5de801fc05397e48cce38a8e7b8e2c90 100644
+--- a/storage/record-store/src/lib.rs
++++ b/storage/record-store/src/lib.rs
+@@ -3,6 +3,8 @@ use std::{fs::File, path::Path};
+ 
+ use anyhow::{Context, Result};
+ 
++#[cfg(feature = "jsonl-frame-io")]
++pub mod jsonl_frames;
+ mod lease;
+ #[cfg(feature = "sqlite-row-io")]
+ pub mod sqlite_rows;
+diff --git a/storage/session-storage/Cargo.toml b/storage/session-storage/Cargo.toml
+index a5be4121b5a153e0c80f55ec6ce12c93c19b1868..fd9f4e318e858055e8551efa4d24060b4b9ab571 100644
+--- a/storage/session-storage/Cargo.toml
++++ b/storage/session-storage/Cargo.toml
+@@ -9,7 +9,7 @@ publish = false
+ private-record-store = []
+ 
+ [dependencies]
+-record-store = { path = "../record-store", features = ["sqlite-row-io"] }
++record-store = { path = "../record-store", features = ["jsonl-frame-io", "sqlite-row-io"] }
+ proteus-contracts = { workspace = true }
+ proteus-session-semantics = { workspace = true }
+ anyhow = "1"
+diff --git a/storage/session-storage/src/backend/jsonl.rs b/storage/session-storage/src/backend/jsonl.rs
+index 5fb83f72621111dae8363cb21956e524fa6c84ce..ba3acf615577abc46616e191496adb42e344aa59 100644
+--- a/storage/session-storage/src/backend/jsonl.rs
++++ b/storage/session-storage/src/backend/jsonl.rs
+@@ -1,8 +1,9 @@
+ use super::*;
+ use crate::{
+     codec,
+-    io::{append_complete_frame, complete_jsonl_offset, restore_offset},
++    io::{append_complete_frame, restore_offset},
+ };
++use ::record_store::jsonl_frames::complete_jsonl_offset;
+ use anyhow::{Context, ensure};
+ use ring::digest::{Context as HashContext, SHA256};
+ use std::{fs::File, path::PathBuf};
+diff --git a/storage/session-storage/src/backend/jsonl/frames.rs b/storage/session-storage/src/backend/jsonl/frames.rs
+index 1da7829838f4b5f2254700d1d6fe3c280cb012f4..e101104b01d5ef8088e0d016c9e1c1b8df73c5cb 100644
+--- a/storage/session-storage/src/backend/jsonl/frames.rs
++++ b/storage/session-storage/src/backend/jsonl/frames.rs
+@@ -1,31 +1,15 @@
+-//! Physical reader for one pinned sequence of complete LF frames.
++//! v21 source identity, incremental digest and diagnostics over one physical reader.
+ use super::super::{PageCursor, SourceVersion};
+-use crate::io::{MAX_PAYLOAD_BYTES, complete_jsonl_offset};
+-use anyhow::{Result, bail, ensure};
++use crate::io::{MAX_PAYLOAD_BYTES, digest_hex};
++use ::record_store::jsonl_frames::PinnedLfFrames;
++pub(super) use ::record_store::jsonl_frames::ReadFrame;
++use anyhow::{Result, ensure};
+ use ring::digest::{Context as HashContext, SHA256};
+-use std::{
+-    fs::File,
+-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+-    path::Path,
+-};
+-
+-// This is a retention cap, not a journal record limit. Ordinary buffered
+-// fallback lines may require two allocations before settling at this size.
+-const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
+-
+-pub(super) enum ReadFrame<T> {
+-    /// No file was open when this snapshot was pinned.
+-    Absent,
+-    /// The present file reached its complete pinned extent.
+-    End,
+-    Decoded(T),
+-}
++use std::path::Path;
+ 
+ pub(super) struct PinnedFrames {
+-    file: Option<BufReader<std::io::Take<File>>>,
+-    length: u64,
+-    current_hash: HashContext,
+-    consumed: u64,
++    source: PinnedLfFrames,
++    hash: HashContext,
+ }
+ 
+ impl PinnedFrames {
+@@ -33,125 +17,61 @@ impl PinnedFrames {
+         path: &Path,
+         warm_extent: Option<u64>,
+     ) -> Result<(Self, Option<SourceVersion>)> {
+-        let mut file = match File::open(path) {
+-            Ok(file) => Some(file),
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+-            Err(e) => return Err(e.into()),
+-        };
+-        let mut version = None;
+-        let length = if let Some(file) = &mut file {
+-            let metadata = file.metadata()?;
+-            ensure!(metadata.is_file(), "journal is not a regular file");
+-            version = Some(version_from_metadata(&metadata)?);
+-            if let Some(extent) = warm_extent {
+-                ensure!(
+-                    metadata.len() >= extent,
+-                    "journal shortened below cached prefix"
+-                );
+-                extent
+-            } else {
+-                complete_jsonl_offset(file)?
+-            }
+-        } else {
+-            0
+-        };
+-        if let Some(file) = &mut file {
+-            file.seek(SeekFrom::Start(0))?;
+-        }
+-        let file = file.map(|file| {
+-            // Even after a rewind this reader cannot leave its pinned extent.
+-            BufReader::with_capacity(length.min(64 * 1024) as usize, file.take(length))
+-        });
+-        let source = Self {
+-            file,
+-            length,
+-            current_hash: HashContext::new(&SHA256),
+-            consumed: 0,
+-        };
+-        Ok((source, version))
++        let (source, version) = PinnedLfFrames::pin(path, warm_extent, version_from_metadata)?;
++        Ok((
++            Self {
++                source,
++                hash: HashContext::new(&SHA256),
++            },
++            version,
++        ))
+     }
++
+     pub(super) fn hash_fixed_prefix(&self) -> Result<String> {
+         let mut hash = HashContext::new(&SHA256);
+-        let Some(reader) = &self.file else {
+-            return Ok(crate::io::digest_hex(hash.finish()));
+-        };
+-        let file = reader.get_ref().get_ref();
+-        ensure!(
+-            file.metadata()?.len() >= self.length,
+-            "journal shortened below snapshot prefix"
+-        );
+-        let mut offset = 0;
+-        let mut block = [0_u8; 64 * 1024];
+-        #[cfg(not(unix))]
+-        let mut fallback = file.try_clone()?;
+-        #[cfg(not(unix))]
+-        let saved_position = fallback.stream_position()?;
+-        let verification = (|| {
+-            while offset < self.length {
+-                let count = (self.length - offset).min(block.len() as u64) as usize;
+-                #[cfg(unix)]
+-                let read = {
+-                    use std::os::unix::fs::FileExt;
+-                    file.read_at(&mut block[..count], offset)?
+-                };
+-                #[cfg(not(unix))]
+-                let read = {
+-                    fallback.seek(SeekFrom::Start(offset))?;
+-                    fallback.read(&mut block[..count])?
+-                };
+-                ensure!(read > 0, "journal shortened during prefix verification");
+-                crate::diagnostics::fingerprint(read);
+-                hash.update(&block[..read]);
+-                offset += read as u64;
+-            }
+-            Ok(crate::io::digest_hex(hash.finish()))
+-        })();
+-        #[cfg(not(unix))]
+-        fallback.seek(SeekFrom::Start(saved_position))?;
+-        verification
++        self.source.visit_fixed_prefix(|bytes| {
++            crate::diagnostics::fingerprint(bytes.len());
++            hash.update(bytes);
++        })?;
++        Ok(digest_hex(hash.finish()))
+     }
++
+     pub(super) fn position(&mut self, offset: u64, hash: HashContext) -> Result<()> {
+-        if let Some(reader) = &mut self.file {
+-            reader.get_mut().get_mut().seek(SeekFrom::Start(offset))?;
+-            reader.consume(reader.buffer().len());
+-            reader.get_mut().set_limit(self.length - offset);
+-        }
+-        self.consumed = offset;
+-        self.current_hash = hash;
++        self.source.position(offset)?;
++        self.hash = hash;
+         Ok(())
+     }
+ 
+     pub(super) fn length(&self) -> u64 {
+-        self.length
++        self.source.length()
+     }
+ 
+     pub(super) fn cursor(&self) -> PageCursor {
+         PageCursor {
+-            position: self.consumed,
+-            hash: self.current_hash.clone(),
++            position: self.source.offset(),
++            hash: self.hash.clone(),
+         }
+     }
+ 
+     pub(super) fn at_pinned_end(&self) -> bool {
+-        self.consumed == self.length
++        self.source.at_pinned_end()
+     }
+ 
+     pub(super) fn read_hash(&self) -> HashContext {
+-        self.current_hash.clone()
++        self.hash.clone()
+     }
+ 
+     #[cfg(test)]
+     pub(super) fn buffer_capacity(&self) -> usize {
+-        self.file.as_ref().unwrap().capacity()
++        self.source.buffer_capacity().unwrap()
+     }
+ 
+     pub(super) fn source_version(&self) -> Result<Option<SourceVersion>> {
+-        let Some(reader) = &self.file else {
+-            return Ok(None);
+-        };
+-        Ok(Some(version_from_metadata(
+-            &reader.get_ref().get_ref().metadata()?,
+-        )?))
++        self.source
++            .metadata()?
++            .as_ref()
++            .map(version_from_metadata)
++            .transpose()
+     }
+ 
+     pub(super) fn next<T>(
+@@ -159,62 +79,16 @@ impl PinnedFrames {
+         line: &mut Vec<u8>,
+         decode_payload: impl FnOnce(&[u8]) -> Result<T>,
+     ) -> Result<ReadFrame<T>> {
+-        let Some(reader) = &mut self.file else {
+-            return Ok(ReadFrame::Absent);
+-        };
+-        let decode = |line: &[u8]| -> Result<ReadFrame<T>> {
+-            ensure!(
+-                line.len() <= MAX_PAYLOAD_BYTES * 2,
+-                "journal line exceeds maximum"
+-            );
+-            let Some(payload) = line.strip_suffix(b"\n") else {
+-                bail!("journal snapshot lost a complete line");
+-            };
+-            self.consumed += line.len() as u64;
+-            crate::diagnostics::replayed_jsonl(line.len());
+-            self.current_hash.update(line);
+-            ensure!(
+-                !payload.is_empty(),
+-                "journal contains an empty complete line"
+-            );
+-            decode_payload(payload).map(ReadFrame::Decoded)
+-        };
+-
+-        // Borrow only complete lines. The buffered file remains the same pinned
+-        // source used by read_until, and no extra storage lives on the snapshot.
+-        match reader.fill_buf() {
+-            Ok(bytes) => {
+-                if let Some(end) = memchr::memchr(b'\n', bytes)
+-                    && end < MAX_PAYLOAD_BYTES * 2
+-                {
+-                    let count = end + 1;
+-                    let result = decode(&bytes[..count]);
+-                    reader.consume(count);
+-                    return result;
+-                }
+-            }
+-            // read_until already retries interrupted reads.
+-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+-            Err(err) => return Err(err.into()),
+-        }
+-        line.clear();
+-        // Bound even a malicious unterminated line before allocation reaches file size.
+-        let count = reader
+-            .by_ref()
+-            .take((MAX_PAYLOAD_BYTES * 2 + 1) as u64)
+-            .read_until(b'\n', line)?;
+-        if count == 0 {
+-            ensure!(
+-                self.consumed == self.length && reader.get_ref().limit() == 0,
+-                "journal shortened during snapshot read"
+-            );
+-            return Ok(ReadFrame::End);
+-        }
+-        let result = decode(line);
+-        if line.capacity() > MAX_RETAINED_LINE_CAPACITY {
+-            *line = Vec::new();
+-        }
+-        result
++        self.source
++            .next(line, MAX_PAYLOAD_BYTES * 2, |frame, payload| {
++                crate::diagnostics::replayed_jsonl(frame.len());
++                self.hash.update(frame);
++                ensure!(
++                    !payload.is_empty(),
++                    "journal contains an empty complete line"
++                );
++                decode_payload(payload)
++            })
+     }
+ }
+ 
+diff --git a/storage/session-storage/src/io.rs b/storage/session-storage/src/io.rs
+index 14b09e2b1c61078da648da1fd4bf749848b7ae74..e3b1c706d34e52351fe25e9ba19dc0780387a02f 100644
+--- a/storage/session-storage/src/io.rs
++++ b/storage/session-storage/src/io.rs
+@@ -4,7 +4,7 @@ pub(crate) use record_store::{create_dir_all_durable, sync_directory};
+ use ring::digest::{SHA256, digest};
+ use std::{
+     fs::{File, OpenOptions},
+-    io::{Read, Seek, SeekFrom, Write},
++    io::{Read, Write},
+     path::Path,
+ };
+ 
+@@ -84,34 +84,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+     result
+ }
+ 
+-/// Read-only discovery never repairs an interrupted final JSONL line.
+-pub(crate) fn complete_jsonl_offset(file: &mut File) -> Result<u64> {
+-    let len = file.metadata()?.len();
+-    if len == 0 {
+-        return Ok(0);
+-    }
+-    // A completed append ends at a newline. Only a torn tail needs a scan.
+-    file.seek(SeekFrom::Start(len - 1))?;
+-    let mut last = [0];
+-    file.read_exact(&mut last)?;
+-    if last == [b'\n'] {
+-        return Ok(len);
+-    }
+-    let mut end = len - 1;
+-    let mut block = [0_u8; 8192];
+-    while end != 0 {
+-        let start = end.saturating_sub(block.len() as u64);
+-        file.seek(SeekFrom::Start(start))?;
+-        let count = (end - start) as usize;
+-        file.read_exact(&mut block[..count])?;
+-        if let Some(index) = block[..count].iter().rposition(|b| *b == b'\n') {
+-            return Ok(start + index as u64 + 1);
+-        }
+-        end = start;
+-    }
+-    Ok(0)
+-}
+-
+ /// Append one already encoded complete frame. The writer holds the slot lock
+ /// and has restored the trusted offset before encoding. Publish the returned
+ /// extent only after the existing file and (on creation) directory syncs.

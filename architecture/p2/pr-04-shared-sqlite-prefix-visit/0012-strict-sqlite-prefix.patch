@@ -1,0 +1,273 @@
+diff --git a/components/session-storage-module/src/record_store/sqlite.rs b/components/session-storage-module/src/record_store/sqlite.rs
+index 6b8995aa5870a1eb90d4aaacdba1ab858a7d14b9..dafc186452aa4e786ae25fa5ade87c96935a47fd 100644
+--- a/components/session-storage-module/src/record_store/sqlite.rs
++++ b/components/session-storage-module/src/record_store/sqlite.rs
+@@ -19,7 +19,10 @@ use ::record_store::{SlotWriterLease, create_dir_all_durable, sync_directory};
+ use uuid::Uuid;
+ 
+ use super::{accepted_record::{self, Append, MAX_ROWS, StoredAccepted}, slot::LogSlot};
+-use ::record_store::sqlite_rows::{self as encoded_rows, WRITER_JOURNAL_SCHEMA, is_writer_journal, payload_bytes};
++use ::record_store::sqlite_rows::{
++    self as encoded_rows, PrefixRows, PrefixStatus, WRITER_JOURNAL_SCHEMA, is_writer_journal,
++    payload_bytes,
++};
+ 
+ const DATABASE: &str = "records.sqlite";
+ const FORMAT: &str = "sqlite-aggregate/v1";
+@@ -222,27 +225,21 @@ impl RecordStore {
+             end <= limit,
+             "RecordStore log exceeds admitted row limit"
+         );
+-        let mut statement =
+-            db.prepare("SELECT sequence,record_id,payload FROM journal ORDER BY sequence")?;
+-        let mut rows = statement.query([])?;
+-        let mut seen = 0_u64;
+-        while let Some(row) = rows.next()? {
+-            let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
+-            ensure!(
+-                sequence == seen + 1 && sequence <= end,
+-                "RecordStore sequence is invalid"
+-            );
+-            let raw_key: &str = row.get_ref(1)?.as_str()?;
+-            let key = Uuid::parse_str(raw_key)?;
+-            ensure!(
+-                !key.is_nil() && key.to_string() == raw_key,
+-                "invalid stored operation id"
+-            );
+-            let bytes = payload_bytes(row, 2)?;
+-            visit(sequence, key, bytes)?;
+-            seen = sequence;
++        let status =
++            encoded_rows::visit_strict_prefix(db, end, PrefixRows::AllWithKey, |sequence, row| {
++                let raw_key: &str = row.get_ref(1)?.as_str()?;
++                let key = Uuid::parse_str(raw_key)?;
++                ensure!(
++                    !key.is_nil() && key.to_string() == raw_key,
++                    "invalid stored operation id"
++                );
++                visit(sequence, key, payload_bytes(row, 2)?)
++            })?;
++        match status {
++            PrefixStatus::Complete => {}
++            PrefixStatus::InvalidSequence => anyhow::bail!("RecordStore sequence is invalid"),
++            PrefixStatus::Incomplete => anyhow::bail!("incomplete RecordStore prefix"),
+         }
+-        ensure!(seen == end, "incomplete RecordStore prefix");
+         Ok(end)
+     }
+ 
+diff --git a/storage/record-store/src/sqlite_rows.rs b/storage/record-store/src/sqlite_rows.rs
+index a740d865c237fd4e80393825b3962961e7f0626e..c74ce82c6da58d0951cc952975a0aad951598076 100644
+--- a/storage/record-store/src/sqlite_rows.rs
++++ b/storage/record-store/src/sqlite_rows.rs
+@@ -35,6 +35,61 @@ pub fn is_writer_journal(conn: &Connection) -> bool {
+     .unwrap_or(false)
+ }
+ 
++/// Columns and range supported by the two ordered physical scans.
++#[derive(Clone, Copy)]
++pub enum PrefixRows {
++    /// sequence, payload; retain only the caller-selected prefix.
++    PayloadThroughHead,
++    /// sequence, record_id, payload; inspect all rows even after a match.
++    AllWithKey,
++}
++
++#[derive(PartialEq, Eq, Debug)]
++pub enum PrefixStatus {
++    Complete,
++    InvalidSequence,
++    Incomplete,
++}
++
++/// Visit an exact contiguous prefix under the caller's existing transaction.
++/// The callback may accumulate a provisional fold; use it only on Complete.
++/// Metadata, payload interpretation, and error policy belong to the caller.
++pub fn visit_strict_prefix(
++    conn: &Connection,
++    head: u64,
++    projection: PrefixRows,
++    mut visit: impl FnMut(u64, &rusqlite::Row<'_>) -> Result<()>,
++) -> Result<PrefixStatus> {
++    ensure!(
++        !conn.is_autocommit(),
++        "SQLite ordered prefix requires a transaction"
++    );
++    let mut stmt = conn.prepare(match projection {
++        PrefixRows::PayloadThroughHead => {
++            "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
++        }
++        PrefixRows::AllWithKey => "SELECT sequence,record_id,payload FROM journal ORDER BY sequence",
++    })?;
++    let mut rows = match projection {
++        PrefixRows::PayloadThroughHead => stmt.query([i64::try_from(head)?])?,
++        PrefixRows::AllWithKey => stmt.query([])?,
++    };
++    let mut seen = 0_u64;
++    while let Some(row) = rows.next()? {
++        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
++        if seen.checked_add(1) != Some(sequence) || sequence > head {
++            return Ok(PrefixStatus::InvalidSequence);
++        }
++        visit(sequence, row)?;
++        seen = sequence;
++    }
++    Ok(if seen == head {
++        PrefixStatus::Complete
++    } else {
++        PrefixStatus::Incomplete
++    })
++}
++
+ /// Borrow the literal stored BLOB without extending the lifetime of the row.
+ pub fn payload_bytes<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'r [u8]> {
+     let value = row.get_ref(column)?;
+@@ -97,3 +152,66 @@ fn writer_schema_requires_exact_main_table_without_temp_shadow() {
+         .unwrap();
+     assert!(!is_writer_journal(&db));
+ }
++
++#[cfg(test)]
++#[test]
++fn strict_prefix_preserves_columns_and_distinguishes_incomplete_or_invalid_order() {
++    let mut conn = Connection::open_in_memory().unwrap();
++    conn.execute_batch(WRITER_JOURNAL_SCHEMA).unwrap();
++    assert!(
++        visit_strict_prefix(&conn, 0, PrefixRows::PayloadThroughHead, |_, _| Ok(())).is_err()
++    );
++    let tx = conn.transaction().unwrap();
++    insert_next(&tx, 1, "first", b"one").unwrap();
++    insert_next(&tx, 2, "second", b"two").unwrap();
++
++    let mut bounded = Vec::new();
++    assert_eq!(
++        visit_strict_prefix(&tx, 1, PrefixRows::PayloadThroughHead, |seq, row| {
++            bounded.push((seq, payload_bytes(row, 1)?.to_vec()));
++            assert!(matches!(
++                row.get_ref(2),
++                Err(rusqlite::Error::InvalidColumnIndex(2))
++            ));
++            Ok(())
++        })
++        .unwrap(),
++        PrefixStatus::Complete
++    );
++    assert_eq!(bounded, vec![(1, b"one".to_vec())]);
++
++    let mut all = Vec::new();
++    assert_eq!(
++        visit_strict_prefix(&tx, 2, PrefixRows::AllWithKey, |seq, row| {
++            all.push((seq, row.get::<_, String>(1)?, payload_bytes(row, 2)?.to_vec()));
++            Ok(())
++        })
++        .unwrap(),
++        PrefixStatus::Complete
++    );
++    assert_eq!(
++        all,
++        vec![
++            (1, "first".to_owned(), b"one".to_vec()),
++            (2, "second".to_owned(), b"two".to_vec()),
++        ]
++    );
++    assert_eq!(
++        visit_strict_prefix(&tx, 1, PrefixRows::AllWithKey, |_, _| Ok(())).unwrap(),
++        PrefixStatus::InvalidSequence
++    );
++    for projection in [PrefixRows::PayloadThroughHead, PrefixRows::AllWithKey] {
++        assert_eq!(
++            visit_strict_prefix(&tx, 3, projection, |_, _| Ok(())).unwrap(),
++            PrefixStatus::Incomplete
++        );
++    }
++
++    tx.execute("DELETE FROM journal WHERE sequence=1", []).unwrap();
++    for projection in [PrefixRows::PayloadThroughHead, PrefixRows::AllWithKey] {
++        assert_eq!(
++            visit_strict_prefix(&tx, 2, projection, |_, _| panic!("visited past gap")).unwrap(),
++            PrefixStatus::InvalidSequence
++        );
++    }
++}
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index 9c46fb4acdf78bfe65051c131094c68729920b49..e332d73779b971108f8ce57639a61acc36a01317 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -1,7 +1,9 @@
+ //! SQLite is the canonical journal here, not a cache of JSONL.
+ use super::*;
+ use anyhow::{Context, ensure};
+-use ::record_store::sqlite_rows::{self as encoded_rows, is_writer_journal, payload_bytes};
++use ::record_store::sqlite_rows::{
++    self as encoded_rows, PrefixRows, PrefixStatus, is_writer_journal, payload_bytes,
++};
+ use ring::digest::{Context as HashContext, SHA256};
+ use rusqlite::{Connection, params};
+ mod record;
+@@ -118,9 +120,7 @@ impl Sqlite {
+                 |sequence, bytes| record::decode_for_session(id, sequence, bytes),
+                 |record, boundary| apply(&mut folded, record, boundary),
+             );
+-            if let Ok((hash, after)) = scanned
+-                && after == end
+-            {
++            if let Ok((hash, after)) = scanned {
+                 let fingerprint = crate::io::digest_hex(hash.clone().finish());
+                 return Ok((
+                     Box::new(SqliteSnapshot {
+@@ -425,31 +425,35 @@ fn scan_display_rows(
+     decode: impl Fn(u64, &[u8]) -> Result<JournalRecord>,
+     mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
+ ) -> Result<(HashContext, u64)> {
+-    // Exact writer DDL proves one integral row per sequence; the caller folds
+-    // every record and checks continuity. The decoder validates the stored
+-    // record against the physical sequence. Hash the literal stored BLOB bytes.
+-    let mut stmt = conn.prepare(if full_range {
+-        "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
+-    } else {
+-        "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence"
+-    })?;
+-    let mut rows = stmt.query([i64::try_from(end)?])?;
++    // Hash the literal BLOB and let the Session codec bind it to the
++    // physical sequence, carrying only the requested cut fingerprint.
+     let mut hash = HashContext::new(&SHA256);
+-    let mut after = 0_u64;
+-    while let Some(row) = rows.next()? {
+-        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
+-        if full_range {
+-            ensure!(
+-                after.checked_add(1) == Some(sequence),
+-                "unexpected SQLite sequence"
+-            );
+-        }
++    let mut apply = |sequence, row: &rusqlite::Row<'_>| {
+         let bytes = payload_bytes(row, 1)?;
+         hash.update(bytes);
+         let record = decode(sequence, bytes)?;
++        let boundary = (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
++        visit(record, boundary)
++    };
++    if full_range {
++        ensure!(
++            encoded_rows::visit_strict_prefix(conn, end, PrefixRows::PayloadThroughHead, apply)?
++                == PrefixStatus::Complete,
++            "unexpected SQLite sequence"
++        );
++        return Ok((hash, end));
++    }
++
++    // Preserve the compatibility cursor's bounds and error precedence.
++    let mut stmt = conn.prepare(
++        "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence",
++    )?;
++    let mut rows = stmt.query([i64::try_from(end)?])?;
++    let mut after = 0_u64;
++    while let Some(row) = rows.next()? {
++        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
++        apply(sequence, row)?;
+         after = sequence;
+-        let boundary = (cut == Some(after)).then(|| crate::io::digest_hex(hash.clone().finish()));
+-        visit(record, boundary)?;
+     }
+     Ok((hash, after))
+ }

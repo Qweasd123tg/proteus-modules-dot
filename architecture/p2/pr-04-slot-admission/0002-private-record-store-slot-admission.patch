@@ -1,0 +1,142 @@
+From 714ec257903e22ebd9c3ee16c18811e7b3e728a8 Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:04:17 +0800
+Subject: [PATCH] storage: reserve private RecordStore slots once under their
+ writer lease
+
+---
+ .../src/backend/sqlite/record_store.rs        | 78 +++++++++++++------
+ 1 file changed, 56 insertions(+), 22 deletions(-)
+
+diff --git a/storage/session-storage/src/backend/sqlite/record_store.rs b/storage/session-storage/src/backend/sqlite/record_store.rs
+index c6565b9eb034b0239739f6dde29282a7e0c98a26..c9385ee1bec012574db42b14ee825d966c1b464e 100644
+--- a/storage/session-storage/src/backend/sqlite/record_store.rs
++++ b/storage/session-storage/src/backend/sqlite/record_store.rs
+@@ -1,5 +1,6 @@
+ //! The privately admitted SQLite aggregate result log, independent of session v21.
+ use std::{
++    ffi::OsStr,
+     fs::{self, Metadata, OpenOptions},
+     path::{Path, PathBuf},
+ };
+@@ -55,7 +56,7 @@ impl RecordStore {
+         match init.mode {
+             RecordStoreMode::CreateNew => store.create()?,
+             RecordStoreMode::OpenExisting => {
+-                let db = encoded_rows::open_pinned(&store.path(false)?)?;
++                let db = encoded_rows::open_pinned(&store.existing_path()?)?;
+                 store.check_identity(&db)?;
+             }
+         }
+@@ -75,32 +76,66 @@ impl RecordStore {
+         Ok(())
+     }
+ 
+-    /// Check every derived component: never follow aliases out of the host root.
+-    /// The host keeps these directories outside the guest write namespace.
+-    fn path(&self, creating: bool) -> Result<PathBuf> {
++    fn check_directory(path: &Path, creating: bool) -> Result<()> {
++        match fs::symlink_metadata(path) {
++            Ok(meta) => ensure!(meta.is_dir(), "invalid RecordStore directory"),
++            Err(e) if creating && e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(e) => return Err(e.into()),
++        }
++        Ok(())
++    }
++
++    /// Every parent stays within the private host root; never follow an alias.
++    fn check_parents(&self, creating: bool) -> Result<()> {
+         Self::check_root(&self.host_root)?;
+-        for dir in &self.paths {
+-            match fs::symlink_metadata(dir) {
+-                Ok(meta) => ensure!(meta.is_dir(), "invalid RecordStore directory"),
+-                Err(e) if creating && e.kind() == std::io::ErrorKind::NotFound => {}
++        for dir in &self.paths[..2] {
++            Self::check_directory(dir, creating)?;
++        }
++        Ok(())
++    }
++
++    fn existing_path(&self) -> Result<PathBuf> {
++        self.check_parents(false)?;
++        let slot = &self.paths[2];
++        Self::check_directory(slot, false)?;
++        let path = slot.join(DATABASE);
++        ensure!(
++            fs::symlink_metadata(&path)?.is_file(),
++            "invalid RecordStore file"
++        );
++        for entry in fs::read_dir(slot)? {
++            let entry = entry?;
++            let name = entry.file_name();
++            if name == OsStr::new(DATABASE) {
++                continue;
++            }
++            ensure!(
++                name == OsStr::new("records.sqlite-wal")
++                    || name == OsStr::new("records.sqlite-shm"),
++                "unexpected RecordStore slot entry"
++            );
++            match entry.file_type() {
++                Ok(kind) => ensure!(kind.is_file(), "invalid RecordStore sidecar"),
++                // SQLite may remove its own sidecars while a reader lists the slot.
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                 Err(e) => return Err(e.into()),
+             }
+         }
+-        let file = self.paths[2].join(DATABASE);
+-        match fs::symlink_metadata(&file) {
+-            Ok(meta) => ensure!(meta.is_file(), "invalid RecordStore file"),
+-            Err(e) if creating && e.kind() == std::io::ErrorKind::NotFound => {}
+-            Err(e) => return Err(e.into()),
+-        }
+-        Ok(file)
++        Ok(path)
+     }
+ 
+     fn create(&self) -> Result<()> {
+-        self.path(true)?;
++        self.check_parents(true)?;
++        let owner = &self.paths[1];
+         let slot = &self.paths[2];
+-        create_dir_all_durable(slot)?;
++        create_dir_all_durable(owner)?;
++        self.check_parents(false)?;
++        // The lease lives beside the slot, so it can guard initial reservation.
+         let _ownership = SessionWriteOwnership::acquire_slot(slot)?;
+-        let path = self.path(true)?;
++        // A partial create is not adopted, even if the reserved slot is empty.
++        fs::create_dir(slot)?;
++        sync_directory(owner)?;
++        let path = slot.join(DATABASE);
+         let mut options = OpenOptions::new();
+         options.create_new(true).write(true);
+         #[cfg(unix)]
+@@ -108,7 +143,6 @@ impl RecordStore {
+             use std::os::unix::fs::OpenOptionsExt;
+             options.mode(0o600);
+         }
+-        // No adoption of an existing or partially created path.
+         options.open(&path)?;
+         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+         encoded_rows::configure_writer(&db)?;
+@@ -217,16 +251,16 @@ impl RecordStore {
+ 
+     pub fn accepted(&self, request: ReadAccepted) -> Result<AcceptedRead> {
+         request.validate().map_err(anyhow::Error::msg)?;
+-        let db = encoded_rows::open_pinned(&self.path(false)?)?;
++        let db = encoded_rows::open_pinned(&self.existing_path()?)?;
+         let (_, found) = self.scan(&db, request.operation_id)?;
+         Ok(accepted_record::read_status(request.operation_id, found))
+     }
+ 
+     pub fn append_accepted(&self, request: AppendAccepted) -> Result<RecordStoreReceipt> {
+         request.validate().map_err(anyhow::Error::msg)?;
+-        self.path(false)?;
++        self.existing_path()?;
+         let _ownership = SessionWriteOwnership::acquire_slot(&self.paths[2])?;
+-        let path = self.path(false)?;
++        let path = self.existing_path()?;
+         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+         self.check_identity(&db)?;
+         encoded_rows::configure_writer(&db)?;

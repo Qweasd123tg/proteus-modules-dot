@@ -1,0 +1,371 @@
+From 99bf2a0d892800a8f5694c4b2e494072000e742e Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:07:00 +0800
+Subject: [PATCH] test: prove interchangeable process tools in a detached
+ execution
+
+---
+ .../proteus-core/tests/detached_aggregate.rs  | 179 ++++++++++++++++++
+ .../fixtures/process_detached_aggregate.py    | 164 ++++++++++++++++
+ 2 files changed, 343 insertions(+)
+ create mode 100644 crates/proteus-core/tests/detached_aggregate.rs
+ create mode 100644 crates/proteus-core/tests/fixtures/process_detached_aggregate.py
+
+diff --git a/crates/proteus-core/tests/detached_aggregate.rs b/crates/proteus-core/tests/detached_aggregate.rs
+new file mode 100644
+index 00000000..7d11b169
+--- /dev/null
++++ b/crates/proteus-core/tests/detached_aggregate.rs
+@@ -0,0 +1,179 @@
++//! First non-chat composition gate. No workflow, model, storage, or transport surface.
++use std::{
++    path::Path,
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++};
++
++use async_trait::async_trait;
++use proteus_contracts::{
++    contracts::{CancellationToken, EventSink},
++    domain::{EventEnvelope, ToolCall, ToolResult, new_call_id},
++};
++use proteus_core::core::{AgentRuntime, AppConfig, PreparedAssembly};
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++
++const TOOL: &str = "aggregate_v1";
++const DENIED_REASON: &str = "fixture policy denied this input";
++
++#[derive(Serialize)]
++struct AggregateInput {
++    values: Vec<i32>,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++struct AggregateResult {
++    count: usize,
++    minimum: i32,
++    maximum: i32,
++    sum: i64,
++}
++
++#[derive(Default)]
++struct NoChatEvents(AtomicUsize);
++#[async_trait]
++impl EventSink for NoChatEvents {
++    async fn append(&self, event: EventEnvelope) -> anyhow::Result<()> {
++        self.0.fetch_add(1, Ordering::SeqCst);
++        anyhow::bail!("detached aggregate unexpectedly emitted a chat event: {event:?}")
++    }
++}
++
++fn config(implementation: &str) -> AppConfig {
++    let worker =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_detached_aggregate.py");
++    serde_json::from_value(json!({
++        "modules": { "policy": "aggregate-test-policy" },
++        "tools": { "enabled": [TOOL] },
++        "components": {
++            "aggregate-test-component": {
++                "command": "python3",
++                "args": ["-B", worker, implementation],
++                "handshake_timeout_ms": 3_000,
++                "exports": {
++                    "tool": {"aggregate-test-tools": {"timeout_ms": 3_000}},
++                    "policy": {"aggregate-test-policy": {"timeout_ms": 3_000}}
++                }
++            }
++        }
++    }))
++    .expect("valid detached fixture configuration")
++}
++
++async fn invoke(runtime: &AgentRuntime, args: Value) -> ToolResult {
++    runtime
++        .execute_tool(
++            ToolCall::new(new_call_id(), TOOL, args),
++            CancellationToken::new(),
++        )
++        .await
++        .expect("detached tool execution")
++}
++
++async fn aggregate(
++    runtime: &AgentRuntime,
++    values: &[i32],
++    implementation: &str,
++    invocation: u64,
++) -> AggregateResult {
++    let args = serde_json::to_value(AggregateInput {
++        values: values.to_vec(),
++    })
++    .unwrap();
++    let result = invoke(runtime, args).await;
++    assert!(result.ok, "{result:?}");
++    assert_eq!(result.output, "aggregate/v1");
++    assert_eq!(result.metadata["implementation"], implementation);
++    assert_eq!(result.metadata["invocation"], invocation);
++    serde_json::from_value(result.metadata["aggregate_v1"].clone())
++        .expect("typed aggregate/v1 result")
++}
++
++async fn assert_rejected_requests(runtime: &AgentRuntime) {
++    for args in [
++        json!({}),
++        json!({"values": []}),
++        json!({"values": [1.5]}),
++        json!({"values": [true]}),
++        json!({"values": [-1_000_001]}),
++        json!({"values": [1_000_001]}),
++        json!({"values": vec![0; 65]}),
++        json!({"values": [1], "extra": null}),
++    ] {
++        let result = invoke(runtime, args).await;
++        assert!(!result.ok, "{result:?}");
++        assert_eq!(result.metadata["validation_error"], true);
++        assert!(result.metadata.get("aggregate_v1").is_none());
++    }
++
++    let denied = invoke(runtime, json!({"values": [99, -99]})).await;
++    assert!(!denied.ok, "{denied:?}");
++    assert_eq!(denied.error.as_deref(), Some(DENIED_REASON));
++    assert!(denied.metadata.get("aggregate_v1").is_none());
++}
++
++#[tokio::test]
++async fn typed_aggregate_process_implementations_swap_without_a_chat_model_or_workflow() {
++    let workspace = tempfile::tempdir().unwrap();
++    let events = Arc::new(NoChatEvents::default());
++    let runtime = AgentRuntime::builder(config("fold"), workspace.path().into())
++        .with_event_sink(events.clone())
++        .build_async()
++        .await
++        .expect("standalone input should not need a model, workflow, or session store");
++
++    assert!(runtime.model_ref().await.is_none());
++    assert!(runtime.session_dir().is_none());
++    assert_eq!(runtime.history_len().await, 0);
++
++    let input = [-1_000_000, 2, 2, 1_000_000];
++    let expected = AggregateResult {
++        count: 4,
++        minimum: -1_000_000,
++        maximum: 1_000_000,
++        sum: 4,
++    };
++    assert_rejected_requests(&runtime).await;
++    assert_eq!(aggregate(&runtime, &input, "fold", 1).await, expected);
++
++    // Prepare the second process using the same Tool and Policy slots. Admission
++    // and selection are the normal Runtime APIs, not direct worker invocation.
++    let cwd = workspace.path().to_path_buf();
++    let next = tokio::task::spawn_blocking(move || {
++        PreparedAssembly::from_config(config("sorted"), cwd, None)
++    })
++    .await
++    .unwrap()
++    .expect("second process-backed implementation");
++    assert!(next.plan().model.is_none());
++    assert!(!next.plan().slots.iter().any(|slot| {
++        matches!(slot.id.as_str(), "model" | "workflow" | "session_storage")
++            && slot.module_id.is_some()
++    }));
++    let reload = runtime.reload_assembly(next, None).await.unwrap();
++    assert!(reload.new_epoch > reload.old_epoch);
++    assert_eq!(reload.tool_names, [TOOL]);
++
++    assert_rejected_requests(&runtime).await;
++    // Worker-local invocation number starts at 1 after the swap, proving that
++    // neither the invalid inputs nor the denied call reached the tool export.
++    assert_eq!(aggregate(&runtime, &input, "sorted", 1).await, expected);
++    assert_eq!(
++        aggregate(&runtime, &[-1_000_000; 64], "sorted", 2).await,
++        AggregateResult {
++            count: 64,
++            minimum: -1_000_000,
++            maximum: -1_000_000,
++            sum: -64_000_000,
++        }
++    );
++    assert!(runtime.model_ref().await.is_none());
++    assert!(runtime.session_dir().is_none());
++    assert_eq!(runtime.history_len().await, 0);
++    assert_eq!(events.0.load(Ordering::SeqCst), 0);
++    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
++}
+diff --git a/crates/proteus-core/tests/fixtures/process_detached_aggregate.py b/crates/proteus-core/tests/fixtures/process_detached_aggregate.py
+new file mode 100644
+index 00000000..519df272
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/process_detached_aggregate.py
+@@ -0,0 +1,164 @@
++#!/usr/bin/env python3
++"""Inert arithmetic fixture for the existing tool/v7 and policy/v2 exports."""
++
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
++
++from component_runtime import PROTOCOL_VERSION, ProtocolError, run_component  # noqa: E402
++
++
++COMPONENT = "aggregate-test-component"
++TOOL = "aggregate-test-tools"
++POLICY = "aggregate-test-policy"
++DENIED_REASON = "fixture policy denied this input"
++MODE = sys.argv[1]
++if MODE not in {"fold", "sorted"}:
++    raise ValueError("unknown fixture implementation")
++
++
++def export(slot, module_id, version, composition):
++    return {
++        "slot": slot,
++        "module_id": module_id,
++        "contract_version": version,
++        "composition": composition,
++        "module_features": [],
++        "config_schema": None,
++    }
++
++
++EXPORTS = [
++    export("tool", TOOL, "v7", "ordered_many"),
++    export("policy", POLICY, "v2", "select_one"),
++]
++
++
++def initialize(params):
++    shape = ("slot", "module_id", "contract_version", "composition")
++    declared = {tuple(item[key] for key in shape) for item in params["exports"]}
++    expected = {tuple(item[key] for key in shape) for item in EXPORTS}
++    if (
++        params["protocol_version"] != PROTOCOL_VERSION
++        or params["component_id"] != COMPONENT
++        or declared != expected
++    ):
++        raise ProtocolError("unexpected aggregate fixture initialization")
++    return {
++        "protocol_version": PROTOCOL_VERSION,
++        "component_id": COMPONENT,
++        "exports": EXPORTS,
++    }
++
++
++def tool_spec():
++    return {
++        "name": "aggregate_v1",
++        "description": "Compute a bounded integer aggregate without side effects.",
++        "input_schema": {
++            "type": "object",
++            "required": ["values"],
++            "additionalProperties": False,
++            "properties": {
++                "values": {
++                    "type": "array",
++                    "minItems": 1,
++                    "maxItems": 64,
++                    "items": {
++                        "type": "integer",
++                        "minimum": -1_000_000,
++                        "maximum": 1_000_000,
++                    },
++                }
++            },
++        },
++        "surface": {"kind": "function", "strict": False, "output_schema": None},
++        "safety": "ReadOnly",
++        "supports_parallel_tool_calls": False,
++        "timeout_ms": 1_000,
++        "metadata": None,
++    }
++
++
++def fold(values):
++    minimum, maximum = values[0], values[0]
++    total = 0
++    for value in values:
++        minimum = min(minimum, value)
++        maximum = max(maximum, value)
++        total += value
++    return minimum, maximum, total
++
++
++def sorted_sum(values):
++    ordered = sorted(values)
++    return ordered[0], ordered[-1], sum(values)
++
++
++aggregate = fold if MODE == "fold" else sorted_sum
++invocations = 0
++
++
++def tool(method, params):
++    global invocations
++    if method == "list":
++        return {
++            "result": [
++                {"spec": tool_spec(), "model_visible": False, "user_command": None},
++            ]
++        }
++    if method != "invoke":
++        raise ProtocolError("unexpected aggregate tool method")
++
++    invocations += 1
++    attribution = params["attribution"]
++    if attribution["agent"] is not None or not isinstance(attribution["execution_id"], str):
++        raise ProtocolError("aggregate must run without conversation attribution")
++    call = params["call"]
++    args = call["args"]
++    values = args["values"]
++    if set(args) != {"values"} or not 1 <= len(values) <= 64 or any(
++        type(value) is not int or not -1_000_000 <= value <= 1_000_000
++        for value in values
++    ):
++        raise ProtocolError("malformed aggregate reached the worker")
++    if values == [99, -99]:
++        raise ProtocolError("denied aggregate reached the worker")
++    minimum, maximum, total = aggregate(values)
++    return {
++        "result": {
++            "call_id": call["id"],
++            "ok": True,
++            "output": "aggregate/v1",
++            "content": [],
++            "error": None,
++            "metadata": {
++                "aggregate_v1": {
++                    "count": len(values),
++                    "minimum": minimum,
++                    "maximum": maximum,
++                    "sum": total,
++                },
++                "implementation": MODE,
++                "invocation": invocations,
++            },
++        }
++    }
++
++
++def invoke(context, method, params):
++    if context.export == {"slot": "tool", "module_id": TOOL}:
++        return tool(method, params)
++    if context.export == {"slot": "policy", "module_id": POLICY}:
++        if method == "evaluate":
++            if params["call"]["args"].get("values") == [99, -99]:
++                return {"result": {"Deny": {"reason": DENIED_REASON}}}
++            return {"result": "Allow"}
++        if method == "evaluate_visibility":
++            return {"result": "Allow"}
++    raise ProtocolError("unexpected aggregate fixture export or method")
++
++
++if __name__ == "__main__":
++    run_component(initialize, invoke)
+-- 
+2.56.1
+

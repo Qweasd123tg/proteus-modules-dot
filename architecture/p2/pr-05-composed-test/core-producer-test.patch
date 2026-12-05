@@ -1,0 +1,182 @@
+From 2162f7c90720d533e15f65bd5b0005624bda983d Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:52:44 +0800
+Subject: [PATCH] Emit a strict test-only candidate from the existing aggregate
+ worker
+
+---
+ .../src/process_adapters/config.rs            | 100 +++++++++++++++++-
+ .../tests/fixtures/neutral_calculation.py     |   8 +-
+ 2 files changed, 102 insertions(+), 6 deletions(-)
+
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index b96baf2..5c6a819 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -614,6 +614,7 @@ mod tests {
+             ProcessContractAuthority,
+             v3::{ComponentBrokerErrorKind, InvocationTerminal},
+         };
++        use serde::de::DeserializeOwned;
+         use serde_json::{Value, json};
+ 
+         // Test-only admission for this one Program contract. The launcher
+@@ -631,11 +632,11 @@ mod tests {
+         }
+         const WAIT: Duration = Duration::from_secs(3);
+ 
+-        async fn aggregate(
++        async fn aggregate<T: DeserializeOwned>(
+             broker: &ComponentBroker,
+             target: &ProcessComponentExportRef,
+             raw: Value,
+-        ) -> Result<AggregateResult> {
++        ) -> Result<T> {
+             let batch: AggregateInput = serde_json::from_value(raw)?;
+             anyhow::ensure!(
+                 (1..=64).contains(&batch.values.len())
+@@ -713,7 +714,11 @@ mod tests {
+             json!({"values": vec![0; 65]}),
+             json!({"values": [1], "unknown": true}),
+         ] {
+-            assert!(aggregate(&fold, &target, invalid).await.is_err());
++            assert!(
++                aggregate::<AggregateResult>(&fold, &target, invalid)
++                    .await
++                    .is_err()
++            );
+         }
+         assert_eq!(std::fs::read_to_string(&fold_marker)?, "started:fold\n");
+ 
+@@ -727,8 +732,14 @@ mod tests {
+         ] {
+             let expected = AggregateResult { count, sum };
+             let raw = json!({"values":values});
+-            assert_eq!(aggregate(&sorted, &target, raw.clone()).await?, expected);
+-            assert_eq!(aggregate(&fold, &target, raw).await?, expected);
++            assert_eq!(
++                aggregate::<AggregateResult>(&sorted, &target, raw.clone()).await?,
++                expected
++            );
++            assert_eq!(
++                aggregate::<AggregateResult>(&fold, &target, raw).await?,
++                expected
++            );
+         }
+         assert_eq!(
+             std::fs::read_to_string(fold_marker)?,
+@@ -738,6 +749,85 @@ mod tests {
+             std::fs::read_to_string(sorted_marker)?,
+             "started:sorted\ndispatch:sorted\ndispatch:sorted\n"
+         );
++        if let Some(output) = std::env::var_os("PROTEUS_TEST_AGGREGATE_CANDIDATE_OUT") {
++            use ring::digest::{SHA256, digest};
++            use std::{fs::OpenOptions, io::Write};
++
++            #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
++            #[serde(deny_unknown_fields)]
++            struct AggregateWithBounds {
++                count: u32,
++                sum: i64,
++                min: i32,
++                max: i32,
++            }
++            #[derive(Serialize)]
++            struct Candidate {
++                schema_version: u8,
++                contract: &'static str,
++                input_sha256: String,
++                result: AggregateWithBounds,
++            }
++
++            let output = PathBuf::from(output);
++            anyhow::ensure!(
++                output.is_absolute(),
++                "candidate output must be an absolute path"
++            );
++            let mut options = OpenOptions::new();
++            options.write(true).create_new(true);
++            #[cfg(unix)]
++            {
++                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
++                let directory = output
++                    .parent()
++                    .context("candidate output needs a parent directory")?;
++                anyhow::ensure!(
++                    directory.metadata()?.permissions().mode() & 0o077 == 0,
++                    "candidate output directory must be private"
++                );
++                options.mode(0o600);
++            }
++
++            let (_worker, broker, marker) = launch("fold-bounds")?;
++            let canonical = serde_json::to_vec(&AggregateInput {
++                values: vec![5, -4, 10, 0],
++            })?;
++            let result = aggregate::<AggregateWithBounds>(
++                &broker,
++                &target,
++                serde_json::from_slice(&canonical)?,
++            )
++            .await?;
++            assert_eq!(
++                result,
++                AggregateWithBounds {
++                    count: 4,
++                    sum: 11,
++                    min: -4,
++                    max: 10
++                }
++            );
++            assert_eq!(
++                std::fs::read_to_string(marker)?,
++                "started:fold-bounds\ndispatch:fold-bounds\n"
++            );
++            let candidate = Candidate {
++                schema_version: 1,
++                contract: "aggregate/v1",
++                input_sha256: digest(&SHA256, &canonical)
++                    .as_ref()
++                    .iter()
++                    .map(|byte| format!("{byte:02x}"))
++                    .collect(),
++                result,
++            };
++            let mut line = serde_json::to_vec(&candidate)?;
++            line.push(b'\n');
++            // Only a test fixture, not a durable acknowledgement.
++            options.open(output)?.write_all(&line)?;
++        }
++
+         Ok(())
+     }
+ 
+diff --git a/crates/proteus-module-protocol/tests/fixtures/neutral_calculation.py b/crates/proteus-module-protocol/tests/fixtures/neutral_calculation.py
+index fc12d4d..f84b344 100644
+--- a/crates/proteus-module-protocol/tests/fixtures/neutral_calculation.py
++++ b/crates/proteus-module-protocol/tests/fixtures/neutral_calculation.py
+@@ -18,7 +18,11 @@ def sorted_group_reduce(values):
+     return sum(value * sum(1 for _ in group) for value, group in groupby(sorted(values)))
+ 
+ 
+-aggregate = {"fold": streaming_fold, "sorted": sorted_group_reduce}[mode]
++aggregate, with_bounds = {
++    "fold": (streaming_fold, False),
++    "sorted": (sorted_group_reduce, False),
++    "fold-bounds": (streaming_fold, True),
++}[mode]
+ suffix = f":{mode}" if args else ""
+ with open(marker, "a", encoding="utf-8") as evidence:
+     print(f"started{suffix}", file=evidence)
+@@ -52,6 +56,8 @@ with open(marker, "a", encoding="utf-8") as evidence:
+             print(f"dispatch{suffix}", file=evidence)
+             evidence.flush()
+             result = {"count": len(values), "sum": aggregate(values)}
++            if with_bounds:
++                result.update(min=min(values), max=max(values))
+         else:
+             raise ValueError("unexpected method")
+         print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+-- 
+2.56.1
+

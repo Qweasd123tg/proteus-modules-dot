@@ -1,0 +1,501 @@
+From 638f85c2a82f95b0dca409873121799030fd433f Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:19:02 +0800
+Subject: [PATCH] Keep pinned record replay with the existing journal backends
+
+---
+ storage/session-storage/src/backend/jsonl.rs  | 15 ---
+ storage/session-storage/src/backend/mod.rs    | 92 ++++++++++++++++++-
+ storage/session-storage/src/backend/sqlite.rs | 12 ---
+ storage/session-storage/src/lib.rs            |  3 +-
+ storage/session-storage/src/service.rs        | 58 +-----------
+ .../src/service/catalog/replay_tests.rs       | 62 +++++++------
+ .../session-storage/src/service/commits.rs    | 23 +----
+ storage/session-storage/src/service/views.rs  | 10 +-
+ storage/session-storage/src/tests/journal.rs  | 51 ++++++++++
+ 9 files changed, 186 insertions(+), 140 deletions(-)
+
+diff --git a/storage/session-storage/src/backend/jsonl.rs b/storage/session-storage/src/backend/jsonl.rs
+index d5fe0e3..6abc2b2 100644
+--- a/storage/session-storage/src/backend/jsonl.rs
++++ b/storage/session-storage/src/backend/jsonl.rs
+@@ -24,21 +24,6 @@ impl Jsonl {
+         }
+     }
+ 
+-    pub(crate) fn replay_snapshot<T: Default>(
+-        dir: &Path,
+-        id: SessionId,
+-        cut: Option<u64>,
+-        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
+-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+-        Self::replay_snapshot_with(
+-            dir,
+-            id,
+-            cut,
+-            |_| T::default(),
+-            |fold, record, hash, _| apply(fold, &record, hash),
+-        )
+-    }
+-
+     pub(crate) fn replay_snapshot_with<T>(
+         dir: &Path,
+         id: SessionId,
+diff --git a/storage/session-storage/src/backend/mod.rs b/storage/session-storage/src/backend/mod.rs
+index 7c2ea22..85f3593 100644
+--- a/storage/session-storage/src/backend/mod.rs
++++ b/storage/session-storage/src/backend/mod.rs
+@@ -2,7 +2,11 @@
+ use anyhow::Result;
+ use proteus_contracts::domain::SessionId;
+ use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalRecord};
+-use std::path::{Path, PathBuf};
++use serde::{Deserialize, Serialize};
++use std::{
++    ffi::OsStr,
++    path::{Path, PathBuf},
++};
+ 
+ mod jsonl;
+ mod sqlite;
+@@ -13,6 +17,92 @@ pub(crate) use sqlite::Sqlite;
+ pub(crate) const JSONL_JOURNAL_FILE: &str = "journal.jsonl";
+ pub(crate) const SQLITE_JOURNAL_FILE: &str = "journal.sqlite";
+ 
++#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum BackendKind {
++    #[default]
++    Jsonl,
++    Sqlite,
++}
++
++impl BackendKind {
++    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
++        if name == JSONL_JOURNAL_FILE {
++            Some(Self::Jsonl)
++        } else if name == SQLITE_JOURNAL_FILE {
++            Some(Self::Sqlite)
++        } else {
++            None
++        }
++    }
++
++    pub(crate) fn description_path(self, dir: &Path) -> PathBuf {
++        dir.join(match self {
++            Self::Jsonl => JSONL_JOURNAL_FILE,
++            Self::Sqlite => SQLITE_JOURNAL_FILE,
++        })
++    }
++
++    pub(crate) fn backend(self) -> Box<dyn JournalBackend> {
++        match self {
++            Self::Jsonl => Box::new(Jsonl::new()),
++            Self::Sqlite => Box::new(Sqlite::default()),
++        }
++    }
++
++    /// Replay all records of one pinned prefix, including any suffix after a
++    /// match. Only the caller defines and checks record semantics.
++    pub(crate) fn replay_complete<T: Default>(
++        self,
++        dir: &Path,
++        id: SessionId,
++        apply: impl Fn(&mut T, JournalRecord) -> Result<()>,
++    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
++        match self {
++            Self::Jsonl => {
++                let mut source = Jsonl::new().snapshot(dir, id)?;
++                let fold = replay_records_with(
++                    source.as_mut(),
++                    None,
++                    T::default(),
++                    &|fold, record, _, _| apply(fold, record),
++                )?;
++                Ok((source, fold))
++            }
++            Self::Sqlite => {
++                Sqlite::replay_snapshot_owned(dir, id, None, T::default, |fold, record, _| {
++                    apply(fold, record)
++                })
++            }
++        }
++    }
++
++    /// Validate a snapshot and optionally remember the physical prefix digest
++    /// at a requested sequence. The backend may restart with a fresh fold.
++    pub(crate) fn replay_with_boundary<T: Default>(
++        self,
++        dir: &Path,
++        id: SessionId,
++        cut: Option<u64>,
++        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
++    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
++        match self {
++            Self::Jsonl => Jsonl::replay_snapshot_with(
++                dir,
++                id,
++                cut,
++                |_| T::default(),
++                |fold, record, hash, _| apply(fold, &record, hash),
++            ),
++            Self::Sqlite => {
++                Sqlite::replay_snapshot_owned(dir, id, cut, T::default, |fold, record, hash| {
++                    apply(fold, &record, hash)
++                })
++            }
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub(crate) struct PrefixHint {
+     pub extent: u64,
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index da5811a..75ba04b 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -111,18 +111,6 @@ fn snapshot_source(
+ }
+ 
+ impl Sqlite {
+-    pub(crate) fn replay_snapshot<T>(
+-        dir: &Path,
+-        id: SessionId,
+-        cut: Option<u64>,
+-        initialize: impl Fn() -> T,
+-        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
+-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+-        Self::replay_snapshot_owned(dir, id, cut, initialize, |state, record, boundary| {
+-            apply(state, &record, boundary)
+-        })
+-    }
+-
+     pub(crate) fn replay_snapshot_owned<T>(
+         dir: &Path,
+         id: SessionId,
+diff --git a/storage/session-storage/src/lib.rs b/storage/session-storage/src/lib.rs
+index 3f16290..96f93a2 100644
+--- a/storage/session-storage/src/lib.rs
++++ b/storage/session-storage/src/lib.rs
+@@ -15,7 +15,8 @@ mod service;
+ mod snapshot;
+ mod workspace_dir;
+ 
+-pub use service::{BackendKind, StorageService};
++pub use backend::BackendKind;
++pub use service::StorageService;
+ 
+ #[cfg(test)]
+ mod tests;
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index e7bdbac..12da4c4 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -1,6 +1,6 @@
+ //! Typed storage service. No provider-, workflow- or tool-specific dispatch.
+ use crate::{
+-    backend::{JSONL_JOURNAL_FILE, JournalBackend, Jsonl, SQLITE_JOURNAL_FILE, Sqlite},
++    backend::{BackendKind, JournalBackend, Jsonl, Sqlite},
+     identity,
+     lease::SessionWriteOwnership,
+     path_identity::canonicalize_unmaterialized_path,
+@@ -20,7 +20,6 @@ use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalEntry,
+ use serde::{Deserialize, Serialize};
+ use std::{
+     collections::{HashMap, HashSet, VecDeque},
+-    ffi::OsStr,
+     path::{Path, PathBuf},
+     sync::Mutex,
+ };
+@@ -39,14 +38,6 @@ mod views;
+ const MAX_SNAPSHOTS: usize = 32;
+ const MAX_CATALOG_ENTRIES: usize = 1024;
+ 
+-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+-#[serde(rename_all = "snake_case")]
+-pub enum BackendKind {
+-    #[default]
+-    Jsonl,
+-    Sqlite,
+-}
+-
+ pub struct StorageService {
+     kind: BackendKind,
+     state: Mutex<State>,
+@@ -69,31 +60,6 @@ struct Writer {
+     head: Option<catalog::WriterHead>,
+     _ownership: SessionWriteOwnership,
+ }
+-impl BackendKind {
+-    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
+-        if name == JSONL_JOURNAL_FILE {
+-            Some(Self::Jsonl)
+-        } else if name == SQLITE_JOURNAL_FILE {
+-            Some(Self::Sqlite)
+-        } else {
+-            None
+-        }
+-    }
+-
+-    fn description_path(self, dir: &Path) -> PathBuf {
+-        dir.join(match self {
+-            Self::Jsonl => JSONL_JOURNAL_FILE,
+-            Self::Sqlite => SQLITE_JOURNAL_FILE,
+-        })
+-    }
+-
+-    fn backend(self) -> Box<dyn JournalBackend> {
+-        match self {
+-            Self::Jsonl => Box::new(Jsonl::new()),
+-            Self::Sqlite => Box::new(Sqlite::default()),
+-        }
+-    }
+-}
+ impl StorageService {
+     pub fn new(kind: BackendKind) -> Self {
+         Self {
+@@ -420,25 +386,9 @@ impl Writer {
+             self.backend.recover(dir, id)?;
+             let stamps = catalog::source_stamp(dir, kind)?;
+             let blobs = catalog::durable::blob_stamps(dir);
+-            let (source, fold) = match kind {
+-                BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
+-                    dir,
+-                    id,
+-                    None,
+-                    Fold::default,
+-                    |fold, record, _| fold.apply_owned(id, record),
+-                )?,
+-                BackendKind::Jsonl => {
+-                    let mut source = self.backend.snapshot(dir, id)?;
+-                    let fold = crate::backend::replay_records_with(
+-                        source.as_mut(),
+-                        None,
+-                        Fold::default(),
+-                        &|fold, record, _, _| fold.apply_owned(id, record),
+-                    )?;
+-                    (source, fold)
+-                }
+-            };
++            let (source, fold) = kind.replay_complete(dir, id, |fold: &mut Fold, record| {
++                fold.apply_owned(id, record)
++            })?;
+             self.head = blobs
+                 .filter(|blobs| {
+                     catalog::source_stamp(dir, kind).ok().as_ref() == Some(&stamps)
+diff --git a/storage/session-storage/src/service/catalog/replay_tests.rs b/storage/session-storage/src/service/catalog/replay_tests.rs
+index 03b3fa7..5a973c4 100644
+--- a/storage/session-storage/src/service/catalog/replay_tests.rs
++++ b/storage/session-storage/src/service/catalog/replay_tests.rs
+@@ -103,13 +103,14 @@ fn jsonl_cold_replay_reauthenticates_the_original_extent_after_a_live_append() {
+     let f = RefCell::new(f);
+     let appended = Cell::new(false);
+     crate::diagnostics::reset();
+-    let (source, fold) = Jsonl::replay_snapshot(&dir, id, None, |fold: &mut Fold, record, _| {
+-        if record.session_seq == 1 && !appended.replace(true) {
+-            f.borrow_mut().append(vec![text("concurrent append")]);
+-        }
+-        fold.apply(id, record)
+-    })
+-    .unwrap();
++    let (source, fold) = BackendKind::Jsonl
++        .replay_with_boundary(&dir, id, None, |fold: &mut Fold, record, _| {
++            if record.session_seq == 1 && !appended.replace(true) {
++                f.borrow_mut().append(vec![text("concurrent append")]);
++            }
++            fold.apply(id, record)
++        })
++        .unwrap();
+     let work = crate::diagnostics::get();
+     assert_eq!(source.extent(), prefix.len() as u64);
+     assert_eq!(source.fingerprint(), crate::io::sha256_hex(&prefix));
+@@ -137,16 +138,17 @@ fn jsonl_cold_replay_never_publishes_a_fold_from_before_a_prefix_rewrite() {
+     corrupt[sequence + old.len() - 1] = b'9';
+     let id = f.descriptor.session.session_id;
+     let rewritten = Cell::new(false);
+-    let result = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
+-        if !rewritten.replace(true) {
+-            std::fs::write(journal, &corrupt).unwrap();
+-            std::fs::File::open(journal)
+-                .unwrap()
+-                .set_modified(std::time::UNIX_EPOCH)
+-                .unwrap();
+-        }
+-        fold.apply(id, record)
+-    });
++    let result =
++        BackendKind::Jsonl.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
++            if !rewritten.replace(true) {
++                std::fs::write(journal, &corrupt).unwrap();
++                std::fs::File::open(journal)
++                    .unwrap()
++                    .set_modified(std::time::UNIX_EPOCH)
++                    .unwrap();
++            }
++            fold.apply(id, record)
++        });
+     assert!(result.is_err());
+ }
+ 
+@@ -166,20 +168,22 @@ fn jsonl_cold_replay_rejects_a_valid_same_size_prefix_rewrite() {
+     assert_ne!(changed, prefix);
+ 
+     let id = f.descriptor.session.session_id;
+-    let result = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
+-        std::fs::write(journal, &changed).unwrap();
+-        std::fs::File::open(journal)
+-            .unwrap()
+-            .set_modified(std::time::UNIX_EPOCH)
+-            .unwrap();
+-        fold.apply(id, record)
+-    });
++    let result =
++        BackendKind::Jsonl.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
++            std::fs::write(journal, &changed).unwrap();
++            std::fs::File::open(journal)
++                .unwrap()
++                .set_modified(std::time::UNIX_EPOCH)
++                .unwrap();
++            fold.apply(id, record)
++        });
+     assert!(result.is_err());
+ 
+-    let (source, fold) = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
+-        fold.apply(id, record)
+-    })
+-    .unwrap();
++    let (source, fold) = BackendKind::Jsonl
++        .replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
++            fold.apply(id, record)
++        })
++        .unwrap();
+     assert_eq!(
+         source.fingerprint(),
+         crate::io::sha256_hex(changed.as_bytes())
+diff --git a/storage/session-storage/src/service/commits.rs b/storage/session-storage/src/service/commits.rs
+index a3d3323..b377a5c 100644
+--- a/storage/session-storage/src/service/commits.rs
++++ b/storage/session-storage/src/service/commits.rs
+@@ -112,8 +112,7 @@ impl State {
+     ) -> Result<Option<StorageCommitAck>> {
+         let dir = self.checked_path(session)?;
+         let apply = |(fold, found): &mut (Fold, Option<StorageCommitAck>),
+-                     record: JournalRecord,
+-                     _|
++                     record: JournalRecord|
+          -> Result<()> {
+             // Only the requested ACK needs to retain the decoded record.
+             // Still validate the entire suffix before returning it.
+@@ -129,23 +128,7 @@ impl State {
+             }
+             Ok(())
+         };
+-        if matches!(self.kind, BackendKind::Sqlite) {
+-            let (_, (_, found)) = Sqlite::replay_snapshot_owned(
+-                &dir,
+-                session.session_id,
+-                None,
+-                Default::default,
+-                apply,
+-            )?;
+-            return Ok(found);
+-        }
+-
+-        let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
+-        let mut state = (Fold::default(), None);
+-        let mut line = Vec::new();
+-        while let Some(record) = source.next_with_scratch(&mut line)? {
+-            apply(&mut state, record, None)?;
+-        }
+-        Ok(state.1)
++        let (_, (_, found)) = self.kind.replay_complete(&dir, session.session_id, apply)?;
++        Ok(found)
+     }
+ }
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index 56d83dd..02aa633 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -85,14 +85,8 @@ impl State {
+                     }
+                     Ok(())
+                 };
+-            let (source, (state, boundary)) = match self.kind {
+-                BackendKind::Jsonl => Jsonl::replay_snapshot(&dir, session.session_id, cut, apply)?,
+-                // Reuse the transaction-pinned replay that hashes and validates
+-                // stock rows together, without constructing any display stage.
+-                BackendKind::Sqlite => {
+-                    Sqlite::replay_snapshot(&dir, session_id, cut, Default::default, apply)?
+-                }
+-            };
++            let (source, (state, boundary)) =
++                kind.replay_with_boundary(&dir, session_id, cut, apply)?;
+             previous_boundary = boundary.or_else(|| {
+                 (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
+             });
+diff --git a/storage/session-storage/src/tests/journal.rs b/storage/session-storage/src/tests/journal.rs
+index 9d13289..cbdc7eb 100644
+--- a/storage/session-storage/src/tests/journal.rs
++++ b/storage/session-storage/src/tests/journal.rs
+@@ -101,6 +101,57 @@ fn same_operation_id_with_different_content_is_conflict() {
+     }
+ }
+ 
++#[test]
++fn commit_status_checks_complete_suffix_even_after_matching_a_record() {
++    use std::io::Write;
++
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        let operation = f.append(vec![text("first committed record")]).operation_id;
++        f.append(vec![text("later committed record")]);
++        let request = |operation_id| SessionStorageRequest::CommitStatus {
++            session: f.descriptor.session.clone(),
++            operation_id,
++        };
++        assert!(matches!(
++            f.service.execute(request(operation)).unwrap(),
++            SessionStorageResponse::CommitStatus { ack: Some(_) }
++        ));
++        f.service
++            .execute(SessionStorageRequest::ReleaseWriter {
++                lease: f.lease.clone(),
++            })
++            .unwrap();
++
++        let path = f.descriptor.record_location.clone().unwrap();
++        match kind {
++            BackendKind::Jsonl => {
++                std::fs::OpenOptions::new()
++                    .append(true)
++                    .open(&path)
++                    .unwrap()
++                    .write_all(b"invalid complete record\n")
++                    .unwrap();
++            }
++            BackendKind::Sqlite => {
++                let db = rusqlite::Connection::open(&path).unwrap();
++                assert_eq!(
++                    db.execute(
++                        "UPDATE journal SET payload=?1 WHERE sequence=2",
++                        [b"invalid record".as_slice()],
++                    )
++                    .unwrap(),
++                    1
++                );
++            }
++        }
++        let stored = std::fs::read(&path).unwrap();
++        assert!(f.service.execute(request(operation)).is_err());
++        assert!(f.service.execute(request(new_record_id())).is_err());
++        assert_eq!(std::fs::read(path).unwrap(), stored);
++    }
++}
++
+ #[test]
+ fn snapshots_are_immutable_prefixes_and_released_prefix_can_be_compared() {
+     for kind in backends() {
+-- 
+2.56.1
+
