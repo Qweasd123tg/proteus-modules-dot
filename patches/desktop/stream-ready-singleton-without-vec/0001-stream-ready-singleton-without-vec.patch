@@ -1,0 +1,210 @@
+From eb7731f8a8253740a46b6d7f5413d4d4f2a593b0 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:51:38 +0800
+Subject: [PATCH] Desktop: avoid a temporary Vec for one ready event
+
+---
+ src/ui/chat/pump.rs                          | 32 ++++++------
+ src/ui/chat/stream_batch.rs                  | 55 ++++++++++++++++----
+ src/ui/chat/stream_batch/tests/scheduling.rs | 14 ++---
+ 3 files changed, 68 insertions(+), 33 deletions(-)
+
+diff --git a/src/ui/chat/pump.rs b/src/ui/chat/pump.rs
+index 79c17f4..51a8f9a 100644
+--- a/src/ui/chat/pump.rs
++++ b/src/ui/chat/pump.rs
+@@ -7,7 +7,7 @@ use proteus_contracts::domain::Event as RuntimeEvent;
+ 
+ use super::context_usage::ContextUsage;
+ use super::row_layout::{reconciles_rows, row_layout, spliced_tool_runs};
+-use super::stream_batch::{BatchItem, batches, ready_batch, yield_after_batch};
++use super::stream_batch::{BatchItem, ReadyBatch, ready_batch, yield_after_batch};
+ use super::{Chat, ChatEvent};
+ use crate::connection::PumpItem;
+ use crate::transcript::Change;
+@@ -70,23 +70,25 @@ pub(super) fn start(events: async_channel::Receiver<PumpItem>, cx: &mut Context<
+ 
+ impl Chat {
+     /// Partition only the already-ready batch; no timer delays incoming text.
+-    pub(super) fn apply_batch(&mut self, batch: Vec<PumpItem>, cx: &mut Context<Self>) -> bool {
++    pub(super) fn apply_batch(
++        &mut self,
++        batch: impl Into<ReadyBatch>,
++        cx: &mut Context<Self>,
++    ) -> bool {
+         let mut shown = false;
+-        for item in batches(batch) {
+-            match item {
+-                BatchItem::Barrier(item) => shown |= self.apply(item, cx),
+-                BatchItem::Text(run) => {
+-                    let outcome = self.session.apply_text_run(run);
+-                    for change in outcome.layout_changes() {
+-                        self.apply_live_change(change, RowUpdate::AssistantDelta, cx);
+-                    }
+-                    for change in outcome.event_changes() {
+-                        cx.emit(ChatEvent::entries_changed(change));
+-                    }
+-                    shown |= outcome.shown();
++        batch.into().for_each(|item| match item {
++            BatchItem::Barrier(item) => shown |= self.apply(item, cx),
++            BatchItem::Text(run) => {
++                let outcome = self.session.apply_text_run(run);
++                for change in outcome.layout_changes() {
++                    self.apply_live_change(change, RowUpdate::AssistantDelta, cx);
++                }
++                for change in outcome.event_changes() {
++                    cx.emit(ChatEvent::entries_changed(change));
+                 }
++                shown |= outcome.shown();
+             }
+-        }
++        });
+         shown
+     }
+ 
+diff --git a/src/ui/chat/stream_batch.rs b/src/ui/chat/stream_batch.rs
+index 85c9c48..57ed5ce 100644
+--- a/src/ui/chat/stream_batch.rs
++++ b/src/ui/chat/stream_batch.rs
+@@ -8,15 +8,20 @@ const MAX_READY_EVENTS: usize = 256;
+ pub(super) fn ready_batch(
+     first: PumpItem,
+     events: &async_channel::Receiver<PumpItem>,
+-) -> Vec<PumpItem> {
+-    let mut batch = vec![first];
+-    for _ in 1..MAX_READY_EVENTS {
++) -> ReadyBatch {
++    let Ok(second) = events.try_recv() else {
++        return ReadyBatch::One(first);
++    };
++    let mut batch = Vec::with_capacity(4);
++    batch.push(first);
++    batch.push(second);
++    for _ in 2..MAX_READY_EVENTS {
+         let Ok(item) = events.try_recv() else {
+             break;
+         };
+         batch.push(item);
+     }
+-    batch
++    ReadyBatch::Many(batch)
+ }
+ 
+ /// A ready receiver must not keep the foreground task in one unbounded poll.
+@@ -39,6 +44,38 @@ pub(super) enum BatchItem {
+     Barrier(PumpItem),
+ }
+ 
++pub(super) enum ReadyBatch {
++    One(PumpItem),
++    Many(Vec<PumpItem>),
++}
++
++impl From<Vec<PumpItem>> for ReadyBatch {
++    fn from(items: Vec<PumpItem>) -> Self {
++        Self::Many(items)
++    }
++}
++
++impl ReadyBatch {
++    pub(super) fn for_each(self, mut apply: impl FnMut(BatchItem)) {
++        match self {
++            Self::One(item) => apply(BatchItem::from_item(item)),
++            Self::Many(items) => batches(items).for_each(apply),
++        }
++    }
++}
++
++impl BatchItem {
++    fn from_item(item: PumpItem) -> Self {
++        let PumpItem::Event(event) = item else {
++            return Self::Barrier(item);
++        };
++        match TextRun::new(event) {
++            Ok(run) => Self::Text(run),
++            Err(event) => Self::Barrier(PumpItem::Event(event)),
++        }
++    }
++}
++
+ pub(super) struct Batches {
+     items: std::iter::Peekable<std::vec::IntoIter<PumpItem>>,
+ }
+@@ -53,13 +90,9 @@ impl Iterator for Batches {
+     type Item = BatchItem;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+-        let item = self.items.next()?;
+-        let PumpItem::Event(event) = item else {
+-            return Some(BatchItem::Barrier(item));
+-        };
+-        let mut run = match TextRun::new(event) {
+-            Ok(run) => run,
+-            Err(event) => return Some(BatchItem::Barrier(PumpItem::Event(event))),
++        let mut run = match BatchItem::from_item(self.items.next()?) {
++            BatchItem::Text(run) => run,
++            barrier => return Some(barrier),
+         };
+         while matches!(self.items.peek(), Some(PumpItem::Event(event)) if run.accepts(event)) {
+             let Some(PumpItem::Event(event)) = self.items.next() else {
+diff --git a/src/ui/chat/stream_batch/tests/scheduling.rs b/src/ui/chat/stream_batch/tests/scheduling.rs
+index 11765ab..31035d0 100644
+--- a/src/ui/chat/stream_batch/tests/scheduling.rs
++++ b/src/ui/chat/stream_batch/tests/scheduling.rs
+@@ -28,14 +28,13 @@ fn ready_batches_leave_overflow_in_fifo_order_including_barriers() {
+     drop(send);
+     let first = receive.try_recv().unwrap();
+     let first = ready_batch(first, &receive);
+-    assert_eq!(first.len(), MAX_READY_EVENTS);
+     assert_eq!(receive.len(), MAX_READY_EVENTS + 3);
+     let mut actual = Vec::new();
+     let mut lengths = Vec::new();
+     let mut current = Some(first);
+     while let Some(batch) = current.take() {
+-        lengths.push(batch.len());
+-        for item in batches(batch) {
++        let before = actual.len();
++        batch.for_each(|item| {
+             match item {
+                 BatchItem::Text(run) => actual.extend(
+                     run.into_events()
+@@ -44,7 +43,8 @@ fn ready_batches_leave_overflow_in_fifo_order_including_barriers() {
+                 ),
+                 BatchItem::Barrier(item) => actual.push(wire(&item)),
+             }
+-        }
++        });
++        lengths.push(actual.len() - before);
+         current = receive
+             .try_recv()
+             .ok()
+@@ -58,7 +58,7 @@ fn ready_batches_leave_overflow_in_fifo_order_including_barriers() {
+ fn partial_batch_returns_without_waiting_for_the_budget() {
+     let (send, receive) = async_channel::unbounded();
+     let batch = ready_batch(PumpItem::Connected, &receive);
+-    assert_eq!(batch.len(), 1);
++    assert!(matches!(batch, ReadyBatch::One(PumpItem::Connected)));
+     assert!(!receive.is_closed());
+     assert!(
+         send.try_send(PumpItem::Disconnected("later".into()))
+@@ -98,7 +98,7 @@ fn text_reducer_matches_unbatched_oracle_across_ready_limits() {
+     let (mut actual, _) = ready();
+     let (mut expected, _) = ready();
+     while let Ok(first) = receive.try_recv() {
+-        for item in batches(ready_batch(first, &receive)) {
++        ready_batch(first, &receive).for_each(|item| {
+             let BatchItem::Text(run) = item else {
+                 panic!("text-only fixture")
+             };
+@@ -112,7 +112,7 @@ fn text_reducer_matches_unbatched_oracle_across_ready_limits() {
+                 changes
+             );
+             assert_eq!(observed_rows(&actual), observed_rows(&expected));
+-        }
++        });
+     }
+     assert_eq!(&*actual.transcript.entries()[0].text, source);
+ }
+-- 
+2.56.1
+
