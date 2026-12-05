@@ -2,7 +2,7 @@
 
 Linux x86-64, Rust/Cargo 1.95.0, локальный кэш crates.io, Python 3.11+,
 C-компилятор и LLD для нативной сборки. Всё делается в одноразовом `$W`,
-не в рабочем репозитории и не в `main`. `D` — абсолютная папка шести
+не в рабочем репозитории и не в `main`. `D` — абсолютная папка семи
 патчей 06h, `S` — папка пакета исходников воркера с его `SHA256SUMS`,
 `K` — эта папка. В `$W/core` уже наложен 06g по своей инструкции.
 Билды и временные файлы размещай рядом с исходниками на томе с запасом
@@ -23,6 +23,7 @@ be3cf5349898807ae25d73f1820a4f86fe4a52cedd74e69ff18af1725608c633  06h-core-trust
 f1349b98447e97a7dd60b95277d8731e2b14bd0d96894e3688b8ef8c92844384  06h-host-unary-single-export.patch
 f845136ae95e2e29d19f908a729807d1c5c4fcb8e2cc4c810397bbf80f42788e  06h-core-unary-family-witness.patch
 805100f78d9c1ec91ace4db1b92c7c91535aca9587f31704afce10396c948b69  06h-test-unary-single-export.patch
+0532cff0d598b15a783cb19af0383902fbfd128101199abf581df4e5ecd4e937  06h-real-config-loader-witness.patch
 SUMS
   )
   (cd "$S"; sha256sum -c SHA256SUMS)
@@ -39,11 +40,11 @@ SUMS
   git -C "$C" apply --check --index --whitespace=error-all "$p"
   git -C "$C" apply --index --whitespace=error-all "$p"
   test "$(git -C "$C" write-tree)" = 5d43f1ef15c2fe297072685371708ec5f4a690c1
-  for p in 06h-core-unary-family-witness.patch 06h-test-unary-single-export.patch; do
+  for p in 06h-core-unary-family-witness.patch 06h-test-unary-single-export.patch 06h-real-config-loader-witness.patch; do
     git -C "$C" apply --check --index --whitespace=error-all "$D/$p"
     git -C "$C" apply --index --whitespace=error-all "$D/$p"
   done
-  test "$(git -C "$C" write-tree)" = c0f57b25ef8f19e5d7ab9ed8bf630cf4a49ea43d
+  test "$(git -C "$C" write-tree)" = 771be2557a2507552d47d08a903a397913ca32dc
   git -C "$C" diff --quiet --ignore-submodules=none
 
   mkdir -p "$F/src"
@@ -111,7 +112,7 @@ PY
   printf '%s  %s\n' "$PROTEUS_06H_INTEGER_SPAN_SHA256" "$BIN" >"$W/06h-worker-binary.sha256"
   export CARGO_TARGET_DIR="$W/target-06h-core" CARGO_BUILD_BUILD_DIR="$W/target-06h-core"
   cd "$C"
-  test "$(git write-tree)" = c0f57b25ef8f19e5d7ab9ed8bf630cf4a49ea43d
+  test "$(git write-tree)" = 771be2557a2507552d47d08a903a397913ca32dc
   git diff --quiet --ignore-submodules=none
   cargo +1.95.0 test --offline --locked -j 1 -p proteus-core --lib \
     core::module_catalog::family_witness::unary_config_requires_a_trusted_non_conflicting_registration -- --exact
@@ -123,7 +124,7 @@ PY
 ```
 
 Ожидания: сначала 2 теста арифметики и разбора на стороне воркера, потом
-по 1 тесту каждой из трёх команд Core. Пустой выбор тестов не считается успехом. Последний тест Core
+по 1 тесту каждой из трёх команд Core. Пустой выбор тестов не считается успехом. Все три теста читают временный JSON через штатный загрузчик. Не добавляй `module_config` для нового семейства: пока пустая конфигурация получается по умолчанию. Последний тест Core
 реально запускает сверенную приватную копию воркера, через `/bin/sh`
 отмечает запуск, проверяет два ответа, отсутствие старта при отказах
 привязки и отсутствие объявленных методов обратного вызова. SHA передаётся
@@ -131,3 +132,5 @@ PY
 Число попыток обратных вызовов и полный корпус запросов этот тест отдельно
 не измеряет. Здесь проверены исходники, манифесты и офлайн lock; нативные
 команды и сквозной прогон из этого руководства **ещё не выполнены**.
+
+Три сценария с настоящим загрузчиком [прошли проверку типов](../evidence/06h-real-loader-native-attempt.json). Попытка полной нативной сборки Core остановилась до линковки (`SIGKILL`); ни один из трёх тестов не запускался.
