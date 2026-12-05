@@ -1,0 +1,364 @@
+diff --git a/storage/session-storage/src/backend/jsonl/record_store_physical.rs b/storage/session-storage/src/backend/jsonl/record_store_physical.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..370acdcb98b061d5de25a8a12b01d63eaee3c047
+--- /dev/null
++++ b/storage/session-storage/src/backend/jsonl/record_store_physical.rs
+@@ -0,0 +1,358 @@
++//! One canonical seal and one append-only row prefix for the private JSONL format.
++//! The caller holds the slot lease continuously. A verified view never outlives
++//! that lease: a complete seal is only a candidate until adoption sync succeeds.
++use std::{
++    collections::HashMap,
++    fmt::Write as _,
++    fs::{self, File, OpenOptions},
++    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context as _, Result, ensure};
++use ring::digest::{self, SHA256};
++use serde::Deserialize;
++use uuid::Uuid;
++
++use super::private_record_store::RecordStoreIdentity;
++use crate::backend::accepted_record::{AcceptedMatch, MAX_ROWS, StoredAccepted};
++use crate::io::sync_directory;
++
++pub(super) const NAME: &str = "records.jsonl";
++// Includes the shared canonical receipt (at most 1024 bytes), key and framing.
++const MAX_FRAME: usize = 1280;
++
++fn hex(bytes: &[u8]) -> String {
++    let mut s = String::with_capacity(bytes.len() * 2);
++    for b in bytes {
++        write!(s, "{b:02x}").unwrap();
++    }
++    s
++}
++
++fn seal(id: &RecordStoreIdentity, head: u64, end: u64, prefix: &str) -> Vec<u8> {
++    let mut body = format!(
++        r#"{{"format":"jsonl-aggregate/v1","scope":"{}","log":"{}","generation":"{}","head":"{head:016x}","end":"{end:016x}","prefix":"{prefix}"}}"#,
++        id.scope, id.log_id, id.incarnation
++    );
++    let checksum = hex(digest::digest(&SHA256, body.as_bytes()).as_ref());
++    body.pop(); // Seal the complete canonical object above, then append its checksum.
++    writeln!(body, r#","seal":"{checksum}"}}"#).unwrap();
++    body.into_bytes()
++}
++
++fn parse_seal(raw: &[u8], id: &RecordStoreIdentity) -> Result<(u64, u64, String)> {
++    #[derive(Deserialize)]
++    struct Fields<'a> {
++        head: &'a str,
++        end: &'a str,
++        prefix: &'a str,
++    }
++    let f: Fields<'_> = serde_json::from_slice(raw)?;
++    let n = u64::from_str_radix(f.head, 16)?;
++    let end = u64::from_str_radix(f.end, 16)?;
++    ensure!(
++        n <= MAX_ROWS
++            && end >= raw.len() as u64
++            && end - raw.len() as u64 <= n * MAX_FRAME as u64
++            && f.prefix.len() == 64
++            && f.prefix
++                .bytes()
++                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
++            && seal(id, n, end, f.prefix) == raw,
++        "invalid RecordStore seal"
++    );
++    Ok((n, end, f.prefix.to_owned()))
++}
++
++fn frame_prefix(id: Uuid, sequence: u64) -> String {
++    format!(r#"{{"id":"{id}","seq":{sequence},"record":"#)
++}
++
++fn decode_frame(line: &[u8], sequence: u64) -> Result<(Uuid, StoredAccepted)> {
++    ensure!(line.len() <= MAX_FRAME, "oversized RecordStore frame");
++    let key = line
++        .strip_prefix(br#"{"id":""#)
++        .and_then(|s| s.get(..36))
++        .context("invalid RecordStore frame key")?;
++    let key = Uuid::try_parse_ascii(key)?;
++    ensure!(!key.is_nil(), "nil RecordStore frame key");
++    let prefix = frame_prefix(key, sequence);
++    let payload = line
++        .strip_prefix(prefix.as_bytes())
++        .and_then(|s| s.strip_suffix(b"}\n"))
++        .context("invalid RecordStore frame sequence or encoding")?;
++    Ok((key, StoredAccepted::decode(payload, sequence - 1)?))
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Stamp {
++    dev: u64,
++    ino: u64,
++    len: u64,
++    mtime: (i64, i64),
++    ctime: (i64, i64),
++}
++
++// Private roots and the held sibling lease exclude cooperative replacement.
++// Refuse stale/aliased handles, forked owners, and out-of-band file changes.
++fn stamp(path: &Path, f: &File) -> Result<Stamp> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        let disk = fs::symlink_metadata(path)?;
++        let own = f.metadata()?;
++        ensure!(
++            disk.is_file()
++                && own.is_file()
++                && own.nlink() == 1
++                && (disk.dev(), disk.ino()) == (own.dev(), own.ino()),
++            "stale or aliased RecordStore file"
++        );
++        Ok(Stamp {
++            dev: own.dev(),
++            ino: own.ino(),
++            len: own.len(),
++            mtime: (own.mtime(), own.mtime_nsec()),
++            ctime: (own.ctime(), own.ctime_nsec()),
++        })
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = (path, f);
++        anyhow::bail!("no stable file identity for private JSONL on this platform")
++    }
++}
++
++#[derive(Clone, Copy)]
++struct FrameRef {
++    sequence: u64,
++    offset: u64,
++    size: usize,
++    hash: digest::Digest,
++}
++
++pub(super) struct RecordFile {
++    path: PathBuf,
++    file: File,
++    identity: RecordStoreIdentity,
++    seal: Vec<u8>,
++    frames: HashMap<Uuid, FrameRef>,
++    hash: digest::Context,
++    stamp: Stamp,
++    owner: u32,
++    writable: bool,
++    poisoned: bool,
++}
++
++impl RecordFile {
++    // The adapter has already exclusively reserved the empty slot, synced its
++    // parent and excluded mixed formats. Never adopt or truncate on create.
++    pub(super) fn create(slot: &Path, id: &RecordStoreIdentity) -> Result<Self> {
++        let path = slot.join(NAME);
++        let mut opts = OpenOptions::new();
++        opts.read(true).write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        let mut file = opts.open(&path)?;
++        stamp(&path, &file)?;
++        let hash = digest::Context::new(&SHA256);
++        let empty = hex(hash.clone().finish().as_ref());
++        let header_len = seal(id, 0, 0, &empty).len() as u64;
++        let header = seal(id, 0, header_len, &empty);
++        file.write_all(&header)?;
++        file.sync_all()?;
++        sync_directory(slot)?;
++        let mark = stamp(&path, &file)?;
++        ensure!(
++            mark.len == header_len,
++            "new RecordStore seal extent changed"
++        );
++        Ok(Self {
++            path,
++            file,
++            identity: copy_id(id),
++            seal: header,
++            frames: HashMap::new(),
++            hash,
++            stamp: mark,
++            owner: std::process::id(),
++            writable: true,
++            poisoned: false,
++        })
++    }
++
++    // A reader uses O_RDONLY and shared exclusion from a writer. Sync adoption
++    // changes no logical bytes. A pre-fsync complete seal is not an observation.
++    pub(super) fn reopen(slot: &Path, id: &RecordStoreIdentity, writable: bool) -> Result<Self> {
++        let path = slot.join(NAME);
++        ensure!(
++            fs::symlink_metadata(&path)?.is_file(),
++            "invalid RecordStore file"
++        );
++        let mut file = OpenOptions::new().read(true).write(writable).open(&path)?;
++        let initial = stamp(&path, &file)?;
++        let mut hash = digest::Context::new(&SHA256);
++        let mut header = seal(id, 0, 0, &hex(hash.clone().finish().as_ref()));
++        file.read_exact(&mut header)?;
++        let (n, end, want) = parse_seal(&header, id)?;
++        ensure!(
++            initial.len == end,
++            "RecordStore suffix missing or unconfirmed; cannot adopt"
++        );
++        let mut frames = HashMap::new();
++        let mut offset = header.len() as u64;
++        let mut input = BufReader::new(&mut file);
++        let mut line = Vec::new();
++        for sequence in 1..=n {
++            line.clear();
++            (&mut input)
++                .take((MAX_FRAME + 1) as u64)
++                .read_until(b'\n', &mut line)?;
++            let (key, _) = decode_frame(&line, sequence)?;
++            let frame = FrameRef {
++                sequence,
++                offset,
++                size: line.len(),
++                hash: digest::digest(&SHA256, &line),
++            };
++            ensure!(
++                frames.insert(key, frame).is_none(),
++                "duplicate RecordStore frame key"
++            );
++            hash.update(&line);
++            offset += line.len() as u64;
++        }
++        ensure!(
++            offset == end && hex(hash.clone().finish().as_ref()) == want,
++            "RecordStore prefix mismatch"
++        );
++        ensure!(
++            initial == stamp(&path, &file)?,
++            "RecordStore changed while verifying"
++        );
++        file.sync_all()?; // explicitly adopt the complete candidate under the lease
++        sync_directory(slot)?;
++        ensure!(
++            initial == stamp(&path, &file)?,
++            "RecordStore changed during adoption"
++        );
++        Ok(Self {
++            path,
++            file,
++            identity: copy_id(id),
++            seal: header,
++            frames,
++            hash,
++            stamp: initial,
++            owner: std::process::id(),
++            writable,
++            poisoned: false,
++        })
++    }
++
++    pub(super) fn head(&self) -> u64 {
++        self.frames.len() as u64
++    }
++
++    fn current(&mut self) -> Result<()> {
++        ensure!(
++            !self.poisoned && self.owner == std::process::id(),
++            "unusable RecordStore handle"
++        );
++        ensure!(
++            self.stamp == stamp(&self.path, &self.file)?,
++            "RecordStore changed during lease"
++        );
++        let mut header = vec![0; self.seal.len()];
++        self.file.rewind()?;
++        self.file.read_exact(&mut header)?;
++        ensure!(self.seal == header, "RecordStore seal changed during lease");
++        Ok(())
++    }
++
++    pub(super) fn find(&mut self, key: Uuid) -> Result<AcceptedMatch> {
++        let result = (|| {
++            self.current()?;
++            let Some(frame) = self.frames.get(&key).copied() else {
++                return Ok(None);
++            };
++            self.file.seek(SeekFrom::Start(frame.offset))?;
++            let mut line = vec![0; frame.size];
++            self.file.read_exact(&mut line)?;
++            ensure!(
++                digest::digest(&SHA256, &line).as_ref() == frame.hash.as_ref(),
++                "RecordStore row changed"
++            );
++            let (found, stored) = decode_frame(&line, frame.sequence)?;
++            ensure!(found == key, "RecordStore key changed");
++            Ok(Some((frame.sequence, stored)))
++        })();
++        if result.is_err() {
++            self.poisoned = true;
++        }
++        result
++    }
++
++    pub(super) fn append(&mut self, key: Uuid, bytes: &[u8]) -> Result<()> {
++        let n = self.head();
++        ensure!(
++            self.writable && !key.is_nil() && n < MAX_ROWS && !self.frames.contains_key(&key),
++            "invalid RecordStore append"
++        );
++        StoredAccepted::decode(bytes, n)?;
++        let sequence = n + 1;
++        let mut line = frame_prefix(key, sequence).into_bytes();
++        line.extend_from_slice(bytes);
++        line.extend_from_slice(b"}\n");
++        ensure!(line.len() <= MAX_FRAME, "oversized RecordStore frame");
++        let start = self.stamp.len;
++        let end = start + line.len() as u64;
++        let mut next = self.hash.clone();
++        next.update(&line);
++        let header = seal(
++            &self.identity,
++            sequence,
++            end,
++            &hex(next.clone().finish().as_ref()),
++        );
++        let frame = FrameRef {
++            sequence,
++            offset: start,
++            size: line.len(),
++            hash: digest::digest(&SHA256, &line),
++        };
++        if let Err(err) = self.current() {
++            self.poisoned = true;
++            return Err(err);
++        }
++        // Even a failed seal sync may leave fully formed bytes. Never continue
++        // from RAM after the first fallible write, or return an old receipt.
++        self.poisoned = true;
++        self.file.seek(SeekFrom::Start(start))?;
++        self.file.write_all(&line)?;
++        self.file.sync_data()?;
++        self.file.rewind()?;
++        self.file.write_all(&header)?;
++        self.file.sync_all()?;
++        let mark = stamp(&self.path, &self.file)?;
++        ensure!(mark.len == end, "RecordStore extent changed during append");
++        self.stamp = mark;
++        self.seal = header;
++        self.hash = next;
++        self.frames.insert(key, frame);
++        self.poisoned = false;
++        Ok(())
++    }
++}
++
++fn copy_id(id: &RecordStoreIdentity) -> RecordStoreIdentity {
++    RecordStoreIdentity {
++        scope: id.scope,
++        log_id: id.log_id,
++        incarnation: id.incarnation,
++    }
++}
