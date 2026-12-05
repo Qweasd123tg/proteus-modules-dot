@@ -1,0 +1,489 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 94041f4e8fa0d147d43bad52d2ee7b8762afecc2..21881ea54c3a5cd2dd9e76ac12728e83b5e18db0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2428,6 +2428,7 @@ dependencies = [
+  "rusqlite",
+  "serde",
+  "serde_json",
++ "tempfile",
+  "uuid",
+ ]
+ 
+diff --git a/storage/record-store/Cargo.toml b/storage/record-store/Cargo.toml
+index 767b1ce2394e6a30739f8d30eb060557fe1f1186..14055aedf06ad7e00bc28568773fe92b6e4a7610 100644
+--- a/storage/record-store/Cargo.toml
++++ b/storage/record-store/Cargo.toml
+@@ -7,6 +7,7 @@ publish = false
+ 
+ [features]
+ jsonl-frame-io = ["dep:memchr"]
++object-io = ["dep:ring", "dep:uuid", "uuid/v4"]
+ sealed-jsonl = ["dep:ring", "dep:serde", "dep:serde_json", "dep:uuid"]
+ sqlite-row-io = ["dep:rusqlite"]
+ 
+@@ -18,3 +19,6 @@ rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled
+ serde = { version = "1", features = ["derive"], optional = true }
+ serde_json = { version = "1", optional = true }
+ uuid = { version = "1", optional = true }
++
++[dev-dependencies]
++tempfile = "3"
+diff --git a/storage/record-store/src/lib.rs b/storage/record-store/src/lib.rs
+index b1ee0e59ee299c3190c9bf916b67df25ec54a375..02a16f4b371a43e57f4d110c39dbdae22f59fc9f 100644
+--- a/storage/record-store/src/lib.rs
++++ b/storage/record-store/src/lib.rs
+@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
+ #[cfg(feature = "jsonl-frame-io")]
+ pub mod jsonl_frames;
+ mod lease;
++#[cfg(feature = "object-io")]
++pub mod object_io;
+ #[cfg(feature = "sealed-jsonl")]
+ pub mod sealed_jsonl;
+ #[cfg(feature = "sqlite-row-io")]
+diff --git a/storage/record-store/src/object_io.rs b/storage/record-store/src/object_io.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ec6fc853509683e81a128d84cf3f6041927fff4
+--- /dev/null
++++ b/storage/record-store/src/object_io.rs
+@@ -0,0 +1,195 @@
++//! Atomic writes, bounded reads, and digests for local storage objects.
++use crate::{create_dir_all_durable, sync_directory};
++use anyhow::{Context, Result, bail, ensure};
++use ring::digest::{SHA256, digest};
++use std::{
++    fs::{File, OpenOptions},
++    io::{Read, Write},
++    path::Path,
++};
++
++pub fn sha256_hex(bytes: &[u8]) -> String {
++    digest_hex(digest(&SHA256, bytes))
++}
++
++const HEX: &[u8; 16] = b"0123456789abcdef";
++
++pub fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
++    digest_matches(digest(&SHA256, bytes), expected)
++}
++
++pub fn digest_matches(digest: ring::digest::Digest, expected: &str) -> bool {
++    let expected = expected.as_bytes();
++    expected.len() == digest.as_ref().len() * 2
++        && digest
++            .as_ref()
++            .iter()
++            .zip(expected.chunks_exact(2))
++            .all(|(&byte, hex)| {
++                hex[0] == HEX[(byte >> 4) as usize] && hex[1] == HEX[(byte & 0x0f) as usize]
++            })
++}
++
++pub fn digest_hex(digest: ring::digest::Digest) -> String {
++    let mut encoded = String::with_capacity(digest.as_ref().len() * 2);
++    append_digest_hex(&mut encoded, digest);
++    encoded
++}
++
++pub fn append_digest_hex(encoded: &mut String, digest: ring::digest::Digest) {
++    for &byte in digest.as_ref() {
++        encoded.push(char::from(HEX[(byte >> 4) as usize]));
++        encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
++    }
++}
++
++pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
++    let parent = path.parent().context("storage object has no parent")?;
++    create_dir_all_durable(parent)?;
++    let temp = parent.join(format!(".storage-{}.tmp", uuid::Uuid::new_v4()));
++    let result = (|| {
++        let mut file = OpenOptions::new()
++            .create_new(true)
++            .write(true)
++            .open(&temp)?;
++        file.write_all(bytes)?;
++        file.sync_all()?;
++        std::fs::rename(&temp, path)?;
++        sync_directory(parent)
++    })();
++    if result.is_err() {
++        let _ = std::fs::remove_file(temp);
++    }
++    result
++}
++
++fn open_regular(path: &Path) -> Result<File> {
++    open_regular_with_metadata(path).map(|(file, _)| file)
++}
++
++fn open_regular_with_metadata(path: &Path) -> Result<(File, std::fs::Metadata)> {
++    let file = File::open(path)?;
++    let metadata = file.metadata()?;
++    ensure!(metadata.is_file(), "storage object must be a regular file");
++    Ok((file, metadata))
++}
++
++/// Compare an existing object without retaining a second copy. Read through to
++/// EOF (or maximum + 1) even after a mismatch so size and I/O errors still win.
++pub fn bounded_file_eq(path: &Path, expected: &[u8], maximum: usize) -> Result<bool> {
++    let mut file = open_regular(path)?.take(maximum as u64 + 1);
++    let mut buffer = [0; 16 * 1024];
++    let mut remaining = Some(expected);
++    let mut total = 0;
++    loop {
++        let count = match file.read(&mut buffer) {
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
++            result => result?,
++        };
++        if count == 0 {
++            break;
++        }
++        total += count;
++        remaining = remaining.and_then(|rest| rest.strip_prefix(&buffer[..count]));
++    }
++    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
++    Ok(remaining == Some(&[]))
++}
++
++/// Fill the caller's buffer, then count any trailing bytes through EOF or
++/// maximum + 1. Preserve late I/O and limit errors before the caller checks size.
++pub fn bounded_read_into(path: &Path, maximum: usize, output: &mut [u8]) -> Result<usize> {
++    read_bounded_into(open_regular(path)?, maximum, output)
++}
++
++fn read_bounded_into(reader: impl Read, maximum: usize, output: &mut [u8]) -> Result<usize> {
++    let mut reader = reader.take(maximum as u64 + 1);
++    let mut read = |buffer: &mut [u8]| loop {
++        match reader.read(buffer) {
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
++            result => break result,
++        }
++    };
++    let mut total = 0;
++    while total < output.len() {
++        let count = read(&mut output[total..])?;
++        if count == 0 {
++            break;
++        }
++        total += count;
++    }
++    // On an exact fill, check for EOF without allocating a discard buffer.
++    if total == output.len() && read(&mut [0])? != 0 {
++        total += 1;
++        let mut trailing = [0; 8 * 1024];
++        loop {
++            let count = read(&mut trailing)?;
++            if count == 0 {
++                break;
++            }
++            total += count;
++        }
++    }
++    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
++    Ok(total)
++}
++
++pub fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
++    open_bounded(path, maximum, None)
++}
++
++pub fn bounded_read_with_size_hint(
++    path: &Path,
++    maximum: usize,
++    max_hint: usize,
++) -> Result<Vec<u8>> {
++    open_bounded(path, maximum, Some(max_hint))
++}
++
++fn open_bounded(path: &Path, maximum: usize, max_hint: Option<usize>) -> Result<Vec<u8>> {
++    let (file, metadata) = open_regular_with_metadata(path)?;
++    // The existing length is an allocation hint from the same file, not an
++    // admission check. Large or uncertain reads keep the original growth path.
++    let capacity = match max_hint {
++        Some(hint) if metadata.len() <= hint.min(maximum) as u64 => metadata.len() as usize,
++        _ => 0,
++    };
++    read_bounded(file, maximum, capacity)
++}
++
++fn read_bounded(file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
++    let mut bytes = Vec::with_capacity(capacity);
++    file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
++    if bytes.len() > maximum {
++        bail!("storage object exceeds {maximum} bytes");
++    }
++    Ok(bytes)
++}
++
++#[cfg(test)]
++#[test]
++fn bounded_read_checks_actual_bytes_after_an_ordinary_size_change() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("record");
++    std::fs::write(&path, b"initial bytes").unwrap();
++    let source = File::open(&path).unwrap();
++    let size = source.metadata().unwrap().len() as usize;
++    OpenOptions::new()
++        .write(true)
++        .open(&path)
++        .unwrap()
++        .set_len(3)
++        .unwrap();
++    assert_eq!(read_bounded(source, 64, size).unwrap(), b"ini");
++
++    let source = File::open(&path).unwrap();
++    let size = source.metadata().unwrap().len() as usize;
++    OpenOptions::new()
++        .append(true)
++        .open(&path)
++        .unwrap()
++        .write_all(b" larger")
++        .unwrap();
++    assert_eq!(read_bounded(source, 64, size).unwrap(), b"ini larger");
++    assert!(read_bounded(File::open(&path).unwrap(), 4, size).is_err());
++}
+diff --git a/storage/session-storage/Cargo.toml b/storage/session-storage/Cargo.toml
+index 91794b88651203e3fcd0e6dbaf7b5ce6e983bfe0..c8498e0f1e2283f79754461e343eeaf1bb8ef8f4 100644
+--- a/storage/session-storage/Cargo.toml
++++ b/storage/session-storage/Cargo.toml
+@@ -9,7 +9,7 @@ publish = false
+ private-record-store = ["record-store/sealed-jsonl"]
+ 
+ [dependencies]
+-record-store = { path = "../record-store", features = ["jsonl-frame-io", "sqlite-row-io"] }
++record-store = { path = "../record-store", features = ["jsonl-frame-io", "object-io", "sqlite-row-io"] }
+ proteus-contracts = { workspace = true }
+ proteus-session-semantics = { workspace = true }
+ anyhow = "1"
+diff --git a/storage/session-storage/src/io.rs b/storage/session-storage/src/io.rs
+index e3b1c706d34e52351fe25e9ba19dc0780387a02f..bd7c34e14f7e8ce12a43cdee842cd2c5894f14da 100644
+--- a/storage/session-storage/src/io.rs
++++ b/storage/session-storage/src/io.rs
+@@ -1,12 +1,11 @@
+-//! Durable, bounded local I/O shared by both independent journal backends.
+-use anyhow::{Context, Result, bail, ensure};
+-pub(crate) use record_store::{create_dir_all_durable, sync_directory};
+-use ring::digest::{SHA256, digest};
+-use std::{
+-    fs::{File, OpenOptions},
+-    io::{Read, Write},
+-    path::Path,
++//! Session journal framing and encoded record size limits.
++use anyhow::{Context, Result, ensure};
++pub(crate) use record_store::object_io::{
++    append_digest_hex, atomic_write, bounded_file_eq, bounded_read, bounded_read_into,
++    bounded_read_with_size_hint, digest_hex, digest_matches, sha256_hex, sha256_matches,
+ };
++pub(crate) use record_store::{create_dir_all_durable, sync_directory};
++use std::{fs::OpenOptions, io::Write, path::Path};
+ 
+ pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+ 
+@@ -29,61 +28,6 @@ pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
+     Ok(count.0)
+ }
+ 
+-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+-    digest_hex(digest(&SHA256, bytes))
+-}
+-
+-const HEX: &[u8; 16] = b"0123456789abcdef";
+-
+-pub(crate) fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+-    digest_matches(digest(&SHA256, bytes), expected)
+-}
+-
+-pub(crate) fn digest_matches(digest: ring::digest::Digest, expected: &str) -> bool {
+-    let expected = expected.as_bytes();
+-    expected.len() == digest.as_ref().len() * 2
+-        && digest
+-            .as_ref()
+-            .iter()
+-            .zip(expected.chunks_exact(2))
+-            .all(|(&byte, hex)| {
+-                hex[0] == HEX[(byte >> 4) as usize] && hex[1] == HEX[(byte & 0x0f) as usize]
+-            })
+-}
+-
+-pub(crate) fn digest_hex(digest: ring::digest::Digest) -> String {
+-    let mut encoded = String::with_capacity(digest.as_ref().len() * 2);
+-    append_digest_hex(&mut encoded, digest);
+-    encoded
+-}
+-
+-pub(crate) fn append_digest_hex(encoded: &mut String, digest: ring::digest::Digest) {
+-    for &byte in digest.as_ref() {
+-        encoded.push(char::from(HEX[(byte >> 4) as usize]));
+-        encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+-    }
+-}
+-
+-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+-    let parent = path.parent().context("storage object has no parent")?;
+-    create_dir_all_durable(parent)?;
+-    let temp = parent.join(format!(".storage-{}.tmp", uuid::Uuid::new_v4()));
+-    let result = (|| {
+-        let mut file = OpenOptions::new()
+-            .create_new(true)
+-            .write(true)
+-            .open(&temp)?;
+-        file.write_all(bytes)?;
+-        file.sync_all()?;
+-        std::fs::rename(&temp, path)?;
+-        sync_directory(parent)
+-    })();
+-    if result.is_err() {
+-        let _ = std::fs::remove_file(temp);
+-    }
+-    result
+-}
+-
+ /// Append one already encoded complete frame. The writer holds the slot lock
+ /// and has restored the trusted offset before encoding. Publish the returned
+ /// extent only after the existing file and (on creation) directory syncs.
+@@ -127,109 +71,6 @@ pub(crate) fn restore_offset(path: &Path, committed: u64) -> Result<()> {
+     }
+ }
+ 
+-fn open_regular(path: &Path) -> Result<File> {
+-    open_regular_with_metadata(path).map(|(file, _)| file)
+-}
+-
+-fn open_regular_with_metadata(path: &Path) -> Result<(File, std::fs::Metadata)> {
+-    let file = File::open(path)?;
+-    let metadata = file.metadata()?;
+-    ensure!(metadata.is_file(), "storage object must be a regular file");
+-    Ok((file, metadata))
+-}
+-
+-/// Compare an existing object without retaining a second copy. Read through to
+-/// EOF (or maximum + 1) even after a mismatch so size and I/O errors still win.
+-pub(crate) fn bounded_file_eq(path: &Path, expected: &[u8], maximum: usize) -> Result<bool> {
+-    let mut file = open_regular(path)?.take(maximum as u64 + 1);
+-    let mut buffer = [0; 16 * 1024];
+-    let mut remaining = Some(expected);
+-    let mut total = 0;
+-    loop {
+-        let count = match file.read(&mut buffer) {
+-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+-            result => result?,
+-        };
+-        if count == 0 {
+-            break;
+-        }
+-        total += count;
+-        remaining = remaining.and_then(|rest| rest.strip_prefix(&buffer[..count]));
+-    }
+-    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
+-    Ok(remaining == Some(&[]))
+-}
+-
+-/// Fill the caller's buffer, then count any trailing bytes through EOF or
+-/// maximum + 1. Preserve late I/O and limit errors before the caller checks size.
+-pub(crate) fn bounded_read_into(path: &Path, maximum: usize, output: &mut [u8]) -> Result<usize> {
+-    read_bounded_into(open_regular(path)?, maximum, output)
+-}
+-
+-fn read_bounded_into(reader: impl Read, maximum: usize, output: &mut [u8]) -> Result<usize> {
+-    let mut reader = reader.take(maximum as u64 + 1);
+-    let mut read = |buffer: &mut [u8]| loop {
+-        match reader.read(buffer) {
+-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+-            result => break result,
+-        }
+-    };
+-    let mut total = 0;
+-    while total < output.len() {
+-        let count = read(&mut output[total..])?;
+-        if count == 0 {
+-            break;
+-        }
+-        total += count;
+-    }
+-    // On an exact fill, check for EOF without allocating a discard buffer.
+-    if total == output.len() && read(&mut [0])? != 0 {
+-        total += 1;
+-        let mut trailing = [0; 8 * 1024];
+-        loop {
+-            let count = read(&mut trailing)?;
+-            if count == 0 {
+-                break;
+-            }
+-            total += count;
+-        }
+-    }
+-    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
+-    Ok(total)
+-}
+-
+-pub(crate) fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+-    open_bounded(path, maximum, None)
+-}
+-
+-pub(crate) fn bounded_read_with_size_hint(
+-    path: &Path,
+-    maximum: usize,
+-    max_hint: usize,
+-) -> Result<Vec<u8>> {
+-    open_bounded(path, maximum, Some(max_hint))
+-}
+-
+-fn open_bounded(path: &Path, maximum: usize, max_hint: Option<usize>) -> Result<Vec<u8>> {
+-    let (file, metadata) = open_regular_with_metadata(path)?;
+-    // The existing length is an allocation hint from the same file, not an
+-    // admission check. Large or uncertain reads keep the original growth path.
+-    let capacity = match max_hint {
+-        Some(hint) if metadata.len() <= hint.min(maximum) as u64 => metadata.len() as usize,
+-        _ => 0,
+-    };
+-    read_bounded(file, maximum, capacity)
+-}
+-
+-fn read_bounded(file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
+-    let mut bytes = Vec::with_capacity(capacity);
+-    file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
+-    if bytes.len() > maximum {
+-        bail!("storage object exceeds {maximum} bytes");
+-    }
+-    Ok(bytes)
+-}
+-
+ #[cfg(test)]
+ #[test]
+ fn encoded_bytes_matches_compact_json_after_deserialization() {
+@@ -275,34 +116,6 @@ fn bounded_read_small_hint_preserves_empty_limits_and_object_checks() {
+     }
+ }
+ 
+-#[cfg(test)]
+-#[test]
+-fn bounded_read_checks_actual_bytes_after_an_ordinary_size_change() {
+-    let dir = tempfile::tempdir().unwrap();
+-    let path = dir.path().join("record");
+-    std::fs::write(&path, b"initial bytes").unwrap();
+-    let source = File::open(&path).unwrap();
+-    let size = source.metadata().unwrap().len() as usize;
+-    OpenOptions::new()
+-        .write(true)
+-        .open(&path)
+-        .unwrap()
+-        .set_len(3)
+-        .unwrap();
+-    assert_eq!(read_bounded(source, 64, size).unwrap(), b"ini");
+-
+-    let source = File::open(&path).unwrap();
+-    let size = source.metadata().unwrap().len() as usize;
+-    OpenOptions::new()
+-        .append(true)
+-        .open(&path)
+-        .unwrap()
+-        .write_all(b" larger")
+-        .unwrap();
+-    assert_eq!(read_bounded(source, 64, size).unwrap(), b"ini larger");
+-    assert!(read_bounded(File::open(&path).unwrap(), 4, size).is_err());
+-}
+-
+ #[cfg(test)]
+ #[test]
+ fn sha256_hex_matches_persisted_lowercase_format() {
