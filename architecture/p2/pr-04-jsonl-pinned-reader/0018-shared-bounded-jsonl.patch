@@ -1,0 +1,260 @@
+diff --git a/storage/record-store/Cargo.toml b/storage/record-store/Cargo.toml
+index 14055aedf06ad7e00bc28568773fe92b6e4a7610..e7547741688b9efb5b5a8c32f4d9fd2fc17e67f6 100644
+--- a/storage/record-store/Cargo.toml
++++ b/storage/record-store/Cargo.toml
+@@ -8,7 +8,7 @@ publish = false
+ [features]
+ jsonl-frame-io = ["dep:memchr"]
+ object-io = ["dep:ring", "dep:uuid", "uuid/v4"]
+-sealed-jsonl = ["dep:ring", "dep:serde", "dep:serde_json", "dep:uuid"]
++sealed-jsonl = ["dep:memchr", "dep:ring", "dep:serde", "dep:serde_json", "dep:uuid"]
+ sqlite-row-io = ["dep:rusqlite"]
+ 
+ [dependencies]
+diff --git a/storage/record-store/src/bounded_jsonl.rs b/storage/record-store/src/bounded_jsonl.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..103f62c773d660d15be9c49300934627cb9bd671
+--- /dev/null
++++ b/storage/record-store/src/bounded_jsonl.rs
+@@ -0,0 +1,58 @@
++//! One bounded physical candidate reader, shared by both LF formats.
++
++use std::io::{self, BufRead};
++
++use anyhow::Result;
++
++// This is an allocation retention cap, not a record size limit.
++const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
++
++/// Visit one candidate with its literal LF, if present. The selected codec
++/// must reject a partial or oversized frame. None means no bytes were read.
++pub(crate) fn with_bounded_lf_frame<T>(
++    reader: &mut impl BufRead,
++    spill: &mut Vec<u8>,
++    max_frame_bytes: usize,
++    visit: impl FnOnce(&[u8]) -> Result<T>,
++) -> Result<Option<T>> {
++    let cap = max_frame_bytes.saturating_add(1);
++    match reader.fill_buf() {
++        Ok(bytes) => {
++            let inspected = &bytes[..bytes.len().min(cap)];
++            if let Some(end) = memchr::memchr(b'\n', inspected)
++                && end < max_frame_bytes
++            {
++                let count = end + 1;
++                let result = visit(&inspected[..count]);
++                reader.consume(count);
++                return result.map(Some);
++            }
++
++            spill.clear();
++            if inspected.is_empty() {
++                return Ok(None);
++            }
++            // These bytes contain no usable complete frame. Keep them once,
++            // then resume read_until at the first byte not already inspected.
++            let count = inspected.len();
++            spill.extend_from_slice(inspected);
++            reader.consume(count);
++        }
++        // The bounded read_until below retries interrupted reads.
++        Err(error) if error.kind() == io::ErrorKind::Interrupted => spill.clear(),
++        Err(error) => return Err(error.into()),
++    }
++
++    let remaining = cap - spill.len();
++    if remaining != 0 {
++        io::Read::take(reader, remaining as u64).read_until(b'\n', spill)?;
++    }
++    if spill.is_empty() {
++        return Ok(None);
++    }
++    let result = visit(spill);
++    if spill.capacity() > MAX_RETAINED_LINE_CAPACITY {
++        *spill = Vec::new();
++    }
++    result.map(Some)
++}
+diff --git a/storage/record-store/src/jsonl_frames.rs b/storage/record-store/src/jsonl_frames.rs
+index fd07c68de8f95f1e8748173f5387c8eccaa4fc31..8668dd78791206dd7d2daf06b8f92335b1842312 100644
+--- a/storage/record-store/src/jsonl_frames.rs
++++ b/storage/record-store/src/jsonl_frames.rs
+@@ -1,5 +1,5 @@
+ //! Physical append, recovery and pinned reading for complete LF frames.
+-use crate::sync_directory;
++use crate::{bounded_jsonl::with_bounded_lf_frame, sync_directory};
+ use anyhow::{Context, Result, bail, ensure};
+ use std::{
+     fs::{File, Metadata, OpenOptions},
+@@ -78,10 +78,6 @@ pub fn restore_offset(path: &Path, committed: u64) -> Result<()> {
+     }
+ }
+ 
+-// This is a retention cap, not a journal record limit. Ordinary buffered
+-// fallback lines may require two allocations before settling at this size.
+-const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
+-
+ pub enum ReadFrame<T> {
+     /// No file was open when this snapshot was pinned.
+     Absent,
+@@ -221,52 +217,23 @@ impl PinnedLfFrames {
+         let Some(reader) = &mut self.file else {
+             return Ok(ReadFrame::Absent);
+         };
+-        let decode = |line: &[u8]| -> Result<ReadFrame<T>> {
+-            ensure!(
+-                line.len() <= max_frame_bytes,
+-                "journal line exceeds maximum"
+-            );
++        let frame = with_bounded_lf_frame(reader, line, max_frame_bytes, |line| {
++            ensure!(line.len() <= max_frame_bytes, "journal line exceeds maximum");
+             let Some(payload) = line.strip_suffix(b"\n") else {
+                 bail!("journal snapshot lost a complete line");
+             };
+             self.consumed += line.len() as u64;
+-            decode_frame(line, payload).map(ReadFrame::Decoded)
+-        };
+-
+-        // Borrow only complete lines. The buffered file remains the same pinned
+-        // source used by read_until, and no extra storage lives on the snapshot.
+-        match reader.fill_buf() {
+-            Ok(bytes) => {
+-                if let Some(end) = memchr::memchr(b'\n', bytes)
+-                    && end < max_frame_bytes
+-                {
+-                    let count = end + 1;
+-                    let result = decode(&bytes[..count]);
+-                    reader.consume(count);
+-                    return result;
+-                }
++            decode_frame(line, payload)
++        })?;
++        match frame {
++            Some(decoded) => Ok(ReadFrame::Decoded(decoded)),
++            None => {
++                ensure!(
++                    self.consumed == self.length && reader.get_ref().limit() == 0,
++                    "journal shortened during snapshot read"
++                );
++                Ok(ReadFrame::End)
+             }
+-            // read_until already retries interrupted reads.
+-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+-            Err(err) => return Err(err.into()),
+-        }
+-        line.clear();
+-        // Bound even a malicious unterminated line before allocation reaches file size.
+-        let count = reader
+-            .by_ref()
+-            .take(max_frame_bytes.saturating_add(1) as u64)
+-            .read_until(b'\n', line)?;
+-        if count == 0 {
+-            ensure!(
+-                self.consumed == self.length && reader.get_ref().limit() == 0,
+-                "journal shortened during snapshot read"
+-            );
+-            return Ok(ReadFrame::End);
+-        }
+-        let result = decode(line);
+-        if line.capacity() > MAX_RETAINED_LINE_CAPACITY {
+-            *line = Vec::new();
+         }
+-        result
+     }
+ }
+diff --git a/storage/record-store/src/lib.rs b/storage/record-store/src/lib.rs
+index 29d6d226cd9670cf4bc816ad9cafecea822b30c2..ed64e463679821b84e80832586c01ebcaf349e56 100644
+--- a/storage/record-store/src/lib.rs
++++ b/storage/record-store/src/lib.rs
+@@ -3,6 +3,8 @@ use std::{fs::File, path::Path};
+ 
+ use anyhow::{Context, Result};
+ 
++#[cfg(any(feature = "jsonl-frame-io", feature = "sealed-jsonl"))]
++mod bounded_jsonl;
+ #[cfg(feature = "jsonl-frame-io")]
+ pub mod jsonl_frames;
+ mod lease;
+diff --git a/storage/record-store/src/sealed_jsonl.rs b/storage/record-store/src/sealed_jsonl.rs
+index 17de315a74dbe72c5ad928b095a50e27eb681950..bf86e4519d021e8162e1ef2d26588594bd628366 100644
+--- a/storage/record-store/src/sealed_jsonl.rs
++++ b/storage/record-store/src/sealed_jsonl.rs
+@@ -14,7 +14,7 @@ use ring::digest::{self, SHA256};
+ use serde::Deserialize;
+ use uuid::Uuid;
+ 
+-use crate::sync_directory;
++use crate::{bounded_jsonl::with_bounded_lf_frame, sync_directory};
+ 
+ /// Static layout selected by the trusted adapter, never inferred from a file.
+ #[derive(Clone, Copy)]
+@@ -281,25 +281,25 @@ impl RecordFile {
+         let mut input = BufReader::new(&mut file);
+         let mut line = Vec::new();
+         for sequence in 1..=n {
+-            line.clear();
+-            (&mut input)
+-                .take((id.layout.max_frame_bytes + 1) as u64)
+-                .read_until(b'\n', &mut line)?;
+-            let view = frame_view(&line, sequence, id.layout)?;
+-            let key = view.key;
+-            validate(view)?;
+-            let frame = FrameRef {
+-                sequence,
+-                offset,
+-                size: line.len(),
+-                hash: digest::digest(&SHA256, &line),
+-            };
+-            ensure!(
+-                frames.insert(key, frame).is_none(),
+-                "duplicate RecordStore frame key"
+-            );
+-            hash.update(&line);
+-            offset += line.len() as u64;
++            with_bounded_lf_frame(&mut input, &mut line, id.layout.max_frame_bytes, |line| {
++                let view = frame_view(line, sequence, id.layout)?;
++                let key = view.key;
++                validate(view)?;
++                let frame = FrameRef {
++                    sequence,
++                    offset,
++                    size: line.len(),
++                    hash: digest::digest(&SHA256, line),
++                };
++                ensure!(
++                    frames.insert(key, frame).is_none(),
++                    "duplicate RecordStore frame key"
++                );
++                hash.update(line);
++                offset += line.len() as u64;
++                Ok(())
++            })?
++            .context("invalid RecordStore frame key")?;
+         }
+         ensure!(
+             offset == end && hex(hash.clone().finish().as_ref()) == want,
+@@ -398,13 +398,17 @@ impl RecordFile {
+             let mut hash = digest::Context::new(&SHA256);
+             let mut line = Vec::new();
+             for sequence in 1..=head {
+-                line.clear();
+-                (&mut input)
+-                    .take((self.identity.layout.max_frame_bytes + 1) as u64)
+-                    .read_until(b'\n', &mut line)?;
+-                let view = frame_view(&line, sequence, self.identity.layout)?;
+-                hash.update(&line);
+-                visit(view)?;
++                with_bounded_lf_frame(
++                    &mut input,
++                    &mut line,
++                    self.identity.layout.max_frame_bytes,
++                    |line| {
++                        let view = frame_view(line, sequence, self.identity.layout)?;
++                        hash.update(line);
++                        visit(view)
++                    },
++                )?
++                .context("invalid RecordStore frame key")?;
+             }
+             ensure!(
+                 input.fill_buf()?.is_empty()

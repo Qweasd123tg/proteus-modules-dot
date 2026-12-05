@@ -1,0 +1,265 @@
+diff --git a/storage/record-store/tests/lf_adapter_parity.rs b/storage/record-store/tests/lf_adapter_parity.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b790abe3d7a8a8d87e380b31d54b586f25bdfce
+--- /dev/null
++++ b/storage/record-store/tests/lf_adapter_parity.rs
+@@ -0,0 +1,259 @@
++#![cfg(all(unix, feature = "jsonl-frame-io", feature = "sealed-jsonl"))]
++//! Identical caller-level observations on both the old and the shared reader.
++use anyhow::Result;
++use record_store::{
++    jsonl_frames::{PinnedLfFrames, ReadFrame},
++    sealed_jsonl::{FrameView, RecordFile, SealBinding, SealedLayout},
++};
++use std::{
++    fs::{self, OpenOptions},
++    io::Write,
++    path::Path,
++};
++use uuid::Uuid;
++
++fn pin(path: &Path, extent: Option<u64>) -> Result<PinnedLfFrames> {
++    let (reader, version) = PinnedLfFrames::pin(path, extent, |_| Ok(()))?;
++    assert!(version.is_some());
++    Ok(reader)
++}
++
++fn public_json(reader: &mut PinnedLfFrames, scratch: &mut Vec<u8>) -> Result<ReadFrame<usize>> {
++    reader.next(scratch, 32, |line, payload| {
++        assert_eq!(line.strip_suffix(b"\n"), Some(payload));
++        let _: serde_json::Value = serde_json::from_slice(payload)?;
++        Ok(line.len())
++    })
++}
++
++#[test]
++fn public_cold_complete_and_warm_partial_have_distinct_boundaries() -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("journal");
++    let valid = b"[1]\r\n";
++    let torn = b"{\"x\":";
++    let mut bytes = [valid.as_slice(), torn.as_slice()].concat();
++    fs::write(&path, &bytes)?;
++    let mut spill = Vec::new();
++
++    // Cold discovery ignores the incomplete suffix; there is no repair.
++    let mut cold = pin(&path, None)?;
++    assert_eq!(cold.length(), valid.len() as u64);
++    assert!(matches!(
++        public_json(&mut cold, &mut spill)?,
++        ReadFrame::Decoded(5)
++    ));
++    assert!(matches!(
++        public_json(&mut cold, &mut spill)?,
++        ReadFrame::End
++    ));
++    assert_eq!(fs::read(&path)?, bytes);
++
++    // A valid old extent is still exactly its prefix despite a longer file.
++    let mut warm = pin(&path, Some(valid.len() as u64))?;
++    assert!(matches!(
++        public_json(&mut warm, &mut spill)?,
++        ReadFrame::Decoded(5)
++    ));
++    let mut visited = Vec::new();
++    warm.visit_fixed_prefix(|branch| visited.extend_from_slice(branch))?;
++    assert_eq!(visited.as_slice(), valid.as_slice());
++    assert!(matches!(
++        public_json(&mut warm, &mut spill)?,
++        ReadFrame::End
++    ));
++    warm.position(0)?;
++    assert!(matches!(
++        public_json(&mut warm, &mut spill)?,
++        ReadFrame::Decoded(5)
++    ));
++
++    // If a caller presents a warm extent ending inside a row, the same raw
++    // bytes cannot be treated as a clean EOF or passed to the JSON decoder.
++    let mut partial = pin(&path, Some(bytes.len() as u64))?;
++    assert!(matches!(
++        public_json(&mut partial, &mut spill)?,
++        ReadFrame::Decoded(5)
++    ));
++    let Err(error) = partial.next::<()>(&mut spill, 32, |_, _| {
++        panic!("incomplete row reached public decoder")
++    }) else {
++        panic!("pinned partial extents must be rejected")
++    };
++    assert!(error.to_string().contains("lost a complete line"));
++    assert_eq!(partial.offset(), valid.len() as u64);
++
++    // A literal LF after invalid JSON is nevertheless a complete raw record;
++    // it must reach caller validation, unlike the torn case above.
++    bytes.push(b'\n');
++    fs::write(&path, &bytes)?;
++    for extent in [None, Some(bytes.len() as u64)] {
++        let mut complete = pin(&path, extent)?;
++        assert!(matches!(
++            public_json(&mut complete, &mut spill)?,
++            ReadFrame::Decoded(5)
++        ));
++        let mut callback = 0;
++        let malformed = complete.next::<()>(&mut spill, 32, |raw, payload| {
++            callback += 1;
++            assert_eq!(raw, &bytes[valid.len()..]);
++            assert_eq!(payload, torn);
++            let _: serde_json::Value = serde_json::from_slice(payload)?;
++            Ok(())
++        });
++        assert!(malformed.is_err());
++        assert_eq!(callback, 1);
++        assert_eq!(complete.offset(), bytes.len() as u64);
++        assert!(matches!(
++            public_json(&mut complete, &mut spill)?,
++            ReadFrame::End
++        ));
++    }
++    assert_eq!(fs::read(&path)?, bytes);
++    Ok(())
++}
++
++#[test]
++fn public_straddle_and_cap_include_the_final_lf() -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("journal");
++    let mut raw = vec![b' '; 64 * 1024 + 1];
++    raw.push(b'\n'); // more than the pinned reader's entire fill window
++    fs::write(&path, &raw)?;
++    let mut scratch = Vec::new();
++    let mut accepted = pin(&path, None)?;
++    assert!(matches!(
++        accepted.next(&mut scratch, raw.len(), |line, payload| {
++            assert_eq!(line, raw.as_slice());
++            assert_eq!(payload, &raw[..raw.len()-1]);
++            Ok(line.len())
++        })?,
++        ReadFrame::Decoded(size) if size == raw.len()
++    ));
++    assert!(accepted.at_pinned_end());
++
++    for cap in [16, raw.len() - 1] {
++        let mut oversized = pin(&path, None)?;
++        let Err(error) = oversized.next::<()>(&mut scratch, cap, |_, _| {
++            panic!("oversized row reached public decoder")
++        }) else {
++            panic!("cap includes the LF")
++        };
++        assert!(error.to_string().contains("exceeds maximum"));
++        assert_eq!(oversized.offset(), 0);
++    }
++    assert_eq!(fs::read(&path)?, raw);
++    Ok(())
++}
++
++fn seal(cap: usize) -> SealBinding {
++    SealBinding {
++        scope: Uuid::from_u128(10),
++        log_id: Uuid::from_u128(11),
++        incarnation: Uuid::from_u128(12),
++        layout: SealedLayout::new("lf-witness/v1", "records.jsonl", 2, cap),
++    }
++}
++
++fn parse(frame: FrameView<'_>) -> Result<()> {
++    let _: serde_json::Value = serde_json::from_slice(frame.body)?;
++    Ok(())
++}
++
++#[test]
++fn sealed_complete_invalid_body_and_unsealed_suffix_are_not_torn_repair() -> Result<()> {
++    // Keep the body comparator separate from structural LF frame validity.
++    let complete = tempfile::tempdir()?;
++    let id = seal(256);
++    let key = Uuid::from_u128(1);
++    let path = complete.path().join("records.jsonl");
++    let mut writer = RecordFile::create(complete.path(), &id)?;
++    // Synthetic fixture only: writer callback deliberately does not decode.
++    writer.append(key, b"bad-json", |_, _| Ok(()))?;
++    drop(writer);
++
++    let original = fs::read(&path)?;
++    let mut applied = 0;
++    assert!(
++        RecordFile::reopen(complete.path(), &id, false, |frame| {
++            applied += 1;
++            assert_eq!(frame.body, b"bad-json");
++            parse(frame)
++        })
++        .is_err()
++    );
++    assert_eq!(applied, 1);
++    assert_eq!(fs::read(&path)?, original);
++
++    // An extra suffix outside the authenticated extent is never repaired here,
++    // whether it already contains LF or is an interrupted final fragment.
++    for suffix in [b"bad-json\n".as_slice(), b"{\"partial\":".as_slice()] {
++        let slot = tempfile::tempdir()?;
++        let path = slot.path().join("records.jsonl");
++        let mut writer = RecordFile::create(slot.path(), &id)?;
++        writer.append(key, b"0", |_, _| Ok(()))?;
++        drop(writer);
++        OpenOptions::new()
++            .append(true)
++            .open(&path)?
++            .write_all(suffix)?;
++
++        let original = fs::read(&path)?;
++        let error = RecordFile::reopen(slot.path(), &id, false, |_| {
++            panic!("out-of-seal suffix must fail before exposing any body")
++        })
++        .err()
++        .expect("reader cannot silently adopt or repair a suffix");
++        assert!(error.to_string().contains("suffix missing or unconfirmed"));
++        assert_eq!(fs::read(&path)?, original);
++    }
++    Ok(())
++}
++
++#[test]
++fn sealed_oversized_row_rejects_even_if_total_committed_extent_fits() -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("records.jsonl");
++    let k1 = Uuid::from_u128(1);
++    let k2 = Uuid::from_u128(2);
++    let short = b"0";
++    let mut long = vec![b' '; 32];
++    long[0] = b'0'; // valid JSON body with legal trailing whitespace
++    let line_len = |key: Uuid, seq: usize, body: &[u8]| {
++        format!(r#"{{"id":"{key}","seq":{seq},"record":"#).len() + body.len() + 2
++    };
++    let max = line_len(k2, 2, &long);
++    assert!(line_len(k1, 1, short) + max <= 2 * (max - 1));
++    let wide = seal(max);
++    let narrow = seal(max - 1);
++    let mut writer = RecordFile::create(dir.path(), &wide)?;
++    writer.append(k1, short, |_, _| Ok(()))?;
++    writer.append(k2, &long, |_, _| Ok(()))?;
++    drop(writer);
++
++    let original = fs::read(&path)?;
++    let mut reopened = RecordFile::reopen(dir.path(), &wide, false, parse)?;
++    let mut bodies = 0;
++    assert_eq!(
++        reopened.visit_verified(|frame| {
++            bodies += 1;
++            parse(frame)
++        })?,
++        2
++    );
++    assert_eq!(bodies, 2);
++    drop(reopened);
++
++    let mut visible = 0;
++    let error = RecordFile::reopen(dir.path(), &narrow, false, |frame| {
++        visible += 1;
++        assert_eq!(frame.body, short);
++        parse(frame)
++    })
++    .err()
++    .expect("the second row exceeds the individual LF bound");
++    assert!(error.to_string().contains("oversized RecordStore frame"));
++    assert_eq!(visible, 1, "only the short row may reach the caller");
++    assert_eq!(fs::read(&path)?, original);
++    Ok(())
++}
