@@ -1,0 +1,486 @@
+diff --git a/components/session-storage-module/src/record_store/jsonl.rs b/components/session-storage-module/src/record_store/jsonl.rs
+index 285f00dd67220725a1c097568682db43ecebdac6..46f6da3f3eb3c717b16e3e8ace4ab778aca0fcdd 100644
+--- a/components/session-storage-module/src/record_store/jsonl.rs
++++ b/components/session-storage-module/src/record_store/jsonl.rs
+@@ -12,6 +12,7 @@ use ::record_store::{
+     sync_directory,
+ };
+ use anyhow::{Context, Result, ensure};
++use uuid::Uuid;
+ use proteus_contracts::record_store::{
+     AcceptedRead, AppendAccepted, ReadAccepted, RecordStoreFormat, RecordStoreInit,
+     RecordStoreMode, RecordStoreReceipt,
+@@ -36,8 +37,13 @@ const LAYOUT: SealedLayout = SealedLayout::new(
+ 
+ // The same reserved slot/name, but the authenticated header selects a
+ // different domain. Never infer the codec from the contents or file name.
+-const EXECUTION_LAYOUT: SealedLayout =
+-    SealedLayout::new("jsonl-execution-log/v1", "records.jsonl", 2, 1280);
++const EXECUTION_ROWS: usize = 2;
++const EXECUTION_LAYOUT: SealedLayout = SealedLayout::new(
++    "jsonl-execution-log/v1",
++    "records.jsonl",
++    EXECUTION_ROWS as u64,
++    1280,
++);
+ 
+ type FactRow = ExecutionRow<AggregateExecutionFact>;
+ 
+@@ -70,6 +76,73 @@ pub(super) struct JsonlRecordStore {
+     writer: Mutex<Option<Writer>>,
+ }
+ 
++/// A short shared lease protects each admission/page, not the gap between
++/// them. Retain unleased directory/lock descriptors so inode reuse cannot
++/// disguise a retired slot; the RecordFile itself pins the record inode.
++pub(super) struct ExecutionSnapshot<'a> {
++    store: &'a JsonlRecordStore,
++    slot_inode: File,
++    lock_inode: File,
++    file: RecordFile,
++    rows: Vec<(Uuid, Vec<u8>)>,
++    invalid: bool,
++}
++
++pub(super) struct ExecutionPage {
++    pub(super) rows: Vec<(u64, Uuid, FactRow)>,
++    pub(super) head: u64,
++    pub(super) eof: bool,
++}
++
++impl ExecutionSnapshot<'_> {
++    fn check_slot(&self, slot: &Path) -> Result<()> {
++        ensure!(
++            same_directory(slot, &self.slot_inode)?,
++            "ExecutionLog snapshot slot changed"
++        );
++        check_same_lock(&ownership_path(slot)?, &self.lock_inode)
++    }
++
++    pub(super) fn page(&mut self, after: u64, limit: usize) -> Result<ExecutionPage> {
++        ensure!(!self.invalid, "ExecutionLog snapshot invalidated");
++        ensure!(
++            (1..=EXECUTION_ROWS).contains(&limit),
++            "invalid ExecutionLog page limit"
++        );
++        let head = self.rows.len();
++        let start = usize::try_from(after)?;
++        ensure!(start <= head, "ExecutionLog page starts beyond pinned head");
++        let end = (start + limit).min(head);
++        let slot = self.store.existing_slot()?;
++        // Contention alone does not invalidate a snapshot. After successfully
++        // taking the lease, identity or prefix errors permanently invalidate it.
++        let lease = ExistingLock::take(&slot, false)?;
++        let result = (|| {
++            self.check_slot(&slot)?;
++            self.store.check_layout(&slot)?;
++            self.file.refresh_read_snapshot()?;
++            let rows = self.rows[start..end]
++                .iter()
++                .enumerate()
++                .map(|(i, (key, bytes))| {
++                    Ok(((start + i + 1) as u64, *key, FactRow::decode(bytes)?))
++                })
++                .collect::<Result<_>>()?;
++            check_same_lock(&ownership_path(&slot)?, &lease.file)?;
++            self.check_slot(&slot)?;
++            Ok(ExecutionPage {
++                rows,
++                head: head as u64,
++                eof: end == head,
++            })
++        })();
++        if result.is_err() {
++            self.invalid = true;
++        }
++        result
++    }
++}
++
+ // Drop the pinned file/index before releasing the lease which protects it.
+ struct Writer {
+     file: RecordFile,
+@@ -119,6 +192,23 @@ fn regular_unique(metadata: &fs::Metadata) -> bool {
+     }
+ }
+ 
++fn same_directory(path: &Path, file: &File) -> Result<bool> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        let named = fs::symlink_metadata(path)?;
++        let opened = file.metadata()?;
++        Ok(named.is_dir()
++            && opened.is_dir()
++            && (named.dev(), named.ino()) == (opened.dev(), opened.ino()))
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = (path, file);
++        Ok(false)
++    }
++}
++
+ fn check_same_lock(path: &Path, file: &File) -> Result<()> {
+     let named = fs::symlink_metadata(path)?;
+     let opened = file.metadata()?;
+@@ -354,6 +444,39 @@ impl JsonlRecordStore {
+         Ok(&mut writer.file)
+     }
+ 
++    pub(super) fn pin_execution(&self) -> Result<ExecutionSnapshot<'_>> {
++        let binding = self
++            .execution
++            .context("ExecutionLog snapshot on aggregate format")?;
++        let slot = self.existing_slot()?;
++        let lock_path = ownership_path(&slot)?;
++        let lease = ExistingLock::take(&slot, false)?;
++        let slot_inode = File::open(&slot)?;
++        // A distinct open description, not a clone of the flock-bearing fd.
++        let lock_inode = File::open(&lock_path)?;
++        self.check_layout(&slot)?;
++        let mut rows = Vec::with_capacity(EXECUTION_ROWS);
++        let mut fold = ExecutionLogFold::new(binding)?;
++        let file = RecordFile::reopen(&slot, &self.identity, false, |frame| {
++            let (key, bytes) = (frame.key, frame.body);
++            fold_frame(&mut fold, frame)?;
++            rows.push((key, bytes.to_vec()));
++            Ok(())
++        })?;
++        verified_projection(fold, file.head())?;
++        let snapshot = ExecutionSnapshot {
++            store: self,
++            slot_inode,
++            lock_inode,
++            file,
++            rows,
++            invalid: false,
++        };
++        check_same_lock(&lock_path, &lease.file)?;
++        snapshot.check_slot(&slot)?;
++        Ok(snapshot)
++    }
++
+     pub(super) fn read_execution(&self, request: ReadAccepted) -> Result<ExecutionLogRead> {
+         request.validate().map_err(anyhow::Error::msg)?;
+         let binding = self
+@@ -377,8 +500,14 @@ impl JsonlRecordStore {
+                 .visit_verified(|frame| fold_frame(&mut fold, frame))?;
+             verified_projection(fold, head)
+         } else {
+-            let (file, _lease, fold) = self.open_reader()?;
+-            verified_projection(fold.context("missing ExecutionLog codec")?, file.head())
++            drop(state);
++            let page = self.pin_execution()?.page(0, EXECUTION_ROWS)?;
++            ensure!(page.eof, "ExecutionLog snapshot exceeds its admitted bound");
++            let mut fold = ExecutionLogFold::new(binding)?;
++            for (sequence, operation, row) in page.rows {
++                fold.push(sequence, operation, row)?;
++            }
++            verified_projection(fold, page.head)
+         }
+     }
+ 
+diff --git a/components/session-storage-module/src/record_store/sqlite.rs b/components/session-storage-module/src/record_store/sqlite.rs
+index dafc186452aa4e786ae25fa5ade87c96935a47fd..013e27f2c5da399cfdbfe8fe2ac099b973642c02 100644
+--- a/components/session-storage-module/src/record_store/sqlite.rs
++++ b/components/session-storage-module/src/record_store/sqlite.rs
+@@ -27,6 +27,7 @@ use ::record_store::sqlite_rows::{
+ const DATABASE: &str = "records.sqlite";
+ const FORMAT: &str = "sqlite-aggregate/v1";
+ const EXECUTION_FORMAT: &str = "sqlite-execution-log/v1";
++const MAX_EXECUTION_ROWS: u64 = 2;
+ type AggregateRow = ExecutionRow<AggregateExecutionFact>;
+ /// This type is compiled only into the private build. The root belongs to the
+ /// launcher, never the RPC request. Its filesystem guarantees (no guest can
+@@ -39,6 +40,81 @@ pub(super) struct RecordStore {
+     execution: Option<ExecutionLogBinding>,
+ }
+ 
++// This is a short local read, not a detached token or a lease on the
++// current pathname. Concurrent commits do not change its historical view.
++pub(super) struct ExecutionSnapshot {
++    db: Connection,
++    head: u64,
++    seen: u64,
++    fold: ExecutionLogFold,
++}
++
++impl ExecutionSnapshot {
++    /// Consume the partial fold on error. No page returns domain records.
++    pub(super) fn page(mut self, limit: u64) -> Result<Self> {
++        ensure!(
++            (1..=MAX_EXECUTION_ROWS).contains(&limit),
++            "invalid execution page size"
++        );
++        let page_len = limit.min(self.head - self.seen);
++        if page_len == 0 {
++            return Ok(self);
++        }
++        let target = self.seen + page_len;
++        {
++            // For the first page, inspect even invalid non-positive rows.
++            // Later pages need only seek past the last verified sequence.
++            let mut stmt = self.db.prepare(if self.seen == 0 {
++                "SELECT sequence,record_id,payload FROM journal ORDER BY sequence LIMIT ?1"
++            } else {
++                "SELECT sequence,record_id,payload FROM journal WHERE sequence>?2 ORDER BY sequence LIMIT ?1"
++            })?;
++            let mut rows = if self.seen == 0 {
++                stmt.query([i64::try_from(page_len)?])?
++            } else {
++                stmt.query(params![i64::try_from(page_len)?, i64::try_from(self.seen)?])?
++            };
++            while let Some(row) = rows.next()? {
++                let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
++                ensure!(
++                    sequence == self.seen + 1 && sequence <= target,
++                    "RecordStore sequence is invalid"
++                );
++                let key = operation_key(row)?;
++                let bytes = payload_bytes(row, 2)?;
++                self.fold.push(sequence, key, AggregateRow::decode(bytes)?)?;
++                self.seen = sequence;
++            }
++        }
++        ensure!(self.seen == target, "incomplete RecordStore prefix");
++        Ok(self)
++    }
++
++    pub(super) fn finish(self) -> Result<ExecutionProjection> {
++        // The pinned max matched head before paging. Exact writer DDL and the
++        // contiguous covered range prove EOF without another SELECT at head.
++        ensure!(self.seen == self.head, "incomplete RecordStore prefix");
++        self.fold.finish(self.head)
++    }
++
++    fn read_all(mut self) -> Result<ExecutionProjection> {
++        while self.seen < self.head {
++            self = self.page(MAX_EXECUTION_ROWS)?;
++        }
++        self.finish()
++    }
++}
++
++fn operation_key(row: &rusqlite::Row<'_>) -> Result<Uuid> {
++    let raw_key = row.get_ref(1)?.as_str()?;
++    let key = Uuid::parse_str(raw_key)?;
++    ensure!(
++        !key.is_nil() && key.to_string() == raw_key,
++        "invalid stored operation id"
++    );
++    Ok(key)
++}
++
+ impl RecordStore {
+     pub(super) fn bind(host_root: &Path, init: RecordStoreInit) -> Result<Self> {
+         init.validate().map_err(anyhow::Error::msg)?;
+@@ -73,11 +149,10 @@ impl RecordStore {
+         match init.mode {
+             RecordStoreMode::CreateNew => store.create(admission)?,
+             RecordStoreMode::OpenExisting => {
+-                let db = encoded_rows::open_pinned(&store.existing_path()?)?;
+-                if let Some(binding) = store.execution {
+-                    let (fold, head) = store.scan_execution(&db, binding, None)?;
+-                    fold.finish(head)?;
++                if store.execution.is_some() {
++                    store.pin_execution()?.read_all()?;
+                 } else {
++                    let db = encoded_rows::open_pinned(&store.existing_path()?)?;
+                     store.check_identity(&db)?;
+                 }
+             }
+@@ -208,14 +283,7 @@ impl RecordStore {
+         Ok(head)
+     }
+ 
+-    /// Authenticate the full contiguous prefix in one pinned transaction, even
+-    /// after a match. A malformed suffix is never a valid absence or a receipt.
+-    fn visit_prefix(
+-        &self,
+-        db: &Connection,
+-        limit: u64,
+-        mut visit: impl FnMut(u64, Uuid, &[u8]) -> Result<()>,
+-    ) -> Result<u64> {
++    fn committed_head(&self, db: &Connection, limit: u64) -> Result<u64> {
+         let end = self.check_identity(db)?;
+         ensure!(
+             encoded_rows::max_sequence(db)? == end,
+@@ -225,15 +293,21 @@ impl RecordStore {
+             end <= limit,
+             "RecordStore log exceeds admitted row limit"
+         );
++        Ok(end)
++    }
++
++    /// Authenticate the full contiguous prefix in one pinned transaction, even
++    /// after a match. A malformed suffix is never a valid absence or a receipt.
++    fn visit_prefix(
++        &self,
++        db: &Connection,
++        limit: u64,
++        mut visit: impl FnMut(u64, Uuid, &[u8]) -> Result<()>,
++    ) -> Result<u64> {
++        let end = self.committed_head(db, limit)?;
+         let status =
+             encoded_rows::visit_strict_prefix(db, end, PrefixRows::AllWithKey, |sequence, row| {
+-                let raw_key: &str = row.get_ref(1)?.as_str()?;
+-                let key = Uuid::parse_str(raw_key)?;
+-                ensure!(
+-                    !key.is_nil() && key.to_string() == raw_key,
+-                    "invalid stored operation id"
+-                );
+-                visit(sequence, key, payload_bytes(row, 2)?)
++                visit(sequence, operation_key(row)?, payload_bytes(row, 2)?)
+             })?;
+         match status {
+             PrefixStatus::Complete => {}
+@@ -264,7 +338,7 @@ impl RecordStore {
+         retry: Option<&[u8]>,
+     ) -> Result<(ExecutionLogFold, u64)> {
+         let mut fold = ExecutionLogFold::new(binding)?;
+-        let head = self.visit_prefix(db, 2, |sequence, key, bytes| {
++        let head = self.visit_prefix(db, MAX_EXECUTION_ROWS, |sequence, key, bytes| {
+             fold.push(sequence, key, AggregateRow::decode(bytes)?)?;
+             if let (2, Some(retry)) = (sequence, retry) {
+                 ensure!(retry == bytes, "execution completion retry differs from committed fact");
+@@ -275,13 +349,22 @@ impl RecordStore {
+         Ok((fold, head))
+     }
+ 
++    pub(super) fn pin_execution(&self) -> Result<ExecutionSnapshot> {
++        let binding = self.execution.ok_or_else(|| anyhow::anyhow!("execution format required"))?;
++        let fold = ExecutionLogFold::new(binding)?;
++        let db = encoded_rows::open_pinned(&self.existing_path()?)?;
++        // BEGIN DEFERRED alone does not establish a WAL snapshot. The schema
++        // and identity SELECTs plus max here pin the old head before any page.
++        let head = self.committed_head(&db, MAX_EXECUTION_ROWS)?;
++        ensure!(head >= 1, "uninitialized execution log");
++        Ok(ExecutionSnapshot { db, head, seen: 0, fold })
++    }
++
+     pub(super) fn read_execution(&self, request: ReadAccepted) -> Result<ExecutionLogRead> {
+         let binding = self.execution.ok_or_else(|| anyhow::anyhow!("execution format required"))?;
+         request.validate().map_err(anyhow::Error::msg)?;
+         ensure!(request.operation_id == binding.completion.operation_id, "wrong completion operation");
+-        let db = encoded_rows::open_pinned(&self.existing_path()?)?;
+-        let (fold, head) = self.scan_execution(&db, binding, None)?;
+-        match fold.finish(head)? {
++        match self.pin_execution()?.read_all()? {
+             ExecutionProjection::Admitted => Ok(ExecutionLogRead::Unconfirmed {}),
+             ExecutionProjection::Accepted(receipt) => Ok(ExecutionLogRead::VerifiedAccepted { receipt }),
+             ExecutionProjection::Empty => anyhow::bail!("missing execution admission"),
+@@ -490,13 +573,67 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
+     assert!(store.append_execution(append(10)).is_err());
+     assert!(matches!(open().unwrap().read_execution(read).unwrap(), ExecutionLogRead::Unconfirmed {}));
+     db.execute_batch("DROP TRIGGER stop_head").unwrap();
++
++    // Both read connections must be pinned before the real write completes.
++    // One has not requested any page; the other has not authenticated EOF.
++    let dormant = store.pin_execution().unwrap();
++    let active = store.pin_execution().unwrap().page(1).unwrap();
++    assert_eq!((dormant.head, dormant.seen), (1, 0));
++    assert_eq!((active.head, active.seen), (1, 1));
+     let receipt = store.append_execution(append(10)).unwrap();
+     assert_eq!(receipt.sequence, 2);
++    assert_eq!(
++        dormant.page(1).unwrap().finish().unwrap(),
++        ExecutionProjection::Admitted
++    );
++    let active = active.page(1).unwrap();
++    assert_eq!((active.head, active.seen), (1, 1));
++    assert_eq!(active.finish().unwrap(), ExecutionProjection::Admitted);
++
++    let current = store.pin_execution().unwrap().page(1).unwrap();
++    assert_eq!((current.head, current.seen), (2, 1));
++    assert!(store.pin_execution().unwrap().page(1).unwrap().finish().is_err());
++    assert_eq!(
++        current.page(1).unwrap().finish().unwrap(),
++        ExecutionProjection::Accepted(receipt.clone())
++    );
+     assert_eq!(open().unwrap().append_execution(append(10)).unwrap(), receipt);
+     assert!(open().unwrap().append_execution(append(11)).is_err());
+     assert!(matches!(open().unwrap().read_execution(read).unwrap(),
+         ExecutionLogRead::VerifiedAccepted { receipt: confirmed } if confirmed == receipt));
+ 
++    // Logical changes in a different transaction are not changes to the
++    // old SQLite view. Newly opened readers must still fail closed.
++    let original: Vec<u8> = db
++        .query_row("SELECT payload FROM journal WHERE sequence=2", [], |r| r.get(0))
++        .unwrap();
++    // A change *within* the pinned head distinguishes a true pre-page pin
++    // from merely saving the head while leaving the read transaction lazy.
++    let historical = store.pin_execution().unwrap();
++    db.execute(
++        "UPDATE journal SET payload=?1 WHERE sequence=2",
++        [b"invalid execution fact".as_slice()],
++    )
++    .unwrap();
++    assert!(store.read_execution(read).is_err());
++    assert!(open().is_err());
++    assert_eq!(
++        historical.page(1).unwrap().page(1).unwrap().finish().unwrap(),
++        ExecutionProjection::Accepted(receipt.clone())
++    );
++    db.execute("UPDATE journal SET payload=?1 WHERE sequence=2", [original]).unwrap();
++
++    let original_generation = binding.generation.to_string();
++    let historical = store.pin_execution().unwrap().page(1).unwrap();
++    db.execute("UPDATE record_store_identity SET incarnation=?1", [id(99).to_string()]).unwrap();
++    assert!(store.pin_execution().is_err());
++    assert!(open().is_err());
++    assert_eq!(
++        historical.page(1).unwrap().finish().unwrap(),
++        ExecutionProjection::Accepted(receipt)
++    );
++    db.execute("UPDATE record_store_identity SET incarnation=?1", [original_generation]).unwrap();
++
+     db.execute("DELETE FROM journal WHERE sequence=1", []).unwrap();
+     assert!(store.read_execution(read).is_err());
+     assert!(store.append_execution(append(10)).is_err());
+diff --git a/storage/record-store/src/sealed_jsonl.rs b/storage/record-store/src/sealed_jsonl.rs
+index 49f684a3046ea4116a467e9859e16ee57759273b..17de315a74dbe72c5ad928b095a50e27eb681950 100644
+--- a/storage/record-store/src/sealed_jsonl.rs
++++ b/storage/record-store/src/sealed_jsonl.rs
+@@ -349,6 +349,41 @@ impl RecordFile {
+         Ok(())
+     }
+ 
++    /// Recheck a read snapshot under the caller's newly acquired shared lease.
++    /// Legitimate growth may update the physical index, but every previously
++    /// verified row must still be present, in order, on the same pinned inode.
++    /// The caller keeps its own logical upper bound when exposing a page.
++    pub fn refresh_read_snapshot(&mut self) -> Result<()> {
++        let result = (|| {
++            ensure!(
++                !self.writable && !self.poisoned && self.owner == std::process::id(),
++                "unusable RecordStore read snapshot"
++            );
++            if self.stamp == stamp(&self.path, &self.file)? {
++                return self.current();
++            }
++            let slot = self.path.parent().context("RecordStore slot missing")?;
++            // No application decode of facts outside the caller's frozen head.
++            // The old encoded rows were checked before the caller materialized them.
++            let next = Self::reopen(slot, &self.identity, false, |_| Ok(()))?;
++            ensure!(
++                (next.stamp.dev, next.stamp.ino) == (self.stamp.dev, self.stamp.ino)
++                    && self.frames.iter().all(|(key, old)| {
++                        next.frames.get(key).is_some_and(|new| {
++                            old.sequence == new.sequence && old.hash.as_ref() == new.hash.as_ref()
++                        })
++                    }),
++                "RecordStore pinned prefix changed"
++            );
++            *self = next;
++            Ok(())
++        })();
++        if result.is_err() {
++            self.poisoned = true;
++        }
++        result
++    }
++
+     /// Run a private projection on the complete, ordered snapshot. The owner
+     /// must discard provisional output if any frame, EOF or final stamp fails.
+     /// No cursor, path or unverified frame is exported over the worker protocol.

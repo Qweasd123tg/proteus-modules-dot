@@ -1,0 +1,491 @@
+diff --git a/components/session-storage-module/src/record_store/execution_pin_process.rs b/components/session-storage-module/src/record_store/execution_pin_process.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cacc92c7f3b4e27d8d5d3d76018379ab561db53
+--- /dev/null
++++ b/components/session-storage-module/src/record_store/execution_pin_process.rs
+@@ -0,0 +1,472 @@
++//! Two genuine SDK writers and the production private readers. No wire-page API.
++use std::{
++    fs,
++    io::{BufRead, BufReader, Read, Write},
++    os::unix::fs::PermissionsExt,
++    path::{Path, PathBuf},
++    process::{Child, ChildStdin, Command, Stdio},
++    sync::mpsc::{self, Receiver},
++    thread,
++    time::{Duration, Instant},
++};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    domain::ExecutionId,
++    record_store::{
++        APPEND_ACCEPTED, AggregateCandidate, AggregateResult, CONTRACT_VERSION,
++        INTERNAL_WORKER_ENV, LogId, ReadAccepted, RecordStoreFormat, RecordStoreMode,
++        RecordStoreReceipt, SLOT,
++        execution_log::{
++            AggregateExecutionFact, AggregateImplementation, ExecutionLogAppend,
++            ExecutionLogBinding, ExecutionLogInit, ExecutionLogRead, ExecutionLogVersion,
++            ExecutionProjection, ExecutionRow, ExpectedRowIdentity,
++        },
++    },
++};
++use serde_json::{Value, json};
++use uuid::Uuid;
++
++use super::{jsonl::JsonlRecordStore, sqlite::RecordStore};
++
++const DEADLINE: Duration = Duration::from_secs(6);
++const MAX_REPLY: u64 = 32 * 1024;
++
++struct RealWriter {
++    child: Child,
++    stdin: Option<ChildStdin>,
++    replies: Receiver<Result<Value>>,
++    format: RecordStoreFormat,
++    serial: usize,
++}
++
++impl RealWriter {
++    fn start(binary: &Path, dir: &Path, init: &ExecutionLogInit) -> Result<Self> {
++        let format = init.format;
++        let mut child = Command::new(binary)
++            .current_dir(dir)
++            .env_clear()
++            .env(INTERNAL_WORKER_ENV, format.worker_control())
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()?;
++        let stdin = child.stdin.take();
++        let mut stdout = BufReader::new(child.stdout.take().expect("piped worker stdout"));
++        let (tx, replies) = mpsc::channel();
++        thread::spawn(move || {
++            loop {
++                let mut line = Vec::new();
++                let reply = match (&mut stdout)
++                    .take(MAX_REPLY + 1)
++                    .read_until(b'\n', &mut line)
++                {
++                    Ok(0) => break,
++                    Ok(n) if (n as u64) <= MAX_REPLY && line.ends_with(b"\n") => {
++                        serde_json::from_slice(&line).map_err(anyhow::Error::from)
++                    }
++                    Ok(_) => Err(anyhow::anyhow!("oversized or interrupted SDK reply")),
++                    Err(error) => Err(error.into()),
++                };
++                let parsed = reply.is_ok();
++                if tx.send(reply).is_err() || !parsed {
++                    break;
++                }
++            }
++        });
++        let mut writer = Self {
++            child,
++            stdin,
++            replies,
++            format,
++            serial: 0,
++        };
++        let manifest = writer.exchange(
++            "initialize",
++            json!({
++                "protocol_version": "v3",
++                "component_id": "record-store-execution-pin-test",
++                "exports": [{
++                    "slot": SLOT,
++                    "module_id": format.module_id(),
++                    "contract_version": CONTRACT_VERSION,
++                    "composition": "select_one",
++                    "module_config": init,
++                    "host_features": []
++                }]
++            }),
++        )?;
++        let exports = manifest["exports"]
++            .as_array()
++            .context("worker manifest missing exports")?;
++        ensure!(exports.len() == 1, "wrong number of worker exports");
++        let export = &exports[0];
++        ensure!(
++            export["slot"] == SLOT
++                && export["module_id"] == format.module_id()
++                && export["contract_version"] == CONTRACT_VERSION,
++            "unexpected worker manifest"
++        );
++        Ok(writer)
++    }
++
++    fn pid(&self) -> u32 {
++        self.child.id()
++    }
++
++    fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
++        let id = format!("h:1:{}", self.serial);
++        let stdin = self.stdin.as_mut().context("worker closed")?;
++        serde_json::to_writer(
++            &mut *stdin,
++            &json!({
++                "jsonrpc": "2.0", "id": id, "method": method, "params": params
++            }),
++        )?;
++        stdin.write_all(b"\n")?;
++        stdin.flush()?;
++        let reply = self
++            .replies
++            .recv_timeout(DEADLINE)
++            .with_context(|| format!("worker did not reply to {method} before deadline"))??;
++        ensure!(
++            reply.get("method").is_none() && reply["id"] == id,
++            "callback or misbound SDK reply"
++        );
++        ensure!(
++            reply.get("error").is_none(),
++            "real worker refused {method}: {reply}"
++        );
++        self.serial += 1;
++        Ok(reply
++            .get("result")
++            .context("SDK reply has no result")?
++            .clone())
++    }
++
++    fn append(&mut self, request: &ExecutionLogAppend) -> Result<RecordStoreReceipt> {
++        let id = format!("h:1:{}", self.serial);
++        let result = self.exchange(
++            APPEND_ACCEPTED,
++            json!({
++                "export": {"slot": SLOT, "module_id": self.format.module_id()},
++                "lineage": {"root_invocation_id": id, "parent_invocation_id": null, "depth": 0},
++                "params": request
++            }),
++        )?;
++        Ok(serde_json::from_value(result)?)
++    }
++
++    fn stop(mut self) -> Result<()> {
++        self.stdin.take();
++        let deadline = Instant::now() + DEADLINE;
++        loop {
++            if let Some(status) = self.child.try_wait()? {
++                ensure!(status.success(), "worker did not exit cleanly: {status}");
++                return Ok(());
++            }
++            ensure!(Instant::now() < deadline, "worker did not exit after EOF");
++            // Shutdown wait only. Test interleaving itself uses the worker ACK.
++            thread::sleep(Duration::from_millis(3));
++        }
++    }
++}
++
++impl Drop for RealWriter {
++    fn drop(&mut self) {
++        self.stdin.take();
++        if matches!(self.child.try_wait(), Ok(None)) {
++            let _ = self.child.kill();
++            let _ = self.child.wait();
++        }
++    }
++}
++
++type Row = ExecutionRow<AggregateExecutionFact>;
++
++struct Fixture {
++    binary: PathBuf,
++    root: tempfile::TempDir,
++    binding: ExecutionLogBinding,
++    format: RecordStoreFormat,
++}
++
++impl Fixture {
++    fn new(binary: &Path, format: RecordStoreFormat) -> Result<Self> {
++        let root = tempfile::tempdir()?;
++        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
++        let binding = ExecutionLogBinding {
++            log_id: LogId::from_uuid(id(1)),
++            execution_id: ExecutionId::from_uuid(id(2)),
++            generation: id(3),
++            admission: ExpectedRowIdentity {
++                record_id: id(4).to_string().parse().unwrap(),
++                operation_id: id(5).to_string().parse().unwrap(),
++            },
++            completion: ExpectedRowIdentity {
++                record_id: id(6).to_string().parse().unwrap(),
++                operation_id: id(7).to_string().parse().unwrap(),
++            },
++        };
++        Ok(Self {
++            binary: binary.into(),
++            root,
++            binding,
++            format,
++        })
++    }
++
++    fn row(&self, sequence: u64) -> Row {
++        let (key, fact) = match sequence {
++            1 => (
++                self.binding.admission,
++                AggregateExecutionFact::Admitted {
++                    implementation: AggregateImplementation::Fold,
++                    completion: self.binding.completion,
++                    input_sha256: "a".repeat(64),
++                    count: 4,
++                },
++            ),
++            2 => (
++                self.binding.completion,
++                AggregateExecutionFact::ResultAccepted {
++                    admission_record: self.binding.admission.record_id,
++                    candidate: Self::candidate(),
++                },
++            ),
++            _ => unreachable!("test has precisely two facts"),
++        };
++        Row {
++            schema: ExecutionLogVersion::V1,
++            log_id: self.binding.log_id,
++            execution_id: self.binding.execution_id,
++            generation: self.binding.generation,
++            record_id: key.record_id,
++            operation_id: key.operation_id,
++            sequence,
++            fact,
++        }
++    }
++
++    fn candidate() -> AggregateCandidate {
++        AggregateCandidate {
++            schema_version: 1,
++            contract: "aggregate/v1".into(),
++            input_sha256: "a".repeat(64),
++            result: AggregateResult {
++                count: 4,
++                sum: 11,
++                min: -4,
++                max: 10,
++            },
++        }
++    }
++
++    fn init(&self, mode: RecordStoreMode) -> ExecutionLogInit {
++        ExecutionLogInit {
++            scope: id(8),
++            format: self.format,
++            binding: self.binding,
++            mode,
++            admission: (mode == RecordStoreMode::CreateNew).then(|| self.row(1)),
++        }
++    }
++
++    fn writer(&self, mode: RecordStoreMode) -> Result<RealWriter> {
++        RealWriter::start(&self.binary, self.root.path(), &self.init(mode))
++    }
++
++    fn create_h1(&self) -> Result<u32> {
++        let author = self.writer(RecordStoreMode::CreateNew)?;
++        let pid = author.pid();
++        author.stop()?;
++        Ok(pid)
++    }
++
++    fn append_h2(&self, prior_pid: u32) -> Result<RecordStoreReceipt> {
++        let mut author = self.writer(RecordStoreMode::OpenExisting)?;
++        ensure!(author.pid() != prior_pid, "the same worker was reused");
++        let receipt = author.append(&ExecutionLogAppend {
++            expected_sequence: 1,
++            row: self.row(2),
++        })?;
++        assert_eq!(receipt.sequence, 2);
++        assert_eq!(receipt.operation_id, self.binding.completion.operation_id);
++        assert_eq!(receipt.accepted, Self::candidate());
++        author.stop()?; // JSONL writer owns the exclusive lock until worker EOF.
++        Ok(receipt)
++    }
++
++    fn read(&self) -> ReadAccepted {
++        ReadAccepted {
++            operation_id: self.binding.completion.operation_id,
++        }
++    }
++}
++
++fn id(n: u128) -> Uuid {
++    Uuid::from_u128(0x413A5800800080008000000000000000 + n)
++}
++
++fn sqlite(f: &Fixture, active: bool) -> Result<()> {
++    let pid_a = f.create_h1()?;
++    let reader = RecordStore::bind_execution(f.root.path(), f.init(RecordStoreMode::OpenExisting))?;
++    assert_eq!(
++        reader.read_execution(f.read())?,
++        ExecutionLogRead::Unconfirmed {}
++    );
++    let mut old = reader.pin_execution()?;
++    if active {
++        old = old.page(1)?;
++    }
++
++    // B must ACK before old is progressed or dropped, even in the dormant case.
++    let expected = f.append_h2(pid_a)?;
++    assert_eq!(
++        reader.read_execution(f.read())?,
++        ExecutionLogRead::VerifiedAccepted {
++            receipt: expected.clone()
++        }
++    );
++    assert_eq!(
++        reader.pin_execution()?.page(1)?.page(1)?.finish()?,
++        ExecutionProjection::Accepted(expected)
++    );
++    if !active {
++        old = old.page(1)?;
++    }
++    assert_eq!(old.finish()?, ExecutionProjection::Admitted);
++    Ok(())
++}
++
++fn jsonl(f: &Fixture, active: bool) -> Result<()> {
++    let pid_a = f.create_h1()?;
++    let reader =
++        JsonlRecordStore::bind_execution(f.root.path(), f.init(RecordStoreMode::OpenExisting))?;
++    assert_eq!(
++        reader.read_execution(f.read())?,
++        ExecutionLogRead::Unconfirmed {}
++    );
++    let mut old = reader.pin_execution()?;
++    let expected_first = vec![(1, f.binding.admission.operation_id, f.row(1))];
++    if active {
++        let first = old.page(0, 1)?;
++        assert_eq!(first.head, 1);
++        assert_eq!(first.rows, expected_first);
++    }
++
++    // Detect a leaked exclusive lock as well as a too-long shared reader lock.
++    let expected = f.append_h2(pid_a)?;
++    assert_eq!(
++        reader.read_execution(f.read())?,
++        ExecutionLogRead::VerifiedAccepted { receipt: expected }
++    );
++    let mut fresh = reader.pin_execution()?;
++    let first = fresh.page(0, 1)?;
++    assert_eq!(first.head, 2);
++    assert!(!first.eof);
++    assert_eq!(first.rows, expected_first);
++    let second = fresh.page(1, 1)?;
++    assert_eq!(
++        second.rows,
++        vec![(2, f.binding.completion.operation_id, f.row(2))]
++    );
++    let fresh_end = fresh.page(2, 1)?;
++    assert!(fresh_end.eof && fresh_end.rows.is_empty());
++    if !active {
++        let first = old.page(0, 1)?;
++        assert_eq!(first.head, 1);
++        assert_eq!(first.rows, expected_first);
++    }
++    let old_end = old.page(1, 1)?;
++    assert_eq!(old_end.head, 1);
++    assert!(old_end.eof && old_end.rows.is_empty());
++    Ok(())
++}
++
++#[test]
++fn jsonl_pin_rejects_a_different_authenticated_prefix_or_inode() -> Result<()> {
++    use std::os::unix::fs::MetadataExt;
++
++    let binary = real_binary()?;
++    let a = Fixture::new(&binary, RecordStoreFormat::JsonlExecutionLogV1)?;
++    let b = Fixture::new(&binary, RecordStoreFormat::JsonlExecutionLogV1)?;
++    a.create_h1()?;
++    let reader =
++        JsonlRecordStore::bind_execution(a.root.path(), a.init(RecordStoreMode::OpenExisting))?;
++    let mut old = reader.pin_execution()?;
++    old.page(0, 1)?;
++
++    // Another genuine writer creates a valid, differently authenticated H1
++    // with the same binding in an independently owned disposable fixture.
++    let mut changed = b.init(RecordStoreMode::CreateNew);
++    if let AggregateExecutionFact::Admitted { implementation, .. } =
++        &mut changed.admission.as_mut().unwrap().fact
++    {
++        *implementation = AggregateImplementation::Sorted;
++    }
++    RealWriter::start(&binary, b.root.path(), &changed)?.stop()?;
++    let relative = PathBuf::from("record-store-v1")
++        .join(id(8).to_string())
++        .join(id(1).to_string())
++        .join("records.jsonl");
++    let path = a.root.path().join(&relative);
++    let other = fs::read(b.root.path().join(&relative))?;
++    assert_ne!(fs::read(&path)?, other);
++    let inode = fs::metadata(&path)?.ino();
++    fs::write(&path, &other)?;
++    assert_eq!(fs::metadata(&path)?.ino(), inode);
++    assert!(
++        old.page(1, 1).is_err(),
++        "existing pin accepted a replacement prefix"
++    );
++    assert_eq!(
++        reader.read_execution(a.read())?,
++        ExecutionLogRead::Unconfirmed {}
++    );
++
++    // Even identical bytes in a new inode are not an old pin.
++    let mut old = reader.pin_execution()?;
++    let temp = path.with_extension("new-fixture");
++    fs::write(&temp, &other)?;
++    fs::rename(temp, &path)?;
++    assert_ne!(fs::metadata(&path)?.ino(), inode);
++    assert!(
++        old.page(0, 1).is_err(),
++        "existing pin accepted a replacement inode"
++    );
++    assert_eq!(
++        reader.read_execution(a.read())?,
++        ExecutionLogRead::Unconfirmed {}
++    );
++    Ok(())
++}
++
++#[test]
++fn private_execution_pin_survives_real_cross_process_h1_to_h2() -> Result<()> {
++    let binary = real_binary()?;
++    for active in [false, true] {
++        sqlite(
++            &Fixture::new(&binary, RecordStoreFormat::SqliteExecutionLogV1)?,
++            active,
++        )
++        .with_context(|| format!("SQLite live writer at active={active}"))?;
++        jsonl(
++            &Fixture::new(&binary, RecordStoreFormat::JsonlExecutionLogV1)?,
++            active,
++        )
++        .with_context(|| format!("JSONL live writer at active={active}"))?;
++    }
++    Ok(())
++}
++
++fn real_binary() -> Result<PathBuf> {
++    const VAR: &str = "CARGO_BIN_EXE_proteus-session-storage-module";
++    // Cargo supplies the executable at compile time for this integration target.
++    // An explicit run-time value also supports the exact-pinned rustc acceptance lane.
++    let binary = std::env::var_os(VAR)
++        .map(PathBuf::from)
++        .or_else(|| option_env!("CARGO_BIN_EXE_proteus-session-storage-module").map(PathBuf::from))
++        .context("native integration requires the real private session-storage worker")?;
++    let binary = binary.canonicalize()?;
++    Ok(binary)
++}
+diff --git a/components/session-storage-module/src/record_store/mod.rs b/components/session-storage-module/src/record_store/mod.rs
+index 4f468a36bb26d2c7946ebea55a9ed6302bc7a91f..5c584b4d366534823b43f607a86d5b261f322240 100644
+--- a/components/session-storage-module/src/record_store/mod.rs
++++ b/components/session-storage-module/src/record_store/mod.rs
+@@ -13,6 +13,8 @@ use proteus_module_sdk::{
+ };
+ use serde_json::Value;
+ mod accepted_record;
++#[cfg(all(test, unix))]
++mod execution_pin_process;
+ mod jsonl;
+ mod slot;
+ mod sqlite;
