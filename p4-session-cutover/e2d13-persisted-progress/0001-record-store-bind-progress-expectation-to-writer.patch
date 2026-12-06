@@ -1,0 +1,207 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index 2aef68cb3efabb6cf1d159eb474f83845d9ef830..1c3a395671578a50d054a1bbb79928641deae378 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -128,14 +128,15 @@ pub struct TurnReceipt {
+     pub record_sha256: String,
+ }
+ 
+-/// Borrowed only during the fresh first-terminal callback. The actual
+-/// receiver binding and the caller's already-held stock guard cannot be
+-/// supplied separately to a recipient, nor can this token be retained.
++/// Borrowed only during a fresh opt-in terminal callback. The writer's
++/// receiver root and binding travel with the caller's already-held stock
++/// guard; the token cannot outlive the callback.
+ /// Its expectation is not evidence of commit, execution, or read authority.
+ pub struct PrecommitTerminal<'a> {
+     stock_guard: &'a SlotWriterLease,
++    receiver_root: &'a Path,
+     binding: &'a ConversationBinding,
+-    owner: AttemptOwner,
++    attempt: &'a AttemptReceipt,
+     receipt: &'a TurnReceipt,
+     literal_body_sha256: String,
+ }
+@@ -145,12 +146,22 @@ impl PrecommitTerminal<'_> {
+         self.stock_guard
+     }
+ 
++    /// The canonical receiver root validated by the writer at open or creation.
++    pub fn receiver_root(&self) -> &Path {
++        self.receiver_root
++    }
++
+     pub fn binding(&self) -> &ConversationBinding {
+         self.binding
+     }
+ 
+     pub fn owner(&self) -> AttemptOwner {
+-        self.owner
++        self.attempt.owner
++    }
++
++    /// The durable opening selected and verified in this same transaction.
++    pub fn attempt(&self) -> &AttemptReceipt {
++        self.attempt
+     }
+ 
+     pub fn receipt(&self) -> &TurnReceipt {
+@@ -166,6 +177,7 @@ pub struct SqliteConversationWriter {
+     // Close the connection before releasing the stable logical-slot lease.
+     db: Connection,
+     _lease: SlotWriterLease,
++    receiver_root: PathBuf,
+     binding: ConversationBinding,
+ }
+ 
+@@ -212,6 +224,7 @@ impl SqliteConversationWriter {
+         Ok(Self {
+             db,
+             _lease: lease,
++            receiver_root: root.to_owned(),
+             binding: binding.clone(),
+         })
+     }
+@@ -281,6 +294,7 @@ impl SqliteConversationWriter {
+         Ok(Self {
+             db,
+             _lease: lease,
++            receiver_root: root.to_owned(),
+             binding: binding.clone(),
+         })
+     }
+@@ -301,7 +315,7 @@ fn commit_terminal(
+         if let Some(row) = rows.next()? {
+             ensure!(
+                 retain_fresh.is_none(),
+-                "terminal expectation requires a fresh first append"
++                "terminal expectation requires a fresh append"
+             );
+             let sequence = u64::try_from(row.get::<_, i64>(0)?)
+                 .context("negative Conversation row sequence")?;
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index c87b9dbc48a9f1085e30fa573972ada0a75cc085..5c6e60232f90311c8701e85a64aa1e40ccaa0a4a 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -16,8 +16,8 @@ pub(super) const FACT_SCHEMA: &str = "CREATE TABLE conversation_fact (
+ )";
+ const MAX_FACTS: u64 = 4_096;
+ const MAX_FACT_BYTES: u64 = 16 << 20;
+-// Scope of the selected V1 Finish, not the general on-disk body budget.
+-const MAX_FIRST_TERMINAL_BYTES: usize = 1 << 20;
++// Scope of a selected visible Finish, not the general on-disk body budget.
++const MAX_RETAINED_TERMINAL_BYTES: usize = 1 << 20;
+ const OPEN_COLUMNS: &str =
+     "previous_seq,opened_id,execution_id,terminal_id,previous_rev,payload,fact_count,fact_bytes";
+ 
+@@ -270,7 +270,7 @@ impl SqliteConversationWriter {
+             owner,
+             expected_fact_count,
+             request,
+-            None::<fn(&ConversationBinding, &TurnReceipt, &[u8]) -> Result<()>>,
++            None::<(&SlotWriterLease, fn(&PrecommitTerminal<'_>) -> Result<()>)>,
+         )
+     }
+ 
+@@ -295,29 +295,37 @@ impl SqliteConversationWriter {
+         retain: impl FnOnce(&PrecommitTerminal<'_>) -> Result<()>,
+     ) -> Result<TurnReceipt> {
+         ensure!(
+-            request.expected.sequence == 0
+-                && request.expected.history_revision == self.binding.base_history_revision
+-                && self.binding.base_history_revision.checked_add(1)
+-                    == Some(request.history_revision)
+-                && !request.body.is_empty()
+-                && request.body.len() <= MAX_FIRST_TERMINAL_BYTES,
++            request.expected.sequence == 0 && bounded_visible_append(&self.binding, &request),
+             "terminal expectation needs the bounded first append to the sealed base"
+         );
+         self.finish_checked(
+             owner,
+             expected_fact_count,
+             request,
+-            Some(
+-                |binding: &ConversationBinding, receipt: &TurnReceipt, body: &[u8]| {
+-                    retain(&PrecommitTerminal {
+-                        stock_guard,
+-                        binding,
+-                        owner,
+-                        receipt,
+-                        literal_body_sha256: crate::object_io::sha256_hex(body),
+-                    })
+-                },
+-            ),
++            Some((stock_guard, retain)),
++        )
++    }
++
++    /// Retain the expectation for the next visible append after the first.
++    /// Requires the same pre-held donor lease and synchronous callback rules as
++    /// [Self::finish_first_append_with_expectation]. A retry is not retained.
++    pub fn finish_progress_append_with_expectation(
++        &mut self,
++        stock_guard: &SlotWriterLease,
++        owner: AttemptOwner,
++        expected_fact_count: u64,
++        request: TurnAppend<'_>,
++        retain: impl FnOnce(&PrecommitTerminal<'_>) -> Result<()>,
++    ) -> Result<TurnReceipt> {
++        ensure!(
++            request.expected.sequence > 0 && bounded_visible_append(&self.binding, &request),
++            "terminal progress requires a bounded later append dense from the sealed base"
++        );
++        self.finish_checked(
++            owner,
++            expected_fact_count,
++            request,
++            Some((stock_guard, retain)),
+         )
+     }
+ 
+@@ -326,7 +334,10 @@ impl SqliteConversationWriter {
+         owner: AttemptOwner,
+         expected_fact_count: u64,
+         request: TurnAppend<'_>,
+-        retain_fresh: Option<impl FnOnce(&ConversationBinding, &TurnReceipt, &[u8]) -> Result<()>>,
++        retention: Option<(
++            &SlotWriterLease,
++            impl FnOnce(&PrecommitTerminal<'_>) -> Result<()>,
++        )>,
+     ) -> Result<TurnReceipt> {
+         validate_owner(owner)?;
+         ensure!(
+@@ -343,12 +354,34 @@ impl SqliteConversationWriter {
+             "stale Conversation terminal owner or fact boundary"
+         );
+         verify_facts(&tx, &self.binding, &open, fact_bytes, |_| Ok(()))?;
++        let retain_fresh = retention.map(|(stock_guard, retain)| {
++            let attempt = &open;
++            let receiver_root = self.receiver_root.as_path();
++            move |binding: &ConversationBinding, receipt: &TurnReceipt, body: &[u8]| {
++                retain(&PrecommitTerminal {
++                    stock_guard,
++                    receiver_root,
++                    binding,
++                    attempt,
++                    receipt,
++                    literal_body_sha256: crate::object_io::sha256_hex(body),
++                })
++            }
++        });
+         let receipt = commit_terminal(&tx, &self.binding, request, retain_fresh)?;
+         tx.commit()?;
+         Ok(receipt)
+     }
+ }
+ 
++fn bounded_visible_append(binding: &ConversationBinding, request: &TurnAppend<'_>) -> bool {
++    let previous = request.expected;
++    binding.base_history_revision.checked_add(previous.sequence) == Some(previous.history_revision)
++        && previous.history_revision.checked_add(1) == Some(request.history_revision)
++        && !request.body.is_empty()
++        && request.body.len() <= MAX_RETAINED_TERMINAL_BYTES
++}
++
+ pub fn read_conversation_attempt(
+     root: &Path,
+     binding: &ConversationBinding,
