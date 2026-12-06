@@ -1,0 +1,188 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/execution.rs b/crates/proteus-core/src/core/runtime/tests/execution.rs
+index d432686ee903f34f88e5c0432dc60a54e08adb6d..818e3d5c00eb97756177284a0a4e77dd92391b79 100644
+--- a/crates/proteus-core/src/core/runtime/tests/execution.rs
++++ b/crates/proteus-core/src/core/runtime/tests/execution.rs
+@@ -10,6 +10,7 @@ use tokio::{
+ use super::*;
+ 
+ mod admitted_unary;
++mod cold_tool_result;
+ use crate::{
+     contracts::{
+         ApprovalPolicy, ApprovalRequest, ApprovalResponse, ApprovalTransport, CancellationToken,
+@@ -525,11 +526,24 @@ async fn every_top_level_operation_gets_fresh_grants_and_attribution() {
+     );
+ }
+ 
+-#[tokio::test]
+-async fn process_tool_disconnect_after_effect_is_not_a_pre_dispatch_failure() {
+-    const NAME: &str = "effect_reply_probe";
++const EFFECT_PROBE_NAME: &str = "effect_reply_probe";
++
++fn effect_probe_config(workspace: &std::path::Path) -> AppConfig {
+     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("tests/fixtures/process_probe_tool.py");
++    serde_json::from_value(serde_json::json!({
++        "tools": {"enabled": [EFFECT_PROBE_NAME]},
++        "modules": {"policy": "fixture_ask"},
++        "components": {"effect-probe": {
++            "command": "python3", "args": ["-B", script, workspace],
++            "exports": {"tool": {(EFFECT_PROBE_NAME): {}}}
++        }}
++    }))
++    .unwrap()
++}
++
++#[tokio::test]
++async fn process_tool_disconnect_after_effect_is_not_a_pre_dispatch_failure() {
+     for mode in ["pre_canceled", "ack", "lose_reply"] {
+         let dir = tempfile::tempdir().unwrap();
+         let workspace = dir.path().canonicalize().unwrap();
+@@ -537,15 +551,7 @@ async fn process_tool_disconnect_after_effect_is_not_a_pre_dispatch_failure() {
+         let effects = workspace.join("effect.log");
+         std::fs::write(&dispatches, b"").unwrap();
+         std::fs::write(&effects, b"").unwrap();
+-        let config: AppConfig = serde_json::from_value(serde_json::json!({
+-            "tools": {"enabled": [NAME]},
+-            "modules": {"policy": "fixture_ask"},
+-            "components": {"effect-probe": {
+-                "command": "python3", "args": ["-B", script, workspace],
+-                "exports": {"tool": {(NAME): {}}}
+-            }}
+-        }))
+-        .unwrap();
++        let config = effect_probe_config(&workspace);
+         let mut catalog = ModuleCatalog::from_config(&config).unwrap();
+         catalog.register_test_policy("fixture_ask", Arc::new(AskPolicy));
+         let runtime = AgentRuntime::builder(config, workspace.clone())
+@@ -561,7 +567,11 @@ async fn process_tool_disconnect_after_effect_is_not_a_pre_dispatch_failure() {
+         }
+         // Exactly one caller submission per fresh workspace; even the
+         // lost-reply path is never submitted again to observe its effect.
+-        let call = ToolCall::new("marker", NAME, serde_json::json!({"mode": mode}));
++        let call = ToolCall::new(
++            "marker",
++            EFFECT_PROBE_NAME,
++            serde_json::json!({"mode": mode}),
++        );
+         let result = runtime.execute_tool(call, cancel).await;
+         if mode == "pre_canceled" {
+             assert!(result.unwrap_err().to_string().contains("canceled"));
+diff --git a/crates/proteus-core/src/core/runtime/tests/execution/cold_tool_result.rs b/crates/proteus-core/src/core/runtime/tests/execution/cold_tool_result.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..81f673dcef39032cf9b530d98c688589d142d8c8
+--- /dev/null
++++ b/crates/proteus-core/src/core/runtime/tests/execution/cold_tool_result.rs
+@@ -0,0 +1,112 @@
++use super::*;
++use crate::core::{JournalEntry, SessionStore, ToolCallRecordPhase, configured_session_storage};
++use serde_json::json;
++
++async fn detached_result_survives_cold_open(backend: &str, mode: &str) -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let workspace = dir.path().canonicalize()?;
++    let config_path = workspace.join("config.toml");
++    let dispatches = workspace.join("dispatch.log");
++    let effects = workspace.join("effect.log");
++    for path in [&dispatches, &effects] {
++        std::fs::write(path, b"")?;
++    }
++    let mut config = effect_probe_config(&workspace);
++    crate::test_support::storage_config(&mut config);
++    config.modules.session_storage = Some(backend.into());
++    let storage = config.components.get_mut("test-session-storage").unwrap();
++    let mut component = serde_json::to_value(&*storage)?;
++    component["exports"]["session_storage"] = json!({"jsonl": {}, "sqlite": {}});
++    *storage = serde_json::from_value(component)?;
++
++    let mut catalog = ModuleCatalog::from_config(&config)?;
++    catalog.register_test_policy("fixture_ask", Arc::new(AskPolicy));
++    let runtime = AgentRuntime::builder(config.clone(), workspace.clone())
++        .with_config_path(Some(&config_path))
++        .with_module_catalog(catalog)
++        .with_approval(Arc::new(ApprovingTransport))
++        .build_async()
++        .await?;
++    let store = runtime
++        .session
++        .session_store
++        .as_ref()
++        .expect("real journal");
++    let location = store.session_dir().to_owned();
++    let session_id = store.session_id();
++    // Use the public entry point; do not synthesize a journal event or retry after loss.
++    let call = ToolCall::new("marker", EFFECT_PROBE_NAME, json!({"mode": mode}));
++    let returned = runtime.execute_tool(call, CancellationToken::new()).await?;
++    assert_eq!(returned.call_id, "marker");
++    match mode {
++        "ack" => assert!(
++            returned.ok && returned.output == "committed",
++            "{returned:?}"
++        ),
++        "lose_reply" => {
++            assert!(!returned.ok && returned.error.is_some(), "{returned:?}");
++            assert!(returned.metadata.get("timed_out").is_none(), "{returned:?}");
++            assert!(returned.metadata.get("canceled").is_none(), "{returned:?}");
++        }
++        _ => unreachable!(),
++    }
++    let before = store.journal_snapshot()?;
++    let one_effect = || -> Result<()> {
++        assert_eq!(std::fs::read(&dispatches)?, b"marker\n");
++        assert_eq!(std::fs::read(&effects)?, b"marker\n");
++        Ok(())
++    };
++    one_effect()?;
++    drop(runtime);
++
++    // A fresh configured service opens the durable locator; do not build another agent.
++    let cold = SessionStore::open(configured_session_storage(&config, &workspace)?, location)?;
++    assert_eq!(cold.session_id(), session_id);
++    let (projection, reopened) = cold.load_projection_with_snapshot()?;
++    assert!(projection.history.is_empty());
++    let mut requested = projection.records.iter().filter(|row| {
++        matches!(&row.entry, JournalEntry::ToolCallRecorded(event)
++            if event.call.id == "marker" && matches!(event.phase, ToolCallRecordPhase::Requested { .. }))
++    });
++    let request = requested.next().expect("one request");
++    assert!(requested.next().is_none());
++    let mut results = projection
++        .records
++        .iter()
++        .filter_map(|row| match &row.entry {
++            JournalEntry::ToolResultRecorded(event) => Some((row, &event.result)),
++            _ => None,
++        });
++    let (terminal, result) = results.next().expect("one terminal result");
++    assert!(results.next().is_none());
++    assert_eq!(
++        serde_json::to_value(result)?,
++        serde_json::to_value(&returned)?
++    );
++    let execution_id = request.execution_id.expect("detached execution identity");
++    assert!(request.session_seq < terminal.session_seq);
++    for row in [request, terminal] {
++        assert_eq!(row.session_id, session_id);
++        assert_eq!(row.execution_id, Some(execution_id));
++        assert!(row.thread_id.is_none() && row.turn_id.is_none());
++    }
++    let after = cold.journal_snapshot()?;
++    for snapshot in [&reopened, &after] {
++        assert_eq!(snapshot.session, before.session);
++        assert_eq!(snapshot.revision, before.revision);
++        assert_eq!(snapshot.content_sha256, before.content_sha256);
++    }
++    one_effect()
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn detached_tool_result_reopens_after_ack_or_lost_reply() -> Result<()> {
++    for backend in ["jsonl", "sqlite"] {
++        for mode in ["ack", "lose_reply"] {
++            detached_result_survives_cold_open(backend, mode)
++                .await
++                .unwrap_or_else(|error| panic!("{backend}/{mode}: {error:#}"));
++        }
++    }
++    Ok(())
++}
