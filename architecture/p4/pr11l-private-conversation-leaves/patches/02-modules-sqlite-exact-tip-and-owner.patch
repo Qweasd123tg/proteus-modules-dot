@@ -1,0 +1,599 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index ce2d465..1d934fc 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -3,6 +3,7 @@
+ //! history semantics, and must verify the external base seal before binding.
+ 
+ use std::{
++    fmt,
+     fs::{self, OpenOptions},
+     io::ErrorKind,
+     path::{Path, PathBuf},
+@@ -25,8 +26,8 @@ const FORMAT: &str = "sqlite-conversation-attempt/v1";
+ 
+ mod attempt;
+ pub use attempt::{
+-    AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, RecoveredAttempt,
+-    RecoveredFact, read_conversation_attempt,
++    AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, OwnedTerminalStatus,
++    RecoveredAttempt, RecoveredFact, read_conversation_attempt, read_owned_terminal_status,
+ };
+ const FILE_NAME: &str = "conversation.sqlite";
+ const MAX_BODY: usize = 65 << 20;
+@@ -58,6 +59,56 @@ pub struct Boundary {
+     pub history_revision: u64,
+ }
+ 
++/// Expected quiescent state selected by a caller that already verified
++/// the external birth. A nonzero tip also pins the exact terminal owner and
++/// storage digest, which binds the original body and both boundaries.
++#[derive(Debug, Clone, Copy)]
++pub struct ExpectedTip<'a> {
++    pub boundary: Boundary,
++    pub terminal: Option<TerminalPin<'a>>,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct TerminalPin<'a> {
++    pub owner: AttemptOwner,
++    pub record_sha256: &'a str,
++}
++
++/// Typed rejections of a requested admission/status. Invalid schema, physical
++/// corruption, unavailable storage and lease/SQL failures remain errors.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ConversationVerificationError {
++    InvalidTip,
++    StaleHead {
++        expected: Boundary,
++        actual: Boundary,
++    },
++    PendingAttempt,
++    TerminalPinMismatch,
++    ForeignOwner,
++}
++
++impl fmt::Display for ConversationVerificationError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::InvalidTip => f.write_str("invalid Conversation tip witness"),
++            Self::StaleHead { expected, actual } => {
++                write!(
++                    f,
++                    "stale Conversation tip: expected {expected:?}, found {actual:?}"
++                )
++            }
++            Self::PendingAttempt => f.write_str("Conversation tip has an unconfirmed attempt"),
++            Self::TerminalPinMismatch => {
++                f.write_str("Conversation terminal does not match pinned tip")
++            }
++            Self::ForeignOwner => f.write_str("foreign Conversation attempt owner"),
++        }
++    }
++}
++
++impl std::error::Error for ConversationVerificationError {}
++
+ pub struct TurnAppend<'a> {
+     pub operation_id: Uuid,
+     pub expected: Boundary,
+@@ -133,14 +184,85 @@ impl SqliteConversationWriter {
+     /// Establish the exact durable prefix once under the exclusive lease.
+     /// No write connection is opened for an unverified or foreign identity.
+     pub fn open(root: &Path, binding: &ConversationBinding) -> Result<Self> {
++        Self::open_verified(root, binding, false, |read| {
++            verify_prefix(read, binding, None, |_, _| ()).map(drop)
++        })
++    }
++
++    /// Open the independently selected existing tip, before an invocation
++    /// may have side effects. A pending attempt is not selectable as a writer.
++    /// Verification and exposure of the connection share the stable slot lease.
++    pub fn open_quiescent(
++        root: &Path,
++        binding: &ConversationBinding,
++        expected: ExpectedTip<'_>,
++    ) -> Result<Self> {
++        let tip = expected.boundary;
++        let valid = match expected.terminal {
++            None => tip.sequence == 0 && tip.history_revision == binding.base_history_revision,
++            Some(pin) => {
++                tip.sequence > 0
++                    && valid_sha256(pin.record_sha256)
++                    && attempt::validate_owner(pin.owner).is_ok()
++            }
++        };
++        if !valid
++            || tip.sequence >= i64::MAX as u64
++            || tip.history_revision < binding.base_history_revision
++            || tip.history_revision > i64::MAX as u64
++        {
++            return Err(ConversationVerificationError::InvalidTip.into());
++        }
++        Self::open_verified(root, binding, true, |read| {
++            let (head, pending) = check_prefix_header(read, binding)?;
++            let terminal = verify_terminal_prefix(
++                read,
++                binding,
++                head,
++                expected.terminal.map(|pin| pin.owner.terminal_operation_id),
++                |receipt, _| receipt,
++            )?;
++            if head != tip {
++                return Err(ConversationVerificationError::StaleHead {
++                    expected: tip,
++                    actual: head,
++                }
++                .into());
++            }
++            if pending {
++                return Err(ConversationVerificationError::PendingAttempt.into());
++            }
++            if let Some(pin) = expected.terminal {
++                let receipt = terminal.ok_or(ConversationVerificationError::TerminalPinMismatch)?;
++                if receipt.current != head || receipt.record_sha256 != pin.record_sha256 {
++                    return Err(ConversationVerificationError::TerminalPinMismatch.into());
++                }
++                attempt::verify_tip_owner(read, binding, pin.owner, &receipt)?;
++            }
++            Ok(())
++        })
++    }
++
++    fn open_verified(
++        root: &Path,
++        binding: &ConversationBinding,
++        require_existing: bool,
++        verify: impl FnOnce(&Connection) -> Result<()>,
++    ) -> Result<Self> {
+         let (scope, slot) = paths(root, binding)?;
+         canonical_directory(&scope)?;
++        if require_existing {
++            // Do not introduce a lock file for a missing destination. An
++            // authorized actor never removes an existing stable lock inode.
++            existing_database(&slot)?;
++            regular(&ownership_path(&slot)?)?;
++        }
+         let lease = lock_slot(&slot)?;
+         let path = existing_database(&slot)?;
+         {
+             let read = sqlite_rows::open_pinned(&path)?;
+             read.execute_batch("PRAGMA trusted_schema=OFF;")?;
+-            verify_prefix(&read, binding, None, |_, _| ())?;
++            verify(&read)?;
+         }
+         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+         sqlite_rows::configure_writer(&db)?;
+@@ -261,11 +383,16 @@ fn read_selected<T>(
+         !operation_id.is_nil(),
+         "missing Conversation operation identity"
+     );
++    let db = open_read_transaction(root, binding)?;
++    verify_prefix(&db, binding, Some(operation_id), project)
++}
++
++fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<Connection> {
+     let (scope, slot) = paths(root, binding)?;
+     canonical_directory(&scope)?;
+     let db = sqlite_rows::open_pinned(&existing_database(&slot)?)?;
+     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+-    verify_prefix(&db, binding, Some(operation_id), project)
++    Ok(db)
+ }
+ 
+ fn verify_prefix<T>(
+@@ -274,9 +401,25 @@ fn verify_prefix<T>(
+     find: Option<Uuid>,
+     project: impl FnOnce(TurnReceipt, &[u8]) -> T,
+ ) -> Result<Option<T>> {
++    let (head, _) = check_prefix_header(db, binding)?;
++    verify_terminal_prefix(db, binding, head, find, project)
++}
++
++// Still provisional: callers must also verify the dense terminal stream
++// before exposing a receipt or reporting a verified absence.
++fn check_prefix_header(db: &Connection, binding: &ConversationBinding) -> Result<(Boundary, bool)> {
+     verify_schema(db)?;
+     let head = read_head(db, binding)?;
+-    attempt::verify_attempt_prefix(db, binding, head)?;
++    Ok((head, attempt::verify_attempt_prefix(db, binding, head)?))
++}
++
++fn verify_terminal_prefix<T>(
++    db: &Connection,
++    binding: &ConversationBinding,
++    head: Boundary,
++    find: Option<Uuid>,
++    project: impl FnOnce(TurnReceipt, &[u8]) -> T,
++) -> Result<Option<T>> {
+     let mut rev = binding.base_history_revision;
+     let mut found = None;
+     let mut project = Some(project);
+@@ -467,6 +610,13 @@ fn row_digest(
+     hash.finish()
+ }
+ 
++fn valid_sha256(value: &str) -> bool {
++    value.len() == 64
++        && value
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
+ fn paths(root: &Path, binding: &ConversationBinding) -> Result<(PathBuf, PathBuf)> {
+     ensure!(
+         [
+@@ -478,11 +628,7 @@ fn paths(root: &Path, binding: &ConversationBinding) -> Result<(PathBuf, PathBuf
+         .into_iter()
+         .all(|id| !id.is_nil())
+             && binding.base_history_revision <= i64::MAX as u64
+-            && binding.base_seal_sha256.len() == 64
+-            && binding
+-                .base_seal_sha256
+-                .bytes()
+-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
++            && valid_sha256(&binding.base_seal_sha256),
+         "invalid Conversation binding"
+     );
+     canonical_directory(root)?;
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index 2a6edd3..5bbec45 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -42,6 +42,19 @@ pub enum AttemptStatus {
+     },
+ }
+ 
++/// A strict response for one entire selected owner. Absent is not
++/// unconfirmed, stale, corruption or permission to dispatch.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum OwnedTerminalStatus {
++    Absent,
++    Unconfirmed(AttemptReceipt),
++    Committed {
++        open: AttemptReceipt,
++        receipt: TurnReceipt,
++        body: Vec<u8>,
++    },
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum OpenOutcome {
+     /// Only this response distinguishes first durable admission. An uncertain
+@@ -85,6 +98,16 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
+ }
+ 
+ impl SqliteConversationWriter {
++    /// Read exactly one attempt status on this already leased connection.
++    /// A deferred read transaction never advances the writer or retries a write.
++    pub fn owned_terminal_status(&mut self, owner: AttemptOwner) -> Result<OwnedTerminalStatus> {
++        validate_owner(owner)?;
++        let tx = self
++            .db
++            .transaction_with_behavior(TransactionBehavior::Deferred)?;
++        owned_terminal_status(&tx, &self.binding, owner)
++    }
++
+     /// A fresh logical turn occupies the current predecessor until a terminal
+     /// receipt is committed. An abandoned/uncertain attempt is not overwritten.
+     pub fn open_attempt(
+@@ -268,12 +291,9 @@ pub fn read_conversation_attempt(
+     opened_id: Uuid,
+ ) -> Result<Option<RecoveredAttempt>> {
+     ensure!(!opened_id.is_nil(), "missing Conversation open identity");
+-    let (scope, slot) = paths(root, binding)?;
+-    canonical_directory(&scope)?;
+-    let db = sqlite_rows::open_pinned(&existing_database(&slot)?)?;
+-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+-    verify_prefix(&db, binding, None, |_, _| ())?;
+-    let head = read_head(&db, binding)?;
++    let db = open_read_transaction(root, binding)?;
++    let (head, _) = check_prefix_header(&db, binding)?;
++    verify_terminal_prefix(&db, binding, head, None, |_, _| ())?;
+     with_open(&db, binding, opened_id, |open| {
+         let mut facts = Vec::new();
+         verify_facts(
+@@ -297,11 +317,93 @@ pub fn read_conversation_attempt(
+     })
+ }
+ 
++/// Cold, read-only equivalent of the leased status. No lock, creation,
++/// correction or automatic redispatch, even when the selected attempt is open.
++pub fn read_owned_terminal_status(
++    root: &Path,
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++) -> Result<OwnedTerminalStatus> {
++    validate_owner(owner)?;
++    let db = open_read_transaction(root, binding)?;
++    owned_terminal_status(&db, binding, owner)
++}
++
++fn owned_terminal_status(
++    db: &Connection,
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++) -> Result<OwnedTerminalStatus> {
++    let (head, _) = check_prefix_header(db, binding)?;
++    let opened = with_open(db, binding, owner.opened_id, |found| {
++        if found.receipt.owner != owner {
++            return Err(ConversationVerificationError::ForeignOwner.into());
++        }
++        Ok(found.receipt)
++    })?;
++    // No committed body of a different owner is copied. This is one
++    // pinned scan even for an earlier operation with a later durable head.
++    let terminal = verify_terminal_prefix(
++        db,
++        binding,
++        head,
++        opened.as_ref().map(|open| open.owner.terminal_operation_id),
++        |receipt, body| (receipt, body.to_vec()),
++    )?;
++    let Some(open) = opened else {
++        for id in [
++            owner.opened_id,
++            owner.execution_id,
++            owner.terminal_operation_id,
++        ] {
++            if !unused(db, id)? {
++                return Err(ConversationVerificationError::ForeignOwner.into());
++            }
++        }
++        return Ok(OwnedTerminalStatus::Absent);
++    };
++    match terminal {
++        None if open.previous == head => Ok(OwnedTerminalStatus::Unconfirmed(open)),
++        Some((receipt, body)) => {
++            ensure!(
++                receipt.previous == open.previous
++                    && receipt.operation_id == open.owner.terminal_operation_id
++                    && receipt.current.sequence <= head.sequence
++                    && receipt.current.history_revision <= head.history_revision,
++                "unowned or out-of-range Conversation terminal"
++            );
++            Ok(OwnedTerminalStatus::Committed {
++                open,
++                receipt,
++                body,
++            })
++        }
++        None => anyhow::bail!("missing Conversation terminal for selected owner"),
++    }
++}
++
++pub(super) fn verify_tip_owner(
++    db: &Connection,
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++    terminal: &TurnReceipt,
++) -> Result<()> {
++    let matches = with_open(db, binding, owner.opened_id, |found| {
++        Ok(found.receipt.owner == owner && found.receipt.previous == terminal.previous)
++    })?;
++    if matches != Some(true) {
++        return Err(ConversationVerificationError::ForeignOwner.into());
++    }
++    Ok(())
++}
++
++// Returns whether the verified admitted prefix extends one row past the
++// committed head. The caller separately checks every terminal body/digest.
+ pub(super) fn verify_attempt_prefix(
+     db: &Connection,
+     binding: &ConversationBinding,
+     head: Boundary,
+-) -> Result<()> {
++) -> Result<bool> {
+     let mut stmt = db.prepare(&format!(
+         "SELECT {OPEN_COLUMNS} FROM conversation_open ORDER BY previous_seq"
+     ))?;
+@@ -358,7 +460,7 @@ pub(super) fn verify_attempt_prefix(
+                     .get::<_, i64>(0))?,
+         "incomplete Conversation admission or fact prefix"
+     );
+-    Ok(())
++    Ok(seq > head.sequence)
+ }
+ 
+ fn with_open<T>(
+@@ -499,7 +601,7 @@ fn status(
+     })
+ }
+ 
+-fn validate_owner(owner: AttemptOwner) -> Result<()> {
++pub(super) fn validate_owner(owner: AttemptOwner) -> Result<()> {
+     ensure!(
+         !owner.opened_id.is_nil()
+             && !owner.execution_id.is_nil()
+diff --git a/storage/record-store/src/sqlite_conversation/tests.rs b/storage/record-store/src/sqlite_conversation/tests.rs
+index 7f9f739..c39b641 100644
+--- a/storage/record-store/src/sqlite_conversation/tests.rs
++++ b/storage/record-store/src/sqlite_conversation/tests.rs
+@@ -307,6 +307,12 @@ fn malformed_owned_suffix_never_yields_an_earlier_terminal_receipt() {
+         )
+         .unwrap();
+     assert!(read_conversation_status(root.path(), &binding, first.terminal_operation_id).is_err());
++    assert!(read_owned_terminal_status(root.path(), &binding, first).is_err());
++    assert!(
++        SqliteConversationWriter::open_quiescent(root.path(), &binding, tip(first, &receipt))
++            .is_err()
++    );
++
+     assert!(read_conversation_attempt(root.path(), &binding, Uuid::new_v4()).is_err());
+     assert!(SqliteConversationWriter::open(root.path(), &binding).is_err());
+ }
+@@ -357,3 +363,172 @@ fn extra_schema_object_blocks_reads_and_an_already_open_writer() {
+         );
+     }
+ }
++
++fn tip<'a>(owner: AttemptOwner, receipt: &'a TurnReceipt) -> ExpectedTip<'a> {
++    ExpectedTip {
++        boundary: receipt.current,
++        terminal: Some(TerminalPin {
++            owner,
++            record_sha256: &receipt.record_sha256,
++        }),
++    }
++}
++
++#[test]
++fn quiescent_reopen_requires_exact_tip_and_no_pending_owner() {
++    let root = private_root();
++    let bind = binding();
++    let previous = boundary(0, bind.base_history_revision);
++    let genesis = ExpectedTip {
++        boundary: previous,
++        terminal: None,
++    };
++    let first = owner();
++    let second = owner();
++    let mut initial = SqliteConversationWriter::create(root.path(), &bind).unwrap();
++    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_err());
++    admit(&mut initial, first, previous);
++    let first_done = initial
++        .finish_attempt(first, 0, request(first, previous, 5, b"first"))
++        .unwrap();
++    admit(&mut initial, second, first_done.current);
++    drop(initial);
++    let denied =
++        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(first, &first_done))
++            .err()
++            .unwrap();
++    assert_eq!(
++        denied.downcast_ref(),
++        Some(&ConversationVerificationError::PendingAttempt)
++    );
++
++    // This existing fixture-only open completes the deliberately suspended
++    // test attempt. The strict constructor above doesn't authorize it.
++    let mut fixture = SqliteConversationWriter::open(root.path(), &bind).unwrap();
++    let second_done = fixture
++        .finish_attempt(second, 0, request(second, first_done.current, 6, b"second"))
++        .unwrap();
++    drop(fixture);
++    let stale =
++        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(first, &first_done))
++            .err()
++            .unwrap();
++    assert_eq!(
++        stale.downcast_ref(),
++        Some(&ConversationVerificationError::StaleHead {
++            expected: first_done.current,
++            actual: second_done.current,
++        })
++    );
++    let wrong_hash = ExpectedTip {
++        boundary: second_done.current,
++        terminal: Some(TerminalPin {
++            owner: second,
++            record_sha256: &first_done.record_sha256,
++        }),
++    };
++    assert_eq!(
++        SqliteConversationWriter::open_quiescent(root.path(), &bind, wrong_hash)
++            .err()
++            .unwrap()
++            .downcast_ref(),
++        Some(&ConversationVerificationError::TerminalPinMismatch)
++    );
++    let wrong_owner = AttemptOwner {
++        execution_id: Uuid::new_v4(),
++        ..second
++    };
++    assert_eq!(
++        SqliteConversationWriter::open_quiescent(
++            root.path(),
++            &bind,
++            tip(wrong_owner, &second_done)
++        )
++        .err()
++        .unwrap()
++        .downcast_ref(),
++        Some(&ConversationVerificationError::ForeignOwner)
++    );
++    assert!(
++        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(second, &second_done))
++            .is_ok()
++    );
++}
++
++#[test]
++fn strict_genesis_reopen_never_prepares_a_missing_slot_or_fence() {
++    let root = private_root();
++    let bind = binding();
++    let genesis = ExpectedTip {
++        boundary: boundary(0, bind.base_history_revision),
++        terminal: None,
++    };
++    let (scope, slot) = paths(root.path(), &bind).unwrap();
++    fs::create_dir(&scope).unwrap();
++    let lock = ownership_path(&slot).unwrap();
++    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_err());
++    assert!(!slot.exists() && !lock.exists());
++    drop(SqliteConversationWriter::create(root.path(), &bind).unwrap());
++    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_ok());
++}
++
++#[test]
++fn owned_status_does_not_confuse_missing_pending_foreign_or_earlier_commits() {
++    let root = private_root();
++    let bind = binding();
++    let previous = boundary(0, bind.base_history_revision);
++    let first = owner();
++    let second = owner();
++    let mut writer = SqliteConversationWriter::create(root.path(), &bind).unwrap();
++    assert_eq!(
++        writer.owned_terminal_status(first).unwrap(),
++        OwnedTerminalStatus::Absent
++    );
++    let open = admit(&mut writer, first, previous);
++    assert_eq!(
++        writer.owned_terminal_status(first).unwrap(),
++        OwnedTerminalStatus::Unconfirmed(open.clone())
++    );
++    let changed_exec = AttemptOwner {
++        execution_id: Uuid::new_v4(),
++        ..first
++    };
++    let changed_open = AttemptOwner {
++        opened_id: Uuid::new_v4(),
++        ..first
++    };
++    for wrong in [changed_exec, changed_open] {
++        assert_eq!(
++            writer
++                .owned_terminal_status(wrong)
++                .unwrap_err()
++                .downcast_ref(),
++            Some(&ConversationVerificationError::ForeignOwner)
++        );
++    }
++    let body = b"original canonical opaque terminal";
++    let receipt = writer
++        .finish_attempt(first, 0, request(first, previous, 5, body))
++        .unwrap();
++    let original = OwnedTerminalStatus::Committed {
++        open,
++        receipt: receipt.clone(),
++        body: body.to_vec(),
++    };
++    admit(&mut writer, second, receipt.current);
++    assert_eq!(writer.owned_terminal_status(first).unwrap(), original);
++    writer
++        .finish_attempt(second, 0, request(second, receipt.current, 5, b"second"))
++        .unwrap();
++    drop(writer);
++    assert_eq!(
++        read_owned_terminal_status(root.path(), &bind, first).unwrap(),
++        original
++    );
++    assert_eq!(
++        read_owned_terminal_status(root.path(), &bind, changed_open)
++            .unwrap_err()
++            .downcast_ref(),
++        Some(&ConversationVerificationError::ForeignOwner)
++    );
++}
