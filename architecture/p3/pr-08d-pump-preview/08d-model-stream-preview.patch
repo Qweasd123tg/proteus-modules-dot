@@ -1,0 +1,427 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index 628f088a914f0c2c4305706a31bd016e29ec3789..32c20758a8d256ad1379d0b0459344fb0317b7f8 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -1,12 +1,13 @@
+ //! A workflow-scoped pump keeps model IO moving while the worker handles an
+ //! item (including an approval or a tool invocation). Only completed items cross
+ //! the workflow boundary; token presentation remains owned by BoundModel.
++mod queue;
++
++use std::num::NonZeroU32;
++
+ use anyhow::{Result, anyhow, ensure};
+ use futures_util::StreamExt;
+-use tokio::{
+-    sync::{Mutex, mpsc},
+-    task::JoinHandle,
+-};
++use tokio::{sync::Mutex, task::JoinHandle};
+ 
+ use crate::{
+     contracts::{
+@@ -16,6 +17,34 @@ use crate::{
+     model_standard::{CanonicalModelRequest, ModelFailure, ModelStreamEvent},
+ };
+ 
++// Internal trial budget. A single larger item is still admitted by itself.
++// No profile setting or wire contract; this is not a hard process-memory cap.
++const ITEM_LIMIT: usize = 64;
++const BYTE_BUDGET: NonZeroU32 = NonZeroU32::new(4 * 1024 * 1024).unwrap();
++const _: () = assert!(BYTE_BUDGET.get() as usize <= tokio::sync::Semaphore::MAX_PERMITS);
++
++/// Only an accepted non-terminal item allows polling the model again.
++async fn enqueue_item(
++    tx: &mut queue::Sender<WorkflowModelStreamItem>,
++    item: WorkflowModelStreamItem,
++) -> bool {
++    let keep_reading = matches!(&item, WorkflowModelStreamItem::MessageCompleted { .. });
++    match tx.send(item).await {
++        Ok(()) => keep_reading,
++        Err(queue::SendError::Closed) => false,
++        Err(queue::SendError::Encode(_)) => {
++            // The original item was never enqueued. Deliver one fixed terminal behind
++            // prior items without invoking the failed sizing path a second time.
++            let _ = tx
++                .send_exclusive(WorkflowModelStreamItem::Error {
++                    failure: ModelFailure::other("could not encode workflow model stream item"),
++                })
++                .await;
++            false
++        }
++    }
++}
++
+ #[derive(Default)]
+ pub(super) struct ModelStreams {
+     active: Mutex<Option<ActiveStream>>,
+@@ -24,7 +53,7 @@ pub(super) struct ModelStreams {
+ 
+ struct ActiveStream {
+     id: uuid::Uuid,
+-    items: mpsc::Receiver<WorkflowModelStreamItem>,
++    items: queue::Receiver<WorkflowModelStreamItem>,
+     task: JoinHandle<()>,
+ }
+ 
+@@ -60,7 +89,7 @@ impl ModelStreams {
+         let id = uuid::Uuid::new_v4();
+         // Completed items only. Bounded backpressure does not depend on tokens
+         // and preserves the provider's ordering without an unbounded queue.
+-        let (sender, items) = mpsc::channel(64);
++        let (mut sender, items) = queue::channel(ITEM_LIMIT, BYTE_BUDGET);
+         // Preserve a missing model as a terminal item, not a start error.
+         let model = ctx.require_model().cloned();
+         let task = tokio::spawn(with_model_call_origin(
+@@ -82,9 +111,7 @@ impl ModelStreams {
+                             }
+                             _ => continue,
+                         };
+-                        let terminal =
+-                            !matches!(&item, WorkflowModelStreamItem::MessageCompleted { .. });
+-                        if sender.send(item).await.is_err() || terminal {
++                        if !enqueue_item(&mut sender, item).await {
+                             return Ok(());
+                         }
+                     }
+@@ -92,11 +119,13 @@ impl ModelStreams {
+                 }
+                 .await;
+                 if let Err(error) = result {
+-                    let _ = sender
+-                        .send(WorkflowModelStreamItem::Error {
++                    enqueue_item(
++                        &mut sender,
++                        WorkflowModelStreamItem::Error {
+                             failure: ModelFailure::from_error(&error),
+-                        })
+-                        .await;
++                        },
++                    )
++                    .await;
+                 }
+             },
+         ));
+@@ -148,12 +177,12 @@ mod tests {
+         streams: &ModelStreams,
+     ) -> (
+         WorkflowModelStreamCursor,
+-        mpsc::Sender<WorkflowModelStreamItem>,
++        queue::Sender<WorkflowModelStreamItem>,
+     ) {
+         let cursor = WorkflowModelStreamCursor {
+             stream_id: uuid::Uuid::new_v4(),
+         };
+-        let (sender, items) = mpsc::channel(3);
++        let (sender, items) = queue::channel(3, BYTE_BUDGET);
+         *streams.active.lock().await = Some(ActiveStream {
+             id: cursor.stream_id,
+             items,
+@@ -183,7 +212,7 @@ mod tests {
+             },
+         ] {
+             let streams = ModelStreams::default();
+-            let (cursor, sender) = cursor_fixture(&streams).await;
++            let (cursor, mut sender) = cursor_fixture(&streams).await;
+             let expected = [
+                 WorkflowModelStreamItem::MessageCompleted {
+                     message: first.clone(),
+@@ -194,7 +223,12 @@ mod tests {
+                 terminal,
+             ];
+             for item in &expected {
+-                sender.try_send(item.clone()).unwrap();
++                // All three small fixtures must fit without waiting for a reader.
++                let mut send = std::pin::pin!(sender.send(item.clone()));
++                assert!(matches!(
++                    futures_util::poll!(&mut send),
++                    std::task::Poll::Ready(Ok(()))
++                ));
+             }
+             drop(sender);
+             for item in expected {
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/queue.rs b/crates/proteus-core/src/core/workflow_host/model_stream/queue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..056a7ff777b11ae8f88249cee8ffcf0eab6caeec
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/queue.rs
+@@ -0,0 +1,279 @@
++//! The existing Workflow pump's one producer and one item queue.
++//! Charges the compact JSON payload size, not Rust heap or whole RPC-frame size.
++
++use std::{num::NonZeroU32, sync::Arc};
++
++use serde::Serialize;
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
++
++struct Entry<T> {
++    item: T,
++    _bytes: OwnedSemaphorePermit,
++}
++
++// Not Clone: the pump may have at most one send in flight.
++pub(super) struct Sender<T> {
++    items: mpsc::Sender<Entry<T>>,
++    bytes: Arc<Semaphore>,
++    byte_limit: NonZeroU32,
++}
++
++pub(super) struct Receiver<T>(mpsc::Receiver<Entry<T>>);
++
++#[derive(Debug)]
++pub(super) enum SendError {
++    Closed,
++    Encode(serde_json::Error),
++}
++
++pub(super) fn channel<T>(item_limit: usize, byte_limit: NonZeroU32) -> (Sender<T>, Receiver<T>) {
++    let (sender, receiver) = mpsc::channel(item_limit);
++    (
++        Sender {
++            items: sender,
++            bytes: Arc::new(Semaphore::new(byte_limit.get() as usize)),
++            byte_limit,
++        },
++        Receiver(receiver),
++    )
++}
++
++fn byte_charge(item: &impl Serialize, limit: NonZeroU32) -> Result<u32, SendError> {
++    let len = crate::json_size::exact_encoded_len(item).map_err(SendError::Encode)?;
++    // An oversized item takes the entire budget, so it is admitted alone.
++    Ok(len.clamp(1, limit.get() as usize) as u32)
++}
++
++impl<T: Serialize> Sender<T> {
++    /// If this future is dropped before admission, so are the item and reservations.
++    pub(super) async fn send(&mut self, item: T) -> Result<(), SendError> {
++        self.send_with_charge(item, |item, limit| byte_charge(item, limit))
++            .await
++    }
++
++    /// Used only for the fixed error terminal when the original DTO cannot be sized.
++    /// This does not bypass ordering or backpressure; it reserves the full budget.
++    pub(super) async fn send_exclusive(&mut self, item: T) -> Result<(), SendError> {
++        self.send_with_charge(item, |_, limit| Ok(limit.get()))
++            .await
++    }
++
++    async fn send_with_charge(
++        &mut self,
++        item: T,
++        charge: impl FnOnce(&T, NonZeroU32) -> Result<u32, SendError>,
++    ) -> Result<(), SendError> {
++        let slot = self.items.reserve().await.map_err(|_| SendError::Closed)?;
++        let charge = charge(&item, self.byte_limit)?;
++        let bytes = tokio::select! {
++            biased;
++            _ = self.items.closed() => return Err(SendError::Closed),
++            permit = Arc::clone(&self.bytes).acquire_many_owned(charge) => {
++                permit.map_err(|_| SendError::Closed)?
++            }
++        };
++        slot.send(Entry {
++            item,
++            _bytes: bytes,
++        });
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++impl<T> Sender<T> {
++    pub(super) fn is_closed(&self) -> bool {
++        self.items.is_closed()
++    }
++}
++
++impl<T> Receiver<T> {
++    /// Release the queue's charge when ownership passes to the callback layer.
++    pub(super) async fn recv(&mut self) -> Option<T> {
++        self.0.recv().await.map(|entry| entry.item)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{
++        pin::pin,
++        sync::atomic::{AtomicUsize, Ordering},
++        task::Poll,
++    };
++
++    fn budget(bytes: u32) -> NonZeroU32 {
++        NonZeroU32::new(bytes).unwrap()
++    }
++
++    #[test]
++    fn charges_compact_json_including_utf8_and_escapes() {
++        assert_eq!(
++            byte_charge(&"\n🦀", budget(30)).unwrap(),
++            "\"\\n🦀\"".len() as u32,
++        );
++        assert_eq!(byte_charge(&"\n🦀", budget(7)).unwrap(), 7);
++    }
++
++    #[tokio::test]
++    async fn item_limit_applies_even_when_bytes_are_available() {
++        let (mut tx, mut rx) = channel(1, budget(512));
++        tx.send("first").await.unwrap();
++        let mut second = pin!(tx.send("second"));
++        assert!(futures_util::poll!(&mut second).is_pending());
++        assert_eq!(rx.recv().await, Some("first"));
++        assert!(matches!(
++            futures_util::poll!(&mut second),
++            Poll::Ready(Ok(()))
++        ));
++        assert_eq!(rx.recv().await, Some("second"));
++    }
++
++    #[tokio::test]
++    async fn byte_limit_is_inclusive_and_oversized_item_is_admitted_alone() {
++        let (mut tx, mut rx) = channel(4, budget(13));
++        tx.send("left").await.unwrap(); // 6 bytes with quotes
++        {
++            let mut right = pin!(tx.send("right")); // 7 bytes with quotes
++            assert!(matches!(
++                futures_util::poll!(&mut right),
++                Poll::Ready(Ok(()))
++            ));
++        }
++        let oversized = "oversized completed item";
++        {
++            let mut sending = pin!(tx.send(oversized));
++            assert!(futures_util::poll!(&mut sending).is_pending());
++            assert_eq!(rx.recv().await, Some("left"));
++            assert!(futures_util::poll!(&mut sending).is_pending());
++            assert_eq!(rx.recv().await, Some("right"));
++            assert!(matches!(
++                futures_util::poll!(&mut sending),
++                Poll::Ready(Ok(()))
++            ));
++        }
++        let terminal = "oversized terminal response";
++        {
++            let mut sending = pin!(tx.send(terminal));
++            assert!(futures_util::poll!(&mut sending).is_pending());
++            assert_eq!(rx.recv().await, Some(oversized));
++            assert!(matches!(
++                futures_util::poll!(&mut sending),
++                Poll::Ready(Ok(()))
++            ));
++        }
++        drop(tx);
++        assert_eq!(rx.recv().await, Some(terminal));
++        assert!(rx.recv().await.is_none());
++    }
++
++    struct Tracked {
++        text: &'static str,
++        drops: Arc<AtomicUsize>,
++    }
++
++    impl Serialize for Tracked {
++        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++            serializer.serialize_str(self.text)
++        }
++    }
++
++    impl Drop for Tracked {
++        fn drop(&mut self) {
++            self.drops.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    #[tokio::test]
++    async fn cancelling_a_byte_wait_drops_held_item_and_releases_slot() {
++        let (mut tx, mut rx) = channel(2, budget(8));
++        let drops = Arc::new(AtomicUsize::new(0));
++        let tracked = |text| Tracked {
++            text,
++            drops: Arc::clone(&drops),
++        };
++        tx.send(tracked("queued")).await.unwrap();
++        {
++            let mut pending = pin!(tx.send(tracked("pending")));
++            assert!(futures_util::poll!(&mut pending).is_pending());
++            assert_eq!(drops.load(Ordering::Relaxed), 0);
++        }
++        assert_eq!(drops.load(Ordering::Relaxed), 1);
++        assert_eq!(tx.items.capacity(), 1);
++        drop(rx.recv().await.unwrap());
++        assert_eq!(tx.bytes.available_permits(), 8);
++        tx.send(tracked("again")).await.unwrap();
++        drop(rx);
++        assert_eq!(drops.load(Ordering::Relaxed), 3);
++        assert_eq!(tx.bytes.available_permits(), 8);
++    }
++
++    #[tokio::test]
++    async fn dropping_receiver_wakes_a_byte_wait_as_closed() {
++        let (mut tx, rx) = channel(2, budget(8));
++        tx.send("queued").await.unwrap();
++        let mut pending = pin!(tx.send("not admitted"));
++        assert!(futures_util::poll!(&mut pending).is_pending());
++        drop(rx);
++        assert!(matches!(
++            futures_util::poll!(&mut pending),
++            Poll::Ready(Err(SendError::Closed)),
++        ));
++    }
++
++    #[tokio::test]
++    async fn encoder_error_never_admits_item_or_leaks_a_slot() {
++        struct Reject;
++        impl Serialize for Reject {
++            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
++                Err(serde::ser::Error::custom("fixture rejected"))
++            }
++        }
++        let (mut tx, mut rx) = channel(1, budget(8));
++        match tx.send(Reject).await {
++            Err(SendError::Encode(error)) => assert_eq!(error.to_string(), "fixture rejected"),
++            _ => panic!("expected a serialization error"),
++        }
++        assert_eq!(tx.items.capacity(), 1);
++        assert_eq!(tx.bytes.available_permits(), 8);
++        drop(tx);
++        assert!(rx.recv().await.is_none());
++    }
++    #[tokio::test]
++    async fn exclusive_fallback_waits_behind_accepted_items_and_never_reencodes() {
++        #[derive(Debug, PartialEq)]
++        enum Item {
++            Normal,
++            Broken,
++            FixedTerminal,
++        }
++        impl Serialize for Item {
++            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
++                match self {
++                    Self::Normal => s.serialize_str("ok"),
++                    Self::Broken => Err(serde::ser::Error::custom("invalid fixture")),
++                    Self::FixedTerminal => panic!("fallback must not run the failed size path"),
++                }
++            }
++        }
++        let (mut tx, mut rx) = channel(2, budget(9));
++        tx.send(Item::Normal).await.unwrap();
++        assert!(matches!(
++            tx.send(Item::Broken).await,
++            Err(SendError::Encode(_))
++        ));
++        {
++            let mut fallback = pin!(tx.send_exclusive(Item::FixedTerminal));
++            assert!(futures_util::poll!(&mut fallback).is_pending());
++            assert_eq!(rx.recv().await, Some(Item::Normal));
++            assert!(matches!(
++                futures_util::poll!(&mut fallback),
++                Poll::Ready(Ok(()))
++            ));
++        }
++        drop(tx);
++        assert_eq!(rx.recv().await, Some(Item::FixedTerminal));
++        assert_eq!(rx.recv().await, None);
++    }
++}

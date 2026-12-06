@@ -1,0 +1,250 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/execution.rs b/crates/proteus-core/src/core/runtime/tests/execution.rs
+index 65412929a65debcf0e07f69b4620457c85963ad0..d432686ee903f34f88e5c0432dc60a54e08adb6d 100644
+--- a/crates/proteus-core/src/core/runtime/tests/execution.rs
++++ b/crates/proteus-core/src/core/runtime/tests/execution.rs
+@@ -596,3 +596,6 @@ async fn process_tool_disconnect_after_effect_is_not_a_pre_dispatch_failure() {
+         );
+     }
+ }
++
++#[path = "execution/stream_pressure.rs"]
++mod stream_pressure;
+diff --git a/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs b/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ebced7354879a6b7704cbd620d2ab48e169ee69
+--- /dev/null
++++ b/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs
+@@ -0,0 +1,211 @@
++//! Two-build comparison using the same real Workflow host, bound model and Python Model/v14.
++//! The interval itself is not a timing assertion or proof of a queue limit.
++use super::*;
++use crate::{
++    contracts::{ExecutionScope, ProcessModelDescriptor, WorkflowModelStreamItem},
++    core::{RuntimeRegistry, workflow_host::WorkflowHostRuntime},
++    domain::ModelRef,
++    model_standard::{CanonicalModelResponse, FinishReason, ModelCapabilities, ModelStreamEvent},
++};
++use serde_json::json;
++use std::{fs, path::Path, time::Instant};
++
++const MESSAGES: usize = 16;
++const TEXT_BYTES: usize = 320 * 1024;
++const DEADLINE_MS: u64 = 20_000;
++const WAIT: Duration = Duration::from_secs(25);
++
++#[derive(Default)]
++struct HeldApproval {
++    entered: Notify,
++    release: Notify,
++}
++
++#[async_trait]
++impl ApprovalTransport for HeldApproval {
++    fn can_request_approval(&self) -> bool {
++        true
++    }
++    async fn request_approval(&self, _: ApprovalRequest) -> Result<ApprovalResponse> {
++        self.entered.notify_one();
++        self.release.notified().await;
++        Ok(ApprovalResponse::approve())
++    }
++}
++
++async fn first_ack(path: &Path) -> Result<()> {
++    timeout(WAIT, async {
++        loop {
++            if fs::read_to_string(path)
++                .ok()
++                .and_then(|s| s.parse::<usize>().ok())
++                .is_some_and(|n| n > 0)
++            {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await?;
++    Ok(())
++}
++
++async fn run_case(bad_count: bool, hold_ms: u64) -> Result<()> {
++    let cwd = tempfile::tempdir()?;
++    let marker = cwd.path().join("v14-ack");
++    let release = cwd.path().join("release-model");
++    let dataset = cwd.path().join("synthetic.json");
++    let messages: Vec<_> = (0..MESSAGES)
++        .map(|i| {
++            let text = format!("{i:04}:{}", "x".repeat(TEXT_BYTES - 5));
++            let mut m = CanonicalMessage::text(MessageRole::Assistant, text);
++            m.id = uuid::Uuid::from_u128(1000 + i as u128);
++            m.parts[0].part_id = uuid::Uuid::from_u128(2000 + i as u128);
++            m
++        })
++        .collect();
++    let expected = CanonicalModelResponse::from_messages(messages, vec![], FinishReason::Stop);
++    {
++        let events: Vec<_> = expected
++            .messages
++            .iter()
++            .flat_map(|m| {
++                [
++                    ModelStreamEvent::TextDelta {
++                        message_id: m.id,
++                        phase: None,
++                        text: "x".into(),
++                    },
++                    ModelStreamEvent::MessageCompleted { message: m.clone() },
++                ]
++            })
++            .collect();
++        let len = crate::json_size::exact_encoded_len(&expected)?;
++        anyhow::ensure!(
++            (4 * 1024 * 1024..7 * 1024 * 1024).contains(&len),
++            "terminal fixture changed size"
++        );
++        serde_json::to_writer(
++            std::io::BufWriter::new(fs::File::create(&dataset)?),
++            &json!({"events": events, "terminal": {"kind":"response", "response": &expected}}),
++        )?;
++    }
++    let provider = "pressure";
++    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
++    let config: AppConfig = serde_json::from_value(json!({
++        "active_provider":"test",
++        "providers":{"test":{"provider":provider,"model":"fixture","stream":true}},
++        "runtime":{"model_timeout_ms":DEADLINE_MS},
++        "components":{"test":{"command":"python3","args":["-B", fixture],
++            "exports":{"model":{provider:{"timeout_ms":DEADLINE_MS}}}}},
++        "module_config":{"model":{provider:{
++            "descriptor":ProcessModelDescriptor {adapter_id:"approval-pressure".into(),
++                capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true),
++                hosted_tools:vec![]},
++            "mode":"approval_pressure", "pressure_release":release, "pressure_dataset":dataset,
++            "pressure_bad_count":bad_count,"marker":marker
++        }}}
++    }))?;
++    let root = cwd.path().to_path_buf();
++    let mut registry =
++        tokio::task::spawn_blocking(move || RuntimeRegistry::from_config(&config, root)).await??;
++    registry.tools = one_tool_registry(Arc::new(LabeledTool("approved-once")));
++    registry.policy = Arc::new(AskPolicy);
++    let approval = Arc::new(HeldApproval::default());
++    let ctx = registry.workflow_execution_context(
++        ExecutionScope::fresh(CancellationToken::new()),
++        approval.clone(),
++        PermissionMode::Normal,
++    )?;
++    let host = Arc::new(WorkflowHostRuntime::new(ctx, cwd.path().to_owned()));
++    let mut input = CanonicalMessage::text(MessageRole::User, "pressure");
++    input.id = uuid::Uuid::from_u128(1);
++    input.parts[0].part_id = uuid::Uuid::from_u128(2);
++    let request = CanonicalModelRequest::new(ModelRef::new(provider, "fixture"), vec![input]);
++    let started = Instant::now();
++    let cursor = timeout(WAIT, host.start_model_stream(request)).await??;
++    let task = AgentTask::new("approval probe", cwd.path().to_owned());
++    let tool = tokio::spawn({
++        let host = host.clone();
++        async move {
++            host.execute_tool(
++                task,
++                ToolCall::new("approval-gate", "phase8_unit_probe", json!({})),
++            )
++            .await
++        }
++    });
++    timeout(WAIT, approval.entered.notified()).await?;
++    // No next() while the same Workflow host is waiting for real tool approval.
++    fs::write(&release, b"go")?;
++    first_ack(&marker).await?;
++    let at_first = started.elapsed().as_millis();
++    tokio::time::sleep(Duration::from_millis(hold_ms)).await;
++    assert!(!tool.is_finished());
++    let before_release = fs::read_to_string(&marker)?;
++    approval.release.notify_one();
++    let output = timeout(WAIT, tool).await???;
++    assert!(output.ok && output.output == "approved-once");
++    let mut completed = 0;
++    let mut failure = None;
++    let got_response = timeout(WAIT, async {
++        loop {
++            match host.next_model_stream(cursor.clone()).await? {
++                WorkflowModelStreamItem::MessageCompleted { message } => {
++                    anyhow::ensure!(
++                        expected.messages.get(completed) == Some(&message),
++                        "wrong completed item #{completed}"
++                    );
++                    completed += 1;
++                }
++                WorkflowModelStreamItem::Response { response } => {
++                    anyhow::ensure!(response == expected, "terminal differs from the fixture");
++                    return Ok::<_, anyhow::Error>(true);
++                }
++                WorkflowModelStreamItem::Error { failure: f } => {
++                    failure = Some(f.to_string());
++                    return Ok(false);
++                }
++                #[allow(unreachable_patterns)]
++                _ => anyhow::bail!("non-completed delta crossed the Workflow cursor"),
++            }
++        }
++    })
++    .await??;
++    let final_marker = fs::read_to_string(&marker)?;
++    eprintln!(
++        "PRESSURE hold_ms={hold_ms} deadline_ms={DEADLINE_MS} bad_count={bad_count} first_ack_ms={at_first} paused_ack={before_release} final_ack={final_marker} completed={completed} response={got_response} elapsed_ms={} failure={failure:?}",
++        started.elapsed().as_millis()
++    );
++    anyhow::ensure!(
++        completed == MESSAGES && final_marker == (2 * MESSAGES).to_string(),
++        "unexpected completions or callback count"
++    );
++    if bad_count {
++        anyhow::ensure!(
++            !got_response
++                && failure
++                    .as_deref()
++                    .is_some_and(|s| s.contains("event_count")),
++            "malformed count was not rejected as such"
++        );
++    } else {
++        anyhow::ensure!(got_response, "terminal lost after approval: {failure:?}");
++    }
++    assert!(host.next_model_stream(cursor).await.is_err());
++    assert!(!host.close_model_stream().await);
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[ignore = "local Model/v14 approval/backpressure comparison: run explicitly on both builds"]
++async fn real_v14_while_tool_approval_holds_the_workflow_reader() -> Result<()> {
++    let hold_ms = std::env::var("PROTEUS_PRESSURE_HOLD_MS")
++        .ok()
++        .map(|s| s.parse::<u64>())
++        .transpose()?
++        .unwrap_or(250);
++    anyhow::ensure!(hold_ms <= 30_000, "stay inside the bounded test case");
++    run_case(false, hold_ms).await?;
++    run_case(true, hold_ms).await
++}
+diff --git a/crates/proteus-core/tests/fixtures/process_model.py b/crates/proteus-core/tests/fixtures/process_model.py
+index 223e9bc8303c6c687786459027f357dd7ed05839..154dd56e54a7e317e51f69b044573dec8e034be9 100644
+--- a/crates/proteus-core/tests/fixtures/process_model.py
++++ b/crates/proteus-core/tests/fixtures/process_model.py
+@@ -127,6 +127,17 @@ def invoke(context, method, params):
+         os._exit(23)
+     if mode == "forbidden":
+         context.host_call("host.workflow.execute_tool", {})
++    # Test-only large data live in the isolated workspace, not in the initialize frame.
++    # Reuse the ordinary emit/ACK/event_count loop; do not manufacture acknowledgments.
++    if mode == "approval_pressure":
++        while not Path(config["pressure_release"]).exists():
++            context.ensure_active()
++            time.sleep(0.005)
++        with Path(config["pressure_dataset"]).open() as file:
++            dataset = json.load(file)
++        config = {**config, "events": dataset["events"], "terminal": dataset["terminal"]}
++        if config.get("pressure_bad_count"):
++            mode = "bad_count"
+     events = config.get("events", [])
+     repeat = config.get("repeat", 1)
+     count = 0

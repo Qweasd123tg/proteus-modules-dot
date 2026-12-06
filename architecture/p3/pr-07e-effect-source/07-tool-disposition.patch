@@ -1,0 +1,201 @@
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index b55e451..9a4b622 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -833,3 +833,6 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod effect_disposition_tests;
+diff --git a/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs b/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs
+new file mode 100644
+index 0000000..89b125d
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs
+@@ -0,0 +1,124 @@
++use super::*;
++use crate::{
++    contracts::{
++        ExecutionAttribution, PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, Tool,
++        ToolContext,
++    },
++    domain::{SkillRuntimeSettings, ToolCall, new_execution_id},
++    process_adapters::{ProcessInvocationError, ProcessInvocationFailure, build_process_tools},
++};
++use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
++use serde_json::json;
++
++const NAME: &str = "effect_disposition_probe";
++
++async fn wait_for(label: &str, mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
++    tokio::time::timeout(Duration::from_secs(5), async {
++        loop {
++            if condition()? {
++                return Ok(());
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .with_context(|| format!("timed out waiting for {label}"))?
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn active_effect_and_queued_tool_share_the_same_loss_disposition() -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let root = dir.path().canonicalize()?;
++    let entries = root.join("handler.log");
++    let effects = root.join("effect.log");
++    std::fs::write(&entries, b"")?;
++    std::fs::write(&effects, b"")?;
++    let script =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_effect_disposition.py");
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": "python3",
++        "args": ["-B", script, root],
++        "exports": {"tool": {(NAME): {"timeout_ms": 30_000}}}
++    }))?;
++    let binding = ProcessComponentBinding::new(
++        "effect-disposition",
++        [ProcessExportBinding::new(
++            "tool",
++            NAME,
++            PROCESS_TOOL_CONTRACT_VERSION,
++            json!({}),
++        )?],
++        PROCESS_CONTRACT_AUTHORITIES,
++    )?;
++    // Only the fixture's broker has one active root. No global/configuration knob.
++    let broker = Arc::new(ComponentBroker::connect(
++        config.process_spec(&root)?,
++        binding.clone(),
++        ComponentBrokerOptions {
++            max_active_roots: 1,
++            ..Default::default()
++        },
++    )?);
++    let launcher = ProcessComponentLauncher::new(config, binding)?;
++    launcher
++        .brokers
++        .lock()
++        .expect("fixture catalog mutex")
++        .insert(root.clone(), ComponentEntry::Connected(Arc::clone(&broker)));
++    let mut tools = build_process_tools(
++        &[launcher.export("tool", NAME)?],
++        &root,
++        &SkillRuntimeSettings::default(),
++    )?;
++    let tool = tools.remove(NAME).expect("listed process Tool/v7").tool;
++    let launch = |id: &'static str, tool: Arc<dyn Tool>| {
++        let ctx = ToolContext::new(
++            root.clone(),
++            ExecutionAttribution::detached(new_execution_id()),
++        );
++        tokio::spawn(async move { tool.invoke(&ToolCall::new(id, NAME, json!({})), ctx).await })
++    };
++    let initial = broker.snapshot()?;
++    let active = launch("active", Arc::clone(&tool));
++    wait_for("active tool's durable marker", || {
++        Ok(std::fs::read(&effects)? == b"active\n")
++    })
++    .await?;
++    let queued = launch("queued", tool);
++    wait_for("second root admitted but not active", || {
++        let state = broker.snapshot()?;
++        anyhow::ensure!(
++            state.generation == initial.generation,
++            "worker exited before barrier"
++        );
++        Ok(state.active_invocations == 1
++            && state.pending_invocations == 2
++            && state.pending_callbacks == 0)
++    })
++    .await?;
++    assert_eq!(std::fs::read(&entries)?, b"active\n");
++    // The worker cannot exit normally before both host root dispositions are known.
++    std::fs::write(root.join("release"), b"go")?;
++    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
++        tokio::join!(active, queued)
++    })
++    .await?;
++    let mut failures = vec![];
++    for answer in [a?, b?] {
++        let err = answer.expect_err("a disappeared worker cannot provide a ToolResult");
++        let typed = err
++            .downcast_ref::<ProcessInvocationError>()
++            .context("Tool/v7 no longer carries typed adapter failure")?;
++        assert_eq!(typed.method(), PROCESS_TOOL_INVOKE_METHOD);
++        assert_eq!(typed.module_id(), NAME);
++        match typed.failure() {
++            ProcessInvocationFailure::ComponentLost(cause) => failures.push(*cause),
++            other => anyhow::bail!("unexpected terminal {other:?}"),
++        }
++    }
++    assert_eq!(failures[0], failures[1]);
++    assert_eq!(broker.snapshot()?.last_failure, Some(failures[0]));
++    assert_eq!(std::fs::read(entries)?, b"active\n");
++    assert_eq!(std::fs::read(effects)?, b"active\n");
++    Ok(())
++}
+diff --git a/crates/proteus-core/tests/fixtures/process_effect_disposition.py b/crates/proteus-core/tests/fixtures/process_effect_disposition.py
+new file mode 100644
+index 0000000..bcff3b6
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/process_effect_disposition.py
+@@ -0,0 +1,54 @@
++"""Local Tool/v7 fixture: two distinct calls, one harmless file effect."""
++import os
++import sys
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
++from component_runtime import ProtocolError, run_component
++
++NAME = "effect_disposition_probe"
++
++
++def initialize(params):
++    export, = params["exports"]
++    if (export["slot"], export["module_id"], export["contract_version"], export["composition"]) != ("tool", NAME, "v7", "ordered_many"):
++        raise ProtocolError("expected the one fixture tool")
++    descriptor = {key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}
++    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": [
++        {**descriptor, "module_features": [], "config_schema": None}]}
++
++
++def invoke(context, method, params):
++    if method == "list":
++        return {"result": [{"spec": {
++            "name": NAME, "description": "Local marker for the test harness",
++            "input_schema": {"type": "object"},
++            "surface": {"kind": "function", "strict": False, "output_schema": None},
++            "safety": "WritesFiles", "supports_parallel_tool_calls": False,
++            "timeout_ms": 30_000, "metadata": {}},
++            "model_visible": True, "user_command": None}]}
++    root = Path(sys.argv[1])
++    call_id = params["call"]["id"]
++    if (method != "invoke" or params["call"]["name"] != NAME or
++            call_id not in {"active", "queued"} or Path(params["cwd"]) != root):
++        raise ProtocolError("unexpected invocation")
++    for name in ("handler.log", "effect.log"):
++        fd = os.open(root / name, os.O_WRONLY | os.O_APPEND)
++        with os.fdopen(fd, "wb") as out:
++            out.write((call_id + "\n").encode("ascii"))
++            out.flush()
++            os.fsync(out.fileno())
++    # A mistakenly dispatched queued sibling leaves its own visible marker.
++    if call_id == "queued":
++        return {"result": {"call_id": call_id, "ok": True, "output": "unexpected delivery",
++                           "content": [], "error": None, "metadata": {}}}
++    deadline = time.monotonic() + 20
++    while not (root / "release").exists():
++        if time.monotonic() >= deadline:
++            raise ProtocolError("host did not reach the disposition barrier")
++        time.sleep(0.005)
++    os._exit(23)  # terminate only this synthetic worker, before returning a result
++
++
++run_component(initialize, invoke)
