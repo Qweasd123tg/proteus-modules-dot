@@ -1,0 +1,330 @@
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs b/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs
+index 334d90b..38f59fa 100644
+--- a/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs
+@@ -9,6 +9,15 @@ use proteus_conversation::{HistoryFact, HistoryMutation};
+ /// Call from the strict preflight observer only. Non-history entries still belong
+ /// to the ordinary preflight; they are not conversation-history mutations.
+ pub(super) fn map_history_fact(record: &JournalRecord) -> Result<Option<HistoryFact>> {
++    map(record, false)
++}
++
++/// The combined ordered preview stores these bindings in the same row.
++pub(super) fn map_history_with_bindings(record: &JournalRecord) -> Result<Option<HistoryFact>> {
++    map(record, true)
++}
++
++fn map(record: &JournalRecord, stores_bindings: bool) -> Result<Option<HistoryFact>> {
+     let JournalRecord {
+         schema_version: _, // Checked by the strict legacy reader; not the new format version.
+         record_id,
+@@ -47,7 +56,7 @@ pub(super) fn map_history_fact(record: &JournalRecord) -> Result<Option<HistoryF
+         "history record {record_id} at sequence {session_seq} has unsupported compaction data"
+     );
+     ensure!(
+-        tool_results.is_empty(),
++        stores_bindings || tool_results.is_empty(),
+         "history record {record_id} at sequence {session_seq} has unsupported tool-result bindings"
+     );
+     Ok(Some(HistoryFact {
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/ordered_export.rs b/crates/proteus-core/examples/legacy_session_preflight/ordered_export.rs
+new file mode 100644
+index 0000000..12e95f1
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/ordered_export.rs
+@@ -0,0 +1,178 @@
++//! Offline handoff for a neutral physical-store proof, never a live session.
++//! Every validated source row has exactly one envelope. Unsupported payloads
++//! are explicit markers; hashes attest the supplied specimen, not authority.
++use super::{legacy_history_map, legacy_tool_map};
++use anyhow::{Result, ensure};
++use proteus_contracts::{
++    contracts::{WorkflowToolResultBinding, storage_value_etag, storage_value_etag_with_len},
++    domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId},
++    model_standard::CanonicalMessage,
++    storage::journal::{JournalEntry, JournalKind, JournalRecord},
++};
++use proteus_conversation::{HistoryMutation, ToolFactPayload};
++use serde::Serialize;
++use serde_json::{Value, json};
++use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
++
++const MAX_ROWS: usize = 4_096;
++const FIXTURE_BYTES: usize = 16 << 20;
++
++#[derive(Serialize)]
++struct Row {
++    session_id: SessionId,
++    record_id: RecordId,
++    session_seq: u64,
++    timestamp_ms: i64,
++    execution_id: Option<ExecutionId>,
++    thread_id: Option<ThreadId>,
++    turn_id: Option<TurnId>,
++    source_record_sha256: String,
++    payload: Payload,
++}
++
++#[derive(Serialize)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++enum Payload {
++    History {
++        previous_revision: u64,
++        new_revision: u64,
++        mutation: HistoryMutation,
++        messages: Vec<CanonicalMessage>,
++        bindings: Vec<WorkflowToolResultBinding>,
++    },
++    Tool {
++        fact: ToolFactPayload,
++    },
++    Deferred {
++        source_kind: JournalKind,
++    },
++}
++
++#[derive(Serialize)]
++struct Export<'a> {
++    ordered_projection_version: u16,
++    manifest: Value,
++    rows: &'a [Row],
++}
++
++#[derive(Default)]
++pub(super) struct Capture {
++    rows: Vec<Row>,
++    source_bytes: usize,
++}
++
++impl Capture {
++    pub(super) fn fingerprint(&mut self, value: &Value) -> Result<String> {
++        let (sha, len) = storage_value_etag_with_len(value, FIXTURE_BYTES - self.source_bytes)?;
++        self.source_bytes += len;
++        Ok(sha)
++    }
++
++    /// The legacy observer invokes this only after validation of the row.
++    pub(super) fn observe(&mut self, r: &JournalRecord, source_sha: &str) -> Result<()> {
++        ensure!(
++            self.rows.len() < MAX_ROWS,
++            "ordered preview fixture row budget exceeded"
++        );
++        let payload = if let JournalEntry::HistoryMutated(change) = &r.entry {
++            let fact = legacy_history_map::map_history_with_bindings(r)?
++                .expect("history row maps to a history fact");
++            Payload::History {
++                previous_revision: fact.previous_revision,
++                new_revision: fact.new_revision,
++                mutation: fact.mutation,
++                messages: fact.messages,
++                bindings: change.tool_results.clone(),
++            }
++        } else if let Some(tool) = legacy_tool_map::map_tool_fact(r) {
++            Payload::Tool { fact: tool.payload }
++        } else {
++            Payload::Deferred {
++                source_kind: r.entry.kind(),
++            }
++        };
++        self.rows.push(Row {
++            session_id: r.session_id,
++            record_id: r.record_id,
++            session_seq: r.session_seq,
++            timestamp_ms: r.timestamp_ms,
++            execution_id: r.execution_id,
++            thread_id: r.thread_id,
++            turn_id: r.turn_id,
++            source_record_sha256: source_sha.into(),
++            payload,
++        });
++        Ok(())
++    }
++
++    pub(super) fn stage(
++        self,
++        path: &Path,
++        session_id: SessionId,
++        source_last_seq: u64,
++        source_history_revision: u64,
++        preflight: &Value,
++    ) -> Result<String> {
++        let mut raw = ring::digest::Context::new(&ring::digest::SHA256);
++        let mut deferred = BTreeMap::new();
++        ensure!(
++            self.rows.len() as u64 == source_last_seq,
++            "ordered preview missed source rows"
++        );
++        for (index, row) in self.rows.iter().enumerate() {
++            ensure!(
++                row.session_id == session_id && row.session_seq == index as u64 + 1,
++                "ordered preview moved a source row"
++            );
++            raw.update(row.source_record_sha256.as_bytes());
++            if let Payload::Deferred { source_kind } = &row.payload {
++                let kind = serde_json::to_value(source_kind)?;
++                let kind = kind
++                    .as_str()
++                    .ok_or_else(|| anyhow::anyhow!("expected journal kind label"))?;
++                *deferred.entry(kind.to_owned()).or_insert(0_u64) += 1;
++            }
++        }
++        let source_fingerprint = super::hex(raw.finish());
++        ensure!(
++            preflight["typed_records_sha256"] == source_fingerprint,
++            "ordered preview lost the validated source identity"
++        );
++        // This fingerprint and revision are witnesses from the validated old
++        // fold, not a reconstruction by this new carrier. A physical result
++        // or settlement may advance materialized history without an extra
++        // HistoryMutated row; duplicating such a row would invent provenance.
++        let rows_sha = storage_value_etag(&serde_json::to_value(&self.rows)?)?;
++        let manifest = json!({
++            "session_id":session_id,
++            "source_last_seq":source_last_seq,
++            "source_history_revision":source_history_revision,
++            "typed_records_sha256":source_fingerprint,
++            "ordered_history_sha256":preflight["ordered_history_sha256"],
++            "history_messages":preflight["history_messages"],
++            "images":preflight["blob_bytes"]["verified"],
++            "deferred":deferred,
++            "row_count":self.rows.len(),
++            "ordered_rows_sha256":rows_sha,
++            "complete_session":false
++        });
++        let manifest_sha = storage_value_etag(&manifest)?;
++        let bytes = serde_json::to_vec(&Export {
++            ordered_projection_version: 1,
++            manifest,
++            rows: &self.rows,
++        })?;
++        ensure!(
++            bytes.len() <= FIXTURE_BYTES,
++            "ordered preview fixture byte budget exceeded"
++        );
++        let mut opts = OpenOptions::new();
++        opts.write(true).create_new(true);
++        #[cfg(unix)]
++        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
++        let mut out = opts.open(path)?;
++        out.write_all(&bytes)?;
++        out.sync_all()?;
++        Ok(manifest_sha)
++    }
++}
+diff --git a/crates/proteus-core/examples/legacy_session_preflight.rs b/crates/proteus-core/examples/legacy_session_preflight.rs
+index 2ee5e0a..418c14c 100644
+--- a/crates/proteus-core/examples/legacy_session_preflight.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight.rs
+@@ -11,6 +11,8 @@ mod image_bundle;
+ mod legacy_history_map;
+ #[path = "legacy_session_preflight/legacy_tool_map.rs"]
+ mod legacy_tool_map;
++#[path = "legacy_session_preflight/ordered_export.rs"]
++mod ordered_export;
+ #[path = "legacy_session_preflight/tool_archive.rs"]
+ mod tool_archive;
+ 
+@@ -86,6 +88,7 @@ fn scan(
+     capture_history: bool,
+     capture_images: Option<&mut image_bundle::Capture>,
+     mut capture_tools: Option<&mut Vec<proteus_conversation::ToolFact>>,
++    mut capture_ordered: Option<&mut ordered_export::Capture>,
+ ) -> Result<(Value, Vec<proteus_conversation::HistoryFact>)> {
+     let id = pin.session.session_id;
+     let mut state = JournalValidationState::default();
+@@ -119,9 +122,17 @@ fn scan(
+             );
+             after = record.session_seq;
+             // Hash all typed fields, including attribution and payloads. No new journal facts.
+-            let tag = storage_value_etag(&serde_json::to_value(&record)?)?;
++            let tag = {
++                let value = serde_json::to_value(&record)?;
++                if let Some(capture) = capture_ordered.as_deref_mut() {
++                    capture.fingerprint(&value)?
++                } else {
++                    storage_value_etag(&value)?
++                }
++            };
+             let mut history_fact = Ok(None);
+             let mut tool_fact = None;
++            let mut ordered = Ok(());
+             state.apply_sequenced_for_read(id, record, &mut expected, |r| {
+                 if capture_history {
+                     history_fact = legacy_history_map::map_history_fact(r);
+@@ -129,6 +140,9 @@ fn scan(
+                 if capture_tools.is_some() {
+                     tool_fact = legacy_tool_map::map_tool_fact(r);
+                 }
++                if let Some(capture) = capture_ordered.as_deref_mut() {
++                    ordered = capture.observe(r, &tag);
++                }
+                 facts.update(tag.as_bytes()); // fixed-size, lowercase 64-byte hex SHA
+                 usage.apply(r);
+                 each_record_image(r, |image| {
+@@ -159,6 +173,7 @@ fn scan(
+                 };
+                 *kinds.entry(kind).or_default() += 1;
+             })?;
++            ordered?;
+             if let Some(fact) = history_fact? {
+                 history_facts.push(fact);
+             }
+@@ -231,6 +246,9 @@ async fn main() -> Result<()> {
+         println!("{}", serde_json::to_string(&report)?);
+         return Ok(());
+     }
++    let want_ordered = args
++        .get(3)
++        .is_some_and(|a| a == "--stage-ordered-facts-preview");
+     let want_tools = args
+         .get(3)
+         .is_some_and(|a| a == "--stage-tool-facts-preview");
+@@ -238,8 +256,11 @@ async fn main() -> Result<()> {
+     ensure!(
+         args.len() == 3
+             || (args.len() == 5
+-                && (args[3] == "--stage-history-preview" || want_bundle || want_tools)),
+-        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or --stage-tool-facts-preview NEW_FILE, or read-history-preview FILE / read-image-bundle DIR / read-tool-facts-preview FILE"
++                && (args[3] == "--stage-history-preview"
++                    || want_bundle
++                    || want_tools
++                    || want_ordered)),
++        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or --stage-tool-facts-preview NEW_FILE, or --stage-ordered-facts-preview NEW_FILE, or read-history-preview FILE / read-image-bundle DIR / read-tool-facts-preview FILE"
+     );
+     let output = args.get(4).map(PathBuf::from);
+ 
+@@ -271,13 +292,15 @@ async fn main() -> Result<()> {
+     };
+     let mut capture = want_bundle.then(image_bundle::Capture::default);
+     let mut tool_facts = want_tools.then(Vec::new);
++    let mut ordered = want_ordered.then(ordered_export::Capture::default);
+     let result = if snapshot.session == descriptor.session {
+         scan(
+             &service,
+             &snapshot,
+-            output.is_some() && !want_tools,
++            output.is_some() && !want_tools && !want_ordered,
+             capture.as_mut(),
+             tool_facts.as_mut(),
++            ordered.as_mut(),
+         )
+     } else {
+         Err(anyhow::anyhow!("wrong session"))
+@@ -291,7 +314,16 @@ async fn main() -> Result<()> {
+         matches!(release?, Resp::Done),
+         "snapshot release not acknowledged"
+     );
+-    if let (Some(facts), Some(path)) = (tool_facts, &output) {
++    if let (Some(preview), Some(path)) = (ordered, &output) {
++        let sha = preview.stage(
++            path,
++            session_id,
++            source_last_seq,
++            source_history_revision,
++            &report,
++        )?;
++        report["ordered_export_manifest_sha256"] = sha.into();
++    } else if let (Some(facts), Some(path)) = (tool_facts, &output) {
+         let sha = tool_archive::stage(
+             path,
+             session_id,
