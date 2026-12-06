@@ -1,0 +1,252 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 9cd0cac..4239fc8 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -1,6 +1,7 @@
+ mod bd_legacy;
+ #[cfg(feature = "private-owner-resolution")]
+ mod e2c2_cutover;
++mod e2d_cold;
+ 
+ use crate::{
+     BackendKind, StorageService,
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs b/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs
+new file mode 100644
+index 0000000..87311e1
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs
+@@ -0,0 +1,234 @@
++//! Cold read of one independently confirmed terminal in the closed fixture
++//! receiver image. After the writer exits the controller independently
++//! checks the copy against the original and pins the closed rollback-mode
++//! image, birth, and exact known Finish. This test only reads the copy.
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    contracts::StorageRevision,
++    record_store::conversation::{self as wire, Binding, Sha256, Terminal},
++};
++use record_store::{
++    sqlite_conversation::{
++        AttemptOwner, Boundary, ConversationBinding, OwnedTerminalStatus,
++        read_owned_terminal_status,
++    },
++    sqlite_rows::open_pinned,
++};
++use serde::Deserialize;
++use std::{
++    fs,
++    os::unix::fs::{MetadataExt, PermissionsExt},
++    path::{Path, PathBuf},
++};
++
++const DATABASE: &str = "conversation.sqlite";
++const REPORT_MAX: usize = 8 << 20;
++const DATABASE_MAX: usize = 32 << 20;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ColdPins {
++    version: u8,
++    receiver_root: PathBuf,
++    binding: Binding,
++    base_history_revision: u64,
++    base_seal_sha256: Sha256,
++    fact_count: u64,
++    terminal: Terminal,
++    sqlite_sha256: Sha256,
++}
++
++#[test]
++#[ignore = "requires the exact completed, stopped synthetic E2d receiver and independent pins"]
++fn cold_confirm_known_e2d_terminal() -> Result<()> {
++    let path = PathBuf::from(
++        std::env::var_os("PROTEUS_TEST_E2D_COLD_V1_REPORT")
++            .context("missing cold fixture report")?,
++    );
++    let report_sha = Sha256::new(std::env::var("PROTEUS_TEST_E2D_COLD_V1_REPORT_SHA256")?)?;
++    private_root(path.parent().context("cold fixture report has no parent")?)?;
++    let pins: ColdPins = serde_json::from_slice(&read_pinned(&path, REPORT_MAX, &report_sha)?)?;
++    ensure!(pins.version == 1, "unsupported cold witness format");
++    private_root(&pins.receiver_root)?;
++    ensure!(
++        !path.starts_with(&pins.receiver_root),
++        "independent report cannot reside in the receiver"
++    );
++    pins.binding.validate()?;
++    pins.terminal.validate()?;
++    let expected = &pins.terminal.receipt;
++    ensure!(
++        expected.predecessor.session_seq == 0
++            && expected.predecessor.history_revision == pins.base_history_revision
++            && expected.current.session_seq == 1
++            && pins.base_history_revision.checked_add(1) == Some(expected.current.history_revision)
++            && pins.fact_count <= wire::MAX_FACTS,
++        "cold witness requires the exact first successor of the sealed base"
++    );
++    let binding = ConversationBinding {
++        scope: pins.binding.scope,
++        log_id: pins.binding.log_id.into_uuid(),
++        session_id: pins.binding.session_id,
++        generation: pins.binding.incarnation,
++        base_history_revision: pins.base_history_revision,
++        base_seal_sha256: pins.base_seal_sha256.as_str().to_owned(),
++    };
++    let owner = AttemptOwner {
++        opened_id: expected.owner.opened_id,
++        execution_id: expected.owner.execution_id.into_uuid(),
++        terminal_operation_id: expected.owner.terminal_operation_id,
++    };
++    let slot = pins
++        .receiver_root
++        .join(binding.scope.to_string())
++        .join(binding.log_id.to_string());
++    let db_path = verify_closed_image(&slot, &pins.sqlite_sha256)?;
++
++    let OwnedTerminalStatus::Committed {
++        open,
++        receipt,
++        body,
++    } = read_owned_terminal_status(&pins.receiver_root, &binding, owner)?
++    else {
++        anyhow::bail!("known terminal was not committed in the cold receiver");
++    };
++    ensure!(
++        open.owner == owner
++            && open.previous == boundary(expected.predecessor)
++            && open.fact_count == pins.fact_count
++            && receipt.generation == binding.generation
++            && receipt.operation_id == owner.terminal_operation_id
++            && receipt.previous == boundary(expected.predecessor)
++            && receipt.current == boundary(expected.current)
++            && receipt.record_sha256 == expected.record_sha256.as_str()
++            && body.as_slice() == pins.terminal.body.as_bytes()
++            && Sha256::of_bytes(&body) == expected.body_sha256,
++        "cold terminal differs from independently pinned original"
++    );
++
++    // The owner-specific reader can legitimately report an older terminal.
++    // Check the exact present tip and absence of any additional opening in a
++    // separate read-only SQLite snapshot, never by acquiring a writer lease.
++    check_first_head(&db_path, &binding, expected.current, pins.fact_count)?;
++    ensure!(
++        verify_closed_image(&slot, &pins.sqlite_sha256)? == db_path,
++        "cold receiver inventory changed"
++    );
++    println!(
++        "E2D_COLD_CONFIRMED={}",
++        serde_json::json!({
++            "binding": pins.binding,
++            "base_history_revision": pins.base_history_revision,
++            "base_seal_sha256": pins.base_seal_sha256,
++            "terminal_receipt": expected,
++            "fact_count": pins.fact_count,
++            "sqlite_sha256": pins.sqlite_sha256,
++            "pending_attempt": false,
++            "read_only": true,
++            "closed_rollback_image": true,
++        })
++    );
++    Ok(())
++}
++
++fn check_first_head(
++    path: &Path,
++    binding: &ConversationBinding,
++    current: StorageRevision,
++    expected_fact_count: u64,
++) -> Result<()> {
++    let snapshot = open_pinned(path)?;
++    snapshot.execute_batch("PRAGMA trusted_schema=OFF;")?;
++    let exact: bool = snapshot.query_row(
++        "SELECT
++           (SELECT count(*) FROM conversation_head
++                WHERE singleton=1 AND format='sqlite-conversation-attempt/v1'
++                  AND scope=?1 AND log_id=?2 AND session_id=?3 AND generation=?4
++                  AND base_history_revision=?5 AND base_seal_sha256=?6
++                  AND sequence=1 AND history_revision=?7)=1
++           AND (SELECT count(*) FROM conversation_head)=1
++           AND (SELECT count(*) FROM journal)=1
++           AND (SELECT count(*) FROM conversation_open)=1
++           AND (SELECT count(*) FROM conversation_open WHERE previous_seq=0)=1
++           AND (SELECT count(*) FROM conversation_fact)=?8",
++        rusqlite::params![
++            binding.scope.to_string(),
++            binding.log_id.to_string(),
++            binding.session_id.to_string(),
++            binding.generation.to_string(),
++            i64::try_from(binding.base_history_revision)?,
++            binding.base_seal_sha256,
++            i64::try_from(current.history_revision)?,
++            i64::try_from(expected_fact_count)?,
++        ],
++        |row| row.get(0),
++    )?;
++    ensure!(
++        exact,
++        "receiver is not quiescent at the independently selected terminal"
++    );
++    Ok(())
++}
++
++fn boundary(value: StorageRevision) -> Boundary {
++    Boundary {
++        sequence: value.session_seq,
++        history_revision: value.history_revision,
++    }
++}
++
++fn read_pinned(path: &Path, maximum: usize, sha: &Sha256) -> Result<Vec<u8>> {
++    let metadata = fs::symlink_metadata(path)?;
++    ensure!(
++        path.is_absolute()
++            && path.canonicalize()?.as_os_str() == path.as_os_str()
++            && metadata.is_file()
++            && metadata.nlink() == 1,
++        "pinned file is not a canonical single-link regular file"
++    );
++    let bytes = crate::io::bounded_read(path, maximum)?;
++    ensure!(
++        crate::io::sha256_matches(&bytes, sha.as_str()),
++        "independently pinned file digest differs"
++    );
++    Ok(bytes)
++}
++
++fn private_root(path: &Path) -> Result<()> {
++    let metadata = fs::symlink_metadata(path)?;
++    ensure!(
++        path.is_absolute()
++            && path.canonicalize()?.as_os_str() == path.as_os_str()
++            && metadata.is_dir()
++            && metadata.permissions().mode() & 0o077 == 0,
++        "expected a canonical private fixture directory"
++    );
++    Ok(())
++}
++
++fn verify_closed_image(slot: &Path, sha: &Sha256) -> Result<PathBuf> {
++    ensure!(
++        fs::symlink_metadata(slot)?.is_dir()
++            && slot.canonicalize()?.as_os_str() == slot.as_os_str(),
++        "cold receiver slot must be a canonical directory"
++    );
++    let mut files = fs::read_dir(slot)?;
++    ensure!(
++        files
++            .next()
++            .transpose()?
++            .is_some_and(|entry| entry.file_name() == DATABASE)
++            && files.next().transpose()?.is_none(),
++        "expected only the closed database, without WAL/SHM or other sidecars"
++    );
++    let path = slot.join(DATABASE);
++    let bytes = read_pinned(&path, DATABASE_MAX, sha)?;
++    // SQLite format 3's write/read format versions are both 1 in rollback
++    // mode. Even a read-only open of a WAL image can require sidecars; never
++    // open one here or normalize it inside this observer.
++    ensure!(
++        bytes.starts_with(b"SQLite format 3\0") && bytes.get(18..20) == Some(&[1, 1][..]),
++        "cold SQLite image must already be normalized to rollback mode"
++    );
++    Ok(path)
++}

@@ -1,0 +1,456 @@
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+index 1c75eb62c6e1985c8bf060822f0f4868d99714d1..118d0a5acb040c92a35437ba08d5cb5f340cbab5 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+@@ -7,6 +7,10 @@ use tokio::sync::Mutex;
+ #[path = "migrated_text_image.rs"]
+ mod selected_image;
+ 
++#[cfg(all(unix, feature = "private-conversation"))]
++#[path = "migrated_text_actual_cutover_send.rs"]
++mod actual_cutover_send;
++
+ #[cfg(all(unix, proteus_sqlite_http_fixture, feature = "private-conversation"))]
+ #[path = "migrated_text_prepared_image.rs"]
+ mod prepared_image;
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_actual_cutover_send.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_actual_cutover_send.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b99234ead14a069c90240a5f5fa066216b720594
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_actual_cutover_send.rs
+@@ -0,0 +1,435 @@
++//! Core half of the synthetic, one-turn offline cutover witness.
++//! Do not make a new receiver, import a production execution profile, or
++//! widen the read-only SavedGenesis route to fit this test.
++use super::*;
++use crate::{
++    core::ProcessMigratedTextStore,
++    domain::PermissionMode,
++    process_adapters::{
++        selected_conversation::SelectedConversationClient, start_private_conversation_fixture,
++    },
++};
++use anyhow::Context;
++use proteus_contracts::record_store::conversation::{
++    Binding, ExpectedHead, Launch, LaunchMode, Sha256,
++};
++use serde::Deserialize;
++use std::{
++    fs::{self, OpenOptions},
++    io::{Read, Write},
++    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
++    path::Path,
++    sync::Mutex as StdMutex,
++};
++
++use uuid::Uuid;
++
++const SEND_TEXT: &str = "ordinary migrated hello";
++const OUTCOME: &str = "typed outcome, not context or transcript";
++const REQUEST_ID: &str = "pr11e2d-actual-first";
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ExactCutover {
++    version: u8,
++    scope: Uuid,
++    log_id: Uuid,
++    generation: Uuid,
++    session_id: SessionId,
++    base_seal_sha256: String,
++    source_cutoff: StorageRevision,
++    canonical_seed_sha256: String,
++    seed: StorageResumeState,
++    permission: PermissionMode,
++    source_generation: Uuid,
++    source_content_sha256: String,
++    canonical_history_sha256: String,
++    source_journal_file_sha256: String,
++    prepared_receipt_sha256: String,
++    owner_selection_sha256: String,
++    profile_sha256: String,
++    effective_profile_sha256: String,
++    role_path: Vec<String>,
++    saved_basename: String,
++}
++
++impl ExactCutover {
++    fn birth(&self) -> Result<MigratedTextBirth> {
++        ensure!(
++            self.version == 1
++                && self.permission == PermissionMode::Normal
++                && !self.source_generation.is_nil()
++                && [
++                    &self.base_seal_sha256,
++                    &self.canonical_seed_sha256,
++                    &self.source_content_sha256,
++                    &self.canonical_history_sha256,
++                    &self.source_journal_file_sha256,
++                    &self.prepared_receipt_sha256,
++                    &self.owner_selection_sha256,
++                    &self.profile_sha256,
++                    &self.effective_profile_sha256
++                ]
++                .iter()
++                .all(|digest| lower_sha256(digest))
++                && self.role_path.iter().all(|role| !role.is_empty())
++                && self.saved_basename.len() == 10
++                && self
++                    .saved_basename
++                    .bytes()
++                    .all(|byte| byte.is_ascii_digit()),
++            "unsupported synthetic cutover pin"
++        );
++        let conversation = &self.seed.conversation;
++        ensure!(
++            self.seed.usage.session_id == self.session_id
++                && self.seed.interrupted_turns.is_empty()
++                && conversation.revision == self.source_cutoff
++                && self.source_cutoff.history_revision == 2
++                && matches!(conversation.messages.as_slice(), [input, output]
++                    if input.role == MessageRole::User && input.display_text() == "old input"
++                    && output.role == MessageRole::Assistant && output.display_text() == "done")
++                && storage_value_etag(&serde_json::to_value(&self.seed)?)?
++                    == self.canonical_seed_sha256
++                && storage_value_etag(&serde_json::to_value(&conversation.messages)?)?
++                    == self.canonical_history_sha256,
++            "cutover seed differs from the independently pinned two-row source"
++        );
++        Ok(MigratedTextBirth {
++            scope: self.scope,
++            log_id: self.log_id,
++            generation: self.generation,
++            session_id: self.session_id,
++            base_seal_sha256: self.base_seal_sha256.clone(),
++            canonical_seed_sha256: self.canonical_seed_sha256.clone(),
++            source_cutoff: self.source_cutoff,
++            boundary: StorageRevision {
++                session_seq: 0,
++                history_revision: self.source_cutoff.history_revision,
++            },
++        })
++    }
++}
++
++fn required_path(name: &str) -> Result<PathBuf> {
++    Ok(PathBuf::from(std::env::var_os(name).with_context(
++        || format!("missing admitted fixture path: {name}"),
++    )?))
++}
++
++fn lower_sha256(sha: &str) -> bool {
++    sha.len() == 64
++        && sha
++            .bytes()
++            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
++}
++
++fn read_pinned(path: &Path, limit: u64, pin: &str) -> Result<Vec<u8>> {
++    ensure!(
++        lower_sha256(pin)
++            && path.is_absolute()
++            && path.canonicalize()?.as_os_str() == path.as_os_str(),
++        "expected a canonical fixture path and independent SHA-256"
++    );
++    let file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    let meta = file.metadata()?;
++    ensure!(
++        meta.is_file()
++            && meta.len() > 0
++            && meta.len() <= limit
++            && meta.permissions().mode() & 0o022 == 0,
++        "expected a bounded trusted fixture file"
++    );
++    let mut bytes = Vec::new();
++    file.take(limit + 1).read_to_end(&mut bytes)?;
++    ensure!(
++        bytes.len() as u64 == meta.len() && Sha256::of_bytes(&bytes).as_str() == pin,
++        "fixture bytes differ from the independent pin"
++    );
++    Ok(bytes)
++}
++
++async fn start_pinned_worker(
++    receiver: PathBuf,
++    launch: Launch,
++) -> Result<SelectedConversationClient> {
++    let worker = required_path("PROTEUS_TEST_PRIVATE_CONVERSATION_WORKER")?;
++    let pin = std::env::var("PROTEUS_TEST_PRIVATE_CONVERSATION_WORKER_SHA256")?;
++    tokio::task::spawn_blocking(move || {
++        start_private_conversation_fixture(
++            &worker,
++            &pin,
++            &receiver,
++            launch,
++            &CancellationToken::new(),
++        )
++    })
++    .await?
++}
++
++fn private_dir(path: &Path) -> Result<fs::Metadata> {
++    let info = fs::symlink_metadata(path)?;
++    ensure!(
++        path.is_absolute()
++            && path.canonicalize()?.as_os_str() == path.as_os_str()
++            && info.is_dir()
++            && info.permissions().mode() & 0o077 == 0,
++        "expected a canonical private fixture directory"
++    );
++    Ok(info)
++}
++
++fn require_child(path: &Path, root: &Path) -> Result<()> {
++    ensure!(
++        path != root && path.starts_with(root),
++        "fixture escaped its case root"
++    );
++    Ok(())
++}
++
++// Captures bytes already returned by the exact real adapter, without adding
++// a second terminal read, a write, or a new production observation interface.
++struct AcknowledgedPort {
++    inner: ProcessMigratedTextStore,
++    finish: StdMutex<Vec<(u64, TerminalAck)>>,
++}
++
++impl MigratedTextSeedStore for AcknowledgedPort {
++    fn load_verified_birth(&self, birth: &MigratedTextBirth) -> Result<StorageResumeState> {
++        self.inner.load_verified_birth(birth)
++    }
++}
++
++#[async_trait::async_trait]
++impl MigratedTextStore for AcknowledgedPort {
++    fn session_id(&self) -> SessionId {
++        self.inner.session_id()
++    }
++
++    async fn open_attempt(
++        &self,
++        owner: AttemptOwner,
++        predecessor: StorageRevision,
++        payload: &[u8],
++    ) -> Result<OpenAck> {
++        self.inner.open_attempt(owner, predecessor, payload).await
++    }
++
++    async fn append_fact(
++        &self,
++        owner: AttemptOwner,
++        fact: RecordId,
++        facts: u64,
++        payload: &[u8],
++    ) -> Result<FactAck> {
++        self.inner.append_fact(owner, fact, facts, payload).await
++    }
++
++    async fn finish_attempt(
++        &self,
++        owner: AttemptOwner,
++        facts: u64,
++        predecessor: StorageRevision,
++        revision: u64,
++        payload: &[u8],
++    ) -> Result<TerminalAck> {
++        let ack = self
++            .inner
++            .finish_attempt(owner, facts, predecessor, revision, payload)
++            .await?;
++        self.finish.lock().unwrap().push((
++            facts,
++            TerminalAck {
++                owner: ack.owner,
++                predecessor: ack.predecessor,
++                revision: ack.revision,
++                payload: ack.payload.clone(),
++            },
++        ));
++        Ok(ack)
++    }
++
++    async fn read_terminal(&self, owner: AttemptOwner) -> Result<Option<TerminalAck>> {
++        self.inner.read_terminal(owner).await
++    }
++}
++
++#[tokio::test]
++#[ignore = "requires exact E2c2 offline cutover and independently pinned native fixtures"]
++async fn actual_cutover_accepts_one_fixture_turn() -> Result<()> {
++    let root = required_path("PROTEUS_TEST_E2D_ARTIFACT_ROOT")?;
++    let workspace = required_path("PROTEUS_TEST_E2D_WORKSPACE")?;
++    let receiver = required_path("PROTEUS_TEST_E2D_RECEIVER_ROOT")?;
++    let input = required_path("PROTEUS_TEST_E2D_WRITER_INPUT")?;
++    let output = required_path("PROTEUS_TEST_E2D_WRITER_RECEIPT")?;
++    let parent = output.parent().context("missing receipt directory")?;
++    let uid = private_dir(&root)?.uid();
++    for path in [&workspace, &receiver, &input, &output] {
++        require_child(path, &root)?;
++    }
++    ensure!(
++        private_dir(&workspace)?.uid() == uid
++            && private_dir(&receiver)?.uid() == uid
++            && private_dir(parent)?.uid() == uid
++            && !workspace.starts_with(&receiver)
++            && !receiver.starts_with(&workspace)
++            && !input.starts_with(&receiver)
++            && !output.starts_with(&receiver),
++        "owner directories must be separate from diagnostics"
++    );
++    ensure!(
++        matches!(fs::symlink_metadata(&output), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
++        "writer receipt already exists or its destination is invalid"
++    );
++
++    let admitted: ExactCutover = serde_json::from_slice(&read_pinned(
++        &input,
++        64 << 10,
++        &std::env::var("PROTEUS_TEST_E2D_WRITER_INPUT_SHA256")?,
++    )?)?;
++    let birth = admitted.birth()?;
++    let launch = Launch {
++        binding: Binding {
++            scope: birth.scope,
++            log_id: proteus_contracts::record_store::LogId::from_uuid(birth.log_id),
++            session_id: birth.session_id,
++            incarnation: birth.generation,
++        },
++        base_history_revision: birth.boundary.history_revision,
++        base_seal_sha256: Sha256::new(birth.base_seal_sha256.clone())?,
++        expected_head: ExpectedHead::SealedBase {},
++        mode: LaunchMode::ContinueExisting,
++    };
++    // The only executable model is an exact independently admitted local
++    // reference ELF. Do not ask the admitted owner profile to supply one.
++    let reference = required_path("PROTEUS_TEST_REFERENCE_MODULE")?;
++    ensure!(
++        read_pinned(
++            &reference,
++            128 << 20,
++            &std::env::var("PROTEUS_TEST_REFERENCE_MODULE_SHA256")?
++        )?
++        .starts_with(b"\x7fELF"),
++        "expected the pinned native fake reference fixture"
++    );
++    let (config, catalog) = admitted_text_profile()?;
++    ensure!(
++        config.permissions.mode == admitted.permission
++            && config.components.len() == 1
++            && config
++                .components
++                .get("test-model")
++                .is_some_and(
++                    |component| Path::new(component.command()).as_os_str() == reference.as_os_str()
++                )
++            && config.modules.session_storage.is_none()
++            && config.modules.policy.is_none(),
++        "unexpected fixture model or permissions"
++    );
++
++    let client = start_pinned_worker(receiver, launch).await?;
++    let port = Arc::new(AcknowledgedPort {
++        inner: ProcessMigratedTextStore::new(client, birth.clone(), admitted.seed.clone())?,
++        finish: StdMutex::default(),
++    });
++    let selected =
++        migrated_text_test_selection(&config, workspace.clone(), port.clone(), birth.clone())?;
++    // This name exists only in the in-process HTTP test, never as a fallback
++    // path or authority to reconstruct a stock slot.
++    let alias = workspace.join("e2d-confirmed-cutover-append");
++    let plan = crate::app_server::startup::SelectedHttpPlan::new(
++        config, workspace, alias, catalog, selected,
++    )?;
++    let ready = crate::app_server::startup::launch_selected_http(plan).await?;
++    let server = ready.server;
++    let checked: Result<_> = async {
++        let runtime = &server.runtime;
++        let before = runtime.confirmed_conversation_snapshot().await?;
++        ensure!(
++            server.session_id() == birth.session_id
++                && server.storage.is_none() && runtime.session_store().is_none()
++                && !runtime.is_verified_saved_read() && !runtime.is_reusable_migrated_text_fixture()
++                && runtime.selected_confirmed_boundary_for_test().await == Some(birth.boundary)
++                && before.revision == birth.boundary.history_revision
++                && before.messages == admitted.seed.conversation.messages,
++            "writer did not bind the original canonical two-row history"
++        );
++        let (stop, _) = broadcast::channel(1);
++        let state = HttpAppState::with_migrated_text_fixture(
++            server.clone(), ready.alias.clone(), stop, test_security(),
++        ).await?;
++        let send = |id, text| authed_json_request(
++            "/send", json!({"id":id, "text":text, "session_dir":ready.alias})
++        );
++        let reply = response_output(route_request(state.clone(), send(REQUEST_ID, SEND_TEXT)).await?).await;
++        let StdioOutput::Response {
++            id: Some(id), ok: true, output: Some(value), error: None,
++        } = reply else {
++            anyhow::bail!("fixture /send did not yield a confirmed response");
++        };
++        ensure!(id == REQUEST_ID && value["text"] == OUTCOME, "wrong typed Workflow response");
++
++        let final_revision = StorageRevision { session_seq: 1, history_revision: 3 };
++        let after = runtime.confirmed_conversation_snapshot().await?;
++        ensure!(
++            runtime.selected_confirmed_boundary_for_test().await == Some(final_revision)
++                && after.revision == final_revision.history_revision
++                && after.messages.starts_with(&before.messages)
++                && matches!(&after.messages[before.messages.len()..], [input, output]
++                    if input.role == MessageRole::User && input.display_text() == SEND_TEXT
++                    && output.role == MessageRole::Assistant
++                    && output.display_text() == format!(
++                        "Fake final answer. task=\"{SEND_TEXT}\"; context_chunks=0; tools=0"
++                    )),
++            "expected one exact reply appended to the original canonical prefix"
++        );
++        let last_turn = runtime.selected_last_history_turn_for_test().await
++            .context("missing confirmed last history turn")?;
++        let second = response_output(route_request(state, send("pr11e2d-refuse-second", "must not write twice")).await?).await;
++        ensure!(matches!(second, StdioOutput::Response { ok: false, .. })
++            && runtime.selected_confirmed_boundary_for_test().await == Some(final_revision),
++            "one-shot writer granted a second admission");
++        let records = port.finish.lock().unwrap();
++        let [(fact_count, ack)] = records.as_slice() else {
++            anyhow::bail!("expected one confirmed Finish acknowledgement");
++        };
++        ensure!(
++            ack.predecessor == birth.boundary && ack.revision == final_revision,
++            "expected the exact observed owner and durable successor"
++        );
++        Ok(json!({
++            "version":1,
++            "scope":birth.scope, "log_id":birth.log_id, "generation":birth.generation,
++            "session_id":birth.session_id, "base_seal_sha256":birth.base_seal_sha256,
++            "source_cutoff":birth.source_cutoff, "canonical_seed_sha256":birth.canonical_seed_sha256,
++            "canonical_history_sha256":admitted.canonical_history_sha256,
++            "source_journal_file_sha256":admitted.source_journal_file_sha256,
++            "initial_revision":birth.boundary, "final_revision":final_revision,
++            "final_history_sha256":storage_value_etag(&serde_json::to_value(&after.messages)?)?,
++            "last_history_turn":last_turn, "messages":after.messages,
++            "request_id":REQUEST_ID, "typed_output":value["text"],
++            "terminal":{
++                "opened_id":ack.owner.opened_id, "execution_id":ack.owner.execution_id,
++                "terminal_operation_id":ack.owner.terminal_operation_id,
++                "predecessor":ack.predecessor, "current":ack.revision,
++                "fact_count":fact_count, "body_sha256":Sha256::of_bytes(&ack.payload),
++                "body":std::str::from_utf8(&ack.payload)?,
++            },
++        }))
++    }.await;
++    server.shutdown().await;
++    drop(server);
++    drop(port);
++    let receipt_bytes = serde_json::to_vec(&checked?)?;
++    let mut receipt = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(output)?;
++    receipt.write_all(&receipt_bytes)?;
++    receipt.sync_all()?;
++    Ok(())
++}
