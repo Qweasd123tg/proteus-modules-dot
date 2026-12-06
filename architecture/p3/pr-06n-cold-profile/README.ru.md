@@ -13,9 +13,12 @@
 3. Запустить отдельный тест; нулевой отбор не считать успехом:
 
 ```sh
+set -euo pipefail
+unset PROTEUS_TEST_SPAN_COLD_PHASE
 cargo +1.95.0 test --locked -j 1 -p proteus-core --lib \
   core::module_catalog::family_witness::committed_unary_profile_reopens_in_a_fresh_core_after_rejected_candidate \
-  -- --exact --ignored --test-threads=1
+  -- --exact --ignored --test-threads=1 2>&1 | tee 06n.log
+grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' 06n.log
 ```
 
 В логе нативного прогона три вложенных итога 1/1: две фазы в дочерних процессах и один внешний тест. В итоговом счёте это **один сценарий**. Рецепт обычного Cargo выше здесь не запускался.
