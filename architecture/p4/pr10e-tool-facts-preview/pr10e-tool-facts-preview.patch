@@ -1,0 +1,906 @@
+diff --git a/crates/proteus-conversation/src/lib.rs b/crates/proteus-conversation/src/lib.rs
+index b2ad12b..7e64d72 100644
+--- a/crates/proteus-conversation/src/lib.rs
++++ b/crates/proteus-conversation/src/lib.rs
+@@ -6,9 +6,13 @@ use std::{borrow::Cow, collections::HashSet};
+ mod compacted_user;
+ mod history_fact;
+ mod history_fold;
++mod tool_fact;
++mod tool_fact_summary;
+ 
+ pub use history_fact::{HistoryFact, HistoryMutation};
+ pub use history_fold::fold_history;
++pub use tool_fact::{ToolFact, ToolFactPayload, ToolFactSummary, ToolSettlementStatus};
++pub use tool_fact_summary::summarize_tool_facts;
+ 
+ pub use compacted_user::current_user_after_compactions;
+ 
+diff --git a/crates/proteus-conversation/src/tool_fact.rs b/crates/proteus-conversation/src/tool_fact.rs
+new file mode 100644
+index 0000000..22a6df4
+--- /dev/null
++++ b/crates/proteus-conversation/src/tool_fact.rs
+@@ -0,0 +1,85 @@
++//! Recorded tool facts; none confers authority or requests an effect.
++
++use proteus_contracts::{
++    contracts::{OperationOwner, WorkflowToolResultBinding},
++    domain::{
++        AgentOutput, ExecutionId, RecordId, SessionId, ThreadId, ToolCall, ToolCallResolution,
++        ToolResult, TurnId,
++    },
++};
++use serde::{Deserialize, Serialize};
++
++/// The source envelope's identities and attribution. Source sequence may be
++/// sparse in a projection and must never be used as the carrier's row ordinal.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ToolFact {
++    pub session_id: SessionId,
++    pub record_id: RecordId,
++    pub session_seq: u64,
++    pub timestamp_ms: i64,
++    pub execution_id: Option<ExecutionId>,
++    pub thread_id: Option<ThreadId>,
++    pub turn_id: Option<TurnId>,
++    pub payload: ToolFactPayload,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++pub enum ToolFactPayload {
++    Requested {
++        call: ToolCall,
++        owner: OperationOwner,
++    },
++    ApprovalRequested {
++        call: ToolCall,
++        reason: String,
++    },
++    Resolved {
++        call: ToolCall,
++        resolution: ToolCallResolution,
++    },
++    /// A physically recorded result before the post-tool hook/presentation.
++    Effect {
++        result: ToolResult,
++    },
++    /// A physically recorded presented result. History capture is separate.
++    PresentedResult {
++        result: ToolResult,
++    },
++    HistoryBindings {
++        previous_revision: u64,
++        new_revision: u64,
++        bindings: Vec<WorkflowToolResultBinding>,
++    },
++    Settled {
++        status: ToolSettlementStatus,
++        output: Option<AgentOutput>,
++        error: Option<String>,
++    },
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ToolSettlementStatus {
++    Success,
++    Error,
++    Canceled,
++    Timeout,
++}
++
++#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ToolFactSummary {
++    pub requested: usize,
++    pub approval_requested: usize,
++    pub resolved: usize,
++    pub effects: usize,
++    pub presented_results: usize,
++    pub history_bindings: usize,
++    pub settlements: usize,
++    /// Counts recorded effects lacking a physical presented-result row.
++    /// Settlement can release an effect into an old derived view; it cannot
++    /// turn that effect into a physically recorded presented result.
++    pub effects_without_presented_result: usize,
++}
+diff --git a/crates/proteus-conversation/src/tool_fact_summary.rs b/crates/proteus-conversation/src/tool_fact_summary.rs
+new file mode 100644
+index 0000000..4e25261
+--- /dev/null
++++ b/crates/proteus-conversation/src/tool_fact_summary.rs
+@@ -0,0 +1,205 @@
++use std::collections::{HashMap, HashSet};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::domain::{ExecutionId, SessionId, ThreadId, ToolCall, ToolResult, TurnId};
++
++use super::{ToolFact, ToolFactPayload, ToolFactSummary};
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Attribution {
++    execution_id: ExecutionId,
++    thread_id: Option<ThreadId>,
++    turn_id: Option<TurnId>,
++}
++
++impl Attribution {
++    fn of(fact: &ToolFact) -> Result<Self> {
++        ensure!(
++            fact.thread_id.is_some() == fact.turn_id.is_some(),
++            "tool execution needs both thread and turn, or neither"
++        );
++        Ok(Self {
++            execution_id: fact.execution_id.context("missing tool execution id")?,
++            thread_id: fact.thread_id,
++            turn_id: fact.turn_id,
++        })
++    }
++}
++
++struct Call<'a> {
++    attribution: Attribution,
++    approval: Option<&'a ToolCall>,
++    resolved: bool,
++    effect: Option<&'a ToolResult>,
++    presented: bool,
++}
++
++/// Validate the facts this projection actually contains. The converter must
++/// separately validate the full source, and the carrier must verify that its
++/// complete recorded prefix is intact. This fold is not a check of omitted
++/// model/hook/history rows or an execution/authorization implementation.
++pub fn summarize_tool_facts(
++    session_id: SessionId,
++    source_last_seq: u64,
++    facts: &[ToolFact],
++) -> Result<ToolFactSummary> {
++    let mut report = ToolFactSummary::default();
++    let mut seq = 0;
++    let mut binding_revision = 0;
++    let mut seen = HashSet::new();
++    let mut calls = HashMap::<&str, Call<'_>>::new();
++    let mut settled_roots = HashMap::<TurnId, ThreadId>::new();
++
++    for fact in facts {
++        ensure!(
++            fact.session_id == session_id,
++            "tool fact belongs to another session"
++        );
++        ensure!(
++            fact.session_seq > seq && fact.session_seq <= source_last_seq,
++            "invalid tool fact source sequence"
++        );
++        ensure!(seen.insert(fact.record_id), "duplicate tool fact record ID");
++        seq = fact.session_seq;
++
++        let turn = fact.thread_id.zip(fact.turn_id);
++        ensure!(
++            !turn.is_some_and(|(thread, turn)| settled_roots.get(&turn) == Some(&thread)),
++            "tool fact follows settlement of its root turn"
++        );
++        match &fact.payload {
++            ToolFactPayload::Requested { call, .. } => {
++                ensure!(
++                    calls
++                        .insert(
++                            call.id.as_str(),
++                            Call {
++                                attribution: Attribution::of(fact)?,
++                                approval: None,
++                                resolved: false,
++                                effect: None,
++                                presented: false,
++                            },
++                        )
++                        .is_none(),
++                    "duplicate requested tool call"
++                );
++                report.requested += 1;
++            }
++            ToolFactPayload::ApprovalRequested { call, .. } => {
++                let state = linked_call(&mut calls, &call.id, fact)?;
++                ensure!(
++                    !state.resolved && state.approval.is_none(),
++                    "duplicate or late tool approval request"
++                );
++                // A source BeforeTool hook can rewrite the call between its
++                // initial request and this point. That hook is not part of
++                // this slice; do not invent a payload-equality requirement.
++                state.approval = Some(call);
++                report.approval_requested += 1;
++            }
++            ToolFactPayload::Resolved { call, resolution } => {
++                let state = linked_call(&mut calls, &call.id, fact)?;
++                ensure!(!state.resolved, "duplicate tool resolution");
++                ensure!(
++                    resolution.requested_approval() == state.approval.is_some()
++                        && state
++                            .approval
++                            .is_none_or(|approved_call| approved_call == call),
++                    "tool resolution does not match recorded approval"
++                );
++                state.resolved = true;
++                report.resolved += 1;
++            }
++            ToolFactPayload::Effect { result } => {
++                let state = linked_call(&mut calls, &result.call_id, fact)?;
++                ensure!(
++                    state.resolved && !state.presented && state.effect.is_none(),
++                    "tool effect violates its recorded lifecycle"
++                );
++                state.effect = Some(result);
++                report.effects += 1;
++                report.effects_without_presented_result += 1;
++            }
++            ToolFactPayload::PresentedResult { result } => {
++                let state = linked_call(&mut calls, &result.call_id, fact)?;
++                ensure!(
++                    state.resolved && !state.presented,
++                    "tool result violates its recorded lifecycle"
++                );
++                if let Some(actual) = state.effect {
++                    ensure!(
++                        actual.ok == result.ok
++                            && actual.error == result.error
++                            && actual.content == result.content,
++                        "tool result changes recorded status, error or content"
++                    );
++                    report.effects_without_presented_result -= 1;
++                }
++                state.presented = true;
++                report.presented_results += 1;
++            }
++            ToolFactPayload::HistoryBindings {
++                previous_revision,
++                new_revision,
++                bindings,
++            } => {
++                ensure!(
++                    fact.execution_id.is_none() && turn.is_some(),
++                    "tool history bindings require thread/turn, not execution id"
++                );
++                ensure!(
++                    !bindings.is_empty()
++                        && *previous_revision >= binding_revision
++                        && previous_revision.checked_add(1) == Some(*new_revision),
++                    "invalid tool history binding revision"
++                );
++                let mut binding_calls = HashSet::new();
++                let mut messages = HashSet::new();
++                let mut parts = HashSet::new();
++                for binding in bindings {
++                    ensure!(
++                        binding.call_id == binding.execution_call.id
++                            && binding_calls.insert(binding.call_id.as_str())
++                            && messages.insert(binding.message_id)
++                            && parts.insert(binding.part_id),
++                        "invalid tool history binding identities"
++                    );
++                }
++                binding_revision = *new_revision;
++                report.history_bindings += bindings.len();
++            }
++            ToolFactPayload::Settled { .. } => {
++                ensure!(
++                    fact.execution_id.is_none(),
++                    "tool settlement must not carry execution id"
++                );
++                let (thread, turn) = turn.context("tool settlement needs thread and turn")?;
++                ensure!(
++                    settled_roots.insert(turn, thread).is_none(),
++                    "duplicate tool settlement"
++                );
++                report.settlements += 1;
++            }
++        }
++    }
++    Ok(report)
++}
++
++fn linked_call<'s, 'a>(
++    calls: &'s mut HashMap<&str, Call<'a>>,
++    id: &str,
++    fact: &ToolFact,
++) -> Result<&'s mut Call<'a>> {
++    let state = calls
++        .get_mut(id)
++        .context("tool fact has no preceding request")?;
++    ensure!(
++        state.attribution == Attribution::of(fact)?,
++        "tool fact changed lifecycle attribution"
++    );
++    Ok(state)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/proteus-conversation/src/tool_fact_summary/tests.rs b/crates/proteus-conversation/src/tool_fact_summary/tests.rs
+new file mode 100644
+index 0000000..417799d
+--- /dev/null
++++ b/crates/proteus-conversation/src/tool_fact_summary/tests.rs
+@@ -0,0 +1,248 @@
++use proteus_contracts::{
++    contracts::{OperationOwner, WorkflowToolResultBinding},
++    domain::{
++        ToolCallResolution, new_execution_id, new_record_id, new_session_id, new_thread_id,
++        new_turn_id,
++    },
++};
++
++use super::*;
++use crate::ToolSettlementStatus;
++
++struct Prefix {
++    session_id: SessionId,
++    thread_id: ThreadId,
++    turn_id: TurnId,
++    execution_id: ExecutionId,
++    call: ToolCall,
++}
++
++impl Prefix {
++    fn new() -> Self {
++        Self {
++            session_id: new_session_id(),
++            thread_id: new_thread_id(),
++            turn_id: new_turn_id(),
++            execution_id: new_execution_id(),
++            call: ToolCall::new("call", "report", Default::default()),
++        }
++    }
++
++    fn fact(&self, session_seq: u64, payload: ToolFactPayload) -> ToolFact {
++        let execution_id = (!matches!(
++            payload,
++            ToolFactPayload::Settled { .. } | ToolFactPayload::HistoryBindings { .. },
++        ))
++        .then_some(self.execution_id);
++        ToolFact {
++            session_id: self.session_id,
++            record_id: new_record_id(),
++            session_seq,
++            timestamp_ms: 0,
++            execution_id,
++            thread_id: Some(self.thread_id),
++            turn_id: Some(self.turn_id),
++            payload,
++        }
++    }
++
++    fn requested(&self) -> ToolFact {
++        self.fact(
++            8,
++            ToolFactPayload::Requested {
++                call: self.call.clone(),
++                owner: OperationOwner::Workflow,
++            },
++        )
++    }
++
++    fn resolved(&self, resolution: ToolCallResolution) -> ToolFact {
++        self.fact(
++            9,
++            ToolFactPayload::Resolved {
++                call: self.call.clone(),
++                resolution,
++            },
++        )
++    }
++
++    fn effect(&self) -> ToolFact {
++        self.fact(
++            10,
++            ToolFactPayload::Effect {
++                result: ToolResult::ok(self.call.id.clone(), "recorded"),
++            },
++        )
++    }
++
++    fn settle(&self) -> ToolFact {
++        self.fact(
++            17,
++            ToolFactPayload::Settled {
++                status: ToolSettlementStatus::Canceled,
++                output: None,
++                error: None,
++            },
++        )
++    }
++
++    fn verify(&self, facts: &[ToolFact]) -> Result<ToolFactSummary> {
++        summarize_tool_facts(self.session_id, 17, facts)
++    }
++}
++
++#[test]
++fn raw_effect_has_no_presented_result_with_or_without_settlement() {
++    let p = Prefix::new();
++    let facts = [
++        p.requested(),
++        p.resolved(ToolCallResolution::Allowed),
++        p.effect(),
++        p.settle(),
++    ];
++    for prefix in [&facts[..3], &facts[..]] {
++        let report = p.verify(prefix).unwrap();
++        assert_eq!(report.effects, 1);
++        assert_eq!(report.presented_results, 0);
++        assert_eq!(report.effects_without_presented_result, 1);
++    }
++}
++
++#[test]
++fn only_actual_result_row_counts_as_presented_and_output_may_change() {
++    let p = Prefix::new();
++    let mut facts = [
++        p.requested(),
++        p.resolved(ToolCallResolution::Allowed),
++        p.effect(),
++        p.fact(
++            12,
++            ToolFactPayload::PresentedResult {
++                result: ToolResult::ok(p.call.id.clone(), "displayed"),
++            },
++        ),
++        p.settle(),
++    ];
++    let report = p.verify(&facts).unwrap();
++    assert_eq!(report.presentation_counts(), (1, 1, 0));
++    let ToolFactPayload::PresentedResult { result } = &mut facts[3].payload else {
++        unreachable!()
++    };
++    result.ok = false;
++    assert!(p.verify(&facts).is_err());
++}
++
++#[test]
++fn denial_result_does_not_require_a_raw_effect() {
++    let p = Prefix::new();
++    let facts = [
++        p.requested(),
++        p.resolved(ToolCallResolution::PolicyDenied {
++            reason: "policy".into(),
++        }),
++        p.fact(
++            12,
++            ToolFactPayload::PresentedResult {
++                result: ToolResult::error(p.call.id.clone(), "policy"),
++            },
++        ),
++    ];
++    assert_eq!(p.verify(&facts).unwrap().presentation_counts(), (0, 1, 0));
++}
++
++#[test]
++fn early_checkpoint_can_bind_a_call_before_it_is_requested() {
++    let p = Prefix::new();
++    let facts = [
++        p.fact(
++            7,
++            ToolFactPayload::HistoryBindings {
++                previous_revision: 1,
++                new_revision: 2,
++                bindings: vec![WorkflowToolResultBinding::new(p.call.clone())],
++            },
++        ),
++        p.requested(),
++        p.resolved(ToolCallResolution::Allowed),
++        p.effect(),
++    ];
++    assert_eq!(p.verify(&facts).unwrap().history_bindings, 1);
++}
++
++#[test]
++fn approval_can_see_a_hook_rewrite_but_resolution_must_match_the_approval() {
++    let p = Prefix::new();
++    let mut requested = p.requested();
++    requested.session_seq = 5;
++    let mut reviewed = p.call.clone();
++    reviewed.raw_arguments = Some("normalized".into());
++    let approval = p.fact(
++        8,
++        ToolFactPayload::ApprovalRequested {
++            call: reviewed.clone(),
++            reason: "confirm".into(),
++        },
++    );
++    let mut resolution = p.resolved(ToolCallResolution::Approved);
++    let tests = [requested.clone(), approval.clone(), resolution.clone()];
++    assert!(p.verify(&tests).is_err());
++    let ToolFactPayload::Resolved { call, .. } = &mut resolution.payload else {
++        unreachable!()
++    };
++    *call = reviewed;
++    let report = p.verify(&[requested, approval, resolution]).unwrap();
++    assert_eq!((report.approval_requested, report.resolved), (1, 1));
++}
++
++#[test]
++fn order_boundary_duplicate_record_and_foreign_attribution_are_rejected() {
++    let p = Prefix::new();
++    let requested = p.requested();
++    let resolved = p.resolved(ToolCallResolution::Allowed);
++    let effect = p.effect();
++    assert!(p.verify(&[resolved.clone(), requested.clone()]).is_err());
++    let mut changed = effect.clone();
++    changed.record_id = requested.record_id;
++    assert!(
++        p.verify(&[requested.clone(), resolved.clone(), changed])
++            .is_err()
++    );
++    let mut changed = effect.clone();
++    changed.session_seq = 18;
++    assert!(
++        p.verify(&[requested.clone(), resolved.clone(), changed])
++            .is_err()
++    );
++    let mut changed = effect;
++    changed.thread_id = Some(new_thread_id());
++    assert!(p.verify(&[requested, resolved, changed]).is_err());
++}
++
++#[test]
++fn a_root_settlement_does_not_close_a_child_call() {
++    let p = Prefix::new();
++    let child = new_thread_id();
++    let mut facts = [
++        p.requested(),
++        p.resolved(ToolCallResolution::Allowed),
++        p.settle(),
++        p.effect(),
++    ];
++    facts[2].session_seq = 10;
++    facts[3].session_seq = 11;
++    assert!(p.verify(&facts).is_err());
++    for index in [0, 1, 3] {
++        facts[index].thread_id = Some(child);
++    }
++    assert_eq!(p.verify(&facts).unwrap().presentation_counts(), (1, 0, 1));
++}
++
++impl ToolFactSummary {
++    fn presentation_counts(&self) -> (usize, usize, usize) {
++        (
++            self.effects,
++            self.presented_results,
++            self.effects_without_presented_result,
++        )
++    }
++}
+diff --git a/crates/proteus-core/examples/legacy_session_preflight.rs b/crates/proteus-core/examples/legacy_session_preflight.rs
+index 53bae78..2ee5e0a 100644
+--- a/crates/proteus-core/examples/legacy_session_preflight.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight.rs
+@@ -9,6 +9,10 @@ mod history_archive;
+ mod image_bundle;
+ #[path = "legacy_session_preflight/legacy_history_map.rs"]
+ mod legacy_history_map;
++#[path = "legacy_session_preflight/legacy_tool_map.rs"]
++mod legacy_tool_map;
++#[path = "legacy_session_preflight/tool_archive.rs"]
++mod tool_archive;
+ 
+ use anyhow::{Result, bail, ensure};
+ use base64::{Engine, engine::general_purpose::STANDARD};
+@@ -81,6 +85,7 @@ fn scan(
+     pin: &StorageSnapshot,
+     capture_history: bool,
+     capture_images: Option<&mut image_bundle::Capture>,
++    mut capture_tools: Option<&mut Vec<proteus_conversation::ToolFact>>,
+ ) -> Result<(Value, Vec<proteus_conversation::HistoryFact>)> {
+     let id = pin.session.session_id;
+     let mut state = JournalValidationState::default();
+@@ -116,10 +121,14 @@ fn scan(
+             // Hash all typed fields, including attribution and payloads. No new journal facts.
+             let tag = storage_value_etag(&serde_json::to_value(&record)?)?;
+             let mut history_fact = Ok(None);
++            let mut tool_fact = None;
+             state.apply_sequenced_for_read(id, record, &mut expected, |r| {
+                 if capture_history {
+                     history_fact = legacy_history_map::map_history_fact(r);
+                 }
++                if capture_tools.is_some() {
++                    tool_fact = legacy_tool_map::map_tool_fact(r);
++                }
+                 facts.update(tag.as_bytes()); // fixed-size, lowercase 64-byte hex SHA
+                 usage.apply(r);
+                 each_record_image(r, |image| {
+@@ -153,6 +162,13 @@ fn scan(
+             if let Some(fact) = history_fact? {
+                 history_facts.push(fact);
+             }
++            if let (Some(requested), Some(fact)) = (capture_tools.as_deref_mut(), tool_fact) {
++                ensure!(
++                    requested.len() < tool_archive::MAX_FACTS,
++                    "tool fact fixture count exceeded"
++                );
++                requested.push(fact);
++            }
+             ensure!(
+                 !image_metadata_conflicts,
+                 "conflicting MIME for the same historical image"
+@@ -208,11 +224,22 @@ async fn main() -> Result<()> {
+         println!("{}", serde_json::to_string(&report)?);
+         return Ok(());
+     }
++    if let [mode, file] = args.as_slice()
++        && mode == "read-tool-facts-preview"
++    {
++        let report = tool_archive::read(std::path::Path::new(file))?;
++        println!("{}", serde_json::to_string(&report)?);
++        return Ok(());
++    }
++    let want_tools = args
++        .get(3)
++        .is_some_and(|a| a == "--stage-tool-facts-preview");
+     let want_bundle = args.get(3).is_some_and(|a| a == "--stage-image-bundle");
+     ensure!(
+         args.len() == 3
+-            || (args.len() == 5 && (args[3] == "--stage-history-preview" || want_bundle)),
+-        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or read-history-preview FILE / read-image-bundle DIR"
++            || (args.len() == 5
++                && (args[3] == "--stage-history-preview" || want_bundle || want_tools)),
++        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or --stage-tool-facts-preview NEW_FILE, or read-history-preview FILE / read-image-bundle DIR / read-tool-facts-preview FILE"
+     );
+     let output = args.get(4).map(PathBuf::from);
+ 
+@@ -243,8 +270,15 @@ async fn main() -> Result<()> {
+         bail!("expected snapshot");
+     };
+     let mut capture = want_bundle.then(image_bundle::Capture::default);
++    let mut tool_facts = want_tools.then(Vec::new);
+     let result = if snapshot.session == descriptor.session {
+-        scan(&service, &snapshot, output.is_some(), capture.as_mut())
++        scan(
++            &service,
++            &snapshot,
++            output.is_some() && !want_tools,
++            capture.as_mut(),
++            tool_facts.as_mut(),
++        )
+     } else {
+         Err(anyhow::anyhow!("wrong session"))
+     };
+@@ -252,12 +286,21 @@ async fn main() -> Result<()> {
+     let source_history_revision = snapshot.revision.history_revision;
+     let session_id = snapshot.session.session_id;
+     let release = service.execute_blocking(Req::ReleaseSnapshot { snapshot });
+-    let (report, facts) = result?;
++    let (mut report, facts) = result?;
+     ensure!(
+         matches!(release?, Resp::Done),
+         "snapshot release not acknowledged"
+     );
+-    if let Some(path) = output {
++    if let (Some(facts), Some(path)) = (tool_facts, &output) {
++        let sha = tool_archive::stage(
++            path,
++            session_id,
++            source_last_seq,
++            source_history_revision,
++            facts,
++        )?;
++        report["tool_facts_sha256"] = sha.into();
++    } else if let Some(path) = output {
+         let (revision, messages) = proteus_conversation::fold_history(session_id, facts.clone())?;
+         ensure!(
+             revision == source_history_revision
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/legacy_tool_map.rs b/crates/proteus-core/examples/legacy_session_preflight/legacy_tool_map.rs
+new file mode 100644
+index 0000000..f57f7c9
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/legacy_tool_map.rs
+@@ -0,0 +1,70 @@
++//! Adapter from already-validated schema-21 journal rows to selected tool facts.
++use proteus_contracts::storage::journal::{
++    JournalEntry, JournalRecord, ToolCallRecordPhase, TurnSettlementStatus,
++};
++use proteus_conversation::{ToolFact, ToolFactPayload, ToolSettlementStatus};
++
++/// Preserve the physical record identity and attribution. In particular, a
++/// resolution, raw effect, and presented result are separate recorded facts.
++pub(super) fn map_tool_fact(record: &JournalRecord) -> Option<ToolFact> {
++    let payload = match &record.entry {
++        JournalEntry::ToolCallRecorded(item) => match &item.phase {
++            ToolCallRecordPhase::Requested { owner } => ToolFactPayload::Requested {
++                call: item.call.clone(),
++                owner: owner.clone(),
++            },
++            ToolCallRecordPhase::ApprovalRequested { reason } => {
++                ToolFactPayload::ApprovalRequested {
++                    call: item.call.clone(),
++                    reason: reason.clone(),
++                }
++            }
++            ToolCallRecordPhase::Resolved { resolution } => ToolFactPayload::Resolved {
++                call: item.call.clone(),
++                resolution: resolution.clone(),
++            },
++        },
++        JournalEntry::ToolEffectRecorded(item) => ToolFactPayload::Effect {
++            result: item.result.clone(),
++        },
++        JournalEntry::ToolResultRecorded(item) => ToolFactPayload::PresentedResult {
++            result: item.result.clone(),
++        },
++        JournalEntry::HistoryMutated(item) if !item.tool_results.is_empty() => {
++            ToolFactPayload::HistoryBindings {
++                previous_revision: item.previous_revision,
++                new_revision: item.new_revision,
++                bindings: item.tool_results.clone(),
++            }
++        }
++        JournalEntry::TurnSettled(item) => ToolFactPayload::Settled {
++            status: match item.status {
++                TurnSettlementStatus::Success => ToolSettlementStatus::Success,
++                TurnSettlementStatus::Error => ToolSettlementStatus::Error,
++                TurnSettlementStatus::Canceled => ToolSettlementStatus::Canceled,
++                TurnSettlementStatus::Timeout => ToolSettlementStatus::Timeout,
++            },
++            output: item.output.clone(),
++            error: item.error.clone(),
++        },
++        JournalEntry::HistoryMutated(_)
++        | JournalEntry::HookInvoked(_)
++        | JournalEntry::TurnOpened(_)
++        | JournalEntry::ContextRequestRecorded(_)
++        | JournalEntry::ContextResponseRecorded(_)
++        | JournalEntry::ModelRequestRecorded(_)
++        | JournalEntry::ModelMessageRecorded(_)
++        | JournalEntry::ModelResponseRecorded(_)
++        | JournalEntry::SubagentSessionBoundRecorded(_) => return None,
++    };
++    Some(ToolFact {
++        session_id: record.session_id,
++        record_id: record.record_id,
++        session_seq: record.session_seq,
++        timestamp_ms: record.timestamp_ms,
++        execution_id: record.execution_id,
++        thread_id: record.thread_id,
++        turn_id: record.turn_id,
++        payload,
++    })
++}
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/tool_archive.rs b/crates/proteus-core/examples/legacy_session_preflight/tool_archive.rs
+new file mode 100644
+index 0000000..40c6552
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/tool_archive.rs
+@@ -0,0 +1,132 @@
++//! Offline proof of the tool-facts subset of an old, validated journal prefix.
++//! A file is not a whole conversation, authorization, or a command to replay.
++use anyhow::{Result, ensure};
++use proteus_contracts::{contracts::storage_value_etag, domain::SessionId};
++use proteus_conversation::{ToolFact, ToolFactPayload, ToolFactSummary, summarize_tool_facts};
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use std::{
++    fs::{self, OpenOptions},
++    io::{Read, Write},
++    path::Path,
++};
++
++const VERSION: u16 = 1;
++const FIXTURE_LIMIT: usize = 16 << 20;
++// Bounds temporary capture for this proof, not the production journal format.
++pub(super) const MAX_FACTS: usize = 4_096;
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Archive {
++    tool_projection_version: u16,
++    session_id: SessionId,
++    source_last_seq: u64,
++    source_history_revision: u64,
++    source_facts_sha256: String,
++    facts: Vec<ToolFact>,
++}
++
++impl Archive {
++    fn summarize(&self) -> Result<ToolFactSummary> {
++        ensure!(
++            self.tool_projection_version == VERSION,
++            "unsupported tool projection version"
++        );
++        ensure!(
++            self.facts.len() <= MAX_FACTS,
++            "tool fact fixture count exceeded"
++        );
++        ensure!(
++            self.facts.iter().all(|f| match &f.payload {
++                ToolFactPayload::HistoryBindings { new_revision, .. } =>
++                    *new_revision <= self.source_history_revision,
++                _ => true,
++            }),
++            "tool binding beyond the source history revision"
++        );
++        summarize_tool_facts(self.session_id, self.source_last_seq, &self.facts)
++    }
++
++    fn read_report(&self) -> Result<Value> {
++        let summary = self.summarize()?;
++        // Corruption check on this subset only, not an authenticity proof for
++        // the entire legacy journal. The caller can externally pin the digest.
++        let observed = facts_sha256(&self.facts)?;
++        ensure!(
++            observed == self.source_facts_sha256,
++            "tool facts checksum mismatch"
++        );
++        Ok(json!({
++            "format": "tool-facts-projection/v1",
++            "session_id": self.session_id,
++            "source_last_seq": self.source_last_seq,
++            "source_history_revision": self.source_history_revision,
++            "fact_count": self.facts.len(),
++            "tool_facts_sha256": observed,
++            "replay_performed": false,
++            "complete_session": false,
++            "projection": summary
++        }))
++    }
++}
++
++fn facts_sha256(facts: &[ToolFact]) -> Result<String> {
++    storage_value_etag(&serde_json::to_value(facts)?)
++}
++
++pub(super) fn stage(
++    path: &Path,
++    session_id: SessionId,
++    source_last_seq: u64,
++    source_history_revision: u64,
++    facts: Vec<ToolFact>,
++) -> Result<String> {
++    let archive = Archive {
++        tool_projection_version: VERSION,
++        session_id,
++        source_last_seq,
++        source_history_revision,
++        source_facts_sha256: facts_sha256(&facts)?,
++        facts,
++    };
++    archive.summarize()?;
++    let bytes = serde_json::to_vec(&archive)?;
++    ensure!(
++        bytes.len() <= FIXTURE_LIMIT,
++        "tool fact fixture byte budget exceeded"
++    );
++    let mut opts = OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
++    let mut file = opts.open(path)?;
++    file.write_all(&bytes)?;
++    file.sync_all()?;
++    Ok(archive.source_facts_sha256)
++}
++
++pub(super) fn read(path: &Path) -> Result<Value> {
++    ensure!(
++        fs::symlink_metadata(path)?.is_file(),
++        "expected a regular tool projection file"
++    );
++    let mut opts = OpenOptions::new();
++    opts.read(true);
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
++    let file = opts.open(path)?;
++    let meta = file.metadata()?;
++    ensure!(
++        meta.is_file() && meta.len() <= FIXTURE_LIMIT as u64,
++        "invalid tool projection file size or type"
++    );
++    let mut bytes = Vec::with_capacity(meta.len() as usize);
++    file.take(FIXTURE_LIMIT as u64 + 1)
++        .read_to_end(&mut bytes)?;
++    ensure!(
++        bytes.len() as u64 == meta.len(),
++        "tool projection file changed while reading"
++    );
++    serde_json::from_slice::<Archive>(&bytes)?.read_report()
++}
