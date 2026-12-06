@@ -1,0 +1,250 @@
+--- a/crates/proteus-core/src/core/runtime/tests/execution/admitted_unary.rs
++++ b/crates/proteus-core/src/core/runtime/tests/execution/admitted_unary.rs
+@@ -93,3 +93,247 @@
+     assert!(runtime.session.history.lock().await.is_empty());
+     Ok(())
+ }
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum DurableUnaryOutcome {
++    Response,
++    CancelInFlight,
++}
++
++const DURABLE_UNARY_WAIT: Duration = Duration::from_secs(15);
++
++async fn wait_for_unary_worker_marker(path: &std::path::Path, expected: &str) -> Result<()> {
++    timeout(DURABLE_UNARY_WAIT, async {
++        loop {
++            match std::fs::read_to_string(path) {
++                Ok(text) if text == expected => return Ok(()),
++                Ok(_) => {}
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++                Err(error) => return Err(error.into()),
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .map_err(|_| anyhow::anyhow!("worker did not acknowledge {expected:?}: {path:?}"))?
++}
++
++async fn durable_admitted_unary(outcome: DurableUnaryOutcome) -> Result<()> {
++    use crate::{
++        contracts::{ModelCallOrigin, ProcessModelDescriptor},
++        core::{
++            JournalEntry, ModelExecutionBinding, ModelResponseOutcome, SessionExecutionRecorder,
++            SessionStore, configured_session_storage,
++        },
++        domain::{ModelRef, new_session_id},
++        model_standard::{
++            CanonicalModelResponse, FinishReason, ModelCapabilities, ModelFailure, ModelFailureKind,
++        },
++    };
++    use serde_json::{json, to_value};
++
++    let cwd = tempfile::tempdir()?;
++    let workspace = cwd.path().canonicalize()?;
++    let journal_root = tempfile::tempdir()?;
++    let capture = workspace.join("requests.jsonl");
++    let marker = workspace.join("model-state");
++    let pids = workspace.join("model-pids");
++    let provider = "detached_v14";
++    let selected = ModelRef::new(provider, "fixture");
++    let mut request = CanonicalModelRequest::new(
++        selected.clone(),
++        vec![CanonicalMessage::text(
++            MessageRole::User,
++            "detached unary probe",
++        )],
++    );
++    // Pin the limits so the expected wire input and journal event include
++    // the same canonical values the service would otherwise fill in.
++    request.limits.max_input_tokens = Some(16_000);
++    request.limits.max_output_tokens = Some(2_048);
++    let expected_request = to_value(&request)?;
++    let fixture =
++        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
++    let reply = CanonicalModelResponse::new(
++        CanonicalMessage::text(MessageRole::Assistant, "placeholder"),
++        vec![],
++        FinishReason::Stop,
++    );
++    let mut model_config = json!({
++        "descriptor": ProcessModelDescriptor {
++            adapter_id: "detached-durable-fixture".into(),
++            capabilities: ModelCapabilities::basic_text_and_tools(),
++            hosted_tools: vec![],
++        },
++        "pid_marker": pids,
++        "expected_input": {"request": expected_request, "stream": false},
++        "terminal": {"kind": "response", "response": reply},
++    });
++    match outcome {
++        DurableUnaryOutcome::Response => {
++            model_config["mode"] = json!("image_probe");
++            model_config["capture_path"] = json!(capture);
++        }
++        DurableUnaryOutcome::CancelInFlight => {
++            model_config["mode"] = json!("wait");
++            model_config["marker"] = json!(marker);
++        }
++    }
++
++    let config: AppConfig = serde_json::from_value(json!({
++        "active_provider": "local",
++        "providers": {"local": {"provider": provider, "model": "fixture", "stream": false}},
++        "runtime": {"model_timeout_ms": 10_000},
++        "components": {"local": {"command": "python3", "args": ["-B", fixture],
++            "exports": {"model": {provider: {"timeout_ms": 10_000}}}}},
++        "module_config": {"model": {provider: model_config}}
++    }))?;
++    let runtime = AgentRuntime::builder(config, workspace.clone())
++        .build_async()
++        .await?;
++    assert!(runtime.session.session_store.is_none());
++    assert!(runtime.session.history.lock().await.is_empty());
++
++    // A standalone journal needs a physical storage locator. It is not installed
++    // on the agent, and no chat/thread/turn is opened or attributed to the call.
++    let mut storage_config = AppConfig::default();
++    crate::test_support::storage_config(&mut storage_config);
++    let session_id = new_session_id();
++    let store = SessionStore::new(
++        configured_session_storage(&storage_config, &workspace)?,
++        journal_root.path(),
++        &workspace,
++        session_id,
++    )?;
++    let locator = store.session_dir().to_owned();
++    assert!(store.load_projection()?.records.is_empty());
++
++    let cancel = CancellationToken::new();
++    let admission = runtime.admit_execution(cancel.clone()).await;
++    let scope = admission.scope();
++    let execution_id = scope.execution_id;
++    let snapshot = admission.binding();
++    assert_eq!(snapshot.model_ref.as_ref(), Some(&selected));
++    let recorder = SessionExecutionRecorder::detached(store.clone(), execution_id);
++    let binding = ModelExecutionBinding::with_recorder(scope.clone(), Arc::new(recorder));
++    assert_eq!(
++        binding.attribution(),
++        ExecutionAttribution::detached(execution_id)
++    );
++    let ctx = snapshot.runtime.registry.execution_context_for_model(
++        binding,
++        runtime.services.approval.clone(),
++        snapshot.permission_mode,
++        snapshot.model_ref.as_ref(),
++    )?;
++    assert_eq!(ctx.scope.execution_id, execution_id);
++    let model = ctx.require_model()?;
++    let result = match outcome {
++        DurableUnaryOutcome::Response => {
++            timeout(DURABLE_UNARY_WAIT, model.complete(request)).await?
++        }
++        DurableUnaryOutcome::CancelInFlight => {
++            let mut pending = std::pin::pin!(model.complete(request));
++            tokio::select! {
++                seen = wait_for_unary_worker_marker(&marker, "started") => seen?,
++                done = &mut pending => anyhow::bail!("model finished before cancellation: {done:?}"),
++            }
++            // The real provider has accepted the request but cannot emit a terminal.
++            let held = store.load_projection()?;
++            assert!(matches!(
++                held.records.as_slice(),
++                [row] if matches!(&row.entry, JournalEntry::ModelRequestRecorded(_))
++            ));
++            cancel.cancel();
++            let result = timeout(DURABLE_UNARY_WAIT, &mut pending).await?;
++            wait_for_unary_worker_marker(&marker, "canceled").await?;
++            result
++        }
++    };
++    assert_eq!(std::fs::read_to_string(pids)?.lines().count(), 1);
++    assert!(runtime.session.history.lock().await.is_empty());
++
++    let sealed = store.journal_snapshot()?;
++    drop(ctx);
++    drop(admission);
++    drop(runtime);
++    drop(store);
++
++    let cold = SessionStore::open(
++        configured_session_storage(&storage_config, &workspace)?,
++        locator.clone(),
++    )?;
++    assert_eq!(cold.session_id(), session_id);
++    assert_eq!(cold.session_dir(), locator.as_path());
++    assert_eq!(cold.workspace_path()?, workspace);
++    let (projection, reopened) = cold.load_projection_with_snapshot()?;
++    assert_eq!(reopened.session, sealed.session);
++    assert_eq!(reopened.revision, sealed.revision);
++    assert_eq!(reopened.content_sha256, sealed.content_sha256);
++    assert!(projection.history.is_empty());
++
++    let [start, end] = projection.records.as_slice() else {
++        anyhow::bail!("expected one model request and one terminal record");
++    };
++    assert!(start.session_seq < end.session_seq);
++    for row in [start, end] {
++        assert_eq!(row.session_id, session_id);
++        assert_eq!(row.execution_id, Some(execution_id));
++        assert!(row.thread_id.is_none() && row.turn_id.is_none());
++    }
++    let JournalEntry::ModelRequestRecorded(start) = &start.entry else {
++        anyhow::bail!("first row was not a model request");
++    };
++    let JournalEntry::ModelResponseRecorded(end) = &end.entry else {
++        anyhow::bail!("second row was not a model terminal");
++    };
++    assert_eq!(start.exchange_id, end.exchange_id);
++    assert_eq!(start.origin, ModelCallOrigin::Direct);
++    assert_eq!(to_value(&start.request)?, expected_request);
++    for key in ["thread_id", "session_id", "turn_id"] {
++        assert!(!start.request.client_metadata.contains_key(key));
++    }
++    match (outcome, result, &end.outcome) {
++        (
++            DurableUnaryOutcome::Response,
++            Ok(returned),
++            ModelResponseOutcome::Response { response },
++        ) => {
++            assert_eq!(returned.messages.len(), 1);
++            assert_eq!(
++                message_text_for_test(&returned.messages[0]),
++                "Images received: 0"
++            );
++            assert_eq!(to_value(&returned)?, to_value(response)?);
++            let payload = std::fs::read_to_string(capture)?;
++            let rows: Vec<_> = payload.lines().collect();
++            assert_eq!(rows.len(), 1);
++            assert_eq!(
++                serde_json::from_str::<serde_json::Value>(rows[0])?,
++                expected_request
++            );
++        }
++        (
++            DurableUnaryOutcome::CancelInFlight,
++            Err(error),
++            ModelResponseOutcome::Error { failure },
++        ) => {
++            let returned = error.downcast_ref::<ModelFailure>().expect("typed failure");
++            assert_eq!(returned.kind, ModelFailureKind::Interrupted);
++            assert_eq!(returned, failure);
++        }
++        _ => anyhow::bail!("recorded terminal disagrees with the expected invocation outcome"),
++    }
++    Ok(())
++}
++
++#[tokio::test]
++async fn admitted_v14_unary_response_survives_cold_journal_open_without_chat() -> Result<()> {
++    durable_admitted_unary(DurableUnaryOutcome::Response).await
++}
++
++#[tokio::test]
++async fn admitted_v14_unary_in_flight_cancel_survives_cold_journal_open_without_chat() -> Result<()>
++{
++    durable_admitted_unary(DurableUnaryOutcome::CancelInFlight).await
++}
