@@ -1,0 +1,235 @@
+--- a/crates/proteus-core/src/core/bound_context.rs
++++ b/crates/proteus-core/src/core/bound_context.rs
+@@ -5,6 +5,7 @@
+ use anyhow::{Result, anyhow, ensure};
+ use async_trait::async_trait;
+ 
++use super::invocation_wait::{InvocationWait, wait_for_invocation_with_timeout};
+ use crate::{
+     contracts::{
+         ContextBuildInput, ContextBuildOutcome, ContextBuilder, ExecutionAttribution,
+@@ -61,17 +62,20 @@
+         let result = if self.scope.cancellation.is_cancelled() || call_cancellation.is_cancelled() {
+             Err(anyhow!("turn canceled by client"))
+         } else {
+-            tokio::select! {
+-                biased;
+-                _ = self.scope.cancellation.cancelled() => Err(anyhow!("turn canceled by client")),
+-                _ = call_cancellation.cancelled() => Err(anyhow!("turn canceled by client")),
+-                result = tokio::time::timeout(
+-                    Duration::from_millis(self.timeout_ms),
+-                    self.inner.build(input),
+-                ) => match result {
+-                    Ok(result) => result,
+-                    Err(_) => Err(anyhow!("context build timed out after {}ms", self.timeout_ms)),
+-                },
++            match wait_for_invocation_with_timeout(
++                &self.scope.cancellation,
++                Some(&call_cancellation),
++                Duration::from_millis(self.timeout_ms),
++                self.inner.build(input),
++            )
++            .await
++            {
++                InvocationWait::Cancelled => Err(anyhow!("turn canceled by client")),
++                InvocationWait::Deadline => Err(anyhow!(
++                    "context build timed out after {}ms",
++                    self.timeout_ms
++                )),
++                InvocationWait::Ready(result) => result,
+             }
+         };
+         let bundle = match result {
+--- a/crates/proteus-core/src/core/bound_model.rs
++++ b/crates/proteus-core/src/core/bound_model.rs
+@@ -22,7 +22,11 @@
+         EventEmitter, ExecutionRecorder, ExecutionScope, Model, ModelEventStream,
+         NoopExecutionRecorder,
+     },
+-    core::{ModelService, model_call_scope::current_model_call_origin},
++    core::{
++        ModelService,
++        invocation_wait::{InvocationWait, wait_for_invocation},
++        model_call_scope::current_model_call_origin,
++    },
+     domain::{
+         Event, EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId,
+         new_exchange_id,
+@@ -291,30 +295,31 @@
+         let cancellation =
+             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
+         let recorder = self.binding.recorder();
+-        let stream = tokio::select! {
+-            biased;
+-            _ = cancellation.cancelled() => {
++        let started = match wait_for_invocation(
++            &cancellation,
++            None,
++            deadline,
++            self.service.start_prepared(request),
++        )
++        .await
++        {
++            InvocationWait::Cancelled => {
+                 let failure = crate::model_standard::ModelFailure::from_error(&model_cancelled());
+-                return Err(record_failure(&recorder, exchange_id, failure).await?.into());
+-            },
+-            _ = wait_for_deadline(deadline), if deadline.is_some() => {
+-                let error = model_timeout(self.model_timeout_ms);
+-                let failure = progress.attach_to_failure(
+-                    crate::model_standard::ModelFailure::from_error(&error),
+-                );
++                return Err(record_failure(&recorder, exchange_id, failure)
++                    .await?
++                    .into());
++            }
++            InvocationWait::Deadline => Err(model_timeout(self.model_timeout_ms)),
++            InvocationWait::Ready(result) => result,
++        };
++        let stream = match started {
++            Ok(stream) => stream,
++            Err(error) => {
++                let failure = progress
++                    .attach_to_failure(crate::model_standard::ModelFailure::from_error(&error));
+                 let failure = record_failure(&recorder, exchange_id, failure).await?;
+                 return Err(anyhow::Error::new(failure));
+             }
+-            result = self.service.start_prepared(request) => match result {
+-                Ok(stream) => stream,
+-                Err(error) => {
+-                    let failure = progress.attach_to_failure(
+-                        crate::model_standard::ModelFailure::from_error(&error),
+-                    );
+-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
+-                    return Err(anyhow::Error::new(failure));
+-                }
+-            },
+         };
+ 
+         Ok(bound_recording_stream(
+--- /dev/null
++++ b/crates/proteus-core/src/core/invocation_wait.rs
+@@ -0,0 +1,113 @@
++//! Wait for a bound invocation without owning its scope, value or error.
++
++use std::{future::Future, time::Duration};
++
++use tokio::time::{Instant, sleep_until, timeout};
++
++use crate::contracts::CancellationToken;
++
++pub(super) enum InvocationWait<T> {
++    Cancelled,
++    Deadline,
++    Ready(T),
++}
++
++/// Cancellation wins first, then a ready deadline, then the invocation.
++pub(super) async fn wait_for_invocation<F: Future>(
++    primary: &CancellationToken,
++    secondary: Option<&CancellationToken>,
++    deadline: Option<Instant>,
++    task: F,
++) -> InvocationWait<F::Output> {
++    tokio::select! {
++        biased;
++        _ = primary.cancelled() => InvocationWait::Cancelled,
++        _ = async { secondary.expect("enabled cancellation").cancelled().await },
++            if secondary.is_some() => InvocationWait::Cancelled,
++        _ = async { sleep_until(deadline.expect("enabled deadline")).await },
++            if deadline.is_some() => InvocationWait::Deadline,
++        value = task => InvocationWait::Ready(value),
++    }
++}
++
++/// Like Tokio's timeout, accept an immediately ready result even at zero duration.
++pub(super) async fn wait_for_invocation_with_timeout<F: Future>(
++    primary: &CancellationToken,
++    secondary: Option<&CancellationToken>,
++    duration: Duration,
++    task: F,
++) -> InvocationWait<F::Output> {
++    match wait_for_invocation(primary, secondary, None, timeout(duration, task)).await {
++        InvocationWait::Cancelled => InvocationWait::Cancelled,
++        InvocationWait::Ready(Ok(value)) => InvocationWait::Ready(value),
++        InvocationWait::Ready(Err(_)) | InvocationWait::Deadline => InvocationWait::Deadline,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{cell::Cell, future};
++
++    use super::*;
++
++    #[tokio::test]
++    async fn absolute_deadline_beats_an_immediately_ready_model_start() {
++        let token = CancellationToken::new();
++        let elapsed = Instant::now() - Duration::from_secs(1);
++        assert!(matches!(
++            wait_for_invocation(&token, None, Some(elapsed), future::ready(7)).await,
++            InvocationWait::Deadline
++        ));
++        assert!(matches!(
++            wait_for_invocation(&token, None, None, future::ready(7)).await,
++            InvocationWait::Ready(7)
++        ));
++    }
++
++    #[tokio::test]
++    async fn context_zero_timeout_distinguishes_ready_from_pending() {
++        let token = CancellationToken::new();
++        let wait = |result| {
++            wait_for_invocation_with_timeout(&token, None, Duration::ZERO, future::ready(result))
++        };
++        assert!(matches!(wait(Ok(7)).await, InvocationWait::Ready(Ok(7))));
++        assert!(matches!(
++            wait(Err("provider error")).await,
++            InvocationWait::Ready(Err("provider error"))
++        ));
++        assert!(matches!(
++            wait_for_invocation_with_timeout(&token, None, Duration::ZERO, future::pending::<()>())
++                .await,
++            InvocationWait::Deadline
++        ));
++    }
++
++    #[tokio::test]
++    async fn either_cancel_token_wins_before_polling_the_provider() {
++        for cancel_child in [false, true] {
++            let primary = CancellationToken::new();
++            let child = CancellationToken::new();
++            if cancel_child {
++                child.cancel();
++            } else {
++                primary.cancel();
++            }
++            let polled = Cell::new(false);
++            let ready = || async {
++                polled.set(true);
++                7
++            };
++            let elapsed = Instant::now() - Duration::from_secs(1);
++            assert!(matches!(
++                wait_for_invocation(&primary, Some(&child), Some(elapsed), ready()).await,
++                InvocationWait::Cancelled
++            ));
++            assert!(matches!(
++                wait_for_invocation_with_timeout(&primary, Some(&child), Duration::ZERO, ready())
++                    .await,
++                InvocationWait::Cancelled
++            ));
++            assert!(!polled.get());
++        }
++    }
++}
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -15,6 +15,7 @@
+ mod event_store;
+ mod execution_hooks;
+ mod extension_operations;
++mod invocation_wait;
+ mod model_call_scope;
+ mod model_context;
+ mod model_service;
