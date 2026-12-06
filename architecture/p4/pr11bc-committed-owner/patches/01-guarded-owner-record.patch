@@ -1,0 +1,568 @@
+diff --git a/storage/session-storage/src/service/control.rs b/storage/session-storage/src/service/control.rs
+index cac3c81..6f0070d 100644
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -3,6 +3,11 @@ use super::*;
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeMap;
+ 
++mod committed;
++pub(super) use committed::LegacyOwnershipTransferred;
++#[cfg(all(test, unix))]
++pub(super) use committed::{CommittedOwner, commit_owner, read_committed};
++
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub(super) struct Control {
+@@ -10,6 +15,12 @@ pub(super) struct Control {
+     #[serde(default)]
+     pub incarnation: Option<Uuid>,
+     pub deleted: bool,
++    #[serde(
++        default,
++        skip_serializing_if = "Option::is_none",
++        deserialize_with = "committed::present"
++    )]
++    ownership: Option<committed::Ownership>,
+     pub deletes: BTreeMap<Uuid, DeleteReceipt>,
+ }
+ #[derive(Serialize, Deserialize)]
+@@ -25,6 +36,7 @@ impl Default for Control {
+             generation: Uuid::new_v4(),
+             incarnation: None,
+             deleted: false,
++            ownership: None,
+             deletes: BTreeMap::new(),
+         }
+     }
+@@ -41,7 +53,15 @@ fn path(dir: &Path) -> Result<PathBuf> {
+ }
+ /// Read the persisted ledger without manufacturing a generation for a missing slot.
+ pub(super) fn load_existing(dir: &Path) -> Result<Control> {
+-    let bytes = crate::io::bounded_read(&path(dir)?, 1024 * 1024)?;
++    let control = read_physical(dir)?;
++    if control.ownership.is_some() {
++        return Err(LegacyOwnershipTransferred.into());
++    }
++    Ok(control)
++}
++
++fn read_physical(dir: &Path) -> Result<Control> {
++    let bytes = crate::io::bounded_read(&path(dir)?, MAX_LEDGER_BYTES)?;
+     Ok(serde_json::from_slice(&bytes)?)
+ }
+ 
+@@ -58,12 +78,20 @@ pub(super) fn load(dir: &Path) -> Result<Control> {
+     }
+ }
+ pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
++    if control.ownership.is_some() {
++        return Err(LegacyOwnershipTransferred.into());
++    }
++    crate::io::atomic_write(&path(dir)?, &encode(control)?)
++}
++
++const MAX_LEDGER_BYTES: usize = 1024 * 1024;
++fn encode(control: &Control) -> Result<Vec<u8>> {
+     let bytes = serde_json::to_vec(control)?;
+     ensure!(
+-        bytes.len() <= 1024 * 1024,
++        bytes.len() <= MAX_LEDGER_BYTES,
+         "session generation/deletion ledger exceeds maximum"
+     );
+-    crate::io::atomic_write(&path(dir)?, &bytes)
++    Ok(bytes)
+ }
+ 
+ /// A fresh Create after retirement names the next incarnation; stale locators
+diff --git a/storage/session-storage/src/service/control/committed.rs b/storage/session-storage/src/service/control/committed.rs
+new file mode 100644
+index 0000000..0b1c038
+--- /dev/null
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -0,0 +1,107 @@
++//! The stock reader recognizes a retired donor but cannot select the new owner.
++//! Only the deliberately isolated test handoff can publish this record.
++use super::*;
++use proteus_contracts::domain::PermissionMode;
++use serde::Deserializer;
++
++#[derive(Debug)]
++pub(in crate::service) struct LegacyOwnershipTransferred;
++
++impl std::fmt::Display for LegacyOwnershipTransferred {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("legacy session ownership was transferred to Conversation")
++    }
++}
++impl std::error::Error for LegacyOwnershipTransferred {}
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "kind", deny_unknown_fields)]
++pub(super) enum Ownership {
++    #[serde(rename = "conversation_committed_v1")]
++    Committed(CommittedOwner),
++}
++
++// Only a genuinely absent field denotes the ordinary owner. Explicit null,
++// malformed data and unknown tags/fields are not an invitation to write.
++pub(super) fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Ownership>, D::Error> {
++    Ownership::deserialize(d).map(Some)
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++pub(in crate::service) struct CommittedOwner {
++    pub receipt_sha256: String,
++    pub donor: SessionLocator,
++    pub donor_generation: Uuid,
++    pub donor_revision: StorageRevision,
++    pub donor_content_sha256: String,
++    pub ordered_audit_sha256: String,
++    pub receiver_root: PathBuf,
++    pub receiver_scope: Uuid,
++    pub receiver_log: Uuid,
++    pub receiver_generation: Uuid,
++    pub receiver_base_revision: u64,
++    pub receiver_base_sha256: String,
++    pub profile_path: PathBuf,
++    pub profile_sha256: String,
++    pub role_path: Vec<String>,
++    pub permission: PermissionMode,
++    pub workspace: PathBuf,
++}
++
++// No selection from the record alone. The caller has to match these pins to
++// independent evidence, and must never adopt the paths as trusted inputs.
++#[cfg(all(test, unix))]
++pub(in crate::service) fn read_committed(dir: &Path) -> Result<Option<CommittedOwner>> {
++    let control = read_physical(dir)?;
++    let Some(Ownership::Committed(owner)) = &control.ownership else {
++        return Ok(None);
++    };
++    check_source(dir, &control, owner)?;
++    Ok(control.ownership.map(|Ownership::Committed(owner)| owner))
++}
++
++#[cfg(all(test, unix))]
++fn check_source(dir: &Path, control: &Control, owner: &CommittedOwner) -> Result<()> {
++    let key = locator::parse(&owner.donor)?;
++    ensure!(
++        key.path == dir
++            && key.workspace == owner.workspace
++            && control.generation == owner.donor_generation
++            && control.incarnation == key.incarnation
++            && !control.deleted
++            && control.deletes.is_empty(),
++        "committed owner does not match live donor control"
++    );
++    Ok(())
++}
++
++#[cfg(all(test, unix))]
++pub(in crate::service) fn commit_owner(
++    source: &handoff::FencedLegacySource,
++    owner: &CommittedOwner,
++) -> Result<()> {
++    let dir = source.session_dir();
++    let mut control = read_physical(dir)?;
++    check_source(dir, &control, owner)?;
++    ensure!(
++        control.ownership.is_none(),
++        "donor ownership is already committed"
++    );
++    control.ownership = Some(Ownership::Committed(owner.clone()));
++    let path = path(dir)?;
++    let bytes = encode(&control)?;
++    if let Err(write_error) = crate::io::atomic_write(&path, &bytes) {
++        // rename may already have succeeded. The old lock is still held:
++        // only the exact complete bytes and a successful directory sync
++        // can turn an ambiguous error into a confirmed publication.
++        let parent = path.parent().context("control path has no parent")?;
++        let confirmed = crate::io::bounded_file_eq(&path, &bytes, MAX_LEDGER_BYTES)
++            .is_ok_and(|equal| equal && crate::io::sync_directory(parent).is_ok());
++        if !confirmed {
++            return Err(write_error)
++                .context("owner publication indeterminate; do not retry as legacy");
++        }
++    }
++    Ok(())
++}
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 4f918ac..bfc2485 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -764,6 +764,33 @@ fn stock_metadata_cas_invalidates_prepared_handoff_even_when_journal_and_value_m
+ 
+ #[test]
+ fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip() {
++    check_writer_handoff(false);
++}
++
++#[test]
++fn committed_handoff_reopens_exact_receiving_tip_and_retires_only_source_writer() {
++    check_writer_handoff(true);
++}
++
++// Local strict deserialization of the old wire shape, not a run of an old binary.
++// No deletion receipts exist in this fixture; the four top-level fields are exact.
++fn pre_handoff_control_read(bytes: &[u8]) -> serde_json::Result<()> {
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    #[allow(dead_code)]
++    struct LegacyControl {
++        generation: uuid::Uuid,
++        #[serde(default)]
++        incarnation: Option<uuid::Uuid>,
++        deleted: bool,
++        deletes: std::collections::BTreeMap<uuid::Uuid, serde_json::Value>,
++    }
++    serde_json::from_slice::<LegacyControl>(bytes).map(drop)
++}
++
++fn check_writer_handoff(commit: bool) {
++    use crate::service::control::{self, LegacyOwnershipTransferred};
++    use proteus_contracts::domain::{PermissionMode, new_session_id};
+     use record_store::sqlite_conversation::{Boundary, ExpectedTip, SqliteConversationWriter};
+     use std::fs::TryLockError;
+ 
+@@ -817,15 +844,86 @@ fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip()
+                 .unwrap(),
+             Res::Done
+         );
++        // Another materialized slot in the same legacy workspace/catalog, not
++        // another backend or a different user's temporary configuration.
++        let Res::Session {
++            descriptor: sibling,
++        } = donor
++            .service
++            .execute(Req::Create {
++                config_root: donor.root.path().to_owned(),
++                workspace_path: donor.descriptor.workspace_path.clone(),
++                session_id: new_session_id(),
++                parent_session_id: None,
++            })
++            .unwrap()
++        else {
++            panic!("missing sibling descriptor")
++        };
++        let Res::Writer {
++            lease: other,
++            revision: other_revision,
++        } = donor
++            .service
++            .execute(Req::AcquireWriter {
++                session: sibling.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("missing sibling lease")
++        };
++        let other_generation = other.generation;
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: other })
++                .unwrap(),
++            Res::Done
++        );
+         drop(donor.service);
+ 
+-        let (pin, base) = {
++        let slot = donor.descriptor.local_path.as_deref().unwrap();
++        let sibling_slot = sibling.local_path.as_deref().unwrap();
++        assert_eq!(slot.parent(), sibling_slot.parent());
++        assert_ne!(slot, sibling_slot);
++        assert!(control::read_committed(slot).unwrap().is_none());
++        let ledger = |slot: &Path| {
++            slot.with_file_name(format!(
++                ".{}.storage-control.json",
++                slot.file_name().unwrap().to_str().unwrap()
++            ))
++        };
++        let sibling_before = fs::read(ledger(sibling_slot)).unwrap();
++        let old_before = fs::read(ledger(slot)).unwrap();
++        assert!(pre_handoff_control_read(&old_before).is_ok());
++        let journal = kind.description_path(slot);
++        let journal_before = fs::read(&journal).unwrap();
++        assert!(!journal_before.is_empty());
++
++        // A private fixture for the previously loaded profile, not a Core loader.
++        let bytes = br#"{"permission_mode":"normal","role_path":["primary"]}"#;
++        let profile = donor
++            .root
++            .path()
++            .canonicalize()
++            .unwrap()
++            .join("synthetic-profile.json");
++        fs::write(&profile, bytes).unwrap();
++        let sha = crate::io::sha256_hex(bytes);
++        let role = vec![String::from("primary")];
++        let workspace = donor.descriptor.workspace_path.canonicalize().unwrap();
++
++        let (pin, base, audit) = {
+             let source = StorageService::new(kind)
+                 .fence_legacy_source_for_audit(generation, &snapshot)
+                 .unwrap();
+             let bundle = source.stage_session_bundle(&dir).unwrap();
+-            let seal = bundle.seals_for(&source).unwrap().resume_base.to_owned();
+-            (bundle.save_prepared_receipt(&source, &dir).unwrap(), seal)
++            let seals = bundle.seals_for(&source).unwrap();
++            (
++                bundle.save_prepared_receipt(&source, &dir).unwrap(),
++                seals.resume_base.to_owned(),
++                seals.ordered_audit.to_owned(),
++            )
+         };
+         // The expectation belongs to the stock caller, not to the new writer.
+         let tip = Boundary {
+@@ -850,13 +948,62 @@ fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip()
+                     .join(binding.scope.to_string())
+                     .join(binding.log_id.to_string()),
+             );
++            if commit {
++                armed
++                    .commit_test_owner(&profile, &workspace, &role, PermissionMode::Normal, &sha)
++                    .unwrap();
++            }
+             binding
+         };
+-        // A fresh connection rechecks the persisted empty tip including absence
+-        // of a terminal/pending turn. No authority was switched on the stock side.
++        // Reopen from the persisted owner, checked first against the independent
++        // fixture expectations. No live producer/guard/writer is retained.
++        let (open_root, open_binding) = if commit {
++            let owner = control::read_committed(slot)
++                .unwrap()
++                .expect("committed owner");
++            assert_eq!(owner.donor, session);
++            assert_eq!(owner.donor_generation, generation);
++            assert_eq!(owner.donor_revision, snapshot.revision);
++            assert_eq!(owner.donor_content_sha256, snapshot.content_sha256);
++            assert_eq!(owner.receipt_sha256, pin);
++            assert_eq!(owner.ordered_audit_sha256, audit);
++            assert_eq!(owner.workspace, workspace);
++            assert_eq!(owner.profile_path, profile);
++            assert_eq!(owner.profile_sha256, sha);
++            assert_eq!(owner.role_path, role);
++            assert_eq!(owner.permission, PermissionMode::Normal);
++            let from_owner = record_store::sqlite_conversation::ConversationBinding {
++                scope: owner.receiver_scope,
++                log_id: owner.receiver_log,
++                session_id: owner.donor.session_id,
++                generation: owner.receiver_generation,
++                base_history_revision: owner.receiver_base_revision,
++                base_seal_sha256: owner.receiver_base_sha256,
++            };
++            assert_eq!(from_owner, binding);
++            assert_eq!(owner.receiver_root, root);
++            let marked = fs::read(ledger(slot)).unwrap();
++            assert!(
++                pre_handoff_control_read(&marked)
++                    .unwrap_err()
++                    .to_string()
++                    .contains("unknown field")
++            );
++            let old: serde_json::Map<_, _> = serde_json::from_slice(&old_before).unwrap();
++            let mut now: serde_json::Map<_, _> = serde_json::from_slice(&marked).unwrap();
++            // No legacy field may be rewritten under the authority switch.
++            assert_eq!(now.len(), old.len() + 1);
++            now.retain(|k, _| old.contains_key(k));
++            assert_eq!(old, now);
++            (owner.receiver_root, from_owner)
++        } else {
++            assert_eq!(fs::read(ledger(slot)).unwrap(), old_before);
++            assert!(control::read_committed(slot).unwrap().is_none());
++            (root, binding)
++        };
+         let new_writer = SqliteConversationWriter::open_quiescent(
+-            &root,
+-            &binding,
++            &open_root,
++            &open_binding,
+             ExpectedTip {
+                 boundary: tip,
+                 terminal: None,
+@@ -865,6 +1012,38 @@ fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip()
+         .unwrap();
+         drop(new_writer);
+         let stock = StorageService::new(kind);
++        assert_eq!(fs::read(ledger(sibling_slot)).unwrap(), sibling_before);
++        assert!(control::read_committed(sibling_slot).unwrap().is_none());
++        let Res::Writer {
++            lease: other,
++            revision,
++        } = stock
++            .execute(Req::AcquireWriter {
++                session: sibling.session,
++            })
++            .unwrap()
++        else {
++            panic!("unselected sibling cannot write")
++        };
++        assert_eq!(
++            (other.generation, revision),
++            (other_generation, other_revision)
++        );
++        assert_eq!(
++            stock.execute(Req::ReleaseWriter { lease: other }).unwrap(),
++            Res::Done
++        );
++
++        if commit {
++            let error = stock.execute(Req::AcquireWriter { session }).unwrap_err();
++            assert!(error.is::<LegacyOwnershipTransferred>(), "{error:#}");
++            assert_eq!(
++                error.to_string(),
++                "legacy session ownership was transferred to Conversation"
++            );
++            assert_eq!(fs::read(&journal).unwrap(), journal_before);
++            continue;
++        }
+         let Res::Writer { lease, revision } =
+             stock.execute(Req::AcquireWriter { session }).unwrap()
+         else {
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+index d31a1d9..d84f10e 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+@@ -8,6 +8,9 @@ use record_store::sqlite_conversation::{
+ use std::{fs, path::Path};
+ use uuid::Uuid;
+ 
++#[cfg(test)]
++mod commit;
++
+ /// Observation of the exact zero-tip receiver. Neither the live writer nor
+ /// an activation method escapes. Dropping this guard does not select this
+ /// receiver: its isolated files remain staged and stock ownership is unchanged.
+@@ -16,6 +19,11 @@ pub(in crate::service::handoff) struct FencedReceivingWriter<'f> {
+     _writer: SqliteConversationWriter,
+     _prepared: FencedPreparedHandoff<'f>,
+     binding: ConversationBinding,
++    /// Attested by open_quiescent under the retained writer lease, not
++    /// inferred later from an owner record. No mutable writer is exposed.
++    verified_tip: Boundary,
++    #[cfg(test)]
++    receiver_root: std::path::PathBuf,
+ }
+ 
+ impl<'f> FencedPreparedHandoff<'f> {
+@@ -78,6 +86,9 @@ impl<'f> FencedPreparedHandoff<'f> {
+             _writer: writer,
+             _prepared: self,
+             binding,
++            verified_tip: tip,
++            #[cfg(test)]
++            receiver_root: root.to_path_buf(),
+         })
+     }
+ }
+@@ -95,7 +106,7 @@ impl FencedReceivingWriter<'_> {
+     }
+ 
+     pub(in crate::service::handoff) fn tip(&self) -> Boundary {
+-        birth_tip(&self.binding)
++        self.verified_tip
+     }
+ }
+ 
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+new file mode 100644
+index 0000000..460333e
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+@@ -0,0 +1,93 @@
++//! Isolated ownership-transition witness. This exact synthetic profile is a
++//! local test input, not AppConfig or an issuer for a shipped handoff.
++use super::FencedReceivingWriter;
++use crate::service::{control, locator};
++use anyhow::{Result, ensure};
++use proteus_contracts::domain::PermissionMode;
++use serde::Deserialize;
++use std::{fs, path::Path};
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct FixtureProfile {
++    role_path: Vec<String>,
++    permission_mode: PermissionMode,
++}
++
++impl FencedReceivingWriter<'_> {
++    /// Nothing from a packet, environment or HTTP request can call this test
++    /// seam. An independent local authority supplies the selected profile.
++    /// Cold reconstruction of the converted base is separate; it will need a
++    /// trusted component-owned prepared location, not an embedded packet path.
++    pub(in crate::service::handoff) fn commit_test_owner(
++        &self,
++        profile: &Path,
++        workspace: &Path,
++        role_path: &[String],
++        mode: PermissionMode,
++        profile_sha256: &str,
++    ) -> Result<()> {
++        let donor = &self._prepared;
++        let key = locator::parse(donor.session())?;
++        ensure!(
++            key.path == donor.source.session_dir() && key.workspace == workspace,
++            "selected workspace does not own the fenced session"
++        );
++        ensure!(
++            profile.is_absolute()
++                && fs::symlink_metadata(profile)?.is_file()
++                && profile.canonicalize()? == profile,
++            "selected synthetic profile is not a canonical regular file"
++        );
++        let bytes = crate::io::bounded_read(profile, 64 * 1024)?;
++        ensure!(
++            crate::io::sha256_matches(&bytes, profile_sha256),
++            "selected synthetic profile digest changed"
++        );
++        let observed: FixtureProfile = serde_json::from_slice(&bytes)?;
++        ensure!(
++            !role_path.is_empty()
++                && role_path.iter().all(|s| !s.is_empty())
++                && observed.role_path == role_path
++                && observed.permission_mode == mode,
++            "selected synthetic role path or permission mode changed"
++        );
++
++        // The sealed files may have changed since staging. Re-open under the
++        // pinned digest, fold against the still-fenced donor, verify both seals.
++        let current = donor
++            .source
++            .verify_prepared_handoff(&donor.prepared_directory, donor.receipt_sha256())?;
++        let binding = self.binding();
++        let tip = self.tip();
++        ensure!(
++            binding.session_id == current.session().session_id
++                && binding.base_history_revision == current.revision().history_revision
++                && binding.base_seal_sha256 == current.resume_base_seal()
++                && current.ordered_audit_seal() == donor.ordered_audit_seal()
++                && tip.sequence == 0
++                && tip.history_revision == binding.base_history_revision,
++            "receiving genesis differs from fenced donor"
++        );
++        let owner = control::CommittedOwner {
++            receipt_sha256: current.receipt_sha256().to_owned(),
++            donor: current.session().clone(),
++            donor_generation: current.generation(),
++            donor_revision: current.revision(),
++            donor_content_sha256: current.content_sha256().to_owned(),
++            ordered_audit_sha256: current.ordered_audit_seal().to_owned(),
++            receiver_scope: binding.scope,
++            receiver_log: binding.log_id,
++            receiver_generation: binding.generation,
++            receiver_root: self.receiver_root.clone(),
++            receiver_base_revision: tip.history_revision,
++            receiver_base_sha256: binding.base_seal_sha256.clone(),
++            profile_path: profile.to_path_buf(),
++            profile_sha256: profile_sha256.to_owned(),
++            role_path: observed.role_path,
++            permission: observed.permission_mode,
++            workspace: key.workspace,
++        };
++        control::commit_owner(donor.source, &owner)
++    }
++}
