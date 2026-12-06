@@ -1,0 +1,321 @@
+diff --git a/crates/proteus-contracts/src/record_store/owner_resolution.rs b/crates/proteus-contracts/src/record_store/owner_resolution.rs
+index b2ffede089aadf633da0095fcad93aa7f143e674..31d04cf2f2dd2b33efd08c4b00be5118efffba32 100644
+--- a/crates/proteus-contracts/src/record_store/owner_resolution.rs
++++ b/crates/proteus-contracts/src/record_store/owner_resolution.rs
+@@ -3,8 +3,10 @@
+ //! JSON. This is not a public SessionStorage operation, router, or writer.
+ 
+ mod anchored_first;
++mod confirmed_progress;
+ mod read_seed;
+ pub use anchored_first::VerifiedAnchoredFirst;
++pub use confirmed_progress::VerifiedConfirmedProgress;
+ pub use read_seed::{MAX_SEED_REPLY_BYTES, ReadSeed, VerifiedSeed};
+ 
+ use std::path::{Component, Path, PathBuf};
+diff --git a/crates/proteus-contracts/src/record_store/owner_resolution/confirmed_progress.rs b/crates/proteus-contracts/src/record_store/owner_resolution/confirmed_progress.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3801744bb61b0ec541239c3fb3d336a02868360
+--- /dev/null
++++ b/crates/proteus-contracts/src/record_store/owner_resolution/confirmed_progress.rs
+@@ -0,0 +1,251 @@
++//! Matched, read-only transfer of a stable, independently confirmed V3
++//! projection. The selector carries neither a terminal nor an expected seal.
++use std::fmt;
++
++use anyhow::{Result, ensure};
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++
++use super::{Init, ReadSeed, Sha256, read_seed::check_size};
++use crate::{
++    contracts::{StorageResumeState, StorageRevision},
++    record_store::conversation::{Binding, TerminalReceipt},
++};
++
++// The private V3 projection admits at most this many terminal appends.
++const MAX_CONFIRMED_SEQUENCE: u64 = 1024;
++
++impl ReadSeed {
++    pub fn confirmed_progress_selection_sha256(&self, init: &Init) -> Result<Sha256> {
++        self.selection_sha256_in(
++            init,
++            "proteus.private.stock-confirmed-progress-selection/v1",
++        )
++    }
++}
++
++/// A point-in-time result, not proof of future stability or a writer token.
++/// The matched worker verifies the rolling prefix and terminal against the
++/// independent durable confirmation before constructing this response.
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct VerifiedConfirmedProgress {
++    pub owner_selection_sha256: Sha256,
++    pub binding: Binding,
++    pub source_cutoff: StorageRevision,
++    pub base_seal_sha256: Sha256,
++    pub terminal: TerminalReceipt,
++    pub confirmed_prefix_sha256: Sha256,
++    pub state: StorageResumeState,
++}
++
++impl fmt::Debug for VerifiedConfirmedProgress {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("VerifiedConfirmedProgress")
++            .field("binding", &self.binding)
++            .field("terminal_revision", &self.terminal.current)
++            .finish_non_exhaustive()
++    }
++}
++
++impl VerifiedConfirmedProgress {
++    #[allow(clippy::too_many_arguments)]
++    pub fn new_verified(
++        init: &Init,
++        request: &ReadSeed,
++        binding: Binding,
++        source_cutoff: StorageRevision,
++        base_seal_sha256: Sha256,
++        terminal: TerminalReceipt,
++        confirmed_prefix_sha256: Sha256,
++        state: StorageResumeState,
++    ) -> Result<Self> {
++        let reply = Self {
++            owner_selection_sha256: request.confirmed_progress_selection_sha256(init)?,
++            binding,
++            source_cutoff,
++            base_seal_sha256,
++            terminal,
++            confirmed_prefix_sha256,
++            state,
++        };
++        reply.check_shape(request)?;
++        check_size(&reply)?;
++        // The unary SDK encodes via Value. E.g., an f32 widened there can
++        // emit more digits than its direct typed serialization.
++        check_size(&serde_json::to_value(&reply)?)?;
++        Ok(reply)
++    }
++
++    pub fn decode_for(value: Value, init: &Init, request: &ReadSeed) -> Result<Self> {
++        // Check the complete wire value before consuming it. Typed defaults
++        // can change the canonical encoding; bound that representation too.
++        check_size(&value)?;
++        let reply: Self = serde_json::from_value(value)?;
++        reply.check_shape(request)?;
++        ensure!(
++            reply.owner_selection_sha256 == request.confirmed_progress_selection_sha256(init)?,
++            "private confirmed reply differs from the independently admitted selection"
++        );
++        check_size(&reply)?;
++        Ok(reply)
++    }
++
++    fn check_shape(&self, request: &ReadSeed) -> Result<()> {
++        self.binding.validate()?;
++        self.terminal.validate()?;
++        let prev = self.terminal.predecessor;
++        let head = self.terminal.current;
++        let base = self.source_cutoff.history_revision;
++        ensure!(
++            self.binding.session_id == request.expected_session_id
++                && self.state.usage.session_id == self.binding.session_id
++                && self.source_cutoff.session_seq <= i64::MAX as u64
++                && (2..=MAX_CONFIRMED_SEQUENCE).contains(&head.session_seq)
++                && base.checked_add(prev.session_seq) == Some(prev.history_revision)
++                && base.checked_add(head.session_seq) == Some(head.history_revision)
++                && self.state.conversation.revision == head
++                && self.state.last_history_turn.is_some_and(|id| !id.is_nil()),
++            "private confirmed reply is not the selected dense V3 progress state"
++        );
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        domain::ExecutionId,
++        model_standard::{CanonicalMessage, MessageRole},
++        record_store::{LogId, conversation::AttemptOwner},
++    };
++    use serde_json::json;
++    use uuid::Uuid;
++
++    #[test]
++    fn confirmed_progress_is_domain_bound_dense_and_bounded() -> Result<()> {
++        let pin = Sha256::of_bytes(b"synthetic");
++        let init: Init = serde_json::from_value(json!({
++            "backend":"sqlite", "config_root":"/config", "workspace":"/workspace",
++            "prepared_root":"/prepared", "receiver_root":"/receiver",
++            "profile":{"path":"/config/profile", "file_sha256":pin, "effective_sha256":pin,
++                       "role_path":[], "permission":"normal"}
++        }))?;
++        let id = Uuid::from_u128;
++        let request = ReadSeed::new("0000000001", id(9))?;
++        let binding = Binding {
++            session_id: id(9),
++            scope: id(1),
++            log_id: LogId::from_uuid(id(2)),
++            incarnation: id(3),
++        };
++        let cutoff = StorageRevision {
++            session_seq: 12,
++            history_revision: 2,
++        };
++        let current = StorageRevision {
++            session_seq: 2,
++            history_revision: 4,
++        };
++        let terminal = TerminalReceipt {
++            owner: AttemptOwner {
++                opened_id: id(4),
++                execution_id: ExecutionId::from_uuid(id(5)),
++                terminal_operation_id: id(6),
++            },
++            predecessor: StorageRevision {
++                session_seq: 1,
++                history_revision: 3,
++            },
++            current,
++            body_sha256: pin.clone(),
++            record_sha256: pin.clone(),
++        };
++        let messages = [
++            CanonicalMessage::text(MessageRole::User, "sealed prefix"),
++            CanonicalMessage::text(MessageRole::User, "stored input"),
++            CanonicalMessage::text(MessageRole::Assistant, "stored response"),
++        ];
++        let state = serde_json::from_value(json!({
++            "conversation":{"messages":messages, "revision":current, "model_context":[]},
++            "usage":{"session_id":id(9), "revision":12, "latest_turn_id":null,"requests":[]},
++            "last_history_turn":id(7),
++            "interrupted_turns":[]
++        }))?;
++
++        let reply = VerifiedConfirmedProgress::new_verified(
++            &init,
++            &request,
++            binding,
++            cutoff,
++            pin.clone(),
++            terminal,
++            pin,
++            state,
++        )?;
++        assert_ne!(
++            reply.owner_selection_sha256,
++            request.selection_sha256(&init)?
++        );
++        assert_ne!(
++            reply.owner_selection_sha256,
++            request.anchored_first_selection_sha256(&init)?
++        );
++        let value = serde_json::to_value(&reply)?;
++        let decode = |v| VerifiedConfirmedProgress::decode_for(v, &init, &request);
++        assert_eq!(decode(value.clone())?.state.conversation.revision, current);
++        assert!(
++            super::super::VerifiedAnchoredFirst::decode_for(value.clone(), &init, &request)
++                .is_err()
++        );
++        let mut foreign = init.clone();
++        foreign.profile.role_path.push("parent".into());
++        assert!(VerifiedConfirmedProgress::decode_for(value.clone(), &foreign, &request).is_err());
++
++        let seq = |s: u64, h: u64| json!({"session_seq":s, "history_revision":h});
++        for (prev, head, accepted) in [
++            (seq(0, 2), seq(1, 3), false),
++            (seq(1, 3), seq(2, 3), false),
++            (seq(2, 3), seq(3, 4), false),
++            (seq(1023, 1025), seq(1024, 1026), true),
++            (seq(1024, 1026), seq(1025, 1027), false),
++        ] {
++            let mut other = value.clone();
++            other["terminal"]["predecessor"] = prev;
++            other["terminal"]["current"] = head.clone();
++            other["state"]["conversation"]["revision"] = head;
++            assert_eq!(decode(other).is_ok(), accepted);
++        }
++        let mut bad = value.clone();
++        bad["state"]["usage"]["session_id"] = json!(id(10));
++        assert!(decode(bad).is_err());
++        let mut unknown = value.clone();
++        unknown["pending"] = json!(null);
++        assert!(decode(unknown).is_err());
++        // Valid escaped text makes both typed and Value representations too
++        // large, despite its unescaped length being less than the limit.
++        let text = "\n".repeat(super::super::MAX_SEED_REPLY_BYTES / 2);
++        let mut large = reply;
++        large
++            .state
++            .conversation
++            .messages
++            .push(CanonicalMessage::text(MessageRole::User, text));
++        assert!(decode(serde_json::to_value(&large)?).is_err());
++        assert!(
++            VerifiedConfirmedProgress::new_verified(
++                &init,
++                &request,
++                large.binding,
++                large.source_cutoff,
++                large.base_seal_sha256,
++                large.terminal,
++                large.confirmed_prefix_sha256,
++                large.state
++            )
++            .is_err()
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/proteus-module-protocol/src/private_owner_resolution.rs b/crates/proteus-module-protocol/src/private_owner_resolution.rs
+index 033151acaf6cd22fb7303b62ae089b22ced0c077..aec23bc8be239c0d9cb5327841e7c57e7693e08f 100644
+--- a/crates/proteus-module-protocol/src/private_owner_resolution.rs
++++ b/crates/proteus-module-protocol/src/private_owner_resolution.rs
+@@ -53,11 +53,44 @@ impl UnaryProcessFamily for ReadAnchoredFirstFamily {
+     );
+ }
+ 
++/// Matched, opt-in read of a stable V3 prefix. No host methods, ordinary
++/// session route or writer grants are added by this family.
++pub const READ_CONFIRMED_PROGRESS_MODE: &str = "owner-read-confirmed-progress-v1";
++
++pub struct ReadConfirmedProgressFamily;
++
++impl UnaryProcessFamily for ReadConfirmedProgressFamily {
++    type Request = proteus_contracts::record_store::owner_resolution::ReadSeed;
++    type Response = proteus_contracts::record_store::owner_resolution::VerifiedConfirmedProgress;
++    const CONTRACT: &'static UnaryProcessContract = &UnaryProcessContract::new(
++        "stock_owner_confirmed_progress_private",
++        "v1",
++        &["stock_owner_confirmed_progress_private.read_progress"],
++    );
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+ 
++    #[test]
++    fn confirmed_progress_is_not_an_existing_or_default_authority() {
++        let family = ReadConfirmedProgressFamily::CONTRACT;
++        let authority = family.authority();
++        for other in [
++            OwnerResolutionFamily::CONTRACT,
++            ReadSeedFamily::CONTRACT,
++            ReadAnchoredFirstFamily::CONTRACT,
++        ] {
++            assert_ne!(authority.slot, other.authority().slot);
++            assert_ne!(family.method(), other.method());
++        }
++        assert_eq!(authority.module_methods, &[family.method()]);
++        assert!(authority.host_methods.is_empty());
++        assert!(!PROCESS_CONTRACT_AUTHORITIES.contains(authority));
++    }
++
+     #[test]
+     fn anchored_read_is_a_separate_nondefault_unary_family() {
+         let family = ReadAnchoredFirstFamily::CONTRACT;
