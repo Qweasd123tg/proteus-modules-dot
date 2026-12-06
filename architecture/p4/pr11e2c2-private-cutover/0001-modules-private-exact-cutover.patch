@@ -1,0 +1,391 @@
+diff --git a/storage/session-storage/src/service/control.rs b/storage/session-storage/src/service/control.rs
+index 41e0ed6..b80fb6e 100644
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
+ 
+ mod committed;
+ pub(super) use committed::LegacyOwnershipTransferred;
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
++pub(super) use committed::commit_owner;
++#[cfg(all(test, unix))]
++pub(super) use committed::read_committed;
+ #[cfg(unix)]
+ pub(super) use committed::{CommittedOwner, exact_record};
+-#[cfg(all(test, unix))]
+-pub(super) use committed::{commit_owner, read_committed};
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+diff --git a/storage/session-storage/src/service/control/committed.rs b/storage/session-storage/src/service/control/committed.rs
+index 87ec6f9..59cc1b1 100644
+--- a/storage/session-storage/src/service/control/committed.rs
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -1,5 +1,5 @@
+ //! The stock reader recognizes a retired donor but cannot select the new owner.
+-//! Only the deliberately isolated test handoff can publish this record.
++//! Only the private fenced handoff (or its test fixture) can publish this record.
+ use super::*;
+ use proteus_contracts::domain::PermissionMode;
+ use serde::Deserializer;
+@@ -105,7 +105,8 @@ fn check_source(dir: &Path, control: &Control, owner: &CommittedOwner) -> Result
+     Ok(())
+ }
+ 
+-#[cfg(all(test, unix))]
++// The fenced donor guard remains held through durable publication.
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
+ pub(in crate::service) fn commit_owner(
+     source: &handoff::FencedLegacySource,
+     owner: &CommittedOwner,
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index c71b76c..a8c427d 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -8,6 +8,8 @@ mod audit;
+ mod base;
+ #[cfg(unix)]
+ mod bundle;
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++mod cutover;
+ #[cfg(unix)]
+ pub(crate) mod owner_resolution;
+ mod receipt;
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+index d84f10e..6d6d079 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+@@ -1,5 +1,5 @@
+-//! Two live physical leases, not two admission authorities. Nothing here
+-//! selects a profile, publishes an owner, appends a turn or changes the donor.
++//! Two live physical leases, not two admission authorities. This guard can
++//! publish one independently selected owner; it cannot select or run a profile.
+ use super::{super::private_dir, FencedPreparedHandoff};
+ use anyhow::{Result, ensure};
+ use record_store::sqlite_conversation::{
+@@ -8,12 +8,12 @@ use record_store::sqlite_conversation::{
+ use std::{fs, path::Path};
+ use uuid::Uuid;
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "private-owner-resolution"))]
+ mod commit;
+ 
+-/// Observation of the exact zero-tip receiver. Neither the live writer nor
+-/// an activation method escapes. Dropping this guard does not select this
+-/// receiver: its isolated files remain staged and stock ownership is unchanged.
++/// Holds the donor fence and the exact zero-tip receiver through publication.
++/// No mutable receiver or execute method escapes. Dropping without publication
++/// leaves the private files staged and stock ownership unchanged.
+ #[must_use = "both leases are held only while the receiving guard remains live"]
+ pub(in crate::service::handoff) struct FencedReceivingWriter<'f> {
+     _writer: SqliteConversationWriter,
+@@ -22,7 +22,7 @@ pub(in crate::service::handoff) struct FencedReceivingWriter<'f> {
+     /// Attested by open_quiescent under the retained writer lease, not
+     /// inferred later from an owner record. No mutable writer is exposed.
+     verified_tip: Boundary,
+-    #[cfg(test)]
++    #[cfg(any(test, feature = "private-owner-resolution"))]
+     receiver_root: std::path::PathBuf,
+ }
+ 
+@@ -87,7 +87,7 @@ impl<'f> FencedPreparedHandoff<'f> {
+             _prepared: self,
+             binding,
+             verified_tip: tip,
+-            #[cfg(test)]
++            #[cfg(any(test, feature = "private-owner-resolution"))]
+             receiver_root: root.to_path_buf(),
+         })
+     }
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+index 80059df..582e7e5 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+@@ -1,12 +1,107 @@
+-//! Isolated ownership-transition witness. This exact synthetic profile is a
+-//! local test input, not AppConfig or an issuer for a shipped handoff.
++//! Verify the selected owner while both leases are held, then commit once.
+ use super::FencedReceivingWriter;
+ use crate::service::{control, locator};
++#[cfg(feature = "private-owner-resolution")]
++use crate::{BackendKind, identity};
+ use anyhow::{Result, ensure};
+ use proteus_contracts::domain::PermissionMode;
++#[cfg(feature = "private-owner-resolution")]
++use proteus_contracts::record_store::owner_resolution as wire;
++#[cfg(test)]
+ use serde::Deserialize;
+-use std::{fs, path::Path};
++#[cfg(feature = "private-owner-resolution")]
++use std::os::unix::fs::MetadataExt;
++use std::{
++    fs,
++    path::{Path, PathBuf},
++};
+ 
++struct SelectedProfile<'a> {
++    path: &'a Path,
++    file_sha256: &'a str,
++    effective_sha256: Option<&'a str>,
++    role_path: &'a [String],
++    permission: PermissionMode,
++}
++
++#[cfg(feature = "private-owner-resolution")]
++impl FencedReceivingWriter<'_> {
++    /// Consumes both guarded preparations on success or error. The caller
++    /// must supply the independently admitted Core selection, not pins
++    /// copied from a stored receipt, an owner record, or a request.
++    pub(in crate::service::handoff) fn publish_verified_owner(
++        self,
++        init: &wire::Init,
++    ) -> Result<()> {
++        init.validate()?;
++        let donor = &self._prepared;
++        let session = donor.session();
++        let key = locator::parse(session)?;
++        let backend = match donor.source.kind {
++            BackendKind::Jsonl => wire::Backend::Jsonl,
++            BackendKind::Sqlite => wire::Backend::Sqlite,
++        };
++        ensure!(
++            backend == init.backend && key.workspace == init.workspace,
++            "selected backend or workspace differs from the fenced donor"
++        );
++        ensure!(
++            fs::symlink_metadata(&init.config_root)?.is_dir()
++                && init.config_root.canonicalize()? == init.config_root,
++            "selected configuration root is not a canonical directory"
++        );
++        let slot = init
++            .config_root
++            .join("sessions")
++            .join(crate::workspace_dir::encode_workspace_path(
++                &init.workspace,
++            )?)
++            .join(identity::short_session_directory_name(session.session_id));
++        ensure!(
++            key.path == slot
++                && donor.source.session_dir() == slot
++                && fs::symlink_metadata(&slot)?.is_dir()
++                && slot.canonicalize()? == slot,
++            "selected configuration root does not contain the exact fenced donor"
++        );
++        ensure!(
++            donor.prepared_directory == init.prepared_root
++                && self.receiver_root == init.receiver_root,
++            "selected prepared or receiver root differs from the retained lease"
++        );
++        super::private_dir(&init.receiver_root)?;
++        let selected = &init.profile;
++        let metadata = fs::symlink_metadata(&selected.path)?;
++        ensure!(
++            metadata.is_file()
++                && metadata.nlink() == 1
++                && selected.path.canonicalize()? == selected.path,
++            "selected profile is not a canonical single-link regular file"
++        );
++        ensure!(
++            crate::io::sha256_matches(
++                &crate::io::bounded_read(&selected.path, 64 * 1024)?,
++                selected.file_sha256.as_str()
++            ),
++            "selected profile file changed since independent admission"
++        );
++        // Modules verifies the physical bytes but does not load AppConfig
++        // or reinterpret the role chain, permission or effective digest.
++        // In particular explicit [] continues to mean the root profile.
++        self.commit_verified_selection(
++            SelectedProfile {
++                path: &selected.path,
++                file_sha256: selected.file_sha256.as_str(),
++                effective_sha256: Some(selected.effective_sha256.as_str()),
++                role_path: &selected.role_path,
++                permission: selected.permission,
++            },
++            key.workspace,
++        )
++    }
++}
++
++#[cfg(test)]
+ #[derive(Deserialize)]
+ #[serde(deny_unknown_fields)]
+ struct FixtureProfile {
+@@ -14,6 +109,7 @@ struct FixtureProfile {
+     permission_mode: PermissionMode,
+ }
+ 
++#[cfg(test)]
+ impl FencedReceivingWriter<'_> {
+     /// Nothing from a packet, environment or HTTP request can call this test
+     /// seam. An independent local authority supplies the selected profile.
+@@ -90,6 +186,26 @@ impl FencedReceivingWriter<'_> {
+             "selected synthetic role path or permission mode changed"
+         );
+ 
++        self.commit_verified_selection(
++            SelectedProfile {
++                path: profile,
++                file_sha256: profile_sha256,
++                effective_sha256,
++                role_path: &observed.role_path,
++                permission: observed.permission_mode,
++            },
++            key.workspace,
++        )
++    }
++}
++
++impl FencedReceivingWriter<'_> {
++    fn commit_verified_selection(
++        &self,
++        profile: SelectedProfile<'_>,
++        workspace: PathBuf,
++    ) -> Result<()> {
++        let donor = &self._prepared;
+         // The sealed files may have changed since staging. Re-open under the
+         // pinned digest, fold against the still-fenced donor, verify both seals.
+         let current = donor
+@@ -119,12 +235,12 @@ impl FencedReceivingWriter<'_> {
+             receiver_root: self.receiver_root.clone(),
+             receiver_base_revision: tip.history_revision,
+             receiver_base_sha256: binding.base_seal_sha256.clone(),
+-            profile_path: profile.to_path_buf(),
+-            profile_sha256: profile_sha256.to_owned(),
+-            effective_profile_sha256: effective_sha256.map(str::to_owned),
+-            role_path: observed.role_path,
+-            permission: observed.permission_mode,
+-            workspace: key.workspace,
++            profile_path: profile.path.to_path_buf(),
++            profile_sha256: profile.file_sha256.to_owned(),
++            effective_profile_sha256: profile.effective_sha256.map(str::to_owned),
++            role_path: profile.role_path.to_vec(),
++            permission: profile.permission,
++            workspace,
+         };
+         control::commit_owner(donor.source, &owner)
+     }
+diff --git a/storage/session-storage/src/service/handoff/cutover.rs b/storage/session-storage/src/service/handoff/cutover.rs
+new file mode 100644
+index 0000000..e9de40b
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/cutover.rs
+@@ -0,0 +1,116 @@
++//! Offline-only publication for an exact, independently admitted stock slot.
++//! No dispatcher can build these inputs from an ordinary storage request.
++use super::{BackendKind, StorageService, locator, workspace_dir};
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    contracts::session_storage::StorageSnapshot,
++    record_store::owner_resolution::{Backend, Init, SavedBasename, Sha256},
++};
++use std::{
++    fs,
++    os::unix::fs::{MetadataExt, PermissionsExt},
++    path::Path,
++};
++use uuid::Uuid;
++
++/// The caller already stopped the old writer and separately retained its
++/// snapshot, release generation, exact slot selection and prepared receipt pin.
++/// The installation owns the pinned roots; path checks here are not isolation
++/// against a process concurrently replacing files in those roots.
++///
++/// An error is not confirmation of either owner. It may leave a staged
++/// receiver or mean publication was indeterminate; do not retry or open the
++/// legacy owner on that basis.
++pub(in crate::service::handoff) fn publish_exact_cutover(
++    init: &Init,
++    saved_basename: &SavedBasename,
++    expected_id: Uuid,
++    staged: &StorageSnapshot,
++    released_generation: Uuid,
++    prepared_receipt_sha256: &Sha256,
++) -> Result<()> {
++    init.validate()?;
++    ensure!(
++        !expected_id.is_nil()
++            && !released_generation.is_nil()
++            && staged.session.session_id == expected_id,
++        "staged donor does not match the exact selected session or generation"
++    );
++    let kind = match init.backend {
++        Backend::Jsonl => BackendKind::Jsonl,
++        Backend::Sqlite => BackendKind::Sqlite,
++    };
++
++    checked_dir(&init.config_root, false)?;
++    checked_dir(&init.workspace, false)?;
++    let sessions = init.config_root.join("sessions");
++    let workspace_dir = sessions.join(workspace_dir::encode_workspace_path(&init.workspace)?);
++    let slot = workspace_dir.join(saved_basename.as_str());
++
++    // Decode the locator as data first: locator::parse will touch paths.
++    // Only the reconstructed, independently selected slot may reach a fence.
++    ensure!(
++        staged.session.key.len() <= 64 * 1024,
++        "staged storage locator exceeds maximum"
++    );
++    let key: locator::Key =
++        serde_json::from_str(&staged.session.key).context("invalid staged storage locator")?;
++    ensure!(
++        key.path.as_os_str() == slot.as_os_str()
++            && key.workspace.as_os_str() == init.workspace.as_os_str(),
++        "staged locator is outside the exact selected stock slot"
++    );
++
++    for dir in [&sessions, &workspace_dir, &slot] {
++        checked_dir(dir, false)?;
++    }
++    for dir in [&init.prepared_root, &init.receiver_root] {
++        checked_dir(dir, true)?;
++        ensure!(
++            !dir.starts_with(&sessions) && !sessions.starts_with(dir),
++            "private cutover directory overlaps stock sessions"
++        );
++    }
++    ensure!(
++        !init.prepared_root.starts_with(&init.receiver_root)
++            && !init.receiver_root.starts_with(&init.prepared_root),
++        "prepared and receiving directories overlap"
++    );
++    // Do not create a missing donor lock or follow a foreign stock inode.
++    for path in [record_store::ownership_path(&slot)?, slot.join("session.json")] {
++        let meta = fs::symlink_metadata(&path)?;
++        ensure!(
++            meta.is_file() && meta.nlink() == 1,
++            "exact stock lock or metadata is not a single-link regular file"
++        );
++    }
++
++    let storage = StorageService::new(kind);
++    let donor = storage.fence_legacy_source(released_generation, staged)?;
++    let physical = crate::identity::selected_identity(&slot, &init.workspace)?;
++    ensure!(
++        donor.session_dir().as_os_str() == slot.as_os_str() && physical.session_id == expected_id,
++        "fenced donor differs from the exact saved target"
++    );
++    let prepared =
++        donor.verify_prepared_handoff(&init.prepared_root, prepared_receipt_sha256.as_str())?;
++    let receiver = prepared.stage_receiving_writer(&init.receiver_root)?;
++    let result = receiver.publish_verified_owner(init);
++    // The consuming call has already dropped the receiving lease, even on an
++    // error. A successful reply must not retain the old stock fence either.
++    drop(donor);
++    result
++}
++
++fn checked_dir(dir: &Path, private: bool) -> Result<()> {
++    let meta = fs::symlink_metadata(dir)?;
++    ensure!(
++        meta.is_dir() && dir.canonicalize()?.as_os_str() == dir.as_os_str(),
++        "cutover directory is not canonical"
++    );
++    ensure!(
++        !private || meta.permissions().mode() & 0o077 == 0,
++        "cutover directory is not private"
++    );
++    Ok(())
++}
