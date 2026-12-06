@@ -1,0 +1,226 @@
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 12da4c4..91e3f98 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -30,6 +30,11 @@ mod catalog;
+ mod commits;
+ mod control;
+ mod display;
++#[allow(
++    dead_code,
++    reason = "private converter is not selected by stock storage yet"
++)]
++mod handoff;
+ mod locator;
+ mod objects;
+ mod sessions;
+diff --git a/storage/session-storage/src/service/control.rs b/storage/session-storage/src/service/control.rs
+index c799b47..cac3c81 100644
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -39,10 +39,14 @@ fn path(dir: &Path) -> Result<PathBuf> {
+         .context("session has no parent")?
+         .join(format!(".{name}.storage-control.json")))
+ }
++/// Read the persisted ledger without manufacturing a generation for a missing slot.
++pub(super) fn load_existing(dir: &Path) -> Result<Control> {
++    let bytes = crate::io::bounded_read(&path(dir)?, 1024 * 1024)?;
++    Ok(serde_json::from_slice(&bytes)?)
++}
++
+ pub(super) fn load(dir: &Path) -> Result<Control> {
+-    let path = path(dir)?;
+-    match crate::io::bounded_read(&path, 1024 * 1024) {
+-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
++    match load_existing(dir) {
+         Err(error)
+             if error
+                 .downcast_ref::<std::io::Error>()
+@@ -50,7 +54,7 @@ pub(super) fn load(dir: &Path) -> Result<Control> {
+         {
+             Ok(Control::default())
+         }
+-        Err(error) => Err(error),
++        result => result,
+     }
+ }
+ pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+new file mode 100644
+index 0000000..3856ccf
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -0,0 +1,73 @@
++//! Private conversion boundary; this does not register a storage request.
++use super::*;
++
++/// Dropping this value releases the existing physical writer lock. A caller
++/// must keep it alive across the final decision and its durable publication.
++#[must_use = "the source is fenced only while this guard is held"]
++pub(crate) struct FencedLegacySource {
++    slot: PathBuf,
++    _ownership: SessionWriteOwnership,
++}
++
++impl FencedLegacySource {
++    pub(crate) fn session_dir(&self) -> &Path {
++        &self.slot
++    }
++}
++
++impl StorageService {
++    /// Verify the staged snapshot against the *current* source, not the
++    /// transient snapshot id. Neither a release ACK nor a cached prefix is a
++    /// substitute for exclusive access and a full, validated source read.
++    pub(crate) fn fence_legacy_source(
++        &self,
++        released_generation: Uuid,
++        staged: &StorageSnapshot,
++    ) -> Result<FencedLegacySource> {
++        ensure!(!released_generation.is_nil(), "missing source generation");
++        let key = locator::parse(&staged.session)?;
++        let ownership = SessionWriteOwnership::acquire_slot(&key.path)?;
++
++        // Do not use the normal create-on-first-open ledger fallback here.
++        let control = control::load_existing(&key.path)?;
++        ensure!(
++            !control.deleted
++                && control.generation == released_generation
++                && control.incarnation == key.incarnation
++                && control.deletes.values().all(|delete| delete.complete),
++            "source generation is not the released live generation"
++        );
++        let descriptor = sessions::open(self.kind, &key.path)?;
++        ensure!(
++            descriptor.session == staged.session,
++            "source is not the staged session"
++        );
++
++        let journal = self.kind.description_path(&key.path);
++        let file = std::fs::symlink_metadata(&journal)?;
++        ensure!(file.is_file(), "source journal is not a regular file");
++        let id = staged.session.session_id;
++        let (source, fold) =
++            self.kind
++                .replay_with_boundary(&key.path, id, None, |fold: &mut Fold, record, _| {
++                    fold.apply_validated(id, record)
++                })?;
++        if matches!(self.kind, BackendKind::Jsonl) {
++            ensure!(
++                source.extent() == file.len(),
++                "source has bytes beyond the final complete journal record"
++            );
++        }
++        ensure!(
++            fold.revision() == staged.revision && source.fingerprint() == staged.content_sha256,
++            "source changed since the snapshot was staged"
++        );
++        Ok(FencedLegacySource {
++            slot: key.path,
++            _ownership: ownership,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/storage/session-storage/src/service/handoff/tests.rs b/storage/session-storage/src/service/handoff/tests.rs
+new file mode 100644
+index 0000000..4bb7596
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/tests.rs
+@@ -0,0 +1,94 @@
++use crate::{
++    StorageService,
++    tests::{Fixture, backends, text},
++};
++use proteus_contracts::contracts::session_storage::{
++    SessionStorageRequest as Req, SessionStorageResponse as Res, StorageHistoryPoint,
++};
++use std::fs::{OpenOptions, TryLockError};
++
++#[test]
++fn released_writer_source_is_verified_under_the_stock_slot_lock() {
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        let messages = [
++            text("first committed message"),
++            text("last committed message"),
++        ];
++        for message in &messages {
++            f.append(vec![message.clone()]);
++        }
++
++        let session = f.descriptor.session.clone();
++        let snapshot = |storage: &StorageService| {
++            let Res::Snapshot { snapshot } = storage
++                .execute(Req::OpenSnapshot {
++                    session: session.clone(),
++                })
++                .unwrap()
++            else {
++                panic!("expected a stock snapshot")
++            };
++            snapshot
++        };
++        let staged = snapshot(&f.service);
++        assert_eq!(
++            (
++                staged.revision.session_seq,
++                staged.revision.history_revision
++            ),
++            (2, 2)
++        );
++        let generation = f.lease.generation;
++        assert!(matches!(
++            f.service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: staged.clone()
++                })
++                .unwrap(),
++            Res::Done
++        ));
++        assert!(matches!(
++            f.service
++                .execute(Req::ReleaseWriter { lease: f.lease })
++                .unwrap(),
++            Res::Done
++        ));
++        drop(f.service);
++
++        let cold = StorageService::new(kind);
++        let held = cold.fence_legacy_source(generation, &staged).unwrap();
++        assert_eq!(Some(held.session_dir()), f.descriptor.local_path.as_deref());
++        let lock = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(record_store::ownership_path(held.session_dir()).unwrap())
++            .unwrap();
++        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
++
++        let after = snapshot(&cold);
++        assert_eq!(after.session, staged.session);
++        assert_eq!(after.revision, staged.revision);
++        assert_eq!(after.content_sha256, staged.content_sha256);
++        let Res::Conversation { conversation } = cold
++            .execute(Req::ReadConversation {
++                snapshot: after.clone(),
++                point: StorageHistoryPoint::Current,
++            })
++            .unwrap()
++        else {
++            panic!("expected the stored conversation")
++        };
++        assert_eq!(conversation.messages.as_slice(), &messages[..]);
++        assert!(matches!(
++            cold.execute(Req::ReleaseSnapshot { snapshot: after })
++                .unwrap(),
++            Res::Done
++        ));
++
++        drop(held);
++        lock.try_lock()
++            .expect("the same OS lock becomes available after the guard is dropped");
++        lock.unlock().unwrap();
++    }
++}
