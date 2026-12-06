@@ -1,0 +1,278 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 37de129..4f918ac 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -761,3 +761,129 @@ fn stock_metadata_cas_invalidates_prepared_handoff_even_when_journal_and_value_m
+         );
+     }
+ }
++
++#[test]
++fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip() {
++    use record_store::sqlite_conversation::{Boundary, ExpectedTip, SqliteConversationWriter};
++    use std::fs::TryLockError;
++
++    let private_dir = || {
++        tempfile::Builder::new()
++            .permissions(PermissionsExt::from_mode(0o700))
++            .tempdir()
++            .unwrap()
++    };
++    let assert_leased = |slot: &Path| {
++        let observer = fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(record_store::ownership_path(slot).unwrap())
++            .unwrap();
++        assert!(matches!(observer.try_lock(), Err(TryLockError::WouldBlock)));
++    };
++    for kind in backends() {
++        let prepared = private_dir();
++        let receiver = private_dir();
++        let dir = prepared.path().canonicalize().unwrap();
++        let root = receiver.path().canonicalize().unwrap();
++        let mut donor = Fixture::new(kind);
++        let message = crate::tests::text("existing stock history");
++        donor.append(vec![message.clone()]);
++        let session = donor.descriptor.session.clone();
++        let generation = donor.lease.generation;
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("missing stock snapshot")
++        };
++        assert_eq!(snapshot.revision.history_revision, 1);
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++
++        let (pin, base) = {
++            let source = StorageService::new(kind)
++                .fence_legacy_source_for_audit(generation, &snapshot)
++                .unwrap();
++            let bundle = source.stage_session_bundle(&dir).unwrap();
++            let seal = bundle.seals_for(&source).unwrap().resume_base.to_owned();
++            (bundle.save_prepared_receipt(&source, &dir).unwrap(), seal)
++        };
++        // The expectation belongs to the stock caller, not to the new writer.
++        let tip = Boundary {
++            sequence: 0,
++            history_revision: snapshot.revision.history_revision,
++        };
++        let binding = {
++            let source = StorageService::new(kind)
++                .fence_legacy_source(generation, &snapshot)
++                .unwrap();
++            let verified = source.verify_prepared_handoff(&dir, &pin).unwrap();
++            let armed = verified.stage_receiving_writer(&root).unwrap();
++            let binding = armed.binding().clone();
++            assert_eq!(binding.session_id, session.session_id);
++            assert_eq!(binding.base_history_revision, tip.history_revision);
++            assert_eq!(binding.base_seal_sha256, base);
++            assert_ne!(binding.generation, generation);
++            assert_eq!(armed.tip(), tip);
++            assert_leased(donor.descriptor.local_path.as_deref().unwrap());
++            assert_leased(
++                &root
++                    .join(binding.scope.to_string())
++                    .join(binding.log_id.to_string()),
++            );
++            binding
++        };
++        // A fresh connection rechecks the persisted empty tip including absence
++        // of a terminal/pending turn. No authority was switched on the stock side.
++        let new_writer = SqliteConversationWriter::open_quiescent(
++            &root,
++            &binding,
++            ExpectedTip {
++                boundary: tip,
++                terminal: None,
++            },
++        )
++        .unwrap();
++        drop(new_writer);
++        let stock = StorageService::new(kind);
++        let Res::Writer { lease, revision } =
++            stock.execute(Req::AcquireWriter { session }).unwrap()
++        else {
++            panic!("ordinary stock writer not available")
++        };
++        assert_eq!(lease.generation, generation);
++        assert_eq!(revision, snapshot.revision);
++        let Res::Resumed { state } = stock
++            .execute(Req::Resume {
++                lease: lease.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("ordinary stock resume not available")
++        };
++        assert_eq!(state.conversation.messages, vec![message]);
++        assert_eq!(
++            stock.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++    }
++}
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs
+index 28200bf..9cc9bd0 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs
+@@ -3,14 +3,17 @@
+ use super::{FencedLegacySource, PreparedSessionBundle};
+ use anyhow::{Result, ensure};
+ use proteus_contracts::contracts::session_storage::{SessionLocator, StorageRevision};
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use uuid::Uuid;
+ 
++mod receiver;
++
+ /// Cannot be retained beyond the actual old writer fence. This attests to
+ /// two verified files at verification time, not to a mutable path in future.
+ #[must_use]
+ pub(in crate::service::handoff) struct FencedPreparedHandoff<'f> {
+     source: &'f FencedLegacySource,
++    prepared_directory: PathBuf,
+     receipt_sha256: String,
+     resume_base_seal: String,
+     ordered_audit_seal: String,
+@@ -43,6 +46,7 @@ impl FencedLegacySource {
+         pins.audit.verify(destination)?;
+         Ok(FencedPreparedHandoff {
+             source: self,
++            prepared_directory: destination.to_path_buf(),
+             receipt_sha256: expected_sha256.to_owned(),
+             resume_base_seal: seals.resume_base.to_owned(),
+             ordered_audit_seal: seals.ordered_audit.to_owned(),
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+new file mode 100644
+index 0000000..d31a1d9
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver.rs
+@@ -0,0 +1,107 @@
++//! Two live physical leases, not two admission authorities. Nothing here
++//! selects a profile, publishes an owner, appends a turn or changes the donor.
++use super::{super::private_dir, FencedPreparedHandoff};
++use anyhow::{Result, ensure};
++use record_store::sqlite_conversation::{
++    Boundary, ConversationBinding, ExpectedTip, SqliteConversationWriter,
++};
++use std::{fs, path::Path};
++use uuid::Uuid;
++
++/// Observation of the exact zero-tip receiver. Neither the live writer nor
++/// an activation method escapes. Dropping this guard does not select this
++/// receiver: its isolated files remain staged and stock ownership is unchanged.
++#[must_use = "both leases are held only while the receiving guard remains live"]
++pub(in crate::service::handoff) struct FencedReceivingWriter<'f> {
++    _writer: SqliteConversationWriter,
++    _prepared: FencedPreparedHandoff<'f>,
++    binding: ConversationBinding,
++}
++
++impl<'f> FencedPreparedHandoff<'f> {
++    /// `root` is a new private staging directory controlled by the local
++    /// caller, not a path supplied by a saved packet or a stock locator.
++    /// On failure leave possible private remnants; never adopt or delete them.
++    pub(in crate::service::handoff) fn stage_receiving_writer(
++        self,
++        root: &Path,
++    ) -> Result<FencedReceivingWriter<'f>> {
++        private_dir(root)?;
++        let donor = self.source.session_dir().canonicalize()?;
++        for other in [donor.as_path(), self.prepared_directory.as_path()] {
++            ensure!(
++                !root.starts_with(other) && !other.starts_with(root),
++                "receiving root overlaps donor or prepared handoff"
++            );
++        }
++        ensure!(
++            fs::read_dir(root)?.next().transpose()?.is_none(),
++            "receiving root must start empty"
++        );
++
++        // Reuse only the public session ID and the independently rechecked
++        // base. Never reopen a generation chosen by directory enumeration.
++        let session_id = self.session().session_id;
++        let scope = Uuid::new_v4();
++        let log_id = Uuid::new_v4();
++        let generation = Uuid::new_v4();
++        ensure!(
++            [scope, log_id, generation]
++                .iter()
++                .all(|id| *id != session_id && *id != self.generation())
++                && scope != log_id
++                && scope != generation
++                && log_id != generation,
++            "receiving identity collision"
++        );
++        let binding = ConversationBinding {
++            scope,
++            log_id,
++            session_id,
++            generation,
++            base_history_revision: self.revision().history_revision,
++            base_seal_sha256: self.resume_base_seal().to_owned(),
++        };
++        let tip = birth_tip(&binding);
++        // Creation and reopen are separate leases in this private root. The
++        // old fence stays held across the gap; no selection exists in it.
++        drop(SqliteConversationWriter::create(root, &binding)?);
++        let writer = SqliteConversationWriter::open_quiescent(
++            root,
++            &binding,
++            ExpectedTip {
++                boundary: tip,
++                terminal: None,
++            },
++        )?;
++        Ok(FencedReceivingWriter {
++            _writer: writer,
++            _prepared: self,
++            binding,
++        })
++    }
++}
++
++fn birth_tip(binding: &ConversationBinding) -> Boundary {
++    Boundary {
++        sequence: 0,
++        history_revision: binding.base_history_revision,
++    }
++}
++
++impl FencedReceivingWriter<'_> {
++    pub(in crate::service::handoff) fn binding(&self) -> &ConversationBinding {
++        &self.binding
++    }
++
++    pub(in crate::service::handoff) fn tip(&self) -> Boundary {
++        birth_tip(&self.binding)
++    }
++}
++
++// An explicit destructor keeps the donor borrow live until actual drop, even
++// if the last access to the guard precedes scope exit. Fields then drop in
++// declaration order, closing the receiving writer first.
++impl Drop for FencedReceivingWriter<'_> {
++    fn drop(&mut self) {}
++}
