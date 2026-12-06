@@ -1,0 +1,371 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/selected_write.rs b/storage/session-storage/src/service/handoff/cutover/selected_write.rs
+index ab8f5b8..a0cdc73 100644
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write.rs
+@@ -1,23 +1,84 @@
+ //! Private storage completion, not a model/tool dispatch path. An error is
+ //! never permission to rerun Finish, use the donor, or report success.
+ use super::super::{
+-    advanced_projection::prepare_text,
+-    owner_resolution::{BoundOwnerObserver, physical_tip},
++    advanced_projection::{AdmittedText, admit_live_text, prepare_text, validate_live_terminal},
++    owner_resolution::{BoundOwnerObserver, FencedProgressStock, physical_tip},
+ };
+ use super::PublishedSelection;
+-use crate::service::control::{prepare_bound_next, promote_bound_pending};
++use crate::service::control::{CommittedOwner, prepare_bound_next, promote_bound_pending};
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+     contracts::{ExecutionAttribution, StorageRevision},
+     domain::{AgentOutput, ExecutionId},
+     model_standard::CanonicalMessage,
+-    record_store::conversation as wire,
++    record_store::{conversation as wire, owner_resolution::ReadSeed},
+ };
+ use record_store::sqlite_conversation::{
+-    AttemptOwner, ExpectedTip, OpenOutcome, SqliteConversationWriter, TurnAppend,
++    AttemptOwner, AttemptReceipt, ExpectedTip, FactReceipt, OpenOutcome, SqliteConversationWriter,
++    TurnAppend,
+ };
++use uuid::Uuid;
++
++fn wire_owner(owner: AttemptOwner) -> wire::AttemptOwner {
++    wire::AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: ExecutionId::from_uuid(owner.execution_id),
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
++
++fn next_revision(expected: StorageRevision) -> Result<u64> {
++    expected
++        .history_revision
++        .checked_add(1)
++        .filter(|n| *n <= i64::MAX as u64)
++        .context("history revision exhausted")
++}
+ 
+ impl PublishedSelection {
++    fn fence_text(
++        &self,
++        observer: &BoundOwnerObserver,
++        expected: StorageRevision,
++    ) -> Result<FencedProgressStock> {
++        let stock = observer.fence_progress(&self.target)?;
++        let lineage = stock.lineage();
++        ensure!(
++            lineage.anchor().owner == self.owner
++                && lineage.confirmed().current == expected
++                && stock.state().conversation.revision == expected,
++            "selected owner or expected predecessor changed"
++        );
++        // Reject a pending or full prefix before leaving a durable admission.
++        stock.check_next_literal_budget(wire::MAX_BODY_BYTES)?;
++        Ok(stock)
++    }
++
++    fn open_physical(
++        &self,
++        stock: &FencedProgressStock,
++        owner: AttemptOwner,
++        admission: &[u8],
++    ) -> Result<(SqliteConversationWriter, AttemptReceipt)> {
++        let (previous, pin) = physical_tip(stock.lineage().confirmed());
++        let mut writer = SqliteConversationWriter::open_quiescent(
++            &self.pins.receiver_root,
++            &stock.receiver_binding(),
++            ExpectedTip {
++                boundary: previous,
++                terminal: Some(pin),
++            },
++        )?;
++        let OpenOutcome::Opened(open) = writer.open_attempt(owner, previous, admission)? else {
++            anyhow::bail!("selected admission was not fresh");
++        };
++        ensure!(
++            open.owner == owner && open.previous == previous && open.fact_count == 0,
++            "unexpected selected Open receipt"
++        );
++        Ok((writer, open))
++    }
++
+     pub(in crate::service::handoff) fn append_text(
+         &self,
+         expected: StorageRevision,
+@@ -27,94 +88,191 @@ impl PublishedSelection {
+         output: AgentOutput,
+     ) -> Result<wire::TerminalReceipt> {
+         let observer = BoundOwnerObserver::bind(self.pins.clone())?;
+-        let authored = wire::AttemptOwner {
+-            opened_id: owner.opened_id,
+-            execution_id: ExecutionId::from_uuid(owner.execution_id),
+-            terminal_operation_id: owner.terminal_operation_id,
+-        };
+         let actual = {
+-            let stock = observer.fence_progress(&self.target)?;
+-            let lineage = stock.lineage();
+-            ensure!(
+-                lineage.anchor().owner == self.owner
+-                    && lineage.confirmed().current == expected
+-                    && stock.state().conversation.revision == expected,
+-                "selected owner or expected predecessor changed"
+-            );
+-            stock.check_next_literal_budget(wire::MAX_BODY_BYTES)?;
+-            let (admission, body) = prepare_text(&stock, authored, attribution, messages, output)?;
+-            let next_revision = expected
+-                .history_revision
+-                .checked_add(1)
+-                .filter(|n| *n <= i64::MAX as u64)
+-                .context("history revision exhausted")?;
+-            let binding = stock.receiver_binding();
+-            let (previous, pin) = physical_tip(lineage.confirmed());
+-            let mut writer = SqliteConversationWriter::open_quiescent(
+-                &self.pins.receiver_root,
+-                &binding,
+-                ExpectedTip {
+-                    boundary: previous,
+-                    terminal: Some(pin),
+-                },
+-            )?;
+-            let OpenOutcome::Opened(open) =
+-                writer.open_attempt(owner, previous, admission.as_bytes())?
+-            else {
+-                anyhow::bail!("selected admission was not fresh");
+-            };
+-            let body_sha256 = wire::Sha256::of_bytes(&body);
+-            let finished = writer.finish_progress_append_with_expectation(
+-                stock.lease(),
+-                owner,
+-                0,
+-                TurnAppend {
+-                    operation_id: owner.terminal_operation_id,
+-                    expected: previous,
+-                    history_revision: next_revision,
+-                    body: &body,
+-                },
+-                |pin| {
+-                    ensure!(
+-                        pin.attempt() == &open
+-                            && pin.literal_body_len() == body.len()
+-                            && pin.literal_body_sha256() == body_sha256.as_str(),
+-                        "precommit differs from admitted text"
+-                    );
+-                    prepare_bound_next(&stock, pin)
+-                },
+-            )?;
+-            ensure!(
+-                finished.generation == binding.generation
+-                    && finished.operation_id == owner.terminal_operation_id
+-                    && finished.previous == previous
+-                    && previous.sequence.checked_add(1) == Some(finished.current.sequence)
+-                    && finished.current.history_revision == next_revision,
+-                "unexpected Finish receipt"
+-            );
+-            wire::TerminalReceipt {
+-                owner: authored,
+-                predecessor: expected,
+-                current: StorageRevision {
+-                    session_seq: finished.current.sequence,
+-                    history_revision: finished.current.history_revision,
+-                },
+-                record_sha256: wire::Sha256::new(finished.record_sha256)?,
+-                body_sha256,
+-            }
++            let stock = self.fence_text(&observer, expected)?;
++            let (admission, body) =
++                prepare_text(&stock, wire_owner(owner), attribution, messages, output)?;
++            let next = next_revision(expected)?;
++            let (mut writer, open) = self.open_physical(&stock, owner, admission.as_bytes())?;
++            finish_physical(&mut writer, &stock, &open, expected, next, &body)?
+         };
+-        // The Finish reply alone is not a commit acknowledgement. Reacquire
+-        // stock→receiver and hold both through the independent compare-and-swap.
+-        let stock = observer.fence_progress(&self.target)?;
++        promote_exact(&observer, &self.target, &self.owner, actual)
++    }
++
++    /// Only the exact publication, not its read-only selection or receipt, can
++    /// admit live work. Keep the original fences for this one physical attempt.
++    pub(in crate::service::handoff) fn open_live_text(
++        &self,
++        expected: StorageRevision,
++        owner: AttemptOwner,
++        payload: &[u8],
++    ) -> Result<LiveSelectedText> {
++        let observer = BoundOwnerObserver::bind(self.pins.clone())?;
++        let stock = self.fence_text(&observer, expected)?;
++        let next = next_revision(expected)?;
++        let admitted = admit_live_text(&stock, wire_owner(owner), expected, payload)?;
++        let (writer, open) = self.open_physical(&stock, owner, payload)?;
++        Ok(LiveSelectedText {
++            writer,
++            stock,
++            open: Some(open),
++            expected,
++            next,
++            admitted,
++            observer,
++            target: self.target.clone(),
++            published_owner: self.owner.clone(),
++        })
++    }
++}
++
++/// Field order releases the receiver before stock, including abandonment.
++/// Dropping an unconfirmed Open/Fact does not cancel it or permit redispatch.
++#[must_use]
++pub(in crate::service::handoff) struct LiveSelectedText {
++    writer: SqliteConversationWriter,
++    stock: FencedProgressStock,
++    open: Option<AttemptReceipt>,
++    expected: StorageRevision,
++    next: u64,
++    admitted: AdmittedText,
++    observer: BoundOwnerObserver,
++    target: ReadSeed,
++    published_owner: CommittedOwner,
++}
++
++impl LiveSelectedText {
++    /// Facts are bounded opaque Core observations; only their own durable ACK
++    /// advances this handle. After any error it cannot acknowledge a Finish.
++    pub(in crate::service::handoff) fn append_fact(
++        &mut self,
++        fact_id: Uuid,
++        expected_count: u64,
++        payload: &[u8],
++    ) -> Result<FactReceipt> {
++        let mut open = self.open.take().context("selected attempt is not active")?;
++        ensure!(
++            open.fact_count == expected_count
++                && expected_count < wire::MAX_FACTS
++                && (1..=wire::MAX_BODY_BYTES).contains(&payload.len()),
++            "unsupported selected fact size or ordinal"
++        );
++        let ack = self
++            .writer
++            .append_attempt_fact(open.owner, fact_id, expected_count, payload)?;
++        ensure!(
++            ack.owner == open.owner
++                && ack.fact_id == fact_id
++                && ack.fact_count == expected_count + 1,
++            "unexpected selected Fact receipt"
++        );
++        open.fact_count = ack.fact_count;
++        self.open = Some(open);
++        Ok(ack)
++    }
++
++    pub(in crate::service::handoff) fn finish(
++        mut self,
++        expected_count: u64,
++        history_revision: u64,
++        payload: &[u8],
++    ) -> Result<wire::TerminalReceipt> {
++        let open = self
++            .open
++            .as_ref()
++            .context("selected attempt is not active")?;
+         ensure!(
+-            stock.lineage().anchor().owner == self.owner
+-                && stock
+-                    .lineage()
+-                    .pending()
+-                    .is_some_and(|(pending, _)| pending == &actual),
+-            "verified pending receipt differs from this exact Finish"
++            open.fact_count == expected_count && self.next == history_revision,
++            "unexpected selected Finish boundary"
+         );
+-        promote_bound_pending(&stock)?;
+-        Ok(actual)
++        validate_live_terminal(
++            &self.stock,
++            &self.admitted,
++            wire_owner(open.owner),
++            self.expected,
++            self.next,
++            payload,
++        )?;
++        let actual = finish_physical(
++            &mut self.writer,
++            &self.stock,
++            open,
++            self.expected,
++            self.next,
++            payload,
++        )?;
++        drop(self.writer);
++        drop(self.stock);
++        promote_exact(&self.observer, &self.target, &self.published_owner, actual)
+     }
+ }
++
++fn finish_physical(
++    writer: &mut SqliteConversationWriter,
++    stock: &FencedProgressStock,
++    open: &AttemptReceipt,
++    expected: StorageRevision,
++    next: u64,
++    body: &[u8],
++) -> Result<wire::TerminalReceipt> {
++    let body_sha256 = wire::Sha256::of_bytes(body);
++    let finished = writer.finish_progress_append_with_expectation(
++        stock.lease(),
++        open.owner,
++        open.fact_count,
++        TurnAppend {
++            operation_id: open.owner.terminal_operation_id,
++            expected: open.previous,
++            history_revision: next,
++            body,
++        },
++        |pin| {
++            ensure!(
++                pin.attempt() == open
++                    && pin.literal_body_len() == body.len()
++                    && pin.literal_body_sha256() == body_sha256.as_str(),
++                "precommit differs from admitted text"
++            );
++            prepare_bound_next(stock, pin)
++        },
++    )?;
++    ensure!(
++        finished.generation == stock.lineage().anchor().owner.receiver_generation
++            && finished.operation_id == open.owner.terminal_operation_id
++            && finished.previous == open.previous
++            && open.previous.sequence.checked_add(1) == Some(finished.current.sequence)
++            && finished.current.history_revision == next,
++        "unexpected Finish receipt"
++    );
++    Ok(wire::TerminalReceipt {
++        owner: wire_owner(open.owner),
++        predecessor: expected,
++        current: StorageRevision {
++            session_seq: finished.current.sequence,
++            history_revision: finished.current.history_revision,
++        },
++        record_sha256: wire::Sha256::new(finished.record_sha256)?,
++        body_sha256,
++    })
++}
++
++fn promote_exact(
++    observer: &BoundOwnerObserver,
++    target: &ReadSeed,
++    owner: &CommittedOwner,
++    actual: wire::TerminalReceipt,
++) -> Result<wire::TerminalReceipt> {
++    // The Finish reply alone is not a commit acknowledgement. Reacquire
++    // stock→receiver and hold both through the independent compare-and-swap.
++    let stock = observer.fence_progress(target)?;
++    ensure!(
++        &stock.lineage().anchor().owner == owner
++            && stock
++                .lineage()
++                .pending()
++                .is_some_and(|(pending, _)| pending == &actual),
++        "verified pending receipt differs from this exact Finish"
++    );
++    promote_bound_pending(&stock)?;
++    Ok(actual)
++}
