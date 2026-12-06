@@ -1,0 +1,156 @@
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_process.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_process.rs
+@@ -434,3 +434,6 @@
+ 
+ #[path = "migrated_text_replace_capture.rs"]
+ mod replace_capture;
++
++#[path = "migrated_text_workflow_replace.rs"]
++mod workflow_replace;
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_workflow_replace.rs
+@@ -0,0 +1,144 @@
++use super::{
++    HttpAppState, StdioOutput, admitted_text_profile, authed_json_request,
++    prepare_replacement_storage, response_output, route_request, test_security,
++};
++use crate::{
++    app_server::startup::{SelectedHttpPlan, launch_selected_http},
++    contracts::{Workflow, WorkflowInvocationContext, WorkflowOutput},
++    core::{migrated_text_test_port::MigratedTextStore, migrated_text_test_selection},
++};
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    contracts::{ModelContextObservation, storage_value_etag},
++    domain::{AgentOutput, AgentTask, HistoryCompactionReport},
++    model_standard::{CanonicalMessage, MessageRole},
++};
++use serde_json::{Value, json};
++use std::{
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++use tokio::sync::broadcast;
++const INPUT: &str = "Продолжим 🌱";
++const ANSWER: &str = "Новая ветка: café";
++const OUTCOME: &str = "Готово ✓";
++#[derive(Default)]
++struct CompactAtFinish(AtomicUsize);
++#[async_trait::async_trait]
++impl Workflow for CompactAtFinish {
++    async fn run(
++        &self,
++        task: AgentTask,
++        history: Vec<CanonicalMessage>,
++        _: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        ensure!(
++            self.0.fetch_add(1, Ordering::Relaxed) == 0 && history.len() == 3 && task.text == INPUT,
++            "unexpected compaction call"
++        );
++        let input = history.last().context("missing admitted input")?;
++        ensure!(
++            input.role == MessageRole::User && input.display_text() == INPUT,
++            "input changed"
++        );
++        let mut report = HistoryCompactionReport::unchanged(history.len(), None);
++        report.changed = true;
++        report.output_messages = 2;
++        Ok(WorkflowOutput::new(
++            AgentOutput::text(OUTCOME),
++            vec![CanonicalMessage::text(MessageRole::Assistant, ANSWER)],
++        )
++        .with_history_replacement(vec![input.clone()])
++        .with_compactions(vec![report]))
++    }
++}
++#[tokio::test]
++#[ignore = "requires verified synthetic donors and exact Modules worker"]
++async fn workflow_publishes_confirmed_compaction_through_modules() -> Result<()> {
++    let (artifacts, birth, seed, port) = prepare_replacement_storage().await?;
++    ensure!(
++        seed.conversation.messages.len() == 2 && seed.conversation.model_context.is_empty(),
++        "unexpected synthetic donor"
++    );
++    let workspace = tempfile::tempdir()?;
++    let cwd = workspace.path().canonicalize()?;
++    let alias = cwd.join("terminal-compaction");
++    let (config, mut catalog) = admitted_text_profile()?;
++    let workflow = Arc::new(CompactAtFinish::default());
++    catalog.register_test_workflow("fixture.text", workflow.clone());
++    let selected = migrated_text_test_selection(&config, cwd.clone(), port.clone(), birth.clone())?
++        .with_terminal_replacement_for_test();
++    let server = launch_selected_http(SelectedHttpPlan::new(
++        config,
++        cwd,
++        alias.clone(),
++        catalog,
++        selected,
++    )?)
++    .await?
++    .server;
++    let check: Result<()> = async {
++        let (shutdown, _) = broadcast::channel(1);
++        let state = HttpAppState::with_migrated_text_fixture(server.clone(), alias.clone(), shutdown, test_security()).await?;
++        let reply = response_output(route_request(state, authed_json_request("/send", json!({
++            "id":"pr11z-compact","text":INPUT,"session_dir":alias
++        }))).await?).await;
++        ensure!(matches!(reply, StdioOutput::Response {ok:true, output:Some(ref v), ..} if v["text"] == OUTCOME), "selected send did not confirm the compaction: {reply:?}");
++        let after = server.runtime.confirmed_conversation_snapshot().await?;
++        let boundary = server.runtime.selected_confirmed_boundary_for_test().await.context("missing confirmed boundary")?;
++        let turn = server.runtime.selected_last_history_turn_for_test().await.context("missing confirmed turn")?;
++        ensure!(after.revision == 3 && boundary.session_seq == 1 && boundary.history_revision == 3
++            && after.messages.len() == 2 && after.messages[0].display_text() == INPUT && after.messages[1].display_text() == ANSWER
++            && after.messages.iter().all(|row| seed.conversation.messages.iter().all(|old| old.id != row.id))
++            && after.model_context == [ModelContextObservation::HistoryCompacted]
++            && workflow.0.load(Ordering::Relaxed) == 1, "wrong live replacement projection");
++        let path = artifacts.join("destination").join(birth.scope.to_string()).join(birth.log_id.to_string()).join("conversation.sqlite");
++        let db = record_store::sqlite_rows::open_pinned(&path)?;
++        let (opened, execution, terminal): (String, String, String) = db.query_row(
++            "SELECT opened_id,execution_id,terminal_id FROM conversation_open WHERE previous_seq=0 AND fact_count=0",
++            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
++        drop(db);
++        let owner = crate::core::migrated_text_test_port::AttemptOwner {
++            opened_id: uuid::Uuid::parse_str(&opened)?,
++            execution_id: uuid::Uuid::parse_str(&execution)?,
++            terminal_operation_id: uuid::Uuid::parse_str(&terminal)?,
++        };
++        let ack = port.read_terminal(owner).await?.context("missing committed V2 receipt")?;
++        let payload: Value = serde_json::from_slice(&ack.payload)?;
++        ensure!(ack.owner == owner && ack.predecessor == birth.boundary && ack.revision == boundary
++            && payload["body"]["version"] == 2 && payload["body"]["binding"]["attribution"]["agent"]["turn_id"] == turn.to_string(),
++            "native terminal readback differs");
++        let report = json!({
++            "canonical_history_sha256": storage_value_etag(&serde_json::to_value(&after.messages)?)?,
++            "canonical_model_context_sha256": storage_value_etag(&serde_json::to_value(&after.model_context)?)?,
++            "last_history_turn_sha256": storage_value_etag(&serde_json::to_value(turn)?)?,
++            "typed_output_sha256": storage_value_etag(&serde_json::to_value(AgentOutput::text(OUTCOME))?)?,
++            "terminal_body_sha256": payload["body_sha256"],
++            "session_seq": boundary.session_seq, "history_revision": boundary.history_revision,
++        });
++        std::fs::write(artifacts.join("replacement-projection.json"), serde_json::to_vec(&report)?)?;
++        std::fs::write(artifacts.join("workflow-replacement-route.json"), br#"{"route":"/send","workflow_calls":1,"verified_readback":true}"#)?;
++        let ready = artifacts.join("replacement-ready.pending");
++        std::fs::write(&ready, b"ready\n")?;
++        std::fs::rename(ready, artifacts.join("replacement-ready"))?;
++        let release = artifacts.join("replacement-release");
++        tokio::time::timeout(Duration::from_secs(12), async {
++            loop {
++                match std::fs::read(&release) {
++                    Ok(bytes) if bytes == b"release\n" => break Ok::<_, anyhow::Error>(()),
++                    Ok(_) => anyhow::bail!("invalid release marker"),
++                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(20)).await,
++                    Err(e) => return Err(e.into()),
++                }
++            }
++        }).await.context("release observer timed out")??;
++        Ok(())
++    }.await;
++    server.shutdown().await;
++    drop(server);
++    drop(port);
++    check
++}
