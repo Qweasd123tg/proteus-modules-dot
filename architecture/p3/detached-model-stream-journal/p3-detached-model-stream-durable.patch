@@ -1,0 +1,264 @@
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/durable_tests.rs
+@@ -0,0 +1,252 @@
++//! A real Model/v14 stream through the cursor owner and the detached JSONL recorder.
++//! No Workflow invocation, chat runtime, or direct poll of the provider stream.
++
++use std::{fs, path::Path, sync::Arc, time::Duration};
++
++use anyhow::Result;
++use serde_json::{json, to_value};
++use tokio::time::timeout;
++
++use super::ModelStreams;
++use crate::{
++    contracts::{
++        CancellationToken, ExecutionAttribution, ExecutionScope, ModelCallOrigin,
++        ProcessModelDescriptor, WorkflowModelStreamItem,
++    },
++    core::{
++        AppConfig, HeadlessApprovalTransport, JournalEntry, ModelExecutionBinding,
++        ModelResponseOutcome, RuntimeRegistry, SessionExecutionRecorder, SessionStore,
++        configured_session_storage,
++    },
++    domain::{ModelRef, PermissionMode, new_session_id},
++    model_standard::{
++        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, FinishReason, MessageRole,
++        ModelCapabilities, ModelFailureKind, ModelStreamEvent,
++    },
++};
++
++const WAIT: Duration = Duration::from_secs(15);
++
++#[derive(Clone, Copy)]
++enum Terminal {
++    Response,
++    CancelAfterCompleted,
++}
++
++async fn wait_for_worker_cancellation(marker: &Path) -> Result<()> {
++    timeout(WAIT, async {
++        loop {
++            match fs::read_to_string(marker) {
++                Ok(text) if text == "canceled" => return Ok(()),
++                Ok(_) => {}
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++                Err(error) => return Err(error.into()),
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .map_err(|_| anyhow::anyhow!("provider did not acknowledge cancellation: {marker:?}"))?
++}
++
++async fn run_detached_stream(terminal: Terminal) -> Result<()> {
++    let cwd = tempfile::tempdir()?;
++    let workspace = cwd.path().canonicalize()?;
++    let journal_root = tempfile::tempdir()?;
++    let marker = workspace.join("worker-state");
++    let pids = workspace.join("worker-pids");
++    let provider = "detached_stream_v14";
++    let model = ModelRef::new(provider, "fixture");
++    let mut request = CanonicalModelRequest::new(
++        model.clone(),
++        vec![CanonicalMessage::text(
++            MessageRole::User,
++            "detached stream probe",
++        )],
++    );
++    // Same canonical limits asserted at both the process boundary and in storage.
++    request.limits.max_input_tokens = Some(16_000);
++    request.limits.max_output_tokens = Some(2_048);
++    let expected_request = to_value(&request)?;
++    let mut completed = CanonicalMessage::text(MessageRole::Assistant, "accepted prefix");
++    completed.id = uuid::Uuid::from_u128(101);
++    completed.parts[0].part_id = uuid::Uuid::from_u128(102);
++    let response = CanonicalModelResponse::new(completed.clone(), vec![], FinishReason::Stop);
++    let mode = match terminal {
++        Terminal::Response => "normal",
++        Terminal::CancelAfterCompleted => "wait",
++    };
++    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
++    let config: AppConfig = serde_json::from_value(json!({
++        "active_provider": "local",
++        "providers": {"local": {"provider": provider, "model": "fixture", "stream": true}},
++        "runtime": {"model_timeout_ms": 10_000},
++        "components": {"local": {"command": "python3", "args": ["-B", fixture],
++            "exports": {"model": {provider: {"timeout_ms": 10_000}}}}},
++        "module_config": {"model": {provider: {
++            "descriptor": ProcessModelDescriptor {
++                adapter_id: "detached-stream-durable-fixture".into(),
++                capabilities: ModelCapabilities::basic_text_and_tools().with_streaming(true),
++                hosted_tools: vec![],
++            },
++            "mode": mode,
++            "marker": marker,
++            "pid_marker": pids,
++            "expected_input": {"request": expected_request, "stream": true},
++            "events": [ModelStreamEvent::MessageCompleted {message: completed.clone()}],
++            "terminal": {"kind": "response", "response": response},
++        }}}
++    }))?;
++    let root = workspace.clone();
++    let registry =
++        tokio::task::spawn_blocking(move || RuntimeRegistry::from_config(&config, root)).await??;
++    assert!(registry.session_storage.is_none());
++
++    // Physical locator for the external storage module, not a conversation
++    // binding. No history, session metadata, thread, or turn enters the request.
++    let mut storage_config = AppConfig::default();
++    crate::test_support::storage_config(&mut storage_config);
++    let session_id = new_session_id();
++    let store = SessionStore::new(
++        configured_session_storage(&storage_config, &workspace)?,
++        journal_root.path(),
++        &workspace,
++        session_id,
++    )?;
++    let locator = store.session_dir().to_owned();
++    assert!(store.load_projection()?.records.is_empty());
++
++    let cancel = CancellationToken::new();
++    let scope = ExecutionScope::fresh(cancel.clone());
++    let execution_id = scope.execution_id;
++    let binding = ModelExecutionBinding::with_recorder(
++        scope,
++        Arc::new(SessionExecutionRecorder::detached(
++            store.clone(),
++            execution_id,
++        )),
++    );
++    assert_eq!(
++        binding.attribution(),
++        ExecutionAttribution::detached(execution_id)
++    );
++    let ctx = registry.execution_context_for_model(
++        binding,
++        Arc::new(HeadlessApprovalTransport),
++        PermissionMode::Normal,
++        Some(&model),
++    )?;
++    assert_eq!(ctx.scope.execution_id, execution_id);
++
++    let streams = ModelStreams::default();
++    let cursor = timeout(WAIT, streams.start(&ctx, request)).await??;
++    let WorkflowModelStreamItem::MessageCompleted { message } =
++        timeout(WAIT, streams.next(cursor.clone())).await??
++    else {
++        anyhow::bail!("cursor did not publish the completed message first");
++    };
++    assert_eq!(message, completed);
++
++    if matches!(terminal, Terminal::CancelAfterCompleted) {
++        let held = store.load_projection()?;
++        // The waiter cannot produce a normal terminal. Publication proves the
++        // owner accepted the completed item; verify its write preceded delivery.
++        assert!(matches!(
++            held.records.as_slice(),
++            [start, item] if matches!(&start.entry, JournalEntry::ModelRequestRecorded(_))
++                && matches!(&item.entry, JournalEntry::ModelMessageRecorded(item)
++                    if item.message == completed)
++        ));
++        assert!(held.history.is_empty());
++        // Cancel the scope, not the owner: close() would abort its pump before
++        // BoundModel can finish writing the interrupted result.
++        cancel.cancel();
++    }
++    let returned = timeout(WAIT, streams.next(cursor.clone())).await??;
++    assert!(timeout(WAIT, streams.next(cursor)).await?.is_err());
++    assert!(!timeout(WAIT, streams.close()).await?);
++    if matches!(terminal, Terminal::CancelAfterCompleted) {
++        wait_for_worker_cancellation(&marker).await?;
++    }
++    assert_eq!(fs::read_to_string(pids)?.lines().count(), 1);
++
++    let sealed = store.journal_snapshot()?;
++    drop(streams);
++    drop(ctx);
++    drop(registry);
++    drop(store);
++    let cold = SessionStore::open(
++        configured_session_storage(&storage_config, &workspace)?,
++        locator.clone(),
++    )?;
++    assert_eq!(cold.session_id(), session_id);
++    assert_eq!(cold.session_dir(), locator.as_path());
++    assert_eq!(cold.workspace_path()?, workspace);
++    let (projection, reopened) = cold.load_projection_with_snapshot()?;
++    assert_eq!(sealed.session, reopened.session);
++    assert_eq!(sealed.revision, reopened.revision);
++    assert_eq!(sealed.content_sha256, reopened.content_sha256);
++    assert!(projection.history.is_empty());
++    assert!(projection.unsettled_turns.is_empty());
++    assert!(projection.interrupted_model_exchanges.is_empty());
++
++    let [start, item, end] = projection.records.as_slice() else {
++        anyhow::bail!("expected one request, one completed item, and one terminal record");
++    };
++    assert!(start.session_seq < item.session_seq && item.session_seq < end.session_seq);
++    for row in [start, item, end] {
++        assert_eq!(row.session_id, session_id);
++        assert_eq!(row.execution_id, Some(execution_id));
++        assert!(row.thread_id.is_none() && row.turn_id.is_none());
++    }
++    let (
++        JournalEntry::ModelRequestRecorded(start),
++        JournalEntry::ModelMessageRecorded(item),
++        JournalEntry::ModelResponseRecorded(end),
++    ) = (&start.entry, &item.entry, &end.entry)
++    else {
++        anyhow::bail!("unexpected model journal entry order");
++    };
++    assert_eq!(start.origin, ModelCallOrigin::Direct);
++    assert_eq!(start.exchange_id, item.exchange_id);
++    assert_eq!(start.exchange_id, end.exchange_id);
++    assert_eq!(to_value(&start.request)?, expected_request);
++    for key in ["thread_id", "session_id", "turn_id"] {
++        assert!(!start.request.client_metadata.contains_key(key));
++    }
++    assert_eq!(item.message, completed);
++    match (terminal, returned, &end.outcome) {
++        (
++            Terminal::Response,
++            WorkflowModelStreamItem::Response { response: returned },
++            ModelResponseOutcome::Response { response: stored },
++        ) => {
++            assert_eq!(returned, response);
++            assert_eq!(&returned, stored);
++        }
++        (
++            Terminal::CancelAfterCompleted,
++            WorkflowModelStreamItem::Error { failure: returned },
++            ModelResponseOutcome::Error { failure: stored },
++        ) => {
++            assert_eq!(returned.kind, ModelFailureKind::Interrupted);
++            assert_eq!(
++                returned.completed_messages.as_slice(),
++                std::slice::from_ref(&completed)
++            );
++            assert_eq!(&returned, stored);
++        }
++        _ => anyhow::bail!("cursor terminal and journal terminal disagree with the fixture mode"),
++    }
++    Ok(())
++}
++
++#[tokio::test]
++async fn detached_v14_cursor_response_survives_cold_jsonl_open() -> Result<()> {
++    run_detached_stream(Terminal::Response).await
++}
++
++#[tokio::test]
++async fn detached_v14_cursor_cancel_preserves_completed_prefix_on_cold_jsonl_open() -> Result<()> {
++    run_detached_stream(Terminal::CancelAfterCompleted).await
++}
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -333,3 +333,6 @@
+         assert!(!streams.is_active().await);
+     }
+ }
++
++#[cfg(test)]
++mod durable_tests;
