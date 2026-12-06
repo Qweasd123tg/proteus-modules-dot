@@ -1,0 +1,745 @@
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
+@@ -0,0 +1,740 @@
++//! Test-only integration of the exact closed archive and live attempt carrier.
++//! No production selector, default writer, donor actor or Core ABI changes.
++#[path = "../../../core/session_store/turn_terminal.rs"]
++mod terminal;
++
++use std::{
++    collections::HashSet,
++    fs::{self, File},
++    io::Read,
++    path::{Path, PathBuf},
++    process::{Command, Stdio},
++    sync::{
++        Arc, Mutex, MutexGuard,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++
++use anyhow::{Context, Result, bail, ensure};
++use proteus_contracts::{
++    contracts::{StorageConversation, StorageResumeState, StorageRevision, storage_value_etag},
++    domain::{AgentOutput, RecordId, SessionId},
++    model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
++    storage::journal::{JournalEntry, JournalRecord},
++};
++use proteus_session_semantics::{
++    JournalValidationState, ModelContextProjection, UsageProjection, history_message_sha256,
++};
++use record_store::sqlite_conversation as sqlite;
++use ring::digest::{self, SHA256};
++use serde::Deserialize;
++use serde_json::Value;
++use tokio::sync::Notify;
++use uuid::Uuid;
++
++use crate::core::{
++    MigratedTextBirth, MigratedTextSeedStore,
++    migrated_text_test_port::{AttemptOwner, FactAck, MigratedTextStore, OpenAck, TerminalAck},
++};
++
++pub(super) struct TrustedFixture<'a> {
++    pub marker: &'a Path,
++    pub marker_sha256: &'a str,
++    pub stage: &'a Path,
++    pub receipt: &'a Path,
++    pub verifier: &'a Path,
++    pub verifier_sha256: &'a str,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Activation {
++    version: u8,
++    state: String,
++    plan_sha256: String,
++    source_session_id: Uuid,
++    source_generation: Uuid,
++    source_revision: StorageRevision,
++    source_content_sha256: String,
++    source_typed_records_sha256: String,
++    destination_scope: Uuid,
++    destination_log_id: Uuid,
++    destination_incarnation: Uuid,
++    destination_seal_sha256: String,
++    destination_receipt_sha256: String,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Marker {
++    generation: Uuid,
++    incarnation: Option<Uuid>,
++    deleted: bool,
++    deletes: serde_json::Map<String, Value>,
++    migration_activation: Activation,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct StageReceipt {
++    scope: Uuid,
++    log_id: Uuid,
++    incarnation: Uuid,
++    source_manifest: Value,
++    rows: u64,
++    seal_sha256: String,
++    export_file_sha256: String,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Extracted {
++    manifest: Value,
++    rows: Vec<Value>,
++}
++
++#[derive(Clone)]
++pub(super) struct VerifiedBirth {
++    birth: MigratedTextBirth,
++    binding: sqlite::ConversationBinding,
++    seed: StorageResumeState,
++}
++
++impl VerifiedBirth {
++    pub fn load(files: TrustedFixture<'_>) -> Result<Self> {
++        let marker: Marker =
++            serde_json::from_slice(&read_pinned(files.marker, 1 << 20, files.marker_sha256)?)?;
++        let act = marker.migration_activation;
++        ensure!(
++            act.version == 1
++                && act.state == "activated_fixture"
++                && !marker.deleted
++                && marker.deletes.is_empty()
++                && marker.generation == act.source_generation
++                && marker.incarnation != Some(act.destination_incarnation)
++                && act.source_generation != act.destination_incarnation
++                && [
++                    act.source_session_id,
++                    act.source_generation,
++                    act.destination_scope,
++                    act.destination_log_id,
++                    act.destination_incarnation,
++                ]
++                .into_iter()
++                .all(|id| !id.is_nil())
++                && [
++                    &act.plan_sha256,
++                    &act.source_content_sha256,
++                    &act.source_typed_records_sha256,
++                    &act.destination_seal_sha256,
++                    &act.destination_receipt_sha256,
++                ]
++                .into_iter()
++                .all(|sha| lower_sha256(sha)),
++            "not a supported selected fixture activation"
++        );
++        let receipt: StageReceipt = serde_json::from_slice(&read_pinned(
++            files.receipt,
++            1 << 20,
++            &act.destination_receipt_sha256,
++        )?)?;
++        let manifest = &receipt.source_manifest;
++        ensure!(
++            receipt.scope == act.destination_scope
++                && receipt.log_id == act.destination_log_id
++                && receipt.incarnation == act.destination_incarnation
++                && receipt.seal_sha256 == act.destination_seal_sha256
++                && receipt.rows == act.source_revision.session_seq
++                && (1..=4096).contains(&receipt.rows)
++                && manifest["session_id"] == act.source_session_id.to_string()
++                && manifest["source_last_seq"] == act.source_revision.session_seq
++                && manifest["source_history_revision"] == act.source_revision.history_revision
++                && manifest["typed_records_sha256"] == act.source_typed_records_sha256
++                && manifest["complete_session"] == false
++                && manifest["legacy_records_included"] == true
++                && manifest["pinned_export_file_sha256"] == receipt.export_file_sha256
++                && lower_sha256(&receipt.export_file_sha256)
++                && manifest["images"].as_array().is_some_and(Vec::is_empty),
++            "selected receipt differs from the supported text-only activation"
++        );
++        check_input(files.stage, 64 << 20)?;
++        // The already-native, externally pinned verifier checks the real SQLite
++        // manifest/prefix/seal before returning any row. No old actor is run.
++        read_pinned(files.verifier, 16 << 20, files.verifier_sha256)?;
++        let output = Command::new(files.verifier)
++            .arg("extract")
++            .arg(files.stage)
++            .arg(files.receipt)
++            .env_clear()
++            .stdin(Stdio::null())
++            .output()?;
++        ensure!(
++            output.status.success() && output.stdout.len() <= 20 << 20,
++            "selected stage extraction refused: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        let extracted: Extracted = serde_json::from_slice(&output.stdout)?;
++        ensure!(
++            extracted.manifest == receipt.source_manifest
++                && extracted.rows.len() as u64 == receipt.rows
++                && extracted.manifest["ordered_rows_sha256"]
++                    == storage_value_etag(&serde_json::to_value(&extracted.rows)?)?,
++            "stage extraction returned a foreign receipt or row set"
++        );
++        let seed = rebuild_seed(extracted, &act)?;
++        let birth = MigratedTextBirth {
++            session_id: act.source_session_id,
++            scope: act.destination_scope,
++            log_id: act.destination_log_id,
++            generation: act.destination_incarnation,
++            base_seal_sha256: act.destination_seal_sha256.clone(),
++            canonical_seed_sha256: storage_value_etag(&serde_json::to_value(&seed)?)?,
++            boundary: StorageRevision {
++                session_seq: 0,
++                history_revision: act.source_revision.history_revision,
++            },
++        };
++        let binding = sqlite::ConversationBinding {
++            scope: birth.scope,
++            log_id: birth.log_id,
++            session_id: birth.session_id,
++            generation: birth.generation,
++            base_history_revision: birth.boundary.history_revision,
++            base_seal_sha256: act.destination_seal_sha256,
++        };
++        Ok(Self {
++            birth,
++            binding,
++            seed,
++        })
++    }
++
++    pub fn birth(&self) -> MigratedTextBirth {
++        self.birth.clone()
++    }
++
++    pub fn seed(&self) -> &StorageResumeState {
++        &self.seed
++    }
++
++    pub fn create_port(
++        &self,
++        destination: &Path,
++        terminal: TerminalBehavior,
++    ) -> Result<Arc<SqliteFixturePort>> {
++        let writer = sqlite::SqliteConversationWriter::create(destination, &self.binding)?;
++        Ok(self.port(destination, writer, terminal))
++    }
++
++    #[allow(dead_code)]
++    pub fn open_port(
++        &self,
++        destination: &Path,
++        terminal: TerminalBehavior,
++    ) -> Result<Arc<SqliteFixturePort>> {
++        let writer = sqlite::SqliteConversationWriter::open(destination, &self.binding)?;
++        Ok(self.port(destination, writer, terminal))
++    }
++
++    fn port(
++        &self,
++        destination: &Path,
++        writer: sqlite::SqliteConversationWriter,
++        terminal: TerminalBehavior,
++    ) -> Arc<SqliteFixturePort> {
++        Arc::new(SqliteFixturePort {
++            destination: destination.to_path_buf(),
++            verified: self.clone(),
++            writer: Mutex::new(writer),
++            opened: Mutex::new(None),
++            terminal,
++            writes: AtomicUsize::new(0),
++            readbacks: AtomicUsize::new(0),
++        })
++    }
++
++    pub fn observe(&self, destination: &Path, opened_id: RecordId) -> Result<ColdAttempt> {
++        let recovered = sqlite::read_conversation_attempt(destination, &self.binding, opened_id)?
++            .context("opening absent from verified fixture")?;
++        let sqlite::AttemptStatus::Terminal { open, receipt } = recovered.status else {
++            bail!("fixture attempt is unconfirmed, no typed outcome");
++        };
++        let owner = from_owner(open.owner);
++        let previous = from_boundary(open.previous);
++        let opening: Opening = serde_json::from_slice(&recovered.opened_body)?;
++        let agent = opening
++            .binding
++            .attribution
++            .agent
++            .context("missing typed root owner")?;
++        ensure!(
++            opening.version == 1
++                && agent.session_id == self.birth.session_id
++                && !agent.thread_id.is_nil()
++                && !agent.turn_id.is_nil()
++                && matches!(opening.opened, JournalEntry::TurnOpened(ref opened)
++                    if opened.base_history_revision == previous.history_revision
++                    && opened.intent.is_none())
++                && opening.binding.opened_record_id == opened_id
++                && owner.opened_id == opened_id
++                && opening.binding.operation_id == owner.terminal_operation_id
++                && opening.binding.attribution.execution_id.into_uuid() == owner.execution_id
++                && opening.input.role == MessageRole::User
++                && plain_text(&opening.input)
++                && previous == self.birth.boundary
++                && open.fact_count == recovered.facts.len() as u64,
++            "cold fixture opening identity differs"
++        );
++        let mut kinds = Vec::new();
++        for (index, fact) in recovered.facts.iter().enumerate() {
++            ensure!(
++                fact.receipt.owner == open.owner && fact.receipt.fact_count == index as u64 + 1,
++                "cold fact ordinal/owner differs"
++            );
++            let kind = match serde_json::from_slice::<Fact>(&fact.body)? {
++                Fact::Journal { entry } => serde_json::to_value(entry.kind())?
++                    .as_str()
++                    .context("non-string fact kind")?
++                    .to_owned(),
++                Fact::Checkpoint { messages } => {
++                    ensure!(
++                        messages
++                            .iter()
++                            .all(|m| m.role == MessageRole::Assistant && plain_text(m)),
++                        "invalid checkpoint in selected text fixture"
++                    );
++                    "checkpoint".to_owned()
++                }
++            };
++            kinds.push(kind);
++        }
++        let (cold_receipt, payload) = sqlite::read_conversation_turn(
++            destination,
++            &self.binding,
++            owner.terminal_operation_id,
++        )?
++        .context("reserved terminal physically absent")?;
++        ensure!(receipt == cold_receipt, "cold receipts differ");
++        let recovered = terminal::recover(
++            opening.binding,
++            previous,
++            receipt.operation_id,
++            receipt.current.sequence,
++            &payload,
++        )?;
++        ensure!(
++            recovered.revision == from_boundary(receipt.current),
++            "typed and physical terminal boundaries differ"
++        );
++        let mut history = self.seed.conversation.messages.clone();
++        if let terminal::TurnTerminalHistory::Append { messages } = recovered.history {
++            ensure!(
++                messages.iter().all(plain_text),
++                "physical terminal appended non-text history"
++            );
++            history.extend(messages);
++        }
++        Ok(ColdAttempt {
++            owner,
++            predecessor: previous,
++            revision: recovered.revision,
++            input: opening.input,
++            fact_kinds: kinds,
++            output: recovered.output,
++            history,
++            record_sha256: receipt.record_sha256,
++            body_sha256: recovered.body_sha256,
++        })
++    }
++}
++
++fn rebuild_seed(extracted: Extracted, act: &Activation) -> Result<StorageResumeState> {
++    let mut validation = JournalValidationState::default();
++    let mut usage = UsageProjection::default();
++    let mut context = ModelContextProjection::current_only();
++    let mut facts = digest::Context::new(&SHA256);
++    let mut open_turns = HashSet::new();
++    let mut expected = 1;
++    for mut row in extracted.rows {
++        let raw = row["legacy_record"].take();
++        let sha = storage_value_etag(&raw)?;
++        ensure!(
++            row["source_record_sha256"] == sha,
++            "source row digest changed"
++        );
++        facts.update(sha.as_bytes());
++        let record: JournalRecord = serde_json::from_value(raw)?;
++        ensure!(
++            row["record_id"] == record.record_id.to_string()
++                && row["session_seq"] == record.session_seq,
++            "source row lost its original placement"
++        );
++        validation.apply_sequenced_for_read(act.source_session_id, record, &mut expected, |r| {
++            usage.apply(r);
++            context.apply(r);
++            if let Some(id) = r.turn_id {
++                match r.entry {
++                    JournalEntry::TurnOpened(_) => {
++                        open_turns.insert(id);
++                    }
++                    JournalEntry::TurnSettled(_) => {
++                        open_turns.remove(&id);
++                    }
++                    _ => {}
++                }
++            }
++        })?;
++    }
++    let mut history = digest::Context::new(&SHA256);
++    for message in validation.history() {
++        ensure!(
++            plain_text(message),
++            "selected fixture source history is not plain text"
++        );
++        history.update(&history_message_sha256(message)?);
++    }
++    ensure!(
++        expected.checked_sub(1) == Some(act.source_revision.session_seq)
++            && validation.history_revision() == act.source_revision.history_revision
++            && hex(facts.finish().as_ref()) == act.source_typed_records_sha256
++            && extracted.manifest["ordered_history_sha256"] == hex(history.finish().as_ref())
++            && extracted.manifest["history_messages"] == validation.history().len()
++            && !validation.history().is_empty()
++            && open_turns.is_empty(),
++        "migrated seed is not the complete verified settled text cutoff"
++    );
++    let interrupted_turns = validation.interrupted_turns();
++    ensure!(
++        interrupted_turns.is_empty(),
++        "migrated source has interrupted turns"
++    );
++    Ok(StorageResumeState {
++        last_history_turn: validation.last_history_turn(),
++        interrupted_turns,
++        conversation: StorageConversation {
++            messages: validation.into_history(),
++            revision: act.source_revision,
++            model_context: context.into_snapshot(),
++        },
++        usage: usage.into_snapshot(act.source_session_id),
++    })
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Opening {
++    version: u8,
++    binding: terminal::TurnTerminalBinding,
++    opened: JournalEntry,
++    input: CanonicalMessage,
++}
++
++#[derive(Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum Fact {
++    Journal { entry: JournalEntry },
++    Checkpoint { messages: Vec<CanonicalMessage> },
++}
++
++pub(super) struct ColdAttempt {
++    pub owner: AttemptOwner,
++    pub predecessor: StorageRevision,
++    pub revision: StorageRevision,
++    pub input: CanonicalMessage,
++    pub fact_kinds: Vec<String>,
++    pub output: AgentOutput,
++    pub history: Vec<CanonicalMessage>,
++    pub record_sha256: String,
++    pub body_sha256: String,
++}
++
++#[allow(dead_code)]
++pub(super) enum TerminalBehavior {
++    Deliver,
++    Lose,
++    HoldThenLose(Arc<PostCommitGate>),
++}
++
++#[derive(Default)]
++pub(super) struct PostCommitGate {
++    committed: Notify,
++    release: Notify,
++    readback_unavailable: bool,
++}
++
++#[allow(dead_code)]
++impl PostCommitGate {
++    pub fn with_unavailable_readback() -> Self {
++        Self {
++            readback_unavailable: true,
++            ..Default::default()
++        }
++    }
++
++    pub async fn wait_committed(&self) {
++        self.committed.notified().await;
++    }
++
++    pub fn release(&self) {
++        self.release.notify_one();
++    }
++}
++
++pub(super) struct SqliteFixturePort {
++    destination: PathBuf,
++    verified: VerifiedBirth,
++    writer: Mutex<sqlite::SqliteConversationWriter>,
++    opened: Mutex<Option<AttemptOwner>>,
++    terminal: TerminalBehavior,
++    writes: AtomicUsize,
++    readbacks: AtomicUsize,
++}
++
++impl SqliteFixturePort {
++    pub fn opened(&self) -> Result<Option<AttemptOwner>> {
++        Ok(*lock(&self.opened)?)
++    }
++
++    pub fn counts(&self) -> (usize, usize) {
++        (
++            self.writes.load(Ordering::SeqCst),
++            self.readbacks.load(Ordering::SeqCst),
++        )
++    }
++
++    fn cold_terminal(&self, owner: AttemptOwner) -> Result<Option<TerminalAck>> {
++        selected_terminal(&self.destination, &self.verified.binding, to_owner(owner))
++    }
++}
++
++impl MigratedTextSeedStore for SqliteFixturePort {
++    fn load_verified_birth(&self, requested: &MigratedTextBirth) -> Result<StorageResumeState> {
++        ensure!(
++            self.verified.birth == *requested,
++            "foreign verified fixture birth"
++        );
++        // Verify the actual selected live file under the held writer lease;
++        // no receiver may inject a separately constructed history snapshot.
++        sqlite::read_conversation_status(
++            &self.destination,
++            &self.verified.binding,
++            Uuid::from_u128(1),
++        )?;
++        Ok(self.verified.seed.clone())
++    }
++}
++
++#[async_trait::async_trait]
++impl MigratedTextStore for SqliteFixturePort {
++    fn session_id(&self) -> SessionId {
++        self.verified.binding.session_id
++    }
++
++    async fn open_attempt(
++        &self,
++        owner: AttemptOwner,
++        predecessor: StorageRevision,
++        payload: &[u8],
++    ) -> Result<OpenAck> {
++        ensure!(
++            predecessor == self.verified.birth.boundary,
++            "foreign fixture predecessor"
++        );
++        match lock(&self.writer)?.open_attempt(
++            to_owner(owner),
++            to_boundary(predecessor),
++            payload,
++        )? {
++            sqlite::OpenOutcome::Opened(receipt) => {
++                ensure!(receipt.fact_count == 0, "fresh admission already has facts");
++                *lock(&self.opened)? = Some(from_owner(receipt.owner));
++                Ok(OpenAck::Opened {
++                    owner: from_owner(receipt.owner),
++                    predecessor: from_boundary(receipt.previous),
++                })
++            }
++            sqlite::OpenOutcome::Existing(_) => Ok(OpenAck::Existing),
++        }
++    }
++
++    async fn append_fact(
++        &self,
++        owner: AttemptOwner,
++        fact: RecordId,
++        expected_fact_count: u64,
++        payload: &[u8],
++    ) -> Result<FactAck> {
++        let receipt = lock(&self.writer)?.append_attempt_fact(
++            to_owner(owner),
++            fact,
++            expected_fact_count,
++            payload,
++        )?;
++        Ok(FactAck {
++            owner: from_owner(receipt.owner),
++            fact: receipt.fact_id,
++            count: receipt.fact_count,
++        })
++    }
++
++    async fn finish_attempt(
++        &self,
++        owner: AttemptOwner,
++        expected_fact_count: u64,
++        predecessor: StorageRevision,
++        history_revision: u64,
++        payload: &[u8],
++    ) -> Result<TerminalAck> {
++        ensure!(
++            self.writes.fetch_add(1, Ordering::SeqCst) == 0,
++            "fixture attempted more than one physical terminal write"
++        );
++        let committed = lock(&self.writer)?.finish_attempt(
++            to_owner(owner),
++            expected_fact_count,
++            sqlite::TurnAppend {
++                operation_id: owner.terminal_operation_id,
++                expected: to_boundary(predecessor),
++                history_revision,
++                body: payload,
++            },
++        )?;
++        let cold = self
++            .cold_terminal(owner)?
++            .context("physically committed terminal is missing")?;
++        ensure!(
++            cold.payload == payload
++                && cold.owner == owner
++                && cold.predecessor == predecessor
++                && cold.revision == from_boundary(committed.current)
++                && cold.revision.history_revision == history_revision,
++            "physical terminal acknowledgement differs from exact committed row"
++        );
++        match &self.terminal {
++            TerminalBehavior::Deliver => Ok(cold),
++            TerminalBehavior::Lose => {
++                bail!("synthetic loss of terminal ACK after real SQLite commit")
++            }
++            TerminalBehavior::HoldThenLose(gate) => {
++                gate.committed.notify_one();
++                tokio::time::timeout(Duration::from_secs(10), gate.release.notified())
++                    .await
++                    .context("fixture did not release the terminal acknowledgement gate")?;
++                bail!("synthetic loss of held ACK after real SQLite commit")
++            }
++        }
++    }
++
++    async fn read_terminal(&self, owner: AttemptOwner) -> Result<Option<TerminalAck>> {
++        self.readbacks.fetch_add(1, Ordering::SeqCst);
++        if matches!(&self.terminal, TerminalBehavior::HoldThenLose(gate) if gate.readback_unavailable)
++        {
++            bail!("synthetic loss of terminal status transport after real SQLite commit");
++        }
++        self.cold_terminal(owner)
++    }
++}
++
++fn selected_terminal(
++    root: &Path,
++    binding: &sqlite::ConversationBinding,
++    owner: sqlite::AttemptOwner,
++) -> Result<Option<TerminalAck>> {
++    let Some(attempt) = sqlite::read_conversation_attempt(root, binding, owner.opened_id)? else {
++        return Ok(None);
++    };
++    let sqlite::AttemptStatus::Terminal { open, receipt } = attempt.status else {
++        return Ok(None);
++    };
++    ensure!(open.owner == owner, "foreign selected terminal owner");
++    let (cold, payload) =
++        sqlite::read_conversation_turn(root, binding, owner.terminal_operation_id)?
++            .context("reserved terminal absent")?;
++    ensure!(
++        receipt == cold,
++        "attempt disposition differs from the terminal record"
++    );
++    Ok(Some(TerminalAck {
++        owner: from_owner(owner),
++        predecessor: from_boundary(cold.previous),
++        revision: from_boundary(cold.current),
++        payload,
++    }))
++}
++
++fn plain_text(message: &CanonicalMessage) -> bool {
++    matches!(message.role, MessageRole::User | MessageRole::Assistant)
++        && !message.parts.is_empty()
++        && message.parts.iter().all(|p| {
++            p.scope == PartScope::Conversation && matches!(p.payload, ContentPart::Text { .. })
++        })
++}
++
++fn check_input(path: &Path, limit: u64) -> Result<u64> {
++    let info = fs::symlink_metadata(path)?;
++    ensure!(
++        info.is_file() && path.canonicalize()? == path && info.len() <= limit,
++        "fixture input is not a canonical bounded file"
++    );
++    Ok(info.len())
++}
++
++fn read_pinned(path: &Path, limit: u64, sha: &str) -> Result<Vec<u8>> {
++    ensure!(lower_sha256(sha), "missing independently pinned SHA-256");
++    let len = check_input(path, limit)?;
++    let mut out = Vec::new();
++    File::open(path)?.take(limit + 1).read_to_end(&mut out)?;
++    ensure!(
++        out.len() as u64 == len && hex(digest::digest(&SHA256, &out).as_ref()) == sha,
++        "fixture input does not match its independently pinned SHA-256"
++    );
++    Ok(out)
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|v| format!("{v:02x}")).collect()
++}
++
++fn lower_sha256(sha: &str) -> bool {
++    sha.len() == 64
++        && sha
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
++    mutex
++        .lock()
++        .map_err(|_| anyhow::anyhow!("fixture mutex poisoned"))
++}
++
++fn to_boundary(rev: StorageRevision) -> sqlite::Boundary {
++    sqlite::Boundary {
++        sequence: rev.session_seq,
++        history_revision: rev.history_revision,
++    }
++}
++
++fn from_boundary(rev: sqlite::Boundary) -> StorageRevision {
++    StorageRevision {
++        session_seq: rev.sequence,
++        history_revision: rev.history_revision,
++    }
++}
++
++fn to_owner(owner: AttemptOwner) -> sqlite::AttemptOwner {
++    sqlite::AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: owner.execution_id,
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
++
++fn from_owner(owner: sqlite::AttemptOwner) -> AttemptOwner {
++    AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: owner.execution_id,
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
