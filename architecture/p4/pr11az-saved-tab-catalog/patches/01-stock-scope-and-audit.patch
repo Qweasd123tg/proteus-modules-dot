@@ -1,0 +1,174 @@
+diff --git a/storage/session-storage/src/service/handoff/audit.rs b/storage/session-storage/src/service/handoff/audit.rs
+index b4e7387..ceb6017 100644
+--- a/storage/session-storage/src/service/handoff/audit.rs
++++ b/storage/session-storage/src/service/handoff/audit.rs
+@@ -113,10 +113,23 @@ impl OrderedAuditPin {
+ 
+     pub(super) fn open(&self, destination: &Path) -> Result<Vec<JournalRecord>> {
+         let mut rows = Vec::new();
++        self.verify_with(destination, |row| rows.push(row))?;
++        Ok(rows)
++    }
++
++    pub(super) fn verify(&self, destination: &Path) -> Result<()> {
++        self.verify_with(destination, drop)
++    }
++
++    // The consumer is private and provisional: collecting callers can only
++    // return their rows after the complete seal and semantic fold have matched.
++    fn verify_with(
++        &self,
++        destination: &Path,
++        mut consume: impl FnMut(JournalRecord),
++    ) -> Result<()> {
+         let mut remaining = MAX_AUDIT_BYTES;
+         let mut fold = Fold::default();
+-        // These collections are provisional. Nothing is returned unless the
+-        // *whole* read-only snapshot and its independently held seal match.
+         let verified = verify_stage(
+             &destination.join(FILE),
+             &StageIdentity {
+@@ -128,7 +141,7 @@ impl OrderedAuditPin {
+             &self.seal,
+             |seq, key, body| {
+                 ensure!(
+-                    rows.len() < MAX_AUDIT_ROWS
++                    seq <= MAX_AUDIT_ROWS as u64
+                         && seq <= self.revision.session_seq
+                         && key == row_key(seq),
+                     "unexpected ordered audit row"
+@@ -141,7 +154,7 @@ impl OrderedAuditPin {
+                 // Stock validation also checks source session, schema, record
+                 // identity and the history/lifecycle relationships in order.
+                 fold.apply_validated(self.session_id, &row)?;
+-                rows.push(row);
++                consume(row);
+                 Ok(())
+             },
+         )?;
+@@ -149,7 +162,7 @@ impl OrderedAuditPin {
+             verified.rows == self.revision.session_seq && fold.revision() == self.revision,
+             "cold ordered audit does not match the fenced revision"
+         );
+-        Ok(rows)
++        Ok(())
+     }
+ }
+ 
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 711238b..b85e5f9 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -44,6 +44,15 @@ struct StockOracle {
+     resume: StorageResumeState,
+     settings: StorageMetadataDocument,
+     operation: uuid::Uuid,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    stock_address: Option<StockAddress>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct StockAddress {
++    session_dir: PathBuf,
++    workspace_path: PathBuf,
+ }
+ 
+ /// Read through the existing SessionStorage interface, not the handoff exporter.
+@@ -139,6 +148,7 @@ fn prepare_synthetic_case<T>(
+     kind: BackendKind,
+     dir: &Path,
+     with_image: bool,
++    keep_synthetic_workspace: bool,
+     finish: impl FnOnce(PreparedSessionBundle, &FencedLegacySource) -> T,
+ ) -> (T, StockOracle) {
+     let donor = Fixture::new(kind);
+@@ -320,6 +330,16 @@ fn prepare_synthetic_case<T>(
+         let path = &message.image_refs().next().unwrap().path;
+         assert!(path.starts_with(&old_root) && !path.try_exists().unwrap());
+     }
++    let stock_address = keep_synthetic_workspace.then(|| StockAddress {
++        session_dir: donor.descriptor.local_path.clone().unwrap(),
++        workspace_path: donor.descriptor.workspace_path.clone(),
++    });
++    if keep_synthetic_workspace {
++        // The AZ controller needs the verified workspace to outlive this producer.
++        // This is this fixture's freshly created directory, never a caller path.
++        assert_eq!(donor.workspace.path(), donor.descriptor.workspace_path);
++        let _kept = donor.workspace.keep();
++    }
+     (
+         prepared,
+         StockOracle {
+@@ -327,6 +347,7 @@ fn prepare_synthetic_case<T>(
+             resume: ordinary_resume,
+             settings: written,
+             operation,
++            stock_address,
+         },
+     )
+ }
+@@ -381,7 +402,7 @@ fn cold_audit_preserves_each_stock_tool_lifecycle_record_without_donor() {
+             .tempdir()
+             .unwrap();
+         let dir = dest.path().canonicalize().unwrap();
+-        let (bundle, oracle) = prepare_synthetic_case(kind, &dir, false, |bundle, _| bundle);
++        let (bundle, oracle) = prepare_synthetic_case(kind, &dir, false, false, |bundle, _| bundle);
+         oracle.assert_matches(bundle.open(&dir).unwrap());
+     }
+ }
+@@ -426,9 +447,12 @@ fn produce_prepared_fixture(with_image: bool) {
+         Ok("sqlite") => BackendKind::Sqlite,
+         _ => panic!("set PROTEUS_AV_BACKEND to jsonl or sqlite"),
+     };
+-    let (sha, oracle) = prepare_synthetic_case(kind, &dir, with_image, |bundle, guard| {
+-        bundle.save_prepared_receipt(guard, &dir).unwrap()
+-    });
++    let keep_workspace =
++        with_image && std::env::var("PROTEUS_AZ_KEEP_SYNTHETIC_WORKSPACE").as_deref() == Ok("1");
++    let (sha, oracle) =
++        prepare_synthetic_case(kind, &dir, with_image, keep_workspace, |bundle, guard| {
++            bundle.save_prepared_receipt(guard, &dir).unwrap()
++        });
+     let mut f = fs::OpenOptions::new()
+         .write(true)
+         .create_new(true)
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt.rs b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+index 7e91aad..b7d0481 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+@@ -69,9 +69,10 @@ impl PreparedSessionBundle {
+             "prepared receipt destination must be outside the donor slot"
+         );
+         let seals = self.seals_for(source)?;
+-        // Release each provisional result before opening the other large file.
++        // Drop the base before verifying the audit; no ordered rows are
++        // needed by the receipt writer after the semantic fold sees them.
+         drop(self.base.open(destination)?);
+-        drop(self.audit.open(destination)?);
++        self.audit.verify(destination)?;
+         let origin = &source.origin;
+         let receipt = PreparedReceipt {
+             format: ReceiptFormat::PreparedV0,
+diff --git a/storage/session-storage/src/tests/mod.rs b/storage/session-storage/src/tests/mod.rs
+index ab195c6..3abf4d0 100644
+--- a/storage/session-storage/src/tests/mod.rs
++++ b/storage/session-storage/src/tests/mod.rs
+@@ -21,7 +21,7 @@ use proteus_contracts::{
+ pub(crate) struct Fixture {
+     pub(crate) service: StorageService,
+     pub(crate) root: tempfile::TempDir,
+-    _workspace: tempfile::TempDir,
++    pub(crate) workspace: tempfile::TempDir,
+     pub(crate) descriptor: StorageSessionDescriptor,
+     pub(crate) lease: StorageWriterLease,
+     revision: StorageRevision,
+@@ -58,7 +58,7 @@ impl Fixture {
+         Self {
+             service,
+             root,
+-            _workspace: workspace,
++            workspace,
+             descriptor,
+             lease,
+             revision,
