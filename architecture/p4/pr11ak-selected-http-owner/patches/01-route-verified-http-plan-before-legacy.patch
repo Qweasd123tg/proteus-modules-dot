@@ -1,0 +1,445 @@
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index 1cab7e6..63a3f5f 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -72,6 +72,24 @@ type HttpResponse = Response<HttpBody>;
+ // 5 MiB of image bytes expand to ~6.7 MiB in Base64, plus text and metadata.
+ const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+ 
++/// A host selects the startup lane before any legacy storage lookup. The
++/// public CLI can construct only the ordinary intent; no locator, environment
++/// variable or HTTP field can supply a verified selection.
++pub(super) enum HttpLaunch {
++    Ordinary {
++        config: AppConfig,
++        cwd: PathBuf,
++        config_path: Option<PathBuf>,
++        resume_session_dir: Option<PathBuf>,
++        fresh_session: bool,
++    },
++    #[cfg(feature = "private-conversation")]
++    Selected {
++        plan: super::startup::SelectedHttpPlan,
++        owner_stop: crate::contracts::CancellationToken,
++    },
++}
++
+ pub async fn run_http_app_server(
+     config: AppConfig,
+     cwd: PathBuf,
+@@ -79,8 +97,54 @@ pub async fn run_http_app_server(
+     resume_session_dir: Option<PathBuf>,
+     fresh_session: bool,
+     http_config: HttpServerConfig,
++) -> Result<()> {
++    run_http_launch(
++        HttpLaunch::Ordinary {
++            config,
++            cwd,
++            config_path,
++            resume_session_dir,
++            fresh_session,
++        },
++        http_config,
++    )
++    .await
++}
++
++pub(super) async fn run_http_launch(
++    launch: HttpLaunch,
++    http_config: HttpServerConfig,
+ ) -> Result<()> {
+     http_config.validate()?;
++    let (config, cwd, config_path, resume_session_dir, fresh_session) = match launch {
++        HttpLaunch::Ordinary {
++            config,
++            cwd,
++            config_path,
++            resume_session_dir,
++            fresh_session,
++        } => (config, cwd, config_path, resume_session_dir, fresh_session),
++        #[cfg(feature = "private-conversation")]
++        HttpLaunch::Selected { plan, owner_stop } => {
++            validate_selected_binding(&http_config)?;
++            let ready = super::startup::launch_selected_http(plan).await?;
++            let result = async {
++                let (listener, state, shutdown) = bind_admitted_selected_listener(
++                    ready.server.clone(),
++                    ready.alias,
++                    &http_config,
++                )
++                .await?;
++                announce_http_listener(&listener, &http_config)?;
++                serve_selected_http_listener(listener, state, shutdown, &owner_stop).await
++            }
++            .await;
++            // Binding, writing readiness and serving can all fail after the
++            // selected runtime has acquired its worker. Always terminate it.
++            ready.server.shutdown().await;
++            return result;
++        }
++    };
+     anyhow::ensure!(
+         config_path.is_some() || resume_session_dir.is_some(),
+         "HTTP app-server requires a config path for session storage"
+@@ -114,40 +178,58 @@ pub async fn run_http_app_server(
+     let state =
+         HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await;
+     let listener = TcpListener::bind(http_config.bind).await?;
++    announce_http_listener(&listener, &http_config)?;
++    loop {
++        tokio::select! {
++            accepted = listener.accept() => {
++                let (stream, _) = accepted?;
++                tokio::spawn(serve_http_connection(stream, state.clone()));
++            }
++            _ = shutdown_rx.recv() => break,
++        }
++    }
++    Ok(())
++}
++
++/// Called only after state installation and a successful listener bind.
++fn announce_http_listener(listener: &TcpListener, http_config: &HttpServerConfig) -> Result<()> {
++    use std::io::Write;
++    let addr = listener.local_addr()?;
++    let mut stdout = std::io::stdout().lock();
+     #[cfg(feature = "memory-diagnostics")]
+     crate::memory_diagnostics::point("startup.http.launch.ready", &[]);
+     if http_config.ready_stdout {
+-        use std::io::Write;
+-        println!(
++        writeln!(
++            stdout,
+             "{}",
+             serde_json::json!({
+                 "type": "http_ready",
+-                "origin": format!("http://{}", listener.local_addr()?),
++                "origin": format!("http://{addr}"),
+             })
+-        );
+-        std::io::stdout().flush()?;
++        )?;
++        stdout.flush()?;
+     }
+-    println!(
+-        "Proteus app-server HTTP listening on http://{}",
+-        listener.local_addr()?
+-    );
++    writeln!(stdout, "Proteus app-server HTTP listening on http://{addr}")?;
+     if http_config.require_session_token {
+-        println!("HTTP session token auth: enabled");
++        writeln!(stdout, "HTTP session token auth: enabled")?;
+     } else {
+-        println!("HTTP session token auth: disabled for local dogfood");
+-    }
+-    loop {
+-        tokio::select! {
+-            accepted = listener.accept() => {
+-                let (stream, _) = accepted?;
+-                tokio::spawn(serve_http_connection(stream, state.clone()));
+-            }
+-            _ = shutdown_rx.recv() => break,
+-        }
++        writeln!(
++            stdout,
++            "HTTP session token auth: disabled for local dogfood"
++        )?;
+     }
+     Ok(())
+ }
+ 
++#[cfg(feature = "private-conversation")]
++fn validate_selected_binding(config: &HttpServerConfig) -> Result<()> {
++    anyhow::ensure!(
++        config.bind.ip().is_loopback() && config.require_session_token,
++        "selected HTTP requires authenticated loopback"
++    );
++    Ok(())
++}
++
+ /// Bind a previously selected runtime to one scoped, authenticated loopback
+ /// listener. This does not discover or reopen another session. The stock
+ /// public HTTP entry retains its own legacy selection and requirements.
+@@ -156,19 +238,24 @@ pub(super) async fn bind_selected_http_listener(
+     server: crate::app_server::AppServerHandle,
+     alias: std::path::PathBuf,
+     config: &HttpServerConfig,
+-) -> Result<(
+-    TcpListener,
+-    HttpAppState,
+-    broadcast::Receiver<()>,
+-)> {
++) -> Result<(TcpListener, HttpAppState, broadcast::Receiver<()>)> {
+     config.validate()?;
+-    anyhow::ensure!(
+-        config.bind.ip().is_loopback() && config.require_session_token,
+-        "selected HTTP requires authenticated loopback"
+-    );
++    validate_selected_binding(config)?;
++    bind_admitted_selected_listener(server, alias, config).await
++}
++
++#[cfg(feature = "private-conversation")]
++async fn bind_admitted_selected_listener(
++    server: AppServerHandle,
++    alias: PathBuf,
++    config: &HttpServerConfig,
++) -> Result<(TcpListener, HttpAppState, broadcast::Receiver<()>)> {
+     let (shutdown, rx) = broadcast::channel(1);
+     let state = HttpAppState::with_migrated_text_fixture(
+-        server, alias, shutdown, HttpSecurity::from_config(config),
++        server,
++        alias,
++        shutdown,
++        HttpSecurity::from_config(config),
+     )
+     .await?
+     .enable_selected_desktop_attach()?;
+@@ -197,19 +284,21 @@ pub(super) async fn serve_selected_http_listener(
+     owner_stop: &crate::contracts::CancellationToken,
+ ) -> Result<()> {
+     let mut connections = tokio::task::JoinSet::new();
+-    loop {
++    let result = loop {
+         tokio::select! {
+-            _ = owner_stop.cancelled() => break,
+-            _ = shutdown.recv() => break,
+-            accepted = listener.accept() => {
+-                let (stream, _) = accepted?;
+-                connections.spawn(serve_http_connection(stream, state.clone()));
+-            }
++            _ = owner_stop.cancelled() => break Ok(()),
++            _ = shutdown.recv() => break Ok(()),
++            accepted = listener.accept() => match accepted {
++                Ok((stream, _)) => {
++                    connections.spawn(serve_http_connection(stream, state.clone()));
++                }
++                Err(error) => break Err(error.into()),
++            },
+             _ = connections.join_next(), if !connections.is_empty() => {}
+         }
+-    }
++    };
+     connections.shutdown().await;
+-    Ok(())
++    result
+ }
+ 
+ async fn serve_http_connection(stream: tokio::net::TcpStream, state: HttpAppState) {
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_genesis_read.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_genesis_read.rs
+index 0657605..a2a1dbd 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_genesis_read.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_genesis_read.rs
+@@ -123,7 +123,51 @@ async fn selected_readonly_core_imports_verified_genesis_without_a_turn() -> Res
+ 
+     let workspace = tempfile::tempdir()?;
+     let cwd = workspace.path().canonicalize()?;
++    let (plan, capture) = genesis_plan(port.clone(), cwd)?;
++    let server = launch_selected_http(plan).await?.server;
++    let check: Result<_> = async {
++        let runtime = &server.runtime;
++        ensure!(runtime.is_migrated_text_fixture() && server.storage.is_none() && runtime.session_store().is_none(),
++            "read-only selection fell back to ordinary storage");
++        for _ in 0..2 {
++            let view = runtime.confirmed_conversation_snapshot().await?;
++            ensure!(view.revision == birth.boundary.history_revision && view.messages == original.messages
++                && view.model_context == original.model_context
++                && runtime.selected_confirmed_boundary_for_test().await == Some(birth.boundary)
++                && runtime.selected_last_history_turn_for_test().await == seed.last_history_turn
++                && runtime.selected_interrupted_turns_for_test().await == seed.interrupted_turns
++                && runtime.imported_usage_prefix() == Some(&seed.usage)
++                && runtime.usage_snapshot().await?.is_none(),
++                "confirmed selected read differs from ordinary Resume");
++        }
++        capture.assert_empty()?;
++        Ok(json!({"source_revision": source_revision, "selected_revision":birth.boundary,
++            "history_etag": expected_history, "resume_etag": expected_state, "messages": expected_rows,
++            "model_context_count": original.model_context.len(),
++            "last_turn_present":seed.last_history_turn.is_some(),"interrupted_turns": seed.interrupted_turns.len(),
++            "usage_etag":storage_value_etag(&serde_json::to_value(&seed.usage)?)?,
++        }))
++    }.await;
++    server.shutdown().await;
++    drop(server);
++    capture.assert_empty()?;
++    ensure!(
++        port.imports.load(Ordering::Relaxed) == 1 && port.attempts.load(Ordering::Relaxed) == 0,
++        "selected startup must import once and never access an attempt"
++    );
++    std::fs::write(
++        artifacts.join("fresh-genesis-core.json"),
++        serde_json::to_vec(&check?)?,
++    )?;
++    Ok(())
++}
++
++fn genesis_plan(
++    port: Arc<ReadOnlyGenesis>,
++    cwd: std::path::PathBuf,
++) -> Result<(SelectedHttpPlan, Capture)> {
+     let alias = cwd.join("read-only-genesis");
++    let birth = port.verified.birth();
+     // Use a local counting model/Workflow instead of configuring process services
+     // never invoked by these reads. The normal selected startup checks still run.
+     let mut config = AppConfig::default();
+@@ -157,40 +201,60 @@ async fn selected_readonly_core_imports_verified_genesis_without_a_turn() -> Res
+     let selected =
+         migrated_text_test_readonly_selection(&config, cwd.clone(), port.clone(), birth.clone())?;
+     let plan = SelectedHttpPlan::new(config, cwd, alias, catalog, selected)?;
+-    let server = launch_selected_http(plan).await?.server;
+-    let check: Result<_> = async {
+-        let runtime = &server.runtime;
+-        ensure!(runtime.is_migrated_text_fixture() && server.storage.is_none() && runtime.session_store().is_none(),
+-            "read-only selection fell back to ordinary storage");
+-        for _ in 0..2 {
+-            let view = runtime.confirmed_conversation_snapshot().await?;
+-            ensure!(view.revision == birth.boundary.history_revision && view.messages == original.messages
+-                && view.model_context == original.model_context
+-                && runtime.selected_confirmed_boundary_for_test().await == Some(birth.boundary)
+-                && runtime.selected_last_history_turn_for_test().await == seed.last_history_turn
+-                && runtime.selected_interrupted_turns_for_test().await == seed.interrupted_turns
+-                && runtime.imported_usage_prefix() == Some(&seed.usage)
+-                && runtime.usage_snapshot().await?.is_none(),
+-                "confirmed selected read differs from ordinary Resume");
+-        }
+-        capture.assert_empty()?;
+-        Ok(json!({"source_revision": source_revision, "selected_revision":birth.boundary,
+-            "history_etag": expected_history, "resume_etag": expected_state, "messages": expected_rows,
+-            "model_context_count": original.model_context.len(),
+-            "last_turn_present":seed.last_history_turn.is_some(),"interrupted_turns": seed.interrupted_turns.len(),
+-            "usage_etag":storage_value_etag(&serde_json::to_value(&seed.usage)?)?,
+-        }))
+-    }.await;
+-    server.shutdown().await;
+-    drop(server);
+-    capture.assert_empty()?;
++    Ok((plan, capture))
++}
++#[tokio::test]
++#[ignore = "requires independent synthetic genesis and an HTTP controller that stops the owner"]
++async fn selected_http_owner_binds_confirms_history_and_stops_without_writing() -> Result<()> {
++    use crate::{
++        app_server::http::{HttpLaunch, HttpServerConfig, run_http_launch},
++        contracts::CancellationToken,
++    };
++    let port = Arc::new(ReadOnlyGenesis {
++        verified: load_verified_socket_birth()?,
++        imports: AtomicUsize::new(0),
++        attempts: AtomicUsize::new(0),
++    });
++    let workspace = tempfile::tempdir()?;
++    let cwd = workspace.path().canonicalize()?;
++    let (plan, capture) = genesis_plan(port.clone(), cwd.clone())?;
++    let stop = CancellationToken::new();
++    let http = HttpServerConfig {
++        bind: "127.0.0.1:0".parse()?,
++        session_token: std::env::var("PROTEUS_TEST_AK_HTTP_TOKEN")?,
++        require_session_token: true,
++        ready_stdout: true,
++        ..Default::default()
++    };
++    // The external synthetic controller reads the standard ready record and
++    // the authenticated transcript before it releases this private owner.
++    let request_stop = async {
++        let result = tokio::task::spawn_blocking(|| {
++            let mut line = String::new();
++            std::io::stdin().read_line(&mut line).map(|_| line)
++        })
++        .await;
++        stop.cancel();
++        ensure!(result?? == "stop\n", "controller did not confirm the read");
++        Ok::<_, anyhow::Error>(())
++    };
++    let (served, stopped) = tokio::join!(
++        run_http_launch(
++            HttpLaunch::Selected {
++                plan,
++                owner_stop: stop.clone()
++            },
++            http
++        ),
++        request_stop,
++    );
++    served?;
++    stopped?;
+     ensure!(
+         port.imports.load(Ordering::Relaxed) == 1 && port.attempts.load(Ordering::Relaxed) == 0,
+-        "selected startup must import once and never access an attempt"
++        "server must load once without any physical attempt"
+     );
+-    std::fs::write(
+-        artifacts.join("fresh-genesis-core.json"),
+-        serde_json::to_vec(&check?)?,
+-    )?;
++    ensure!(cwd.read_dir()?.next().is_none(), "legacy state was written");
++    capture.assert_empty()?;
+     Ok(())
+ }
+diff --git a/crates/proteus-core/src/app_server/startup/selected_http_tests.rs b/crates/proteus-core/src/app_server/startup/selected_http_tests.rs
+index 3e2e63a..5efa128 100644
+--- a/crates/proteus-core/src/app_server/startup/selected_http_tests.rs
++++ b/crates/proteus-core/src/app_server/startup/selected_http_tests.rs
+@@ -170,6 +170,62 @@ async fn selected_startup_returns_profile_or_birth_refusal_without_ready_or_fall
+     Ok(())
+ }
+ 
++#[cfg(feature = "private-conversation")]
++#[tokio::test]
++async fn selected_http_owner_requires_authenticated_loopback_before_birth_and_never_uses_legacy()
++-> Result<()> {
++    use crate::app_server::http::{HttpLaunch, HttpServerConfig, run_http_launch};
++
++    let root = tempfile::tempdir()?;
++    let cwd = root.path().canonicalize()?;
++    let guard = Arc::new(RejectBirth {
++        session_id: new_session_id(),
++        loads: AtomicUsize::new(0),
++    });
++    let profile = no_legacy_profile();
++    for (address, require_token, expected, loads) in [
++        (
++            "127.0.0.1:0",
++            false,
++            "selected HTTP requires authenticated loopback",
++            0,
++        ),
++        (
++            "0.0.0.0:0",
++            true,
++            "selected HTTP requires authenticated loopback",
++            0,
++        ),
++        ("127.0.0.1:0", true, NO_BIRTH, 1),
++    ] {
++        let selection = selected(&profile, &cwd, guard.clone())?;
++        let plan = SelectedHttpPlan::new(
++            profile.clone(),
++            cwd.clone(),
++            cwd.join("one"),
++            ModuleCatalog::new(),
++            selection,
++        )?;
++        let http = HttpServerConfig {
++            bind: address.parse()?,
++            require_session_token: require_token,
++            ..Default::default()
++        };
++        let result = run_http_launch(
++            HttpLaunch::Selected {
++                plan,
++                owner_stop: crate::contracts::CancellationToken::new(),
++            },
++            http,
++        )
++        .await;
++        assert!(result.unwrap_err().to_string().contains(expected));
++        assert_eq!(guard.loads.load(Ordering::SeqCst), loads);
++        assert!(fs_empty(&cwd)?);
++    }
++    Ok(())
++}
++
+ fn fs_empty(cwd: &Path) -> Result<bool> {
+     Ok(std::fs::read_dir(cwd)?.next().is_none())
+ }
