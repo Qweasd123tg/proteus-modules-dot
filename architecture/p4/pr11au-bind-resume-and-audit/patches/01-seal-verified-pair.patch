@@ -1,0 +1,300 @@
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index a91d472..2a35bf7 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -6,6 +6,8 @@ use proteus_contracts::contracts::session_storage::StorageResumeState;
+ mod audit;
+ #[cfg(unix)]
+ mod base;
++#[cfg(unix)]
++mod bundle;
+ mod receipt;
+ 
+ /// Stable coordinates observed while acquiring this exact slot. A temporary
+diff --git a/storage/session-storage/src/service/handoff/audit.rs b/storage/session-storage/src/service/handoff/audit.rs
+index 6876b41..d2beb86 100644
+--- a/storage/session-storage/src/service/handoff/audit.rs
++++ b/storage/session-storage/src/service/handoff/audit.rs
+@@ -1,7 +1,7 @@
+ //! Private ordered journal companion for the opt-in legacy fence. Unlike
+ //! the resume projection, this carries the original typed records, not just
+ //! their final effect. It is not a live journal or a cutover marker.
+-use super::{FencedLegacySource, MAX_AUDIT_BYTES, MAX_AUDIT_ROWS};
++use super::{FencedLegacySource, FencedOrigin, MAX_AUDIT_BYTES, MAX_AUDIT_ROWS};
+ use crate::snapshot::Fold;
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::contracts::session_storage::StorageRevision;
+@@ -29,6 +29,16 @@ fn row_key(seq: u64) -> String {
+     Uuid::from_u128(u128::from(seq)).to_string()
+ }
+ 
++fn source_manifest(origin: &FencedOrigin) -> Result<Vec<u8>> {
++    Ok(serde_json::to_vec(&(
++        "storage-ordered-journal/v0",
++        &origin.session,
++        origin.generation,
++        origin.revision,
++        &origin.content_sha256,
++    ))?)
++}
++
+ impl FencedLegacySource {
+     pub(super) fn stage_ordered_audit(&self, destination: &Path) -> Result<OrderedAuditPin> {
+         let rows = self
+@@ -48,13 +58,7 @@ impl FencedLegacySource {
+             "ordered audit destination must be outside the donor slot"
+         );
+ 
+-        let manifest = serde_json::to_vec(&(
+-            "storage-ordered-journal/v0",
+-            &origin.session,
+-            origin.generation,
+-            origin.revision,
+-            &origin.content_sha256,
+-        ))?;
++        let manifest = source_manifest(origin)?;
+         let keys: Vec<_> = (1..=count).map(row_key).collect();
+         // write_stage reserves the fixed name exclusively in a canonical
+         // private directory. Never use the donor's writable journal paths.
+@@ -82,6 +86,19 @@ impl FencedLegacySource {
+ }
+ 
+ impl OrderedAuditPin {
++    /// Check the independently held pin, not the staged file. Opening the
++    /// file still requires the read-only verification below.
++    pub(super) fn seal_for_origin(&self, origin: &FencedOrigin) -> Result<&str> {
++        ensure!(
++            self.session_id == origin.session.session_id
++                && self.generation == origin.generation
++                && self.revision == origin.revision
++                && self.manifest == source_manifest(origin)?,
++            "ordered audit pin does not match the fenced origin"
++        );
++        Ok(&self.seal)
++    }
++
+     pub(super) fn open(&self, destination: &Path) -> Result<Vec<JournalRecord>> {
+         let mut rows = Vec::new();
+         let mut remaining = MAX_AUDIT_BYTES;
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 5b72e1d..de3a351 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -19,7 +19,7 @@ use proteus_contracts::{
+         TurnOpened, TurnSettled, TurnSettlementStatus,
+     },
+ };
+-use std::{fs, os::unix::fs::PermissionsExt};
++use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+ 
+ /// Read through the existing SessionStorage interface, not the handoff exporter.
+ fn stock_records(service: &StorageService, snapshot: &StorageSnapshot) -> Vec<JournalRecord> {
+@@ -122,6 +122,26 @@ fn cold_audit_preserves_each_stock_tool_lifecycle_record_without_donor() {
+             expected.push(ack.record);
+         }
+ 
++        let settings_key = "config_snapshot.json";
++        let settings = serde_json::json!({"profile": "frozen", "theme": "dark"});
++        let operation = uuid::Uuid::new_v4();
++        let Res::Metadata {
++            document: Some(written),
++        } = donor
++            .service
++            .execute(Req::CompareExchangeMetadata {
++                lease: donor.lease.clone(),
++                operation_id: operation,
++                key: settings_key.into(),
++                expected_etag: None,
++                value: Some(settings.clone()),
++            })
++            .unwrap()
++        else {
++            panic!("missing stock metadata")
++        };
++        assert_eq!(written.value, settings);
++
+         let Res::Resumed {
+             state: ordinary_resume,
+         } = donor
+@@ -169,20 +189,36 @@ fn cold_audit_preserves_each_stock_tool_lifecycle_record_without_donor() {
+             .tempdir()
+             .unwrap();
+         let dir = dest.path().canonicalize().unwrap();
+-        let (pin, resume_pin) = {
++        let bundle = {
+             let service = StorageService::new(kind);
+             let guard = service
+                 .fence_legacy_source_for_audit(generation, &snapshot)
+                 .unwrap();
+-            (
+-                guard.stage_ordered_audit(&dir).unwrap(),
+-                guard.stage_resume_base(&dir).unwrap(),
+-            )
++            guard.stage_session_bundle(&dir).unwrap()
+         };
+         let parked = tempfile::tempdir_in(donor.root.path().parent().unwrap()).unwrap();
+         fs::rename(donor.root.path(), parked.path().join("offline")).unwrap();
+         assert!(!donor.root.path().try_exists().unwrap());
+-        assert_eq!(pin.open(&dir).unwrap(), stock);
+-        assert_eq!(resume_pin.open(&dir).unwrap().state, ordinary_resume);
++        // One independently held receipt opens both projections after the donor is gone.
++        let opened = bundle.open(&dir).unwrap();
++        assert_eq!(opened.records, stock);
++        assert_eq!(opened.base.state, ordinary_resume);
++        let ledger = opened
++            .base
++            .auxiliary(Path::new(".storage-metadata.json"))
++            .unwrap()
++            .unwrap();
++        let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
++        let doc = &ledger["documents"][settings_key];
++        assert_eq!(doc["etag"].as_str(), Some(written.etag.as_str()));
++        assert_eq!(&ledger["receipts"][operation.to_string()]["document"], doc);
++        let hash = doc["object_sha256"].as_str().unwrap();
++        let object = Path::new(".metadata-objects").join(format!("{hash}.json"));
++        let bytes = opened.base.auxiliary(&object).unwrap().unwrap();
++        assert_eq!(crate::io::sha256_hex(&bytes), hash);
++        assert_eq!(
++            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
++            written.value
++        );
+     }
+ }
+diff --git a/storage/session-storage/src/service/handoff/base.rs b/storage/session-storage/src/service/handoff/base.rs
+index b8fb14b..be7076d 100644
+--- a/storage/session-storage/src/service/handoff/base.rs
++++ b/storage/session-storage/src/service/handoff/base.rs
+@@ -1,6 +1,6 @@
+ //! Private, write-once resume projection. Not a journal, a cutover marker,
+ //! or a replacement for ordinary writable conversation storage.
+-use super::FencedLegacySource;
++use super::{FencedLegacySource, FencedOrigin};
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::contracts::session_storage::{StorageResumeState, StorageRevision};
+ use record_store::sqlite_stage::{StageIdentity, StageRecord, verify_stage, write_stage};
+@@ -60,6 +60,16 @@ fn row_key(seq: u64) -> String {
+     Uuid::from_u128(u128::from(seq)).to_string()
+ }
+ 
++fn resume_manifest(origin: &FencedOrigin) -> serde_json::Result<Vec<u8>> {
++    serde_json::to_vec(&(
++        "storage-resume-and-aux/v0",
++        &origin.session,
++        origin.generation,
++        origin.revision,
++        &origin.content_sha256,
++    ))
++}
++
+ impl FencedLegacySource {
+     pub(super) fn stage_resume_base(&self, destination: &Path) -> Result<ResumeBasePin> {
+         let destination_is_separate = !destination
+@@ -97,13 +107,7 @@ impl FencedLegacySource {
+             Ok(())
+         })?;
+         let origin = &self.origin;
+-        let manifest = serde_json::to_vec(&(
+-            "storage-resume-and-aux/v0",
+-            &origin.session,
+-            origin.generation,
+-            origin.revision,
+-            &origin.content_sha256,
+-        ))?;
++        let manifest = resume_manifest(origin)?;
+         let state = serde_json::to_vec(&self.resume)?;
+         let keys: Vec<_> = (1..=1 + rows.len() as u64).map(row_key).collect();
+         let session_id = origin.session.session_id;
+@@ -131,6 +135,18 @@ impl FencedLegacySource {
+ }
+ 
+ impl ResumeBasePin {
++    /// Match the original writer's coordinates before handing out its seal.
++    pub(super) fn seal_for_origin(&self, expected: &FencedOrigin) -> Result<&str> {
++        ensure!(
++            self.session_id == expected.session.session_id
++                && self.generation == expected.generation
++                && self.revision == expected.revision
++                && self.manifest == resume_manifest(expected)?,
++            "resume base pin does not match fenced origin"
++        );
++        Ok(&self.seal)
++    }
++
+     /// The expected seal and manifest are furnished by the fence owner.
+     /// Never derive them from the file being checked or reopen the old root.
+     pub(super) fn open(&self, destination: &Path) -> Result<ResumeBase> {
+diff --git a/storage/session-storage/src/service/handoff/bundle.rs b/storage/session-storage/src/service/handoff/bundle.rs
+new file mode 100644
+index 0000000..27fa763
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/bundle.rs
+@@ -0,0 +1,69 @@
++//! Private preparation only. A cold-readable bundle is not a decision to cut over.
++use super::{
++    FencedLegacySource,
++    audit::OrderedAuditPin,
++    base::{ResumeBase, ResumeBasePin},
++};
++use anyhow::{Result, ensure};
++use proteus_contracts::storage::journal::JournalRecord;
++use std::path::Path;
++
++/// Both pins are created together, never accepted separately from a caller.
++/// Dropping the source guard does not invalidate these read-only expectations.
++#[must_use]
++pub(super) struct PreparedSessionBundle {
++    base: ResumeBasePin,
++    audit: OrderedAuditPin,
++}
++
++pub(super) struct OpenedSessionBundle {
++    pub(super) base: ResumeBase,
++    pub(super) records: Vec<JournalRecord>,
++}
++
++/// Bound to the caller's still-held fence, not to claims inside a staged file.
++pub(super) struct BundleSeals<'a> {
++    pub(super) resume_base: &'a str,
++    pub(super) ordered_audit: &'a str,
++}
++
++impl FencedLegacySource {
++    pub(super) fn stage_session_bundle(&self, destination: &Path) -> Result<PreparedSessionBundle> {
++        ensure!(
++            self.audit_rows.is_some(),
++            "ordered records were not requested during this fence"
++        );
++        // The files are written exclusively to the private staging directory.
++        // If either write fails, no pair is returned and nothing is published.
++        let bundle = PreparedSessionBundle {
++            base: self.stage_resume_base(destination)?,
++            audit: self.stage_ordered_audit(destination)?,
++        };
++        bundle.seals_for(self)?;
++        Ok(bundle)
++    }
++}
++
++impl PreparedSessionBundle {
++    /// Recheck both role-specific manifests against the exact legacy locator,
++    /// old writer generation, full revision and physical source digest before
++    /// exposing either seal. This does not read either SQLite file.
++    pub(super) fn seals_for<'a>(
++        &'a self,
++        source: &'a FencedLegacySource,
++    ) -> Result<BundleSeals<'a>> {
++        Ok(BundleSeals {
++            resume_base: self.base.seal_for_origin(&source.origin)?,
++            ordered_audit: self.audit.seal_for_origin(&source.origin)?,
++        })
++    }
++
++    /// Both cold reads use the same private directory and the pins above.
++    /// No partially verified projection escapes if the second open fails.
++    pub(super) fn open(&self, destination: &Path) -> Result<OpenedSessionBundle> {
++        Ok(OpenedSessionBundle {
++            base: self.base.open(destination)?,
++            records: self.audit.open(destination)?,
++        })
++    }
++}
