@@ -1,0 +1,245 @@
+--- a/crates/proteus-conversation/src/compacted_user.rs
++++ b/crates/proteus-conversation/src/compacted_user.rs
+@@ -3,9 +3,25 @@
+ use anyhow::{Result, ensure};
+ 
+ use proteus_contracts::{
+-    contracts::is_compacted_user_message, domain::HistoryCompactionReport,
++    contracts::is_compacted_user_message,
++    domain::{HistoryCompactionReport, MessageId},
+     model_standard::CanonicalMessage,
+ };
++
++/// Apply previously validated reports to the current user's message ID.
++/// All replacements in one report refer to its original input identities.
++pub fn current_user_after_compactions(
++    original: MessageId,
++    reports: &[HistoryCompactionReport],
++) -> MessageId {
++    reports.iter().fold(original, |current, report| {
++        report
++            .user_message_replacements
++            .iter()
++            .find(|item| item.source_message_id == current)
++            .map_or(current, |item| item.replacement_message_id)
++    })
++}
+ 
+ /// The accepted input stays immutable in its admission record. A compactor
+ /// may explicitly replace its model-visible representation under a fresh id.
+@@ -16,7 +32,6 @@
+     replacement: &[CanonicalMessage],
+     reports: &[HistoryCompactionReport],
+ ) -> Result<()> {
+-    let mut current_id = user.id;
+     let mut identities = None;
+     for report in reports {
+         if report.user_message_replacements.is_empty() {
+@@ -34,7 +49,6 @@
+                 .collect::<HashSet<_>>()
+         });
+         let mut sources = HashSet::new();
+-        let mut next_id = current_id;
+         for item in &report.user_message_replacements {
+             ensure!(
+                 sources.insert(item.source_message_id),
+@@ -44,13 +58,9 @@
+                 identities.insert(item.replacement_message_id),
+                 "compaction replacement must have a fresh message identity"
+             );
+-            if item.source_message_id == current_id {
+-                next_id = item.replacement_message_id;
+-            }
+         }
+-        // One report maps sources simultaneously; chaining happens between reports.
+-        current_id = next_id;
+     }
++    let current_id = current_user_after_compactions(user.id, reports);
+     if current_id == user.id {
+         ensure!(
+             replacement.iter().any(|message| message == user),
+--- a/crates/proteus-conversation/src/lib.rs
++++ b/crates/proteus-conversation/src/lib.rs
+@@ -4,6 +4,8 @@
+ use std::{borrow::Cow, collections::HashSet};
+ 
+ mod compacted_user;
++
++pub use compacted_user::current_user_after_compactions;
+ 
+ use anyhow::{Result, ensure};
+ 
+--- a/crates/proteus-core/src/core/reviewed_workflow.rs
++++ b/crates/proteus-core/src/core/reviewed_workflow.rs
+@@ -165,14 +165,10 @@
+         if attempt == MAX_CONTINUATIONS {
+             bail!("before_stop continuation limit exceeded ({MAX_CONTINUATIONS})");
+         }
+-        let mut current_user_message_id = original_user_message_id;
+-        for report in &output.compactions {
+-            for replacement in &report.user_message_replacements {
+-                if replacement.source_message_id == current_user_message_id {
+-                    current_user_message_id = replacement.replacement_message_id;
+-                }
+-            }
+-        }
++        let current_user_message_id = proteus_conversation::current_user_after_compactions(
++            original_user_message_id,
++            &output.compactions,
++        );
+         history = candidate_history(&output, initial_history);
+         continuation = Some(WorkflowContinuation {
+             attempt: attempt + 1,
+--- a/crates/proteus-core/src/core/runtime/tests/steering_review.rs
++++ b/crates/proteus-core/src/core/runtime/tests/steering_review.rs
+@@ -247,3 +247,150 @@
+         }
+     }
+ }
++
++#[tokio::test]
++async fn review_continuation_uses_the_anchor_accepted_by_the_checkpoint() {
++    use crate::{
++        domain::{CompactionUserMessageReplacement, HistoryCompactionReport},
++        model_standard::{CanonicalPart, PartProvenance, PartScope},
++    };
++
++    struct ContinueOnce;
++
++    #[async_trait]
++    impl HookHandler for ContinueOnce {
++        async fn invoke(
++            &self,
++            input: HookInput,
++            _: Arc<dyn crate::contracts::HookHost>,
++        ) -> Result<HookResponse> {
++            Ok(
++                if matches!(input.event, HookEvent::BeforeStop { attempt: 0, .. }) {
++                    HookResponse::ContinueTurn {
++                        reason: "continue".into(),
++                    }
++                } else {
++                    HookResponse::Continue
++                },
++            )
++        }
++    }
++
++    struct CompactionWorkflow {
++        split_reports: bool,
++        expected: CanonicalMessage,
++        intermediate: CanonicalMessage,
++        other: CanonicalMessage,
++    }
++
++    #[async_trait]
++    impl Workflow for CompactionWorkflow {
++        async fn run(
++            &self,
++            _: AgentTask,
++            history: Vec<CanonicalMessage>,
++            ctx: crate::contracts::WorkflowInvocationContext,
++        ) -> Result<WorkflowOutput> {
++            let ctx = ctx.into_agent()?;
++            if let Some(continuation) = ctx.continuation {
++                assert_eq!(history.first(), Some(&self.expected));
++                assert_eq!(continuation.current_user_message_id, self.expected.id);
++                let progress = continuation.history;
++                let mut messages = progress.new_messages;
++                messages.push(CanonicalMessage::text(MessageRole::Assistant, "reviewed"));
++                let mut output = WorkflowOutput::new(AgentOutput::text("reviewed"), messages);
++                output.history_replacement = progress.history_replacement;
++                output.compactions = progress.compactions;
++                return Ok(output);
++            }
++            let original = history.last().expect("admitted user");
++            let mut first = HistoryCompactionReport::unchanged(history.len(), None);
++            first.changed = true;
++            first
++                .user_message_replacements
++                .push(CompactionUserMessageReplacement {
++                    source_message_id: original.id,
++                    replacement_message_id: self.intermediate.id,
++                });
++            let next = CompactionUserMessageReplacement {
++                source_message_id: self.intermediate.id,
++                replacement_message_id: self.other.id,
++            };
++            let reports = if self.split_reports {
++                let mut second = HistoryCompactionReport::unchanged(1, None);
++                second.changed = true;
++                second.user_message_replacements.push(next);
++                vec![first, second]
++            } else {
++                first.user_message_replacements.push(next);
++                vec![first]
++            };
++            Ok(WorkflowOutput::new(
++                AgentOutput::text("candidate"),
++                vec![CanonicalMessage::text(MessageRole::Assistant, "candidate")],
++            )
++            .with_history_replacement(vec![self.expected.clone()])
++            .with_compactions(reports))
++        }
++    }
++
++    let compacted = |text: &str| {
++        CanonicalMessage::from_parts(
++            MessageRole::User,
++            vec![CanonicalPart::new(
++                PartProvenance::Compactor,
++                PartScope::Conversation,
++                ContentPart::Text { text: text.into() },
++            )],
++        )
++    };
++    for split_reports in [true, false] {
++        let config_root = tempfile::tempdir().unwrap();
++        let workspace = tempfile::tempdir().unwrap();
++        let config_path = config_root.path().join("config.toml");
++        let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().into())
++            .with_session_storage(crate::test_support::storage(std::path::Path::new(".")))
++            .with_config_path(Some(&config_path))
++            .with_module_catalog(test_catalog())
++            .build()
++            .unwrap();
++        let intermediate = compacted("first");
++        let other = compacted("second");
++        let expected = if split_reports {
++            other.clone()
++        } else {
++            intermediate.clone()
++        };
++        replace_workflow_for_test(
++            &runtime,
++            Arc::new(CompactionWorkflow {
++                split_reports,
++                expected: expected.clone(),
++                intermediate,
++                other,
++            }),
++        )
++        .await;
++        runtime
++            .services
++            .execution_state
++            .write()
++            .await
++            .registry_mut()
++            .hooks = vec![("review".into(), Arc::new(ContinueOnce))];
++        runtime.run("current request".into()).await.unwrap();
++        let history = runtime.history().await.unwrap();
++        assert_eq!(history.first(), Some(&expected));
++        assert_eq!(history.len(), 3);
++        assert_eq!(
++            runtime
++                .session
++                .session_store
++                .as_ref()
++                .unwrap()
++                .load_messages()
++                .unwrap(),
++            history
++        );
++    }
++}
