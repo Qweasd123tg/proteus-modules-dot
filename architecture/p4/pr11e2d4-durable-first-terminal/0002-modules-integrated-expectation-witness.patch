@@ -1,0 +1,307 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 140e156..997b3a8 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -1,4 +1,6 @@
+ mod bd_legacy;
++#[cfg(feature = "private-owner-resolution")]
++mod e2d4_anchor;
+ 
+ use crate::{
+     BackendKind, StorageService,
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs
+new file mode 100644
+index 0000000..3707791
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs
+@@ -0,0 +1,290 @@
++//! Positive exact durable expectation and first SQLite commit on synthetic data.
++use super::{BackendKind, Fixture, Req, Res, StorageService, backends, fs};
++use crate::service::{
++    control::{exact_anchored_record, prepare_bound_first_terminal},
++    handoff::{cutover::publish_exact_cutover, owner_resolution::fence_exact_committed_stock},
++};
++use anyhow::ensure;
++use proteus_contracts::{
++    domain::{PermissionMode, new_session_id},
++    record_store::owner_resolution::{Backend, Init, Profile, ReadSeed, SavedBasename, Sha256},
++};
++use record_store::sqlite_conversation::{
++    AttemptOwner, Boundary, ConversationBinding, ExpectedTip, OpenOutcome, OwnedTerminalStatus,
++    SqliteConversationWriter, TerminalPin, TurnAppend, read_conversation_status,
++    read_quiescent_terminal,
++};
++use std::os::unix::fs::PermissionsExt;
++use uuid::Uuid;
++
++fn private_dir() -> tempfile::TempDir {
++    tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()
++        .unwrap()
++}
++
++#[test]
++fn anchor_is_visible_before_first_finish_and_verified_after_close() -> anyhow::Result<()> {
++    let requested = std::env::var("PROTEUS_TEST_E2D4_BACKEND").ok();
++    ensure!(matches!(
++        requested.as_deref(),
++        None | Some("jsonl" | "sqlite")
++    ));
++    for kind in backends() {
++        if requested.as_deref().is_some_and(|backend| {
++            backend
++                != match kind {
++                    BackendKind::Jsonl => "jsonl",
++                    BackendKind::Sqlite => "sqlite",
++                }
++        }) {
++            continue;
++        }
++        let staged = private_dir();
++        let receiver = private_dir();
++        let mut donor = Fixture::new(kind);
++        let messages = [
++            crate::tests::text("first synthetic entry"),
++            crate::tests::text("second synthetic entry\ncontinued"),
++        ];
++        for message in &messages {
++            donor.append(vec![message.clone()]);
++        }
++        // Record the expectations through stock operations before the new
++        // history or the authority marker exists.
++        let Res::Resumed { state: stock } = donor
++            .service
++            .execute(Req::Resume {
++                lease: donor.lease.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock resume missing");
++        };
++        assert_eq!(stock.conversation.messages.as_slice(), &messages);
++        let session = donor.descriptor.session.clone();
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock snapshot missing");
++        };
++        assert_eq!(snapshot.revision.history_revision, 2);
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        let generation = donor.lease.generation;
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++
++        let config_root = donor.root.path().canonicalize().unwrap();
++        let workspace = donor.workspace.path().canonicalize().unwrap();
++        let Res::Session {
++            descriptor: sibling,
++        } = donor
++            .service
++            .execute(Req::Create {
++                config_root: config_root.clone(),
++                workspace_path: workspace.clone(),
++                session_id: new_session_id(),
++                parent_session_id: None,
++            })
++            .unwrap()
++        else {
++            panic!("missing independent stock sibling");
++        };
++        let Res::Writer { lease, revision } = donor
++            .service
++            .execute(Req::AcquireWriter {
++                session: sibling.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock sibling not materialized");
++        };
++        let _sibling_before = (lease.generation, revision);
++        assert_eq!(
++            donor.service.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++
++        let slot = donor.descriptor.local_path.as_deref().unwrap();
++        let sibling_slot = sibling.local_path.as_deref().unwrap();
++        assert_eq!(slot.parent(), sibling_slot.parent());
++        assert_ne!(slot, sibling_slot);
++        let basename = slot.file_name().unwrap().to_str().unwrap();
++        let saved = SavedBasename::try_from(basename.to_owned()).unwrap();
++        let journal_path = kind.description_path(slot);
++        let journal_before = fs::read(&journal_path).unwrap();
++        let profile_path = config_root.join("synthetic-profile.json");
++        let profile = br#"{"profile":{"name":"synthetic-e2c2"}}"#;
++        fs::write(&profile_path, profile).unwrap();
++        let init = Init {
++            backend: match kind {
++                BackendKind::Jsonl => Backend::Jsonl,
++                BackendKind::Sqlite => Backend::Sqlite,
++            },
++            config_root,
++            workspace,
++            prepared_root: staged.path().canonicalize().unwrap(),
++            receiver_root: receiver.path().canonicalize().unwrap(),
++            profile: Profile {
++                path: profile_path,
++                file_sha256: Sha256::of_bytes(profile),
++                effective_sha256: Sha256::of_bytes(b"independent synthetic effective profile"),
++                role_path: vec![],
++                permission: PermissionMode::Normal,
++            },
++        };
++        let receipt = {
++            let service = StorageService::new(kind);
++            let source = service
++                .fence_legacy_source_for_audit(generation, &snapshot)
++                .unwrap();
++            let pin = source
++                .stage_session_bundle(&init.prepared_root)
++                .unwrap()
++                .save_prepared_receipt(&source, &init.prepared_root)
++                .unwrap();
++            Sha256::new(pin).unwrap()
++        };
++
++        let uuid = session.session_id;
++        publish_exact_cutover(&init, &saved, uuid, &snapshot, generation, &receipt)?;
++        let read = ReadSeed::new(basename, uuid)?;
++        let stock = fence_exact_committed_stock(&init, &read)?;
++        let selected = stock.expected_v1();
++        let binding = ConversationBinding {
++            scope: selected.receiver_scope,
++            log_id: selected.receiver_log,
++            session_id: selected.donor.session_id,
++            generation: selected.receiver_generation,
++            base_history_revision: selected.receiver_base_revision,
++            base_seal_sha256: selected.receiver_base_sha256.clone(),
++        };
++        let predecessor = Boundary {
++            sequence: 0,
++            history_revision: binding.base_history_revision,
++        };
++        let successor = Boundary {
++            sequence: 1,
++            history_revision: binding.base_history_revision + 1,
++        };
++        let mut writer = SqliteConversationWriter::open_quiescent(
++            &init.receiver_root,
++            &binding,
++            ExpectedTip {
++                boundary: predecessor,
++                terminal: None,
++            },
++        )?;
++        let agent = AttemptOwner {
++            opened_id: Uuid::new_v4(),
++            execution_id: Uuid::new_v4(),
++            terminal_operation_id: Uuid::new_v4(),
++        };
++        ensure!(matches!(
++            writer.open_attempt(agent, predecessor, b"synthetic admitted input")?,
++            OpenOutcome::Opened(_)
++        ));
++        let body = b"literal synthetic first Finish";
++        let committed = writer.finish_first_append_with_expectation(
++            stock.lease(),
++            agent,
++            0,
++            TurnAppend {
++                operation_id: agent.terminal_operation_id,
++                expected: predecessor,
++                history_revision: successor.history_revision,
++                body,
++            },
++            |pin| {
++                prepare_bound_first_terminal(&stock, pin)?;
++                let (_, persistent) = exact_anchored_record(slot)?;
++                ensure!(
++                    persistent.owner == *selected
++                        && persistent.expected_first_terminal.body_sha256.as_str()
++                            == pin.literal_body_sha256()
++                        && read_conversation_status(
++                            &init.receiver_root,
++                            &binding,
++                            agent.terminal_operation_id
++                        )?
++                        .is_none(),
++                    "expectation was not durable before the receiving commit"
++                );
++                Ok(())
++            },
++        )?;
++        ensure!(committed.current == successor);
++        drop(writer);
++        drop(stock);
++
++        // Independently reopen the same exact stored expectation and terminal.
++        let stock_read = record_store::SlotWriterLease::acquire_slot(slot)?;
++        let (_, anchored) = exact_anchored_record(slot)?;
++        let terminal = &anchored.expected_first_terminal;
++        ensure!(terminal.record_sha256.as_str() == committed.record_sha256);
++        for _ in 0..2 {
++            ensure!(
++                matches!(read_quiescent_terminal(&init.receiver_root, &binding, successor, TerminalPin {
++                owner: agent, record_sha256: terminal.record_sha256.as_str(),
++            })?, OwnedTerminalStatus::Committed { receipt, body: observed, .. }
++                if receipt == committed && observed.as_slice() == body)
++            );
++        }
++        let service = StorageService::new(kind);
++        ensure!(
++            service
++                .execute(Req::Open {
++                    path: slot.to_owned()
++                })
++                .is_err()
++        );
++        ensure!(matches!(
++            service.execute(Req::Open { path: sibling.local_path.clone().unwrap() })?,
++            Res::Session { descriptor } if descriptor.session == sibling.session
++        ));
++        ensure!(fs::read(journal_path)? == journal_before);
++        drop(stock_read);
++        if std::env::var_os("PROTEUS_TEST_E2D4_EXPORT").as_deref()
++            == Some(std::ffi::OsStr::new("1"))
++        {
++            println!(
++                "\nE2D4_ANCHOR_CASE={}",
++                serde_json::json!({
++                    "backend": init.backend, "retired": retired_fixture(&donor.descriptor), "sibling": retired_fixture(&sibling),
++                    "control_path": slot.parent().unwrap().join(format!(".{basename}.storage-control.json")),
++                    "expected_first_terminal": terminal,
++                })
++            );
++            donor.root.keep();
++            donor.workspace.keep();
++            staged.keep();
++            receiver.keep();
++        }
++    }
++    Ok(())
++}
++
++fn retired_fixture(
++    d: &proteus_contracts::contracts::session_storage::StorageSessionDescriptor,
++) -> serde_json::Value {
++    serde_json::json!({"session": d.session, "session_dir": d.local_path})
++}
