@@ -1,0 +1,209 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index 9688f08..90080eb 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -455,6 +455,81 @@ pub fn read_quiescent_terminal(
+     })
+ }
+ 
++/// Project a bounded *complete* local prefix selected by two independent witnesses:
++/// turn one and the current, quiescent tip. Never discovers or follows the latest
++/// tip. All physical receipts, owners, facts and literal bodies are verified in
++/// one read transaction; the limits apply to the number of rows and the sum of
++/// retained literal bytes. No provisional result escapes on error.
++///
++/// Row digests do not chain prior content. The endpoints are independently pinned;
++/// intermediate rows are internally consistent in this snapshot, not independently
++/// attested. This read conveys no write, resume or execution rights.
++pub fn read_quiescent_terminal_prefix(
++    root: &Path,
++    binding: &ConversationBinding,
++    first_boundary: Boundary,
++    first: TerminalPin<'_>,
++    expected_head: Boundary,
++    tip: TerminalPin<'_>,
++    max_turns: usize,
++    max_body_bytes: usize,
++) -> Result<Vec<(AttemptReceipt, TurnReceipt, Vec<u8>)>> {
++    if first_boundary.sequence != 1 {
++        return Err(ConversationVerificationError::InvalidTip.into());
++    }
++    for (boundary, pin) in [(first_boundary, first), (expected_head, tip)] {
++        validate_tip(
++            binding,
++            ExpectedTip {
++                boundary,
++                terminal: Some(pin),
++            },
++        )?;
++    }
++    ensure!(
++        max_turns > 0
++            && max_body_bytes > 0
++            && usize::try_from(expected_head.sequence)? <= max_turns,
++        "Conversation prefix exceeds selection limits"
++    );
++    let db = open_read_transaction(root, binding)?;
++    let mut opens = Vec::new();
++    let (head, pending) =
++        checked_admissions(&db, binding, Some(expected_head), |open| opens.push(open))?;
++    require_quiescent_head(head, pending, expected_head)?;
++
++    let mut opens = opens.into_iter();
++    let mut selected = Vec::new();
++    let mut remaining = max_body_bytes;
++    visit_terminal_prefix(&db, binding, head, |receipt, body| {
++        let open = opens
++            .next()
++            .context("Conversation terminal without admission")?;
++        ensure!(
++            open.previous == receipt.previous
++                && open.owner.terminal_operation_id == receipt.operation_id,
++            "Conversation terminal lacks its reserved admission"
++        );
++        for (boundary, pin) in [(first_boundary, first), (expected_head, tip)] {
++            if receipt.current.sequence == boundary.sequence {
++                if receipt.current != boundary || receipt.record_sha256 != pin.record_sha256 {
++                    return Err(ConversationVerificationError::TerminalPinMismatch.into());
++                }
++                if open.owner != pin.owner {
++                    return Err(ConversationVerificationError::ForeignOwner.into());
++                }
++            }
++        }
++        remaining = remaining
++            .checked_sub(body.len())
++            .context("Conversation prefix exceeds literal byte limit")?;
++        selected.push((open, receipt, body.to_vec()));
++        Ok(())
++    })?;
++    ensure!(opens.len() == 0, "Conversation admission without terminal");
++    Ok(selected)
++}
++
+ fn validate_tip(binding: &ConversationBinding, expected: ExpectedTip<'_>) -> Result<()> {
+     let tip = expected.boundary;
+     let valid = match expected.terminal {
+@@ -476,6 +551,14 @@ fn validate_tip(binding: &ConversationBinding, expected: ExpectedTip<'_>) -> Res
+ }
+ 
+ fn require_quiescent_head(head: Boundary, pending: bool, tip: Boundary) -> Result<()> {
++    require_exact_head(head, tip)?;
++    if pending {
++        return Err(ConversationVerificationError::PendingAttempt.into());
++    }
++    Ok(())
++}
++
++fn require_exact_head(head: Boundary, tip: Boundary) -> Result<()> {
+     if head != tip {
+         return Err(ConversationVerificationError::StaleHead {
+             expected: tip,
+@@ -483,9 +566,6 @@ fn require_quiescent_head(head: Boundary, pending: bool, tip: Boundary) -> Resul
+         }
+         .into());
+     }
+-    if pending {
+-        return Err(ConversationVerificationError::PendingAttempt.into());
+-    }
+     Ok(())
+ }
+ 
+@@ -502,9 +582,25 @@ fn verify_prefix<T>(
+ // Still provisional: callers must also verify the dense terminal stream
+ // before exposing a receipt or reporting a verified absence.
+ fn check_prefix_header(db: &Connection, binding: &ConversationBinding) -> Result<(Boundary, bool)> {
++    checked_admissions(db, binding, None, drop)
++}
++
++fn checked_admissions(
++    db: &Connection,
++    binding: &ConversationBinding,
++    expected_head: Option<Boundary>,
++    visit: impl FnMut(AttemptReceipt),
++) -> Result<(Boundary, bool)> {
+     verify_schema(db)?;
+     let head = read_head(db, binding)?;
+-    Ok((head, attempt::verify_attempt_prefix(db, binding, head)?))
++    if let Some(expected) = expected_head {
++        // Check the caller-bounded exact size before retaining any admissions.
++        require_exact_head(head, expected)?;
++    }
++    Ok((
++        head,
++        attempt::verify_attempt_prefix(db, binding, head, visit)?,
++    ))
+ }
+ 
+ fn verify_terminal_prefix<T>(
+@@ -514,9 +610,25 @@ fn verify_terminal_prefix<T>(
+     find: Option<Uuid>,
+     project: impl FnOnce(TurnReceipt, &[u8]) -> T,
+ ) -> Result<Option<T>> {
+-    let mut rev = binding.base_history_revision;
+     let mut found = None;
+     let mut project = Some(project);
++    visit_terminal_prefix(db, binding, head, |receipt, body| {
++        if find == Some(receipt.operation_id) {
++            let project = project.take().context("duplicate Conversation operation")?;
++            found = Some(project(receipt, body));
++        }
++        Ok(())
++    })?;
++    Ok(found)
++}
++
++fn visit_terminal_prefix(
++    db: &Connection,
++    binding: &ConversationBinding,
++    head: Boundary,
++    mut visit: impl FnMut(TurnReceipt, &[u8]) -> Result<()>,
++) -> Result<()> {
++    let mut rev = binding.base_history_revision;
+     let outcome =
+         sqlite_rows::visit_strict_prefix(db, head.sequence, PrefixRows::AllWithKey, |seq, row| {
+             let raw = row.get_ref(1)?.as_str()?;
+@@ -531,21 +643,13 @@ fn verify_terminal_prefix<T>(
+                 "discontinuous Conversation revision"
+             );
+             rev = receipt.current.history_revision;
+-            if find == Some(key) {
+-                ensure!(found.is_none(), "duplicate Conversation operation");
+-                found = Some(project
+-                    .take()
+-                    .context("duplicate Conversation operation")?(
+-                    receipt, body
+-                ));
+-            }
+-            Ok(())
++            visit(receipt, body)
+         })?;
+     ensure!(
+         outcome == PrefixStatus::Complete && rev == head.history_revision,
+         "incomplete or inconsistent Conversation prefix"
+     );
+-    Ok(found)
++    Ok(())
+ }
+ 
+ fn verify_schema(db: &Connection) -> Result<()> {
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index 040bcde..c87b9db 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -463,6 +463,7 @@ pub(super) fn verify_attempt_prefix(
+     db: &Connection,
+     binding: &ConversationBinding,
+     head: Boundary,
++    mut visit_committed: impl FnMut(AttemptReceipt),
+ ) -> Result<bool> {
+     let mut stmt = db.prepare(&format!(
+         "SELECT {OPEN_COLUMNS} FROM conversation_open ORDER BY previous_seq"
+@@ -509,6 +510,7 @@ pub(super) fn verify_attempt_prefix(
+                     }
+                 })
+                 .context("Conversation terminal lacks its reserved admission")?;
++            visit_committed(item.receipt);
+         }
+         seq += 1;
+     }
