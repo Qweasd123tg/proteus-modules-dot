@@ -1,0 +1,493 @@
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index 88dfb86..d8b7b15 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -200,6 +200,29 @@ impl ProcessExportClient {
+         .await
+     }
+ 
++    /// Internal native fixture connection was created by a fresh launcher
++    /// and already handshook at generation 1. Inspect only; failure cannot
++    /// spawn a replacement before that initial incarnation is pinned.
++    #[cfg(all(test, unix, feature = "private-conversation"))]
++    pub(super) fn pin_initial_fixture_worker(
++        &self,
++        cancellation: &CancellationToken,
++    ) -> Result<BoundProcessGeneration> {
++        ensure!(
++            !cancellation.is_cancelled(),
++            "canceled before pinning fixture worker"
++        );
++        let snapshot = self.broker.snapshot()?;
++        ensure!(
++            snapshot.generation == 1 && snapshot.pid.is_some() && snapshot.last_failure.is_none(),
++            "initial fixture worker is not live; no restart",
++        );
++        Ok(BoundProcessGeneration {
++            client: self.clone(),
++            generation: snapshot.generation,
++        })
++    }
++
+     /// Explicit owner action, before an effect is admitted. May start an
+     /// idle worker, never invokes an export, and is not called from invocation.
+     /// Like the cold handshake, caller runs this on a blocking thread.
+diff --git a/crates/proteus-core/src/process_adapters/config/private_conversation_fixture.rs b/crates/proteus-core/src/process_adapters/config/private_conversation_fixture.rs
+new file mode 100644
+index 0000000..acbcdf8
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/private_conversation_fixture.rs
+@@ -0,0 +1,400 @@
++//! Native Core→SDK fixture, never loaded by the standard component catalog.
++//! Caller mounts only a trusted pinned executable/plan and one private copy.
++
++use std::{
++    fs::{self, OpenOptions},
++    io::{Read, Write},
++    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
++    path::{Path, PathBuf},
++    sync::Arc,
++    time::Duration,
++};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    domain::{new_execution_id, new_record_id},
++    record_store::conversation::{
++        AttemptOwner, BoundedBody, ExpectedHead, Launch, LaunchMode, Operation, Outcome, Sha256,
++    },
++};
++use proteus_module_protocol::{
++    UnaryProcessFamily,
++    private_conversation::{ConversationFamily, MODULE_ID},
++    v3::{ComponentBroker, ComponentBrokerSnapshot},
++};
++use serde_json::{Value, json};
++
++use crate::{
++    contracts::CancellationToken,
++    process_adapters::{
++        ProcessExportClient,
++        selected_conversation::{ConversationExchangeFailure, SelectedConversationClient},
++    },
++};
++
++use super::{
++    INTERNAL_WORKER_ENV, ProcessComponentBinding, ProcessComponentConfig, ProcessComponentLauncher,
++    ProcessExportBinding,
++};
++
++const COMPONENT: &str = "native-private-conversation-fixture";
++const TIMEOUT_MS: u64 = 5_000;
++const INPUT_TAG: &str = "pr11n-core-sdk-pair";
++
++fn private_directory(root: &Path) -> Result<()> {
++    let entry = fs::symlink_metadata(root)?;
++    ensure!(
++        root.is_absolute()
++            && root == root.canonicalize()?
++            && entry.is_dir()
++            && entry.permissions().mode() & 0o077 == 0,
++        "expected one existing canonical private fixture directory",
++    );
++    Ok(())
++}
++
++fn read_pinned(path: &Path, sha: &str, max_bytes: u64) -> Result<Vec<u8>> {
++    let pin = Sha256::new(sha.to_owned())?;
++    ensure!(
++        path.is_absolute() && path == path.canonicalize()?,
++        "expected an absolute canonical pinned fixture file",
++    );
++    let file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    let meta = file.metadata()?;
++    ensure!(
++        meta.is_file()
++            && 0 < meta.len()
++            && meta.len() <= max_bytes
++            && meta.permissions().mode() & 0o022 == 0,
++        "invalid pinned fixture file",
++    );
++    let mut bytes = Vec::with_capacity(meta.len() as usize);
++    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
++    ensure!(
++        bytes.len() as u64 == meta.len() && Sha256::of_bytes(&bytes) == pin,
++        "trusted fixture bytes differ from independent SHA-256",
++    );
++    Ok(bytes)
++}
++
++pub(super) struct StartedPrivateFixture {
++    pub(super) client: SelectedConversationClient,
++    broker: Arc<ComponentBroker>,
++}
++
++impl StartedPrivateFixture {
++    /// Observe the exact broker without starting/inspecting another worker.
++    pub(super) fn snapshot(&self) -> Result<ComponentBrokerSnapshot> {
++        Ok(self.broker.snapshot()?)
++    }
++}
++
++#[allow(dead_code)]
++pub(super) fn start_private_conversation_fixture(
++    worker: &Path,
++    worker_pin: &str,
++    root: &Path,
++    launch: Launch,
++    cancellation: &CancellationToken,
++) -> Result<SelectedConversationClient> {
++    Ok(start_private_conversation_fixture_with_observer(
++        worker,
++        worker_pin,
++        root,
++        launch,
++        cancellation,
++    )?
++    .client)
++}
++
++/// Explicit owner boot. Absolute pinned worker and private cwd are independent
++/// of the typed Launch; neither Launch nor a request can resolve those paths.
++pub(super) fn start_private_conversation_fixture_with_observer(
++    worker: &Path,
++    worker_pin: &str,
++    root: &Path,
++    launch: Launch,
++    cancellation: &CancellationToken,
++) -> Result<StartedPrivateFixture> {
++    ensure!(
++        !cancellation.is_cancelled(),
++        "canceled before fixture admission"
++    );
++    launch.validate()?;
++    ensure!(
++        launch.mode == LaunchMode::ContinueExisting,
++        "fixture worker only supports an existing writable destination"
++    );
++    private_directory(root)?;
++    // Host-side harness mounts this executable read-only. Bounding and
++    // pinning it here does not attempt to confer trust on arbitrary ELF.
++    ensure!(
++        read_pinned(worker, worker_pin, 64 << 20)?.starts_with(b"\x7fELF"),
++        "expected a pinned native worker"
++    );
++    let authority = ConversationFamily::CONTRACT.authority();
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": worker,
++        "handshake_timeout_ms": TIMEOUT_MS,
++        "exports": { (authority.slot): { (MODULE_ID): {} } },
++    }))?;
++    config.validate_for(COMPONENT, "trusted private Conversation fixture")?;
++    let export = ProcessExportBinding::new(
++        authority.slot,
++        MODULE_ID,
++        authority.contract_version,
++        serde_json::to_value(&launch)?,
++    )?;
++    let binding = ProcessComponentBinding::new(COMPONENT, [export], &[*authority])?;
++    let mut launcher = ProcessComponentLauncher::new(config, binding)?;
++    Arc::get_mut(&mut launcher)
++        .context("new fixture launcher shared before selection")?
++        .private_conversation_fixture = true;
++    ensure!(
++        !cancellation.is_cancelled(),
++        "canceled before fixture worker startup"
++    );
++    let client = ProcessExportClient::connect(
++        authority.slot,
++        authority.contract_version,
++        launcher.export(authority.slot, MODULE_ID)?,
++        root,
++        TIMEOUT_MS,
++    )?;
++    let admitted = client.pin_initial_fixture_worker(cancellation)?;
++    let client = SelectedConversationClient::from_admitted(launch, admitted)?;
++    let broker = launcher
++        .cached_broker(root)?
++        .context("missing exact admitted broker")?;
++    Ok(StartedPrivateFixture { client, broker })
++}
++
++fn fixture_path(suffix: &'static str) -> Result<PathBuf> {
++    let key = format!("PROTEUS_TEST_PRIVATE_CONVERSATION_{suffix}");
++    Ok(PathBuf::from(std::env::var_os(&key).with_context(
++        || format!("missing fixture input: {key}"),
++    )?))
++}
++
++fn fixture_pin(suffix: &'static str) -> Result<String> {
++    let key = format!("PROTEUS_TEST_PRIVATE_CONVERSATION_{suffix}");
++    std::env::var(&key).with_context(|| format!("missing independent fixture pin: {key}"))
++}
++
++async fn wait_independent_observation(
++    launch: &Launch,
++    snapshot: &ComponentBrokerSnapshot,
++) -> Result<()> {
++    let Some(root) = std::env::var_os("PROTEUS_TEST_PRIVATE_CONVERSATION_PROOF") else {
++        return Ok(());
++    };
++    let root = PathBuf::from(root);
++    private_directory(&root)?;
++    ensure!(
++        fs::read_dir(&root)?.next().is_none(),
++        "proof rendezvous must be fresh"
++    );
++    let tmp = root.join("generation-ready.partial");
++    let args = json!({
++        "host_pid":std::process::id(), "old_boundary":launch.expected_revision(), "mode":launch.mode,
++        "worker_pid":snapshot.pid, "worker_generation":snapshot.generation,
++    });
++    let mut file = OpenOptions::new()
++        .create_new(true)
++        .write(true)
++        .mode(0o600)
++        .open(&tmp)?;
++    serde_json::to_writer(&mut file, &args)?;
++    file.write_all(b"\n")?;
++    file.sync_all()?;
++    fs::hard_link(&tmp, root.join("generation-ready"))?;
++    fs::remove_file(tmp)?;
++    tokio::time::timeout(Duration::from_secs(5), async {
++        loop {
++            match fs::symlink_metadata(root.join("qa-observed")) {
++                Ok(meta) => {
++                    ensure!(
++                        meta.is_file()
++                            && meta.len() == 0
++                            && meta.nlink() == 1
++                            && meta.permissions().mode() & 0o077 == 0,
++                        "invalid independent observation witness",
++                    );
++                    return Ok::<_, anyhow::Error>(());
++                }
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++                Err(error) => return Err(error.into()),
++            }
++            tokio::time::sleep(Duration::from_millis(15)).await;
++        }
++    })
++    .await??;
++    Ok(())
++}
++
++fn canonical_body(mut value: Value) -> Result<BoundedBody> {
++    value.sort_all_objects();
++    BoundedBody::new(serde_json::to_string(&value)?)
++}
++
++#[tokio::test]
++#[ignore = "requires independently pinned native worker, launch plan, and a private existing carrier copy"]
++async fn native_core_selected_conversation_uses_one_sdk_worker() -> Result<()> {
++    let worker = fixture_path("WORKER")?;
++    let root = fixture_path("ROOT")?;
++    let worker_pin = fixture_pin("WORKER_SHA256")?;
++    let launch_pin = fixture_pin("LAUNCH_SHA256")?;
++    let launch: Launch = serde_json::from_slice(&read_pinned(
++        &fixture_path("LAUNCH")?,
++        &launch_pin,
++        16 << 10,
++    )?)?;
++    let ExpectedHead::Terminal { receipt: old } = &launch.expected_head else {
++        anyhow::bail!("paired native fixture needs the independently pinned prior terminal");
++    };
++    let (start_launch, start_pin) = (launch.clone(), worker_pin.clone());
++    let started = tokio::task::spawn_blocking(move || {
++        start_private_conversation_fixture_with_observer(
++            &worker,
++            &start_pin,
++            &root,
++            start_launch,
++            &CancellationToken::new(),
++        )
++    })
++    .await??;
++    let snapshot = started.snapshot()?;
++    ensure!(
++        snapshot.pid.is_some(),
++        "worker not live after exact startup"
++    );
++    wait_independent_observation(&launch, &snapshot).await?;
++
++    let client = &started.client;
++    let prior = client.terminal_status(old.owner).await?;
++    let Outcome::Committed { terminal } = &prior else {
++        anyhow::bail!("prior expected terminal did not answer as committed");
++    };
++    assert_eq!(&terminal.receipt, old);
++    let owner = AttemptOwner {
++        opened_id: new_record_id(),
++        execution_id: new_execution_id(),
++        terminal_operation_id: new_record_id(),
++    };
++    let fact_id = new_record_id();
++    let predecessor = launch.expected_revision();
++    let opening = canonical_body(
++        json!({"witness":INPUT_TAG,"kind":"opening","owner":owner,"expected":predecessor}),
++    )?;
++    let fact = canonical_body(
++        json!({"witness":INPUT_TAG,"kind":"fact","owner":owner,"text":"стойкий тест"}),
++    )?;
++    let terminal_inner =
++        json!({"witness":INPUT_TAG,"kind":"terminal","owner":owner,"expected":predecessor});
++    let inner_body = canonical_body(terminal_inner.clone())?;
++    let terminal_body = canonical_body(
++        json!({"body":terminal_inner,"body_sha256":Sha256::of_bytes(inner_body.as_bytes())}),
++    )?;
++    let request = Operation::Open {
++        owner,
++        predecessor,
++        body: opening.clone(),
++    };
++
++    let misrouted = client.finish_admitted(request.clone()).await.unwrap_err();
++    assert_eq!(
++        misrouted.downcast_ref::<ConversationExchangeFailure>(),
++        Some(&ConversationExchangeFailure::RejectedBeforeSend)
++    );
++    assert_eq!(
++        client.terminal_status(owner).await?,
++        Outcome::Absent { owner }
++    );
++    let cancellation = CancellationToken::new();
++    assert_eq!(
++        client.open_or_fact(request, &cancellation).await?,
++        Outcome::Opened { owner, predecessor },
++    );
++    let stored = client
++        .open_or_fact(
++            Operation::Fact {
++                owner,
++                fact_id,
++                prior_count: 0,
++                body: fact.clone(),
++            },
++            &cancellation,
++        )
++        .await?;
++    let Outcome::FactStored {
++        fact_count: 1,
++        record_sha256: fact_record_sha256,
++        ..
++    } = stored
++    else {
++        anyhow::bail!("exact private Conversation fact not stored");
++    };
++    let next_history_revision = predecessor
++        .history_revision
++        .checked_add(1)
++        .context("fixture cannot advance history revision")?;
++    let finished = client
++        .finish_admitted(Operation::Finish {
++            owner,
++            predecessor,
++            fact_count: 1,
++            next_history_revision,
++            body: terminal_body.clone(),
++        })
++        .await?;
++    let Outcome::Finished {
++        terminal: committed,
++    } = finished
++    else {
++        anyhow::bail!("native private Conversation did not finish its exact operation");
++    };
++    let status = client.terminal_status(owner).await?;
++    assert!(matches!(&status, Outcome::Committed { terminal } if terminal == &committed));
++    assert_eq!(client.terminal_status(old.owner).await?, prior);
++    let after = started.snapshot()?;
++    assert_eq!(
++        (after.generation, after.pid),
++        (snapshot.generation, snapshot.pid)
++    );
++    assert_eq!(after.active_invocations, 0);
++    let report = json!({
++        "binding":launch.binding, "previous_terminal":old,
++        "cold_terminal":committed.receipt, "owner":owner, "fact_id":fact_id,
++        "fact_record_sha256":fact_record_sha256,
++        "opening_body_sha256":Sha256::of_bytes(opening.as_bytes()),
++        "fact_body_sha256":Sha256::of_bytes(fact.as_bytes()),
++        "terminal_body_sha256":Sha256::of_bytes(terminal_body.as_bytes()),
++        "predecessor":predecessor, "revision":committed.receipt.current,
++        "private_worker_sha256":worker_pin, "launch_sha256":launch_pin,
++        "same_worker_generation":true, "physical_post_exit_oracle_required":true,
++    });
++    drop(started);
++    println!("PROTEUS_PRIVATE_CONVERSATION_CORE_RESULT={report}");
++    Ok(())
++}
++
++#[test]
++fn private_conversation_mode_remains_unsettable_in_component_config() -> Result<()> {
++    let authority = ConversationFamily::CONTRACT.authority();
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": "/bin/false",
++        "env": { (INTERNAL_WORKER_ENV): proteus_module_protocol::private_conversation::MODE },
++        "exports": { (authority.slot): { (MODULE_ID): {} } },
++    }))?;
++    assert!(
++        config
++            .validate_for(COMPONENT, "deny configured control")
++            .unwrap_err()
++            .to_string()
++            .contains("reserved for private host control")
++    );
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index 9a4b622..65d2a8e 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -27,6 +27,8 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+ mod record_store_client;
+ #[cfg(any(test, feature = "local-aggregate-lab"))]
+ pub(crate) use record_store_client::RecordStoreClient;
++#[cfg(all(test, unix, feature = "private-conversation"))]
++mod private_conversation_fixture;
+ #[cfg(test)]
+ mod record_store_integration;
+ 
+@@ -277,6 +279,8 @@ pub(crate) struct ProcessComponentLauncher {
+     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
+     #[cfg(any(test, feature = "local-aggregate-lab"))]
+     record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
++    #[cfg(all(test, unix, feature = "private-conversation"))]
++    private_conversation_fixture: bool,
+ }
+ 
+ enum ComponentEntry {
+@@ -331,6 +335,8 @@ impl ProcessComponentLauncher {
+             brokers: Mutex::new(HashMap::new()),
+             #[cfg(any(test, feature = "local-aggregate-lab"))]
+             record_store_control: None,
++            #[cfg(all(test, unix, feature = "private-conversation"))]
++            private_conversation_fixture: false,
+         }))
+     }
+ 
+@@ -390,6 +396,21 @@ impl ProcessComponentLauncher {
+         } else {
+             process
+         };
++        #[cfg(all(test, unix, feature = "private-conversation"))]
++        let process = if self.private_conversation_fixture {
++            // The test's fixed trusted owner sets the reserved startup mode
++            // AFTER ordinary config validation; users cannot set this field.
++            anyhow::ensure!(
++                self.record_store_control.is_none(),
++                "private Conversation fixture cannot also select a legacy record store",
++            );
++            process.env(
++                INTERNAL_WORKER_ENV,
++                proteus_module_protocol::private_conversation::MODE,
++            )
++        } else {
++            process
++        };
+         ComponentBroker::connect(
+             process,
+             self.binding.clone(),

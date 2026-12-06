@@ -1,0 +1,420 @@
+diff --git a/crates/proteus-core/src/core/session_store/migrated_text.rs b/crates/proteus-core/src/core/session_store/migrated_text.rs
+index f2edb4f..8ccacfe 100644
+--- a/crates/proteus-core/src/core/session_store/migrated_text.rs
++++ b/crates/proteus-core/src/core/session_store/migrated_text.rs
+@@ -9,17 +9,19 @@ use anyhow::{Result, bail, ensure};
+ use async_trait::async_trait;
+ use proteus_contracts::{
+     contracts::{
+-        ExecutionAttribution, ModelCallOrigin, SESSION_STORAGE_MAX_RECORD_BYTES, StorageRevision,
+-        WorkflowHistoryCheckpoint,
++        ExecutionAttribution, ModelCallOrigin, StorageRevision, WorkflowHistoryCheckpoint,
+     },
+     domain::{AgentOutput, RecordId, SessionId, new_record_id},
+     model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
++    record_store::conversation::MAX_FACTS,
+     storage::journal::{JournalEntry, TurnOpened},
+ };
+ use serde::Serialize;
+ use tokio::sync::Mutex;
+ 
+-use super::turn_terminal::{EncodedTurnTerminal, TurnTerminalBinding, TurnTerminalHistory};
++use super::turn_terminal::{
++    EncodedTurnTerminal, TurnTerminalBinding, TurnTerminalHistory, encode_bounded_body,
++};
+ 
+ /// One selected destination, already validated by the trusted launcher.
+ /// Binding and operation IDs are carried to every call. Bodies are opaque to
+@@ -206,8 +208,10 @@ impl MigratedTextAttempt {
+             ),
+             "unsupported fact in migrated text Turn"
+         );
+-        self.persist(Fact::Journal {
+-            entry: canonical_entry(entry)?,
++        self.persist(|| {
++            Ok(Fact::Journal {
++                entry: canonical_entry(entry)?,
++            })
+         })
+         .await
+     }
+@@ -225,24 +229,28 @@ impl MigratedTextAttempt {
+                     .all(|message| message.role == MessageRole::Assistant && plain_text(message)),
+             "unsupported checkpoint in migrated text Turn"
+         );
+-        self.persist(Fact::Checkpoint {
+-            messages: proteus_session_semantics::redacted_history(&history.new_messages)?,
++        self.persist(|| {
++            Ok(Fact::Checkpoint {
++                messages: proteus_session_semantics::redacted_history(&history.new_messages)?,
++            })
+         })
+         .await
+     }
+ 
+-    async fn persist(&self, fact: Fact) -> Result<()> {
+-        let payload = encode(&fact)?;
++    async fn persist(&self, fact: impl FnOnce() -> Result<Fact>) -> Result<()> {
+         let mut progress = self.progress.lock().await;
+         let Progress::Open(count) = *progress else {
+             bail!("migrated Turn is closed or has an unconfirmed write");
+         };
+-        let next = count
+-            .checked_add(1)
+-            .ok_or_else(|| anyhow::anyhow!("migrated Turn fact count overflow"))?;
+-        // A lost fact ACK blocks further dispatch; no re-creation of a fact
+-        // id or assumption that the remote operation rolled back.
++        // Once a supported observation starts recording, neither an
++        // encoding rejection nor a lost ACK permits success without it.
+         *progress = Progress::Closed;
++        ensure!(
++            count < MAX_FACTS,
++            "migrated Turn fact count exceeds private budget"
++        );
++        let payload = encode(&fact()?)?;
++        let next = count + 1;
+         let fact = new_record_id();
+         let ack = self
+             .port
+@@ -271,6 +279,13 @@ impl MigratedTextAttempt {
+         append: Vec<CanonicalMessage>,
+         output: AgentOutput,
+     ) -> Result<StorageRevision> {
++        let mut progress = self.progress.lock().await;
++        let Progress::Open(count) = *progress else {
++            bail!("migrated Turn is closed or has an unconfirmed write");
++        };
++        // The kernel has consumed the candidate. Reject locally before the
++        // port, but don't let a rejected candidate be replaced and retried.
++        *progress = Progress::Closed;
+         ensure!(
+             append.iter().all(plain_text),
+             "unsupported terminal history in migrated text Turn"
+@@ -291,11 +306,6 @@ impl MigratedTextAttempt {
+         };
+         let encoded =
+             EncodedTurnTerminal::prepare(self.binding, self.predecessor, history, output)?;
+-        let mut progress = self.progress.lock().await;
+-        let Progress::Open(count) = *progress else {
+-            bail!("migrated Turn is closed or has an unconfirmed write");
+-        };
+-        *progress = Progress::Closed;
+         let ack = match self
+             .port
+             .finish_attempt(
+@@ -353,12 +363,7 @@ fn canonical_entry(entry: JournalEntry) -> Result<JournalEntry> {
+ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+     let mut value = serde_json::to_value(value)?;
+     value.sort_all_objects();
+-    let payload = serde_json::to_vec(&value)?;
+-    ensure!(
+-        payload.len() <= SESSION_STORAGE_MAX_RECORD_BYTES,
+-        "migrated Turn row exceeds size budget"
+-    );
+-    Ok(payload)
++    encode_bounded_body(&value)
+ }
+ 
+ #[cfg(test)]
+@@ -382,6 +387,7 @@ mod tests {
+         terminal: Mutex<Option<TerminalAck>>,
+         existing: bool,
+         lose_fact_ack: bool,
++        respell_terminal_status: bool,
+     }
+ 
+     #[async_trait]
+@@ -451,7 +457,14 @@ mod tests {
+ 
+         async fn read_terminal(&self, _: AttemptOwner) -> Result<Option<TerminalAck>> {
+             self.actions.lock().await.push("read");
+-            Ok(self.terminal.lock().await.take())
++            let mut terminal = self.terminal.lock().await.take();
++            if self.respell_terminal_status
++                && let Some(ack) = &mut terminal
++            {
++                // Same JSON value, different physical canonical bytes.
++                ack.payload.push(b' ');
++            }
++            Ok(terminal)
+         }
+     }
+ 
+@@ -566,6 +579,156 @@ mod tests {
+         assert_eq!(*port.actions.lock().await, ["open"]);
+     }
+ 
++    fn oversized_escaped_value() -> String {
++        // Raw UTF-8 input is below the budget; JSON expansion exceeds it.
++        "\u{0000}".repeat(proteus_contracts::record_store::conversation::MAX_BODY_BYTES / 6 + 1)
++    }
++
++    #[tokio::test]
++    async fn private_row_budget_refuses_before_mutation_and_seals_admitted_attempt() -> Result<()> {
++        let port = Arc::new(Fake::default());
++        let mut opening = opened();
++        opening.config_snapshot["bounded_test"] = serde_json::json!(oversized_escaped_value());
++        assert!(
++            MigratedTextAttempt::open(
++                port.clone(),
++                attribution(SESSION),
++                PREDECESSOR,
++                opening,
++                &input()
++            )
++            .await
++            .is_err()
++        );
++        assert!(port.actions.lock().await.is_empty());
++
++        let attempt = MigratedTextAttempt::open(
++            port.clone(),
++            attribution(SESSION),
++            PREDECESSOR,
++            opened(),
++            &input(),
++        )
++        .await?;
++        let JournalEntry::ContextRequestRecorded(mut huge) = context() else {
++            unreachable!()
++        };
++        huge.task.text = oversized_escaped_value();
++        assert!(
++            attempt
++                .record(
++                    attribution(SESSION),
++                    JournalEntry::ContextRequestRecorded(huge)
++                )
++                .await
++                .is_err()
++        );
++        assert!(
++            attempt
++                .record(attribution(SESSION), context())
++                .await
++                .is_err()
++        );
++        assert!(
++            attempt
++                .finish(vec![input()], AgentOutput::text("not durable"))
++                .await
++                .is_err()
++        );
++        assert_eq!(*port.actions.lock().await, ["open"]);
++
++        let port = Arc::new(Fake::default());
++        let attempt = MigratedTextAttempt::open(
++            port.clone(),
++            attribution(SESSION),
++            PREDECESSOR,
++            opened(),
++            &input(),
++        )
++        .await?;
++        assert!(
++            attempt
++                .finish(vec![input()], AgentOutput::text(oversized_escaped_value()))
++                .await
++                .is_err()
++        );
++        assert!(
++            attempt
++                .finish(vec![input()], AgentOutput::text("replacement"))
++                .await
++                .is_err()
++        );
++        assert_eq!(*port.actions.lock().await, ["open"]);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn exhausted_private_fact_count_prevents_a_silent_shorter_terminal() -> Result<()> {
++        let port = Arc::new(Fake::default());
++        let attempt = MigratedTextAttempt::open(
++            port.clone(),
++            attribution(SESSION),
++            PREDECESSOR,
++            opened(),
++            &input(),
++        )
++        .await?;
++        *attempt.progress.lock().await = Progress::Open(MAX_FACTS);
++        assert!(
++            attempt
++                .record(attribution(SESSION), context())
++                .await
++                .is_err()
++        );
++        assert!(
++            attempt
++                .finish(vec![input()], AgentOutput::text("not durable"))
++                .await
++                .is_err()
++        );
++        assert_eq!(*port.actions.lock().await, ["open"]);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn respelled_status_body_never_confirms_the_attempt_or_retries_finish() -> Result<()> {
++        let port = Arc::new(Fake {
++            respell_terminal_status: true,
++            ..Default::default()
++        });
++        let attempt = MigratedTextAttempt::open(
++            port.clone(),
++            attribution(SESSION),
++            PREDECESSOR,
++            opened(),
++            &input(),
++        )
++        .await?;
++        for _ in 0..2 {
++            attempt.record(attribution(SESSION), context()).await?;
++        }
++        let error = attempt
++            .finish(vec![input()], AgentOutput::text("original"))
++            .await
++            .unwrap_err();
++        assert!(
++            error
++                .to_string()
++                .contains("differs from the original terminal attempt")
++        );
++        assert!(
++            attempt
++                .finish(vec![input()], AgentOutput::text("original"))
++                .await
++                .is_err()
++        );
++        assert_eq!(
++            *port.actions.lock().await,
++            ["open", "journal", "journal", "finish", "read"]
++        );
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn wrong_fact_or_uncertain_fact_stops_terminal_without_second_write() -> Result<()> {
+         let port = Arc::new(Fake {
+diff --git a/crates/proteus-core/src/core/session_store/turn_terminal.rs b/crates/proteus-core/src/core/session_store/turn_terminal.rs
+index b9a5272..5ade71d 100644
+--- a/crates/proteus-core/src/core/session_store/turn_terminal.rs
++++ b/crates/proteus-core/src/core/session_store/turn_terminal.rs
+@@ -1,7 +1,9 @@
+ //! Private successful Turn receipt for the neutral-carrier proof. No routing,
+ //! lease acquisition, dispatch, or compatibility-journal writes belong here.
+ 
+-use anyhow::{Result, ensure};
++use std::io;
++
++use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+     contracts::{
+         ExecutionAttribution, SESSION_STORAGE_MAX_RECORD_BYTES, StorageRevision,
+@@ -9,6 +11,7 @@ use proteus_contracts::{
+     },
+     domain::{AgentOutput, RecordId},
+     model_standard::CanonicalMessage,
++    record_store::conversation::MAX_BODY_BYTES,
+ };
+ use serde::{Deserialize, Serialize};
+ use serde_json::Value;
+@@ -80,7 +83,7 @@ impl EncodedTurnTerminal {
+             output,
+         };
+         body.committed_revision()?;
+-        let (payload, _) = canonical_payload(&body.redact()?)?;
++        let (payload, _) = canonical_payload(&body.redact()?, MAX_BODY_BYTES)?;
+         Ok(Self {
+             binding,
+             expected,
+@@ -138,7 +141,9 @@ pub(super) fn recover(
+         "Turn terminal sequence mismatch"
+     );
+     let body = body.redact()?;
+-    let (canonical, body_sha256) = canonical_payload(&body)?;
++    // Older isolated proof receipts used the legacy row budget. The new
++    // admitted writer uses the transport limit before any exchange.
++    let (canonical, body_sha256) = canonical_payload(&body, SESSION_STORAGE_MAX_RECORD_BYTES)?;
+     ensure!(
+         payload == canonical,
+         "Turn terminal canonical bytes mismatch"
+@@ -202,21 +207,51 @@ impl Body {
+     }
+ }
+ 
+-fn canonical_payload(body: &Body) -> Result<(Vec<u8>, String)> {
++fn canonical_payload(body: &Body, limit: usize) -> Result<(Vec<u8>, String)> {
+     let mut body = serde_json::to_value(body)?;
+     body.sort_all_objects();
+-    let (body_sha256, _) = storage_value_etag_with_len(&body, SESSION_STORAGE_MAX_RECORD_BYTES)?;
+-    let payload = serde_json::to_vec(&Envelope::<Value> {
+-        body,
+-        body_sha256: body_sha256.clone(),
+-    })?;
+-    ensure!(
+-        payload.len() <= SESSION_STORAGE_MAX_RECORD_BYTES,
+-        "Turn terminal exceeds the row budget"
+-    );
++    let (body_sha256, _) = storage_value_etag_with_len(&body, limit)?;
++    let payload = encode_with_limit(
++        &Envelope::<Value> {
++            body,
++            body_sha256: body_sha256.clone(),
++        },
++        limit,
++    )?;
+     Ok((payload, body_sha256))
+ }
+ 
++pub(super) fn encode_bounded_body(value: &impl Serialize) -> Result<Vec<u8>> {
++    encode_with_limit(value, MAX_BODY_BYTES)
++}
++
++fn encode_with_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
++    struct BoundedWriter {
++        bytes: Vec<u8>,
++        remaining: usize,
++    }
++    impl io::Write for BoundedWriter {
++        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
++            if input.len() > self.remaining {
++                return Err(io::Error::other("migrated Turn body exceeds size budget"));
++            }
++            self.remaining -= input.len();
++            self.bytes.extend_from_slice(input);
++            Ok(input.len())
++        }
++
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++    let mut writer = BoundedWriter {
++        bytes: Vec::new(),
++        remaining: limit,
++    };
++    serde_json::to_writer(&mut writer, value).context("cannot encode migrated Turn body")?;
++    Ok(writer.bytes)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -243,6 +278,15 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn bounded_serializer_preserves_exact_bytes_and_checks_the_inclusive_limit() -> Result<()> {
++        let value = json!({"name": "text 🚀\u{0000}"});
++        let exact = serde_json::to_vec(&value)?;
++        assert_eq!(encode_with_limit(&value, exact.len())?, exact);
++        assert!(encode_with_limit(&value, exact.len() - 1).is_err());
++        Ok(())
++    }
++
+     #[test]
+     fn no_change_records_typed_redacted_output_at_the_same_history_revision() -> Result<()> {
+         let b = binding();
