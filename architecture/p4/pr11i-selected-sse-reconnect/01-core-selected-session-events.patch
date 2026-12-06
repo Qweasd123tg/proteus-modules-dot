@@ -1,0 +1,426 @@
+diff --git a/crates/proteus-core/src/app_server/http/reads.rs b/crates/proteus-core/src/app_server/http/reads.rs
+index 8997f80..fbf83fc 100644
+--- a/crates/proteus-core/src/app_server/http/reads.rs
++++ b/crates/proteus-core/src/app_server/http/reads.rs
+@@ -43,6 +43,16 @@ pub(super) async fn route_get(
+ }
+ 
+ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<HttpResponse> {
++    #[cfg(test)]
++    if path == "/events"
++        && let Some(fixture) = &state.migrated_text_fixture
++    {
++        return super::sse::selected_fixture_sse_response(
++            fixture.clone(),
++            super::query::required_session_query(query)?,
++        )
++        .await;
++    }
+     let response = match path {
+         "/terminals/read" => {
+             json_response(StatusCode::OK, &super::terminals::read(state, query).await?)
+diff --git a/crates/proteus-core/src/app_server/http/sse.rs b/crates/proteus-core/src/app_server/http/sse.rs
+index f2198c7..e1685dd 100644
+--- a/crates/proteus-core/src/app_server/http/sse.rs
++++ b/crates/proteus-core/src/app_server/http/sse.rs
+@@ -9,7 +9,7 @@ use hyper::{
+     header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE},
+ };
+ 
+-use super::{HttpAppState, HttpResponse};
++use super::{HttpAppState, HttpBody, HttpResponse};
+ use crate::app_server::{AppServerEvent, WireEvent, command_response};
+ 
+ const SSE_HEARTBEAT_SECS: u64 = 15;
+@@ -89,6 +89,100 @@ pub(super) async fn sse_response(
+     })
+     .boxed_unsync();
+ 
++    sse_body_response(body)
++}
++
++#[cfg(test)]
++pub(super) async fn selected_fixture_sse_response(
++    fixture: super::state::MigratedTextFixture,
++    alias: std::path::PathBuf,
++) -> anyhow::Result<HttpResponse> {
++    use proteus_contracts::app_protocol::AppRunStatus;
++    use tokio::sync::broadcast::error::RecvError;
++
++    anyhow::ensure!(
++        fixture.events_enabled,
++        "selected fixture events are not enabled"
++    );
++    // Subscribe first, then acquire the settled snapshot under the same gate
++    // as GET /conversation and /history. This excludes already projected
++    // events without EVER resolving an old session or subscribing to catalog.
++    let (mut events, initial) = {
++        let (server, _admission) = fixture.settled_server(&alias).await?;
++        let events = server.events.subscribe_ordered_events();
++        (events, server.events.session_snapshot()?)
++    };
++    let initial_seq = initial.seq;
++    let body = StreamBody::new(stream! {
++        yield Ok::<Frame<Bytes>, Infallible>(Frame::data(Bytes::from_static(b": connected\n\n")));
++        yield Ok(Frame::data(encode_sse_event(&AppServerEvent::SessionSnapshot {
++            snapshot: Box::new(initial),
++        })));
++
++        let mut heartbeat = tokio::time::interval(Duration::from_secs(SSE_HEARTBEAT_SECS));
++        heartbeat.tick().await;
++        let mut output = None;
++        loop {
++            tokio::select! {
++                _ = heartbeat.tick() => {
++                    yield Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")));
++                }
++                event = events.recv() => {
++                    let published = match event {
++                        Ok(event) if event.seq > initial_seq => event,
++                        Ok(_) => continue,
++                        Err(RecvError::Lagged(count)) => {
++                            // A reconnect must pass the settled gate again.
++                            // Never reconstruct a missed authoritative output.
++                            yield Ok(Frame::data(encode_sse_event(&AppServerEvent::EventStreamLagged { count })));
++                            break;
++                        }
++                        Err(RecvError::Closed) => break,
++                    };
++                    match published.event.as_ref() {
++                        AppServerEvent::TurnOutput { .. } => output = Some(published.event),
++                        AppServerEvent::ExecutionUpdated { execution } if execution.active.is_none() => {
++                            let Some(last) = execution.last.as_ref() else { continue };
++                            if last.status != AppRunStatus::Success {
++                                // Outcome unknown is a terminal status, not
++                                // authoritative history to bootstrap again.
++                                yield Ok(Frame::data(encode_sse_event(&published.event)));
++                                break;
++                            }
++                            let confirmed = async {
++                                let (server, _admission) = fixture.settled_server(&alias).await?;
++                                server.events.session_snapshot()
++                            }.await;
++                            let Ok(confirmed) = confirmed else { break };
++                            if confirmed.execution.last.as_ref() != Some(last) {
++                                break;
++                            }
++                            // This fixture binds a single Turn. Forward the
++                            // actual output only after its paired status and
++                            // latest authoritative projection are confirmed.
++                            if let Some(output) = output.take() {
++                                yield Ok(Frame::data(encode_sse_event(&output)));
++                            }
++                            yield Ok(Frame::data(encode_sse_event(&AppServerEvent::SessionSnapshot {
++                                snapshot: Box::new(confirmed),
++                            })));
++                        }
++                        AppServerEvent::Shutdown => {
++                            yield Ok(Frame::data(encode_sse_event(&published.event)));
++                            break;
++                        }
++                        // Suppress uncommitted and non-authoritative rows.
++                        _ => {}
++                    }
++                }
++            }
++        }
++    })
++    .boxed_unsync();
++    Ok(sse_body_response(body))
++}
++
++fn sse_body_response(body: HttpBody) -> HttpResponse {
+     Response::builder()
+         .status(StatusCode::OK)
+         .header(CONTENT_TYPE, "text/event-stream")
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index 67966d4..d205779 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -45,6 +45,7 @@ pub(super) struct MigratedTextFixture {
+     alias: PathBuf,
+     server: AppServerHandle,
+     pub(super) reads_enabled: bool,
++    pub(super) events_enabled: bool,
+ }
+ 
+ #[cfg(test)]
+@@ -130,6 +131,7 @@ impl HttpAppState {
+             alias: key.clone(),
+             server: server.clone(),
+             reads_enabled: false,
++            events_enabled: false,
+         });
+         state.session_servers.lock().await.insert(key, server);
+         Ok(state)
+@@ -153,6 +155,21 @@ impl HttpAppState {
+         Ok(self)
+     }
+ 
++    #[cfg(test)]
++    #[allow(dead_code, reason = "sealed loopback fixtures opt in explicitly")]
++    pub(super) fn enable_migrated_socket_events(mut self) -> anyhow::Result<Self> {
++        let fixture = self
++            .migrated_text_fixture
++            .as_mut()
++            .ok_or_else(|| anyhow::anyhow!("listener is not bound to a migrated fixture"))?;
++        anyhow::ensure!(
++            fixture.reads_enabled,
++            "socket events require the same verified read binding"
++        );
++        fixture.events_enabled = true;
++        Ok(self)
++    }
++
+     pub(super) async fn new_for_workspace(
+         server: AppServerHandle,
+         cwd: PathBuf,
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket.rs
+index 76524ac..13a4a38 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket.rs
+@@ -13,6 +13,35 @@ use tokio::{net::TcpListener, task::JoinSet};
+ 
+ #[path = "migrated_text_socket_restart.rs"]
+ pub(super) mod restart;
++#[path = "migrated_text_socket_stream.rs"]
++mod selected_stream;
++
++#[derive(Clone, Copy)]
++enum SocketWitness {
++    First,
++    Restart,
++    SseRecovered,
++    SseUnknown,
++}
++
++impl SocketWitness {
++    fn events_enabled(self) -> bool {
++        matches!(self, Self::SseRecovered | Self::SseUnknown)
++    }
++
++    fn outcome_unknown(self) -> bool {
++        matches!(self, Self::SseUnknown)
++    }
++
++    fn phase(self) -> Option<&'static str> {
++        match self {
++            Self::First => None,
++            Self::Restart => Some("restart"),
++            Self::SseRecovered => Some("sse-recovered"),
++            Self::SseUnknown => Some("sse-unknown"),
++        }
++    }
++}
+ 
+ const ORIGIN: &str = "https://proteus-fixture.invalid";
+ const SEND_TEXT: &str = "ordinary migrated hello";
+@@ -97,7 +126,7 @@ async fn run_socket_client(
+     alias: PathBuf,
+     birth: &MigratedTextBirth,
+     send_text: &str,
+-    phase: Option<&str>,
++    witness: SocketWitness,
+ ) -> Result<()> {
+     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+     let token = crate::app_server::http::config::new_session_token();
+@@ -115,6 +144,11 @@ async fn run_socket_client(
+     )
+     .await?
+     .enable_migrated_socket_reads()?;
++    let state = if witness.events_enabled() {
++        state.enable_migrated_socket_events()?
++    } else {
++        state
++    };
+     let ready_path = artifacts.join("ready.json");
+     let done_path = artifacts.join("client-done");
+     let address = listener.local_addr()?;
+@@ -127,9 +161,12 @@ async fn run_socket_client(
+         "send_text": send_text,
+         "token": token,
+     });
+-    if let Some(phase) = phase {
++    if let Some(phase) = witness.phase() {
+         ready["phase"] = json!(phase);
+     }
++    if witness.events_enabled() {
++        ready["sse"] = json!(true);
++    }
+     publish_ready(&ready_path, &ready)?;
+     let task = tokio::spawn(listen_until_done(listener, state, stop_rx));
+     let done = wait_done(&done_path).await;
+@@ -143,7 +180,11 @@ async fn run_socket_client(
+ #[tokio::test]
+ #[ignore = "requires sealed SQLite birth and a separate real loopback client"]
+ async fn ordinary_socket_send_and_committed_reads_with_verified_sqlite_birth() -> Result<()> {
+-    use super::sqlite_fixture::{TerminalBehavior, TrustedFixture, VerifiedBirth};
++    run_socket_birth(SocketWitness::First).await
++}
++
++async fn run_socket_birth(witness: SocketWitness) -> Result<()> {
++    use super::sqlite_fixture::{PostCommitGate, TerminalBehavior, TrustedFixture, VerifiedBirth};
+ 
+     let descriptor = PathBuf::from(
+         std::env::var_os("PROTEUS_TEST_MIGRATED_TEXT_DESCRIPTOR")
+@@ -171,7 +212,17 @@ async fn ordinary_socket_send_and_committed_reads_with_verified_sqlite_birth() -
+     let seed = verified.seed().clone();
+     let destination = private_fixture_subdir(&artifacts, "destination")?;
+     let cwd = private_fixture_subdir(&artifacts, "workspace")?;
+-    let port = verified.create_port(&destination, TerminalBehavior::Lose)?;
++    let gate = witness.events_enabled().then(|| {
++        Arc::new(if witness.outcome_unknown() {
++            PostCommitGate::with_unavailable_readback()
++        } else {
++            PostCommitGate::default()
++        })
++    });
++    let terminal_behavior = gate.as_ref().map_or(TerminalBehavior::Lose, |gate| {
++        TerminalBehavior::HoldThenLose(gate.clone())
++    });
++    let port = verified.create_port(&destination, terminal_behavior)?;
+     let (config, catalog) = admitted_text_profile()?;
+     let selected = migrated_text_test_selection(&config, cwd.clone(), port.clone(), birth.clone())?;
+     let server =
+@@ -181,20 +232,32 @@ async fn ordinary_socket_send_and_committed_reads_with_verified_sqlite_birth() -
+         server.storage.is_none() && server.runtime.session_store().is_none(),
+         "socket fixture must not own a legacy storage service"
+     );
+-    run_socket_client(
++    let watch_gate =
++        gate.map(|gate| tokio::spawn(selected_stream::wait_gate(gate, artifacts.clone())));
++    let client = run_socket_client(
+         &artifacts,
+         &server,
+         cwd.join("admitted-text"),
+         &birth,
+         SEND_TEXT,
+-        None,
++        witness,
+     )
+-    .await?;
++    .await;
++    if let Some(task) = watch_gate {
++        if client.is_err() {
++            task.abort();
++        } else {
++            task.await??;
++        }
++    }
++    client?;
+ 
+     let owner = port
+         .opened()?
+         .ok_or_else(|| anyhow::anyhow!("client did not send an accepted Turn"))?;
+     let live = server.runtime.conversation_snapshot().await?;
++    let (writes, readbacks) = port.counts();
++    assert_eq!((writes, readbacks), (1, 1));
+     server.shutdown().await;
+     drop(server);
+     drop(port);
+@@ -206,18 +269,23 @@ async fn ordinary_socket_send_and_committed_reads_with_verified_sqlite_birth() -
+         cold.revision.history_revision,
+         birth.boundary.history_revision + 1
+     );
+-    assert_eq!(cold.revision.history_revision, live.revision);
+     assert_eq!(cold.input.display_text(), SEND_TEXT);
+     assert_eq!(cold.output.text, OUTCOME);
+     assert_eq!(cold.output.metadata["secret"], "[REDACTED]");
+-    assert_eq!(
+-        cold.history,
+-        proteus_session_semantics::redacted_history(&live.messages)?
+-    );
++    if witness.outcome_unknown() {
++        assert_eq!(live.revision, birth.boundary.history_revision);
++        assert_eq!(live.messages, seed.conversation.messages);
++    } else {
++        assert_eq!(cold.revision.history_revision, live.revision);
++        assert_eq!(
++            cold.history,
++            proteus_session_semantics::redacted_history(&live.messages)?
++        );
++    }
+     assert!(cold.history.starts_with(&seed.conversation.messages));
+     assert_eq!(cold.history.len(), seed.conversation.messages.len() + 2);
+ 
+-    let proof = json!({
++    let mut proof = json!({
+         "transport": "authenticated actual TCP loopback; existing HTTP router",
+         "session_id": birth.session_id, "scope": birth.scope, "log_id": birth.log_id,
+         "generation": birth.generation, "base_seal_sha256": birth.base_seal_sha256,
+@@ -230,9 +298,15 @@ async fn ordinary_socket_send_and_committed_reads_with_verified_sqlite_birth() -
+         "record_sha256": cold.record_sha256, "body_sha256": cold.body_sha256,
+         "cold_history_messages_sha256": storage_value_etag(&serde_json::to_value(&cold.history)?)?,
+     });
+-    std::fs::write(
+-        artifacts.join("socket-receipt.json"),
+-        serde_json::to_vec_pretty(&proof)?,
+-    )?;
++    let report = if witness.events_enabled() {
++        proof["phase"] = json!(witness.phase());
++        proof["physical_finish_calls"] = json!(writes);
++        proof["same_operation_readback_calls"] = json!(readbacks);
++        proof["live_history_matches_cold"] = json!(!witness.outcome_unknown());
++        "socket-sse-receipt.json"
++    } else {
++        "socket-receipt.json"
++    };
++    std::fs::write(artifacts.join(report), serde_json::to_vec_pretty(&proof)?)?;
+     Ok(())
+ }
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_restart.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_restart.rs
+index 3663f07..f625ab5 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_restart.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_restart.rs
+@@ -62,7 +62,7 @@ async fn ordinary_socket_send_continues_verified_sqlite_suffix() -> Result<()> {
+         cwd.join("admitted-text"),
+         &birth,
+         FOLLOWUP,
+-        Some("restart"),
++        SocketWitness::Restart,
+     )
+     .await;
+     let live = server.runtime.conversation_snapshot().await;
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_stream.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_stream.rs
+new file mode 100644
+index 0000000..2b9682c
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_stream.rs
+@@ -0,0 +1,25 @@
++//! Test endpoints use the same authenticated socket and exact selected SQLite
++//! destination as ordinary /send; a host-side peer independently reads SSE.
++use super::*;
++
++#[path = "migrated_text_socket_terminal_gate.rs"]
++mod gate;
++
++pub(super) async fn wait_gate(
++    terminal: Arc<super::super::sqlite_fixture::PostCommitGate>,
++    artifacts: PathBuf,
++) -> Result<()> {
++    gate::watch_gate(terminal, artifacts).await
++}
++
++#[tokio::test]
++#[ignore = "requires a verified SQLite birth and separate loopback SSE client"]
++async fn selected_socket_events_reconnect_after_recovered_sqlite_terminal() -> Result<()> {
++    run_socket_birth(SocketWitness::SseRecovered).await
++}
++
++#[tokio::test]
++#[ignore = "requires a verified SQLite birth and separate loopback SSE client"]
++async fn selected_socket_events_refuse_reconnect_when_readback_is_unavailable() -> Result<()> {
++    run_socket_birth(SocketWitness::SseUnknown).await
++}
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index 4166099..3dbaf4b 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -196,6 +196,7 @@ where
+         let allowed = match (&method, path.as_str()) {
+             (&Method::POST, "/send") => true,
+             (&Method::GET, "/conversation" | "/history") => fixture.reads_enabled,
++            (&Method::GET, "/events") => fixture.events_enabled,
+             _ => false,
+         };
+         if !allowed {

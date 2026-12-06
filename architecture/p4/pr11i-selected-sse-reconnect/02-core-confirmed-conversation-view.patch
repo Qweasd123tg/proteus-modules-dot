@@ -1,0 +1,232 @@
+diff --git a/crates/proteus-core/src/app_server/conversation.rs b/crates/proteus-core/src/app_server/conversation.rs
+index 88890bf..94188ba 100644
+--- a/crates/proteus-core/src/app_server/conversation.rs
++++ b/crates/proteus-core/src/app_server/conversation.rs
+@@ -8,7 +8,7 @@ impl AppServerHandle {
+         Ok(ConversationView::new(
+             self.session_id(),
+             env!("CARGO_PKG_VERSION"),
+-            self.runtime.conversation_snapshot().await?,
++            self.runtime.confirmed_conversation_snapshot().await?,
+         ))
+     }
+ }
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+index 2ef1ae7..a297884 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+@@ -502,6 +502,14 @@ async fn verified_sqlite_send(without_readback: bool) -> Result<()> {
+         "rejected HTTP input reached the SQLite writer"
+     );
+ 
++    let confirmed_seed = server.conversation_view().await?.conversation;
++    assert_eq!(confirmed_seed.revision, birth.boundary.history_revision);
++    assert_eq!(confirmed_seed.messages, seed.conversation.messages);
++    assert_eq!(
++        confirmed_seed.model_context,
++        seed.conversation.model_context
++    );
++
+     let request = json!({"id":COMMAND_ID,"text":INPUT,"session_dir":alias});
+     let mut events = gate.as_ref().map(|_| server.events.subscribe());
+     let (response, held_commit) = if let Some(gate) = gate {
+@@ -516,6 +524,14 @@ async fn verified_sqlite_send(without_readback: bool) -> Result<()> {
+             ready = tokio::time::timeout(DEADLINE, gate.wait_committed()) => ready?,
+         }
+         assert_eq!(port.counts(), (1, 0));
++        assert!(
++            server
++                .conversation_view()
++                .await
++                .expect_err("direct view must refuse while a real durable ACK is held")
++                .to_string()
++                .contains("turn in progress")
++        );
+         let owner = port
+             .opened()?
+             .ok_or_else(|| anyhow::anyhow!("post-commit gate did not have a SQLite attempt"))?;
+@@ -572,6 +588,14 @@ async fn verified_sqlite_send(without_readback: bool) -> Result<()> {
+         );
+         assert_eq!(live.revision, birth.boundary.history_revision);
+         assert!(continuation.is_empty());
++        assert!(
++            server
++                .conversation_view()
++                .await
++                .expect_err("do not expose rolled-back history as the latest committed view")
++                .to_string()
++                .contains("outcome is unconfirmed")
++        );
+         no_terminal_output(events.as_mut().expect("post-commit event witness"))?;
+     } else {
+         let StdioOutput::Response {
+@@ -592,6 +616,7 @@ async fn verified_sqlite_send(without_readback: bool) -> Result<()> {
+         assert_eq!(continuation.len(), 2);
+         assert_eq!(continuation[0].display_text(), INPUT);
+         assert_ne!(continuation[1].display_text(), OUTPUT);
++        assert_eq!(server.conversation_view().await?.conversation, live);
+     }
+     assert_eq!(port.counts(), (1, 1));
+     let owner = port
+diff --git a/crates/proteus-core/src/core/runtime/admission.rs b/crates/proteus-core/src/core/runtime/admission.rs
+index 96b7c57..f5d317a 100644
+--- a/crates/proteus-core/src/core/runtime/admission.rs
++++ b/crates/proteus-core/src/core/runtime/admission.rs
+@@ -65,7 +65,7 @@ impl AgentRuntime {
+         if let Some(migrated) = &self.session.migrated_text {
+             super::migrated_text_profile::validate_input(&input, options)?;
+             anyhow::ensure!(
+-                migrated.next.lock().await.is_some(),
++                migrated.ready().await,
+                 "migrated text fixture must be reopened before another Turn"
+             );
+         }
+diff --git a/crates/proteus-core/src/core/runtime/conversation.rs b/crates/proteus-core/src/core/runtime/conversation.rs
+index b3bfcbb..7dbe8f9 100644
+--- a/crates/proteus-core/src/core/runtime/conversation.rs
++++ b/crates/proteus-core/src/core/runtime/conversation.rs
+@@ -3,7 +3,7 @@ use crate::{
+     contracts::{ConversationReader, ConversationSnapshot},
+     model_standard::CanonicalMessage,
+ };
+-use anyhow::Result;
++use anyhow::{Context, Result, ensure};
+ use async_trait::async_trait;
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+@@ -14,6 +14,32 @@ impl super::AgentRuntime {
+     pub async fn conversation_snapshot(&self) -> Result<ConversationSnapshot> {
+         self.session.conversation_reader().read().await
+     }
++
++    /// Transport-facing read. For a selected destination, do not serve
++    /// in-turn observations or the rolled-back resident prefix as latest.
++    /// The normal Workflow read capability intentionally remains unchanged.
++    pub(crate) async fn confirmed_conversation_snapshot(&self) -> Result<ConversationSnapshot> {
++        let Some(selected) = &self.session.migrated_text else {
++            return self.conversation_snapshot().await;
++        };
++        // This is a read, not a request to wait, start, or recover a Turn.
++        // A transport may already hold its admission/finalization guard.
++        let _settled = self
++            .session
++            .run_lock
++            .try_lock()
++            .map_err(|_| anyhow::anyhow!("selected conversation has a turn in progress"))?;
++        let confirmed = selected
++            .confirmed_boundary()
++            .await
++            .context("selected conversation outcome is unconfirmed; reopen required")?;
++        let snapshot = self.conversation_snapshot().await?;
++        ensure!(
++            snapshot.revision == confirmed.history_revision,
++            "selected conversation differs from its confirmed revision"
++        );
++        Ok(snapshot)
++    }
+ }
+ 
+ impl super::SessionState {
+diff --git a/crates/proteus-core/src/core/runtime/migrated_text_session.rs b/crates/proteus-core/src/core/runtime/migrated_text_session.rs
+index 111c4b1..94ae483 100644
+--- a/crates/proteus-core/src/core/runtime/migrated_text_session.rs
++++ b/crates/proteus-core/src/core/runtime/migrated_text_session.rs
+@@ -45,7 +45,44 @@ impl MigratedTextSelection {
+ pub(super) struct MigratedTextSession {
+     pub(super) profile: MigratedTextProfile,
+     pub(super) port: Arc<dyn MigratedTextStore>,
+-    pub(super) next: Mutex<Option<StorageRevision>>,
++    progress: Mutex<MigratedTextProgress>,
++}
++
++#[derive(Clone, Copy)]
++enum MigratedTextProgress {
++    Ready(StorageRevision),
++    Unconfirmed,
++    Confirmed(StorageRevision),
++}
++
++impl MigratedTextSession {
++    pub(super) async fn ready(&self) -> bool {
++        matches!(*self.progress.lock().await, MigratedTextProgress::Ready(_))
++    }
++
++    pub(super) async fn begin_turn(&self) -> Result<StorageRevision> {
++        let mut progress = self.progress.lock().await;
++        let MigratedTextProgress::Ready(predecessor) = *progress else {
++            anyhow::bail!("migrated text fixture must be reopened before another Turn");
++        };
++        // An attempted admission can have been written even if its ACK
++        // was lost. Never restore a writable/read-latest state in-process.
++        *progress = MigratedTextProgress::Unconfirmed;
++        Ok(predecessor)
++    }
++
++    pub(super) async fn publish_confirmed(&self, receipt: StorageRevision) {
++        *self.progress.lock().await = MigratedTextProgress::Confirmed(receipt);
++    }
++
++    pub(super) async fn confirmed_boundary(&self) -> Option<StorageRevision> {
++        match *self.progress.lock().await {
++            MigratedTextProgress::Ready(origin) | MigratedTextProgress::Confirmed(origin) => {
++                Some(origin)
++            }
++            MigratedTextProgress::Unconfirmed => None,
++        }
++    }
+ }
+ 
+ impl MigratedTextSelection {
+@@ -85,7 +122,7 @@ impl MigratedTextSelection {
+                 port: self.port,
+                 // One first-turn witness per verified cold admission. On any
+                 // uncertainty, a new independently verified reopen is needed.
+-                next: Mutex::new(Some(birth.boundary)),
++                progress: Mutex::new(MigratedTextProgress::Ready(birth.boundary)),
+             },
+             seed,
+         ))
+diff --git a/crates/proteus-core/src/core/runtime/turn.rs b/crates/proteus-core/src/core/runtime/turn.rs
+index 5d3ec74..c65559a 100644
+--- a/crates/proteus-core/src/core/runtime/turn.rs
++++ b/crates/proteus-core/src/core/runtime/turn.rs
+@@ -242,9 +242,7 @@ impl AgentRuntime {
+                 &base,
+                 &reserved.message,
+             )?;
+-            let predecessor = selected.next.lock().await.take().ok_or_else(|| {
+-                anyhow::anyhow!("migrated text fixture must be reopened before another Turn")
+-            })?;
++            let predecessor = selected.begin_turn().await?;
+             let attempt = Arc::new(
+                 MigratedTextAttempt::open(
+                     Arc::clone(&selected.port),
+@@ -611,14 +609,23 @@ impl AgentRuntime {
+                         !replace && candidate.compactions.is_empty() && messages.starts_with(base),
+                         "migrated text Turn cannot replace or compact history"
+                     );
++                    let selected = self.session.migrated_text.as_ref().ok_or_else(|| {
++                        anyhow::anyhow!("migrated text Turn lost its selected destination")
++                    })?;
+                     let revision = attempt
+                         .finish(messages[base.len()..].to_vec(), candidate.output.clone())
+                         .await?;
+-                    *self.session.history.lock().await = messages;
+-                    self.session.history_revision.store(
+-                        revision.history_revision,
+-                        std::sync::atomic::Ordering::SeqCst,
+-                    );
++                    {
++                        let mut history = self.session.history.lock().await;
++                        *history = messages;
++                        self.session.history_revision.store(
++                            revision.history_revision,
++                            std::sync::atomic::Ordering::SeqCst,
++                        );
++                    }
++                    // Only the exact physical ACK/recovered receipt can
++                    // publish a new bound read. The run lock remains held.
++                    selected.publish_confirmed(revision).await;
+                     return Ok(candidate.output);
+                 }
+                 self.commit_history_update(
