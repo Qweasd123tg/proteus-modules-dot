@@ -1,0 +1,182 @@
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -207,6 +207,33 @@
+     }
+ }
+ 
++// Only for this selected, append-only text display. An append preserves every
++// older row and either increases the count or projects no new row. The stream
++// nonce also distinguishes server incarnations that happen to have equal counts.
++#[cfg(any(test, feature = "private-conversation"))]
++fn selected_display_revision(stream_id: &str, total: usize) -> String {
++    format!("selected-history:{stream_id}:{total}")
++}
++
++#[cfg(any(test, feature = "private-conversation"))]
++fn selected_wire_tail(
++    stream_id: &str,
++    rows: &[AppTranscriptMessage],
++) -> (
++    Vec<AppTranscriptMessage>,
++    Option<proteus_contracts::app_protocol::AppTranscriptCursor>,
++) {
++    let before = rows
++        .len()
++        .saturating_sub(crate::app_server::ARCHIVED_TRANSCRIPT_TAIL);
++    let cursor = proteus_contracts::app_protocol::AppTranscriptCursor {
++        revision: selected_display_revision(stream_id, rows.len()),
++        before,
++        base: None,
++    };
++    (rows[before..].to_vec(), Some(cursor))
++}
++
+ impl AppEventPublisher {
+     pub(in crate::app_server) fn completed_history(&self) -> Option<Arc<CompletedTranscript>> {
+         self.0
+@@ -233,15 +260,7 @@
+                 .transcript_history()
+                 .map_err(|_| anyhow!("selected history projection unavailable"))?;
+             anyhow::ensure!(history.cursor.is_none(), "selected history is not resident");
+-            // This scope only appends plain text. A display append either
+-            // retains the exact old rows (blank text) or increases their
+-            // count; there is no clear, compaction or archive refresh. The
+-            // existing stream nonce also rejects another server incarnation.
+-            let revision = format!(
+-                "selected-history:{}:{}",
+-                view.stream_id,
+-                history.messages.len()
+-            );
++            let revision = selected_display_revision(&view.stream_id, history.messages.len());
+             (history, revision)
+         };
+         anyhow::ensure!(
+@@ -264,6 +283,57 @@
+         })
+     }
+ 
++    /// Caller has already excluded an in-flight turn. Capture identity,
++    /// sequence and the immutable confirmed history together. Do not use
++    /// session_snapshot(): it materializes all rows and includes live progress.
++    #[cfg(any(test, feature = "private-conversation"))]
++    pub(in crate::app_server) fn selected_wire_snapshot(&self) -> Result<AppSessionSnapshot> {
++        let (mut snapshot, history) = {
++            let view = self.0.view.lock().expect("session view lock");
++            let history = view.transcript_history()?;
++            anyhow::ensure!(history.cursor.is_none(), "selected history is not resident");
++            anyhow::ensure!(!view.run_is_active(), "selected snapshot is not settled");
++            (
++                AppSessionSnapshot {
++                    session_id: view.session_id,
++                    stream_id: view.stream_id.clone(),
++                    seq: view.seq,
++                    root_thread_id: view.progress.thread_id(),
++                    transcript: Vec::new(),
++                    history: None,
++                    execution: view.execution.clone(),
++                },
++                history,
++            )
++        };
++        (snapshot.transcript, snapshot.history) =
++            selected_wire_tail(&snapshot.stream_id, &history.messages);
++        Ok(snapshot)
++    }
++
++    /// A delayed reader can be observing A after B has completed. Use only
++    /// the confirmed event it already holds, not the publisher's latest rows.
++    #[cfg(any(test, feature = "private-conversation"))]
++    pub(in crate::app_server) fn selected_published_wire_snapshot(
++        event: &AppSessionSnapshot,
++    ) -> Result<AppSessionSnapshot> {
++        anyhow::ensure!(event.history.is_none(), "selected history is not resident");
++        anyhow::ensure!(
++            event.execution.active.is_none(),
++            "selected snapshot is not settled"
++        );
++        let (transcript, history) = selected_wire_tail(&event.stream_id, &event.transcript);
++        Ok(AppSessionSnapshot {
++            session_id: event.session_id,
++            stream_id: event.stream_id.clone(),
++            seq: event.seq,
++            root_thread_id: event.root_thread_id,
++            transcript,
++            history,
++            execution: event.execution.clone(),
++        })
++    }
++
+     pub(in crate::app_server) fn refresh_history(
+         &self,
+         expected: &Arc<CompletedTranscript>,
+--- a/crates/proteus-core/src/app_server/events/tests.rs
++++ b/crates/proteus-core/src/app_server/events/tests.rs
+@@ -66,6 +66,68 @@
+     assert_eq!(appended.messages[49].text, "102");
+ }
+ 
++#[test]
++fn selected_wire_snapshots_preserve_the_captured_revision_and_only_clone_the_tail() {
++    use crate::model_standard::{CanonicalMessage, MessageRole};
++
++    let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
++    let mut previous_event: Option<(proteus_contracts::app_protocol::AppSessionSnapshot, String)> =
++        None;
++    for total in [0_usize, 50, 51, 101] {
++        let rows = (0..total)
++            .map(|i| CanonicalMessage::text(MessageRole::User, i.to_string()))
++            .collect::<Vec<_>>();
++        publisher.finish_progress(Ok(crate::app_server::transcript_messages_owned(rows).into()));
++        let full = publisher.session_snapshot().unwrap();
++        assert!(full.history.is_none());
++        assert_eq!(full.transcript.len(), total);
++
++        let wire = publisher.selected_wire_snapshot().unwrap();
++        let from_event = AppEventPublisher::selected_published_wire_snapshot(&full).unwrap();
++        assert_eq!(
++            serde_json::to_value(&wire).unwrap(),
++            serde_json::to_value(from_event).unwrap()
++        );
++
++        let cursor = wire.history.as_ref().unwrap();
++        let start = total.saturating_sub(crate::app_server::ARCHIVED_TRANSCRIPT_TAIL);
++        let latest = publisher
++            .selected_history_page(None, Some(&cursor.revision))
++            .unwrap();
++        assert_eq!(cursor.before, start);
++        assert!(cursor.base.is_none());
++        assert_eq!(latest.total, total);
++        assert_eq!(latest.start, start);
++        assert_eq!(cursor.revision, latest.revision);
++        assert_eq!(wire.transcript.len(), total - start);
++        assert_eq!(
++            serde_json::to_value(&wire.transcript).unwrap(),
++            serde_json::to_value(&latest.messages).unwrap()
++        );
++        let prior = publisher
++            .selected_history_page(Some(cursor.before), Some(&cursor.revision))
++            .unwrap();
++        assert_eq!(prior.start + prior.messages.len(), cursor.before);
++        assert_eq!(
++            serde_json::to_value(&prior.messages).unwrap(),
++            serde_json::to_value(&full.transcript[prior.start..start]).unwrap()
++        );
++
++        if let Some((old, revision)) = previous_event.take() {
++            let delayed = AppEventPublisher::selected_published_wire_snapshot(&old).unwrap();
++            assert_eq!(delayed.history.unwrap().revision, revision);
++            assert_eq!(delayed.seq, old.seq);
++            assert_ne!(revision, cursor.revision);
++            assert!(
++                publisher
++                    .selected_history_page(None, Some(&revision))
++                    .is_err()
++            );
++        }
++        previous_event = Some((full, cursor.revision.clone()));
++    }
++}
++
+ #[tokio::test]
+ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
+     let (queue, receiver) = watch::channel(QueuedMessagesSnapshot::default());
