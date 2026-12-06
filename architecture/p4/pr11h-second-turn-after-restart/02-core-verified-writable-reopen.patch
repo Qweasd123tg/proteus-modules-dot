@@ -1,0 +1,401 @@
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_cold.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_cold.rs
+index 5d53c48..68bb785 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_cold.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_cold.rs
+@@ -1,14 +1,19 @@
+-//! Fresh process, synthetic only. Reopens an independently pinned, already
+-//! committed suffix; never assembles an AgentRuntime or selects a writer.
++//! Fresh process, synthetic only. Reopen a pinned committed suffix for
++//! observation, or hand over its checked quiescent head to one selected writer.
++//! No Workflow, model, legacy storage or runtime is constructed here.
+ use std::{
+     fs::{self, File},
+     io::Read,
+     path::{Path, PathBuf},
++    sync::Arc,
+ };
+ 
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+-    contracts::{ConversationSnapshot, ConversationView, ModelCallOrigin, StorageRevision},
++    contracts::{
++        ConversationSnapshot, ConversationView, ModelCallOrigin, ModelContextObservation,
++        StorageConversation, StorageRevision, storage_value_etag,
++    },
+     domain::{AgentOutput, RecordId, SessionId},
+     model_standard::CanonicalMessage,
+     storage::journal::{JournalEntry, ModelResponseOutcome},
+@@ -20,15 +25,20 @@ use serde::Deserialize;
+ use serde_json::json;
+ use uuid::Uuid;
+ 
++use crate::core::MigratedTextBirth;
++
+ use super::{
+     VerifiedFixturePaths,
+-    sqlite_fixture::{TrustedFixture, VerifiedBirth},
++    sqlite_fixture::{
++        ColdAttempt, SqliteFixturePort, TerminalBehavior, TrustedFixture, VerifiedBirth,
++    },
+ };
+ 
+ #[derive(Deserialize)]
+ // Accept extra diagnostic fields in the externally pinned positive send
+ // report, but do not use them to choose a path or resolve any authority.
+ struct SealedSuffix {
++    transport: Option<String>,
+     scope: Uuid,
+     log_id: Uuid,
+     generation: Uuid,
+@@ -40,19 +50,42 @@ struct SealedSuffix {
+     terminal_operation_id: RecordId,
+     birth_boundary: StorageRevision,
+     cold_boundary: StorageRevision,
+-    live_history_revision: u64,
++    live_history_revision: Option<u64>,
+     old_messages: usize,
+     appended_messages: usize,
+-    one_ordinary_send: bool,
+-    exact_cold_history_matches: bool,
++    one_ordinary_send: Option<bool>,
++    exact_cold_history_matches: Option<bool>,
++    // Native PR11g real TCP receipt pins the exact history and outcome.
++    cold_history_messages_sha256: Option<String>,
++    typed_output: Option<AgentOutput>,
+     cold_fact_kinds: Vec<String>,
+     record_sha256: String,
+     body_sha256: String,
+ }
+ 
++impl SealedSuffix {
++    fn has_direct_tcp_witness(&self) -> bool {
++        self.transport.as_deref() == Some("authenticated actual TCP loopback; existing HTTP router")
++            && self.live_history_revision.is_none()
++            && self.one_ordinary_send.is_none()
++            && self.exact_cold_history_matches.is_none()
++            && self.cold_history_messages_sha256.is_some()
++            && self.typed_output.is_some()
++    }
++
++    fn has_prior_in_process_witness(&self) -> bool {
++        self.transport.is_none()
++            && self.live_history_revision == Some(self.cold_boundary.history_revision)
++            && self.one_ordinary_send == Some(true)
++            && self.exact_cold_history_matches == Some(true)
++            && self.cold_history_messages_sha256.is_none()
++            && self.typed_output.is_none()
++    }
++}
++
+ struct ColdController {
+-    snapshot: ConversationView,
+-    typed_output: AgentOutput,
++    attempt: ColdAttempt,
++    model_context: Vec<ModelContextObservation>,
+ }
+ 
+ impl ColdController {
+@@ -73,13 +106,11 @@ impl ColdController {
+                 && suffix.canonical_seed_sha256 == birth.canonical_seed_sha256
+                 && birth.canonical_seed_sha256 == expected_base_seed
+                 && suffix.birth_boundary == birth.boundary
+-                && suffix.one_ordinary_send
+-                && suffix.exact_cold_history_matches
++                && (suffix.has_direct_tcp_witness() || suffix.has_prior_in_process_witness())
+                 && suffix.birth_boundary.session_seq == 0
+                 && suffix.cold_boundary.session_seq == 1
+                 && birth.boundary.history_revision.checked_add(1)
+-                    == Some(suffix.cold_boundary.history_revision)
+-                && suffix.cold_boundary.history_revision == suffix.live_history_revision,
++                    == Some(suffix.cold_boundary.history_revision),
+             "cold origin/suffix does not match the independently selected receipt"
+         );
+ 
+@@ -105,6 +136,15 @@ impl ColdController {
+                 && cold.history.starts_with(&seed.messages),
+             "confirmed cold suffix differs from the recorded HTTP turn"
+         );
++        if let (Some(history_sha), Some(output)) =
++            (&suffix.cold_history_messages_sha256, &suffix.typed_output)
++        {
++            ensure!(
++                storage_value_etag(&serde_json::to_value(&cold.history)?)? == *history_sha
++                    && cold.output == *output,
++                "cold history/output differs from the independently pinned real TCP receipt"
++            );
++        }
+ 
+         // The carrier's read functions already check the whole physical
+         // prefix. Fold actual root model observations, not a repeat inference
+@@ -185,16 +225,8 @@ impl ColdController {
+         paths.verify(db_sha256)?;
+ 
+         Ok(Self {
+-            snapshot: ConversationView::new(
+-                birth.session_id,
+-                env!("CARGO_PKG_VERSION"),
+-                ConversationSnapshot {
+-                    revision: cold.revision.history_revision,
+-                    messages: cold.history,
+-                    model_context: context.snapshot(),
+-                },
+-            ),
+-            typed_output: cold.output,
++            attempt: cold,
++            model_context: context.snapshot(),
+         })
+     }
+ }
+@@ -240,6 +272,37 @@ impl PinnedDatabase {
+             .context("cold SQLite main fingerprint mismatch")?;
+         Ok(())
+     }
++
++    // This helper is called only under the exact old-slot writer lease
++    // acquired by SqliteConversationWriter::open, which already validates
++    // format, incarnation, schema and every root/terminal/fact in its prefix.
++    fn confirm_quiescent_head(&self, expected: StorageRevision) -> Result<()> {
++        let sqlite = record_store::sqlite_rows::open_pinned(&self.main)?;
++        sqlite.execute_batch("PRAGMA trusted_schema=OFF;")?;
++        let actual = sqlite.query_row(
++            "SELECT h.sequence,h.history_revision,
++                    (SELECT count(*) FROM journal),
++                    (SELECT count(*) FROM conversation_open),
++                    (SELECT count(*) FROM conversation_open WHERE previous_seq>=h.sequence)
++               FROM conversation_head AS h WHERE h.singleton=1",
++            [],
++            |row| {
++                Ok((
++                    row.get::<_, i64>(0)?,
++                    row.get::<_, i64>(1)?,
++                    row.get::<_, i64>(2)?,
++                    row.get::<_, i64>(3)?,
++                    row.get::<_, i64>(4)?,
++                ))
++            },
++        )?;
++        let seq = i64::try_from(expected.session_seq)?;
++        ensure!(
++            actual == (seq, i64::try_from(expected.history_revision)?, seq, seq, 0),
++            "restart destination head is not the exact quiescent committed suffix"
++        );
++        Ok(())
++    }
+ }
+ 
+ fn regular(path: &Path) -> Result<u64> {
+@@ -272,9 +335,15 @@ fn env(name: &str) -> Result<String> {
+     std::env::var(name).with_context(|| format!("missing trusted fixture environment: {name}"))
+ }
+ 
+-#[test]
+-#[ignore = "requires already-written, read-only verified SQLite HTTP fixture"]
+-fn verified_migrated_text_reopens_committed_destination_without_dispatch() -> Result<()> {
++struct TrustedRestartInputs {
++    origin: VerifiedBirth,
++    destination: PathBuf,
++    suffix: SealedSuffix,
++    expected_base_seed: String,
++    db_sha256: String,
++}
++
++fn load_trusted_inputs() -> Result<TrustedRestartInputs> {
+     let descriptor = PathBuf::from(env("PROTEUS_TEST_MIGRATED_TEXT_DESCRIPTOR")?);
+     ensure!(
+         regular(&descriptor)? <= 1 << 20,
+@@ -295,16 +364,114 @@ fn verified_migrated_text_reopens_committed_destination_without_dispatch() -> Re
+         1 << 20,
+         &env("PROTEUS_TEST_MIGRATED_TEXT_COLD_RECEIPT_SHA256")?,
+     )?)?;
+-    let db_sha256 = env("PROTEUS_TEST_MIGRATED_TEXT_COLD_DB_SHA256")?;
++    Ok(TrustedRestartInputs {
++        origin: birth,
++        destination,
++        suffix,
++        expected_base_seed: env("PROTEUS_TEST_MIGRATED_TEXT_SEED_SHA256")?,
++        db_sha256: env("PROTEUS_TEST_MIGRATED_TEXT_COLD_DB_SHA256")?,
++    })
++}
++
++pub(super) struct RestartedFixture {
++    pub verified: VerifiedBirth,
++    pub port: Arc<SqliteFixturePort>,
++    pub prior: RestartPrior,
++}
++
++pub(super) struct RestartPrior {
++    pub opened_id: RecordId,
++    pub execution_id: Uuid,
++    pub terminal_operation_id: RecordId,
++    pub cold_boundary: StorageRevision,
++    pub record_sha256: String,
++    pub body_sha256: String,
++    pub original_seed_sha256: String,
++    pub database_sha256: String,
++}
++
++pub(super) fn open_verified_restart_from_env(
++    terminal: TerminalBehavior,
++    before_writer: impl FnOnce(&MigratedTextBirth, &ColdAttempt) -> Result<()>,
++) -> Result<RestartedFixture> {
++    let TrustedRestartInputs {
++        origin,
++        destination,
++        suffix,
++        expected_base_seed,
++        db_sha256,
++    } = load_trusted_inputs()?;
++    ensure!(
++        suffix.has_direct_tcp_witness(),
++        "writable restart requires the original real TCP receipt"
++    );
+     let cold = ColdController::reopen(
+-        &birth,
++        &origin,
+         &destination,
+         &suffix,
+-        &env("PROTEUS_TEST_MIGRATED_TEXT_SEED_SHA256")?,
++        &expected_base_seed,
+         &db_sha256,
+     )?;
+-    let history =
+-        crate::app_server::transcript::transcript_messages(&cold.snapshot.conversation.messages);
++    before_writer(&origin.birth(), &cold.attempt)?;
++    let paths = PinnedDatabase::new(&destination, suffix.scope, suffix.log_id)?;
++    let mut seed = origin.seed().clone();
++    seed.conversation = StorageConversation {
++        revision: suffix.cold_boundary,
++        messages: cold.attempt.history,
++        model_context: cold.model_context,
++    };
++    seed.last_history_turn = Some(cold.attempt.turn_id);
++    // Legacy UsageProjection remains as origin data. Suffix fact envelopes
++    // have no original usage timestamps; do not invent them. The admitted
++    // runtime consumes only canonical messages, context and history revision.
++    let (verified, port) =
++        origin.open_verified_restart(&destination, suffix.cold_boundary, seed, terminal, || {
++            paths.verify(&db_sha256)?;
++            paths.confirm_quiescent_head(suffix.cold_boundary)
++        })?;
++    Ok(RestartedFixture {
++        verified,
++        port,
++        prior: RestartPrior {
++            opened_id: suffix.opened_id,
++            execution_id: suffix.execution_id,
++            terminal_operation_id: suffix.terminal_operation_id,
++            cold_boundary: suffix.cold_boundary,
++            record_sha256: suffix.record_sha256,
++            body_sha256: suffix.body_sha256,
++            original_seed_sha256: suffix.canonical_seed_sha256,
++            database_sha256: db_sha256,
++        },
++    })
++}
++
++#[test]
++#[ignore = "requires already-written, read-only verified SQLite HTTP fixture"]
++fn verified_migrated_text_reopens_committed_destination_without_dispatch() -> Result<()> {
++    let TrustedRestartInputs {
++        origin,
++        destination,
++        suffix,
++        expected_base_seed,
++        db_sha256,
++    } = load_trusted_inputs()?;
++    let cold = ColdController::reopen(
++        &origin,
++        &destination,
++        &suffix,
++        &expected_base_seed,
++        &db_sha256,
++    )?;
++    let history = crate::app_server::transcript::transcript_messages(&cold.attempt.history);
++    let snapshot = ConversationView::new(
++        suffix.session_id,
++        env!("CARGO_PKG_VERSION"),
++        ConversationSnapshot {
++            revision: cold.attempt.revision.history_revision,
++            messages: cold.attempt.history,
++            model_context: cold.model_context,
++        },
++    );
+     let report = json!({
+         "scope":suffix.scope, "log_id":suffix.log_id, "generation":suffix.generation,
+         "session_id":suffix.session_id, "canonical_seed_sha256":suffix.canonical_seed_sha256,
+@@ -313,7 +480,7 @@ fn verified_migrated_text_reopens_committed_destination_without_dispatch() -> Re
+         "birth_boundary":suffix.birth_boundary, "cold_boundary":suffix.cold_boundary,
+         "cold_fact_kinds":suffix.cold_fact_kinds, "record_sha256":suffix.record_sha256,
+         "body_sha256":suffix.body_sha256, "database_sha256":db_sha256,
+-        "conversation":cold.snapshot, "history":history, "typed_output":cold.typed_output,
++        "conversation":snapshot, "history":history, "typed_output":cold.attempt.output,
+         "resumed_writer":false, "provider_or_workflow_launched":false,
+     });
+     println!("PROTEUS_MIGRATED_TEXT_COLD_RESULT={report}");
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
+index aa379cf..8ff1d48 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
+@@ -227,14 +227,41 @@ impl VerifiedBirth {
+         Ok(self.port(destination, writer, terminal))
+     }
+ 
+-    #[allow(dead_code)]
+-    pub fn open_port(
++    // Bind an advanced runtime predecessor, never change the immutable
++    // physical birth. The exact closed head is checked while holding the
++    // existing logical-slot lease; no contender can advance it afterwards.
++    pub fn open_verified_restart(
+         &self,
+         destination: &Path,
++        previous: StorageRevision,
++        seed: StorageResumeState,
+         terminal: TerminalBehavior,
+-    ) -> Result<Arc<SqliteFixturePort>> {
+-        let writer = sqlite::SqliteConversationWriter::open(destination, &self.binding)?;
+-        Ok(self.port(destination, writer, terminal))
++        verify_under_lease: impl FnOnce() -> Result<()>,
++    ) -> Result<(Self, Arc<SqliteFixturePort>)> {
++        ensure!(
++            self.birth.boundary.session_seq.checked_add(1) == Some(previous.session_seq)
++                && self.birth.boundary.history_revision.checked_add(1)
++                    == Some(previous.history_revision)
++                && seed.conversation.revision == previous
++                && seed
++                    .conversation
++                    .messages
++                    .starts_with(&self.seed.conversation.messages)
++                && seed.interrupted_turns.is_empty(),
++            "invalid checked restart predecessor or history"
++        );
++        let mut birth = self.birth.clone();
++        birth.boundary = previous;
++        birth.canonical_seed_sha256 = storage_value_etag(&serde_json::to_value(&seed)?)?;
++        let advanced = Self {
++            birth,
++            binding: self.binding.clone(),
++            seed,
++        };
++        let writer = sqlite::SqliteConversationWriter::open(destination, &advanced.binding)?;
++        verify_under_lease()?;
++        let port = advanced.port(destination, writer, terminal);
++        Ok((advanced, port))
+     }
+ 
+     fn port(
+@@ -339,6 +366,7 @@ impl VerifiedBirth {
+             bail!("selected fixture lost its opened configuration");
+         };
+         Ok(ColdAttempt {
++            turn_id: agent.turn_id,
+             opened_config_snapshot: opened.config_snapshot,
+             owner,
+             predecessor: previous,
+@@ -442,6 +470,7 @@ enum Fact {
+ }
+ 
+ pub(super) struct ColdAttempt {
++    pub turn_id: crate::domain::TurnId,
+     pub opened_config_snapshot: Value,
+     pub owner: AttemptOwner,
+     pub predecessor: StorageRevision,
