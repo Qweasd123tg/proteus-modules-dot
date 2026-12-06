@@ -1,0 +1,448 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index b85e5f9..37de129 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -475,3 +475,289 @@ fn prepared_bundle_cold_process_reader() {
+         serde_json::from_reader(fs::File::open(oracle_file).unwrap()).unwrap();
+     oracle.assert_matches(PreparedSessionBundle::open_prepared_receipt(&dir, &sha).unwrap());
+ }
++
++#[test]
++fn independently_pinned_bundle_revalidates_under_reacquired_stock_fence_without_activation() {
++    use std::{collections::BTreeSet, ffi::OsString, fs::TryLockError};
++
++    fn names(dir: &Path) -> BTreeSet<OsString> {
++        fs::read_dir(dir)
++            .unwrap()
++            .map(|e| e.unwrap().file_name())
++            .collect()
++    }
++
++    for kind in backends() {
++        let dest = tempfile::Builder::new()
++            .permissions(PermissionsExt::from_mode(0o700))
++            .tempdir()
++            .unwrap();
++        let dir = dest.path().canonicalize().unwrap();
++        let mut donor = Fixture::new(kind);
++        let image = store_fixture_image(&donor);
++        donor.append(vec![image]);
++        let session = donor.descriptor.session.clone();
++        let generation = donor.lease.generation;
++        let slot = donor.descriptor.local_path.as_deref().unwrap();
++        let snapshot_at = |service: &StorageService| {
++            let Res::Snapshot { snapshot } = service
++                .execute(Req::OpenSnapshot {
++                    session: session.clone(),
++                })
++                .unwrap()
++            else {
++                panic!("missing stock snapshot")
++            };
++            snapshot
++        };
++        let original = snapshot_at(&donor.service);
++        let records = stock_records(&donor.service, &original);
++        let resume = donor
++            .service
++            .execute(Req::Resume {
++                lease: donor.lease.clone(),
++            })
++            .unwrap();
++        assert!(matches!(&resume, Res::Resumed {state} if state.conversation.messages.len() == 1));
++        assert_eq!(records.len(), 1);
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: original.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++
++        let slot_parent = slot.parent().unwrap();
++        let initial_siblings = names(slot_parent);
++        let lock = fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(record_store::ownership_path(slot).unwrap())
++            .unwrap();
++        // Expectations survive in the caller. No digest or seal is learned from
++        // the directory subsequently presented to the second service.
++        let (pin, base, audit) = {
++            let producer = StorageService::new(kind);
++            let first = producer
++                .fence_legacy_source_for_audit(generation, &original)
++                .unwrap();
++            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
++            let pair = first.stage_session_bundle(&dir).unwrap();
++            let seals = pair.seals_for(&first).unwrap();
++            (
++                pair.save_prepared_receipt(&first, &dir).unwrap(),
++                seals.resume_base.to_owned(),
++                seals.ordered_audit.to_owned(),
++            )
++        };
++        lock.try_lock()
++            .expect("producer released the old physical slot");
++        lock.unlock().unwrap();
++        {
++            let verifier = StorageService::new(kind);
++            // Reacquire using the legacy stock coordinates; no carried first
++            // fence, retained producer pin object, authority marker or new lease.
++            let second = verifier.fence_legacy_source(generation, &original).unwrap();
++            let proof = second.verify_prepared_handoff(&dir, &pin).unwrap();
++            assert_eq!(proof.session(), &original.session);
++            assert_eq!(proof.generation(), generation);
++            assert_eq!(proof.revision(), original.revision);
++            assert_eq!(proof.content_sha256(), original.content_sha256);
++            assert_eq!(proof.receipt_sha256(), pin);
++            assert_eq!(proof.resume_base_seal(), base);
++            assert_eq!(proof.ordered_audit_seal(), audit);
++            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
++        }
++        lock.try_lock()
++            .expect("verifier released the same stock slot");
++        lock.unlock().unwrap();
++        assert_eq!(names(slot_parent), initial_siblings);
++        assert_eq!(
++            names(&dir),
++            [
++                "resume-base.sqlite",
++                "ordered-audit.sqlite",
++                "prepared-bundle.json"
++            ]
++            .into_iter()
++            .map(OsString::from)
++            .collect()
++        );
++
++        // First ordinary caller after both guards: no selected runtime, no
++        // migration marker, identical generation, old history and attachment.
++        let stock = StorageService::new(kind);
++        let reopened = snapshot_at(&stock);
++        assert_eq!(reopened.session, original.session);
++        assert_eq!(reopened.revision, original.revision);
++        assert_eq!(reopened.content_sha256, original.content_sha256);
++        assert_eq!(stock_records(&stock, &reopened), records);
++        assert_eq!(
++            stock
++                .execute(Req::ReleaseSnapshot { snapshot: reopened })
++                .unwrap(),
++            Res::Done
++        );
++        let Res::Writer { lease, revision } = stock
++            .execute(Req::AcquireWriter {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("ordinary stock owner unavailable after private preflight")
++        };
++        assert_eq!(revision, original.revision);
++        assert_eq!(lease.generation, generation);
++        assert_eq!(
++            stock
++                .execute(Req::Resume {
++                    lease: lease.clone()
++                })
++                .unwrap(),
++            resume
++        );
++        let Res::BlobData { blob, data_base64 } = stock
++            .execute(Req::ReadBlobByHash {
++                session,
++                sha256: PIXEL_ID.into(),
++                max_bytes: 1024,
++            })
++            .unwrap()
++        else {
++            panic!("stock attachment missing after private preflight")
++        };
++        assert_eq!(blob.sha256, PIXEL_ID);
++        assert_eq!(data_base64, PIXEL_BASE64);
++        assert_eq!(
++            stock.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++    }
++}
++
++#[test]
++fn stock_metadata_cas_invalidates_prepared_handoff_even_when_journal_and_value_match() {
++    for kind in backends() {
++        let dest = tempfile::Builder::new()
++            .permissions(PermissionsExt::from_mode(0o700))
++            .tempdir()
++            .unwrap();
++        let dir = dest.path().canonicalize().unwrap();
++        let mut donor = Fixture::new(kind);
++        donor.append(vec![crate::tests::text("stored before settings update")]);
++        let session = donor.descriptor.session.clone();
++        let generation = donor.lease.generation;
++        let value = serde_json::json!({"profile":"frozen"});
++        let cas = |service: &StorageService, lease, expected_etag| {
++            let Res::Metadata {
++                document: Some(doc),
++            } = service
++                .execute(Req::CompareExchangeMetadata {
++                    lease,
++                    operation_id: uuid::Uuid::new_v4(),
++                    key: SETTINGS_KEY.into(),
++                    expected_etag,
++                    value: Some(value.clone()),
++                })
++                .unwrap()
++            else {
++                panic!("ordinary settings CAS did not commit")
++            };
++            doc
++        };
++        let before = cas(&donor.service, donor.lease.clone(), None);
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("missing original journal boundary")
++        };
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++        let pin = {
++            let producer = StorageService::new(kind);
++            let guard = producer
++                .fence_legacy_source_for_audit(generation, &snapshot)
++                .unwrap();
++            guard
++                .stage_session_bundle(&dir)
++                .unwrap()
++                .save_prepared_receipt(&guard, &dir)
++                .unwrap()
++        };
++        let editor = StorageService::new(kind);
++        let Res::Writer { lease, revision } = editor
++            .execute(Req::AcquireWriter {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("missing ordinary settings writer")
++        };
++        assert_eq!(lease.generation, generation);
++        assert_eq!(revision, snapshot.revision);
++        // Same JSON value and content-addressed object, but a genuinely new
++        // operation receipt and etag are durable and must not be discarded.
++        let after = cas(&editor, lease.clone(), Some(before.etag.clone()));
++        assert_eq!(after.value, before.value);
++        assert_ne!(after.etag, before.etag);
++        assert_eq!(
++            editor.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++        drop(editor);
++        let verifier = StorageService::new(kind);
++        {
++            // This succeeds only if journal digest, generation and cutoff match.
++            let guard = verifier.fence_legacy_source(generation, &snapshot).unwrap();
++            let error = guard
++                .verify_prepared_handoff(&dir, &pin)
++                .err()
++                .expect("stale settings receipt must not pass");
++            assert_eq!(
++                error.to_string(),
++                "current auxiliary content differs from prepared bundle"
++            );
++        }
++        assert_eq!(
++            verifier
++                .execute(Req::ReadMetadata {
++                    session,
++                    key: SETTINGS_KEY.into()
++                })
++                .unwrap(),
++            Res::Metadata {
++                document: Some(after)
++            }
++        );
++    }
++}
+diff --git a/storage/session-storage/src/service/handoff/base.rs b/storage/session-storage/src/service/handoff/base.rs
+index 56b164a..84c8ff6 100644
+--- a/storage/session-storage/src/service/handoff/base.rs
++++ b/storage/session-storage/src/service/handoff/base.rs
+@@ -252,6 +252,29 @@ impl ResumeBasePin {
+ }
+ 
+ impl ResumeBase {
++    /// The journal hash is not a fingerprint of side files. Compare the complete
++    /// staged key set and its bytes with the inventory of the *current* donor.
++    /// The inventory streams donor files; never join an archived name to its path.
++    pub(super) fn verify_current_auxiliary(&self, source: &FencedLegacySource) -> Result<()> {
++        let inventory = source.auxiliary_inventory()?;
++        ensure!(
++            inventory.files.len() == self.auxiliary.len(),
++            "prepared and current auxiliary inventories differ"
++        );
++        for (relative, current) in inventory.files {
++            let staged = self
++                .auxiliary
++                .get(relative_key(&relative)?)
++                .context("current auxiliary file absent from prepared bundle")?;
++            ensure!(
++                staged.len() as u64 == current.bytes
++                    && crate::io::sha256_matches(staged, &current.sha256),
++                "current auxiliary content differs from prepared bundle"
++            );
++        }
++        Ok(())
++    }
++
+     /// Logical key lookup only. No extraction to paths on the filesystem.
+     pub(super) fn auxiliary(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+         Ok(self.auxiliary.get(relative_key(path)?).cloned())
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt.rs b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+index b7d0481..2ad85c4 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+@@ -15,6 +15,8 @@ use std::{
+ };
+ use uuid::Uuid;
+ 
++mod fenced;
++
+ const FILE: &str = "prepared-bundle.json";
+ const MAX_BYTES: usize = 256 << 10;
+ 
+@@ -102,6 +104,12 @@ impl PreparedSessionBundle {
+         destination: &Path,
+         expected_sha256: &str,
+     ) -> Result<OpenedSessionBundle> {
++        Self::read_prepared_pins(destination, expected_sha256)?.open(destination)
++    }
++
++    // Parse only after validating the independent digest. Both the cold reader
++    // and the fenced recheck derive identical role-specific pins.
++    fn read_prepared_pins(destination: &Path, expected_sha256: &str) -> Result<Self> {
+         ensure!(
+             is_digest(expected_sha256),
+             "invalid expected receipt digest"
+@@ -132,10 +140,9 @@ impl PreparedSessionBundle {
+             revision: receipt.source_revision,
+             content_sha256: receipt.source_content_sha256,
+         };
+-        Self {
++        Ok(Self {
+             base: ResumeBasePin::from_verified_origin(&origin, &receipt.resume_base_seal)?,
+             audit: OrderedAuditPin::from_verified_origin(&origin, &receipt.ordered_audit_seal)?,
+-        }
+-        .open(destination)
++        })
+     }
+ }
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs
+new file mode 100644
+index 0000000..28200bf
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced.rs
+@@ -0,0 +1,75 @@
++//! Observations for a possible future handoff, not a decision to activate it.
++//! There is no independent owner, persistence, routing, or write API here.
++use super::{FencedLegacySource, PreparedSessionBundle};
++use anyhow::{Result, ensure};
++use proteus_contracts::contracts::session_storage::{SessionLocator, StorageRevision};
++use std::path::Path;
++use uuid::Uuid;
++
++/// Cannot be retained beyond the actual old writer fence. This attests to
++/// two verified files at verification time, not to a mutable path in future.
++#[must_use]
++pub(in crate::service::handoff) struct FencedPreparedHandoff<'f> {
++    source: &'f FencedLegacySource,
++    receipt_sha256: String,
++    resume_base_seal: String,
++    ordered_audit_seal: String,
++}
++
++impl FencedLegacySource {
++    /// Start with a cold, independently pinned receipt; do not trust in-memory
++    /// staging state, a donor path from a file, or the receiver's own claims.
++    pub(in crate::service::handoff) fn verify_prepared_handoff(
++        &self,
++        destination: &Path,
++        expected_sha256: &str,
++    ) -> Result<FencedPreparedHandoff<'_>> {
++        let pins = PreparedSessionBundle::read_prepared_pins(destination, expected_sha256)?;
++        ensure!(
++            !destination.starts_with(self.session_dir().canonicalize()?),
++            "prepared handoff must be outside the donor slot"
++        );
++        let seals = pins.seals_for(self)?;
++        // Drop the bounded base before the audit fold. No extra copy of the
++        // donor files or vector of the ordered journal records is retained.
++        {
++            let base = pins.base.open(destination)?;
++            ensure!(
++                base.state == self.resume,
++                "prepared resume differs from current stock fold"
++            );
++            base.verify_current_auxiliary(self)?;
++        }
++        pins.audit.verify(destination)?;
++        Ok(FencedPreparedHandoff {
++            source: self,
++            receipt_sha256: expected_sha256.to_owned(),
++            resume_base_seal: seals.resume_base.to_owned(),
++            ordered_audit_seal: seals.ordered_audit.to_owned(),
++        })
++    }
++}
++
++impl FencedPreparedHandoff<'_> {
++    pub(in crate::service::handoff) fn session(&self) -> &SessionLocator {
++        &self.source.origin.session
++    }
++    pub(in crate::service::handoff) fn generation(&self) -> Uuid {
++        self.source.origin.generation
++    }
++    pub(in crate::service::handoff) fn revision(&self) -> StorageRevision {
++        self.source.origin.revision
++    }
++    pub(in crate::service::handoff) fn content_sha256(&self) -> &str {
++        &self.source.origin.content_sha256
++    }
++    pub(in crate::service::handoff) fn receipt_sha256(&self) -> &str {
++        &self.receipt_sha256
++    }
++    pub(in crate::service::handoff) fn resume_base_seal(&self) -> &str {
++        &self.resume_base_seal
++    }
++    pub(in crate::service::handoff) fn ordered_audit_seal(&self) -> &str {
++        &self.ordered_audit_seal
++    }
++}
