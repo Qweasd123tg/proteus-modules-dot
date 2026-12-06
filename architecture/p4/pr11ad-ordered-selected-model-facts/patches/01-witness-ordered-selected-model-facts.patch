@@ -1,0 +1,221 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs b/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs
+index dddfa8c0f8349e78b1c872f7059057e451706fff..a1245cb4e15229d58b2dd194ae57fce82b8b8345 100644
+--- a/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs
++++ b/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs
+@@ -116,6 +116,17 @@ impl Workflow for CompactBetweenCalls {
+ 
+ #[tokio::test]
+ async fn ordinary_chat_samples_again_from_acknowledged_compaction() -> Result<()> {
++    confirmed_trace().await?;
++    Ok(())
++}
++
++#[tokio::test]
++async fn selected_model_facts_fold_at_the_confirmed_checkpoint_position() -> Result<()> {
++    let (facts, input) = confirmed_trace().await?;
++    crate::core::session_store::migrated_text::assert_ordered_context(&facts, &input).await
++}
++
++async fn confirmed_trace() -> Result<(Vec<crate::core::JournalRecord>, CanonicalMessage)> {
+     let root = tempfile::tempdir()?;
+     let config_path = root.path().join("config.toml");
+     let config = AppConfig::default();
+@@ -191,6 +202,7 @@ async fn ordinary_chat_samples_again_from_acknowledged_compaction() -> Result<()
+     assert!(old_storage.upgrade().is_none());
+     let reopened = SessionStore::open(crate::test_support::storage(root.path()), session_dir)?;
+     assert_eq!(reopened.conversation_snapshot()?, snapshot);
+-    assert_eq!(reopened.load_records()?, records);
+-    Ok(())
++    let mut confirmed = reopened.load_records()?;
++    assert_eq!(confirmed, records);
++    Ok((confirmed.split_off(confirmed_prefix.len()), user.clone()))
+ }
+diff --git a/crates/proteus-core/src/core/session_store/migrated_text.rs b/crates/proteus-core/src/core/session_store/migrated_text.rs
+index 50973e2f9852856ea1279d3a73baf19332b746d3..a4cd6f9f775a24fbfe22769655450d87c58d531c 100644
+--- a/crates/proteus-core/src/core/session_store/migrated_text.rs
++++ b/crates/proteus-core/src/core/session_store/migrated_text.rs
+@@ -406,8 +406,12 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+     encode_bounded_body(&value)
+ }
+ 
++#[cfg(test)]
++pub(crate) use tests::ordered_fold::assert_ordered_context;
++
+ #[cfg(test)]
+ mod tests {
++    pub(super) mod ordered_fold;
+     use super::*;
+     use proteus_contracts::{
+         domain::{AgentTask, ExecutionId},
+@@ -423,6 +427,8 @@ mod tests {
+ 
+     #[derive(Default)]
+     struct Fake {
++        capture: Option<Mutex<Vec<JournalEntry>>>,
++        session: Option<SessionId>,
+         actions: Mutex<Vec<&'static str>>,
+         terminal: Mutex<Option<TerminalAck>>,
+         existing: bool,
+@@ -433,7 +439,7 @@ mod tests {
+     #[async_trait]
+     impl MigratedTextStore for Fake {
+         fn session_id(&self) -> SessionId {
+-            SESSION
++            self.session.unwrap_or(SESSION)
+         }
+ 
+         async fn open_attempt(
+@@ -466,6 +472,11 @@ mod tests {
+             };
+             self.actions.lock().await.push(label);
+             ensure!(!self.lose_fact_ack, "simulated lost fact ACK");
++            if let Some(capture) = &self.capture {
++                let mut entries = capture.lock().await;
++                ensure!(expected_fact_count == entries.len() as u64 && label == "journal");
++                entries.push(serde_json::from_value(kind["entry"].clone())?);
++            }
+             Ok(FactAck {
+                 owner,
+                 fact,
+diff --git a/crates/proteus-core/src/core/session_store/migrated_text/tests/ordered_fold.rs b/crates/proteus-core/src/core/session_store/migrated_text/tests/ordered_fold.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e159174d99465415b9a3bbd96930dc6b56aa47f5
+--- /dev/null
++++ b/crates/proteus-core/src/core/session_store/migrated_text/tests/ordered_fold.rs
+@@ -0,0 +1,136 @@
++//! Bridge an ordinary, independently reopened checkpoint to an in-memory
++//! selected fact trace. No selected replacement checkpoint is written here.
++use super::*;
++use proteus_contracts::{
++    contracts::ModelContextObservation::{HistoryCompacted, Usage},
++    storage::journal::{HistoryMutationKind, JournalRecord},
++};
++use proteus_session_semantics::ModelContextProjection;
++
++pub(crate) async fn assert_ordered_context(
++    records: &[JournalRecord],
++    input: &CanonicalMessage,
++) -> Result<()> {
++    let root = records
++        .iter()
++        .find(|r| matches!(r.entry, JournalEntry::TurnOpened(_)))
++        .unwrap();
++    let JournalEntry::TurnOpened(opened) = &root.entry else {
++        unreachable!()
++    };
++    let attribution = ExecutionAttribution::for_turn(
++        root.execution_id.unwrap(),
++        root.session_id,
++        root.thread_id.unwrap(),
++        root.turn_id.unwrap(),
++    );
++    let port = Arc::new(Fake {
++        session: Some(root.session_id),
++        capture: Some(Mutex::default()),
++        ..Default::default()
++    });
++    let attempt = MigratedTextAttempt::open(
++        port.clone(),
++        attribution,
++        StorageRevision {
++            session_seq: 0,
++            history_revision: opened.base_history_revision,
++        },
++        opened.clone(),
++        input,
++    )
++    .await?;
++    let mut projection = ModelContextProjection::current_only();
++    projection.apply(root);
++    let one = Usage {
++        total_tokens: 11,
++        last_tokens: 11,
++    };
++    let two = Usage {
++        total_tokens: 5,
++        last_tokens: 5,
++    };
++    let mut checkpoint = None;
++    let mut positions = Vec::new();
++    let captured = port.capture.as_ref().unwrap();
++    for record in records {
++        match &record.entry {
++            JournalEntry::HistoryMutated(h) if h.compaction.as_ref().is_some_and(|r| r.changed) => {
++                assert_eq!(h.mutation, HistoryMutationKind::Checkpoint);
++                assert_eq!(h.new_revision, h.previous_revision + 1);
++                assert_eq!(
++                    (record.session_id, record.thread_id, record.turn_id),
++                    (root.session_id, root.thread_id, root.turn_id)
++                );
++                assert_eq!(projection.snapshot(), [one.clone()]);
++                assert!(checkpoint.replace(record).is_none());
++                // This is the order of the *confirmed ordinary record*, not an ACK
++                // for a selected replacement (the installed writer rejects that).
++                positions.push(record.session_seq);
++                projection.apply(record);
++                assert_eq!(projection.snapshot(), [one.clone(), HistoryCompacted]);
++            }
++            JournalEntry::ModelRequestRecorded(_)
++            | JournalEntry::ModelResponseRecorded(_)
++            | JournalEntry::ContextRequestRecorded(_)
++            | JournalEntry::ContextResponseRecorded(_)
++            | JournalEntry::ModelMessageRecorded(_) => {
++                assert_eq!(
++                    (
++                        record.session_id,
++                        record.thread_id,
++                        record.turn_id,
++                        record.execution_id
++                    ),
++                    (
++                        root.session_id,
++                        root.thread_id,
++                        root.turn_id,
++                        root.execution_id
++                    )
++                );
++                attempt.record(attribution, record.entry.clone()).await?;
++                let entry = captured.lock().await.last().unwrap().clone();
++                assert_eq!(entry, record.entry);
++                match &entry {
++                    JournalEntry::ModelRequestRecorded(req) => {
++                        if let Some(cp) = checkpoint {
++                            let JournalEntry::HistoryMutated(h) = &cp.entry else {
++                                unreachable!()
++                            };
++                            assert_eq!(req.request.messages, h.messages);
++                        }
++                        positions.push(record.session_seq);
++                    }
++                    JournalEntry::ModelResponseRecorded(_) => positions.push(record.session_seq),
++                    _ => {}
++                }
++                // Fold the actual selected encoder's acknowledged model bytes, under
++                // the verified root identity, rather than synthetic usage counters.
++                projection.apply(&JournalRecord {
++                    entry,
++                    ..record.clone()
++                });
++            }
++            _ => {}
++        }
++    }
++    let [_, _, checkpoint_seq, _, _] = positions.as_slice() else {
++        panic!("wrong model/checkpoint trace")
++    };
++    let checkpoint = checkpoint.expect("missing confirmed checkpoint");
++    assert_eq!(*checkpoint_seq, checkpoint.session_seq);
++    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
++    assert_eq!(
++        projection.snapshot(),
++        [one.clone(), HistoryCompacted, two.clone()]
++    );
++    // Negative control: the old terminal-only effect applied a second time after
++    // exchange two creates a *new* marker; neighbouring-marker dedup cannot help.
++    projection.apply(checkpoint);
++    assert_eq!(
++        projection.snapshot(),
++        [one, HistoryCompacted, two, HistoryCompacted]
++    );
++    Ok(())
++}
