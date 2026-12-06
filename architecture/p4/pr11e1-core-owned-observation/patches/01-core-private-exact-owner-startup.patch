@@ -1,0 +1,756 @@
+diff --git a/crates/proteus-core/Cargo.toml b/crates/proteus-core/Cargo.toml
+index bef9db3..312a08a 100644
+--- a/crates/proteus-core/Cargo.toml
++++ b/crates/proteus-core/Cargo.toml
+@@ -14,7 +14,7 @@ required-features = ["local-aggregate-lab"]
+ 
+ [features]
+ # Matched private worker only; not part of the default slot authority table.
+-private-conversation = ["proteus-module-protocol/private-conversation"]
++private-conversation = ["proteus-module-protocol/private-conversation", "proteus-module-protocol/private-owner-resolution"]
+ local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab", "tokio/signal"]
+ # Native gate only: build with two approved, separately supplied aggregate workers.
+ local-aggregate-lab-pinned-fixtures = ["local-aggregate-lab"]
+diff --git a/crates/proteus-core/src/app_server/startup.rs b/crates/proteus-core/src/app_server/startup.rs
+index 6194774..8119568 100644
+--- a/crates/proteus-core/src/app_server/startup.rs
++++ b/crates/proteus-core/src/app_server/startup.rs
+@@ -1,3 +1,5 @@
++#[cfg(all(test, unix, feature = "private-conversation"))]
++mod e1_native;
+ #[cfg(all(test, feature = "private-conversation"))]
+ mod loaded_profile;
+ #[cfg(all(test, unix, feature = "private-conversation"))]
+@@ -36,6 +38,37 @@ pub(super) async fn launch_selected(
+     }
+ }
+ 
++#[cfg(feature = "private-conversation")]
++mod saved_owner;
++#[cfg(all(test, feature = "private-conversation"))]
++use saved_owner::observe_saved_http_owner;
++#[cfg(feature = "private-conversation")]
++pub(super) use saved_owner::{AdmittedSavedOwner, ObservedSavedHttp, inspect_http_saved_start};
++
++/// Decide which selector won, before consulting any storage or interpreting
++/// a path. An explicit request is strict, a relative preference is ignored.
++enum HttpStartTarget {
++    Explicit(PathBuf),
++    Preferred(PathBuf),
++    Fresh,
++    Latest,
++}
++
++fn http_start_target(
++    resume: Option<PathBuf>,
++    fresh: bool,
++    preferred: Option<PathBuf>,
++) -> Result<HttpStartTarget> {
++    match (resume, fresh) {
++        (Some(_), true) => anyhow::bail!("fresh session conflicts with explicit resume"),
++        (Some(path), false) => Ok(HttpStartTarget::Explicit(path)),
++        (None, true) => Ok(HttpStartTarget::Fresh),
++        (None, false) => Ok(preferred
++            .filter(|path| path.is_absolute())
++            .map_or(HttpStartTarget::Latest, HttpStartTarget::Preferred)),
++    }
++}
++
+ /// Select an initial HTTP handle without coupling the supervisor's default
+ /// workspace to a best-effort saved chat. Explicit CLI choices stay strict.
+ pub(super) async fn launch_http_selected(
+@@ -46,10 +79,20 @@ pub(super) async fn launch_http_selected(
+     fresh: bool,
+     preferred: Option<PathBuf>,
+ ) -> Result<(AppServerHandle, PathBuf)> {
+-    let Some(path) = preferred.filter(|p| p.is_absolute() && resume.is_none() && !fresh) else {
+-        let server = launch_selected(config.into(), cwd, config_path, resume, fresh).await?;
+-        let workspace = server.cwd.clone();
+-        return Ok((server, workspace));
++    let target = http_start_target(resume, fresh, preferred)?;
++    let path = match target {
++        HttpStartTarget::Preferred(path) => path,
++        ordinary => {
++            let fresh = matches!(ordinary, HttpStartTarget::Fresh);
++            let resume = if let HttpStartTarget::Explicit(path) = ordinary {
++                Some(path)
++            } else {
++                None
++            };
++            let server = launch_selected(config.into(), cwd, config_path, resume, fresh).await?;
++            let workspace = server.cwd.clone();
++            return Ok((server, workspace));
++        }
+     };
+ 
+     let config = Arc::new(config);
+diff --git a/crates/proteus-core/src/app_server/startup/e1_native.rs b/crates/proteus-core/src/app_server/startup/e1_native.rs
+new file mode 100644
+index 0000000..e260510
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/startup/e1_native.rs
+@@ -0,0 +1,215 @@
++//! Input is a synthetic fixture from the independent stock producer, not a
++//! user profile. Exercise the same pre-dispatch decision as the admitted HTTP
++//! startup path; do not execute either continuation or acquire a writer.
++use std::{
++    env, fs,
++    io::Read,
++    os::unix::fs::{OpenOptionsExt, PermissionsExt},
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::owner_resolution::{Backend, Init, Profile, Response, Sha256};
++use ring::digest::{Context as Hash, SHA256};
++use serde::Deserialize;
++use serde_json::{Value, json};
++use uuid::Uuid;
++
++use super::observe_saved_http_owner;
++use crate::{
++    contracts::SessionLocator,
++    core::{AppConfig, ModuleCatalog},
++    domain::PermissionMode,
++    process_adapters::{ProcessComponentConfig, ProcessExportConfig},
++};
++
++const COMPONENT: &str = "stock-fixture";
++const PIN: &str = "57f6aa44cf0f4ee2c0ffc6cc0dbcd02376f710cb5e78ffa85cba2913055ece9a";
++const PROFILE: &[u8] = br#"{"permission_mode":"normal","role_path":["primary","assistant"]}"#;
++
++#[derive(Deserialize)]
++struct StockRow {
++    session_dir: PathBuf,
++    session: SessionLocator,
++}
++
++#[derive(Deserialize)]
++struct Fixture {
++    backend: Backend,
++    config_root: PathBuf,
++    workspace_path: PathBuf,
++    prepared_root: PathBuf,
++    receiver_root: PathBuf,
++    retired: StockRow,
++    sibling: StockRow,
++}
++
++// The controller owns this synthetic test environment; the approved SHA is
++// independent of the path, fixture output and environment. No file is copied.
++fn pinned_worker() -> Result<PathBuf> {
++    ensure!(env::var("PROTEUS_E1_WORKER_SHA256")? == PIN);
++    let path = PathBuf::from(env::var_os("PROTEUS_E1_WORKER_ELF").context("missing worker")?);
++    ensure!(path.is_absolute() && path.as_os_str() == path.canonicalize()?.as_os_str());
++    let file = fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(&path)?;
++    let meta = file.metadata()?;
++    const LIMIT: u64 = 128 << 20;
++    ensure!(meta.is_file() && meta.len() <= LIMIT && meta.permissions().mode() & 0o022 == 0);
++    let mut file = file.take(LIMIT + 1);
++    let mut hash = Hash::new(&SHA256);
++    let mut buf = [0; 16384];
++    let mut size = 0;
++    loop {
++        let n = file.read(&mut buf)?;
++        if n == 0 {
++            break;
++        }
++        hash.update(&buf[..n]);
++        size += n as u64;
++    }
++    let actual: String = hash
++        .finish()
++        .as_ref()
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect();
++    ensure!(size == meta.len() && actual == PIN, "wrong worker image");
++    Ok(path)
++}
++
++async fn selected_export(
++    path: &Path,
++    descriptor: &Value,
++    backend: &str,
++) -> Result<ProcessExportConfig> {
++    fs::write(
++        path,
++        serde_json::to_vec(&json!({
++            "modules": {"session_storage": backend},
++            "components": {(COMPONENT): descriptor}
++        }))?,
++    )?;
++    let config = AppConfig::load(Some(path)).await?;
++    let id = config
++        .modules
++        .session_storage
++        .as_deref()
++        .context("no selected storage")?;
++    let catalog = ModuleCatalog::from_config(&config)?;
++    ensure!(catalog.components.len() == 1);
++    let component = &catalog.components[0];
++    ensure!(component.component_id() == COMPONENT);
++    component.export("session_storage", id)
++}
++
++fn refused(result: Result<Response>, expected: &str) {
++    let error = result.expect_err("rejection must not become a route");
++    assert!(format!("{error:#}").contains(expected), "{error:#}");
++}
++
++#[tokio::test]
++#[ignore = "requires pinned E0b stock worker and independent synthetic E1 controller"]
++async fn saved_stock_before_startup_selection() -> Result<()> {
++    let worker = pinned_worker()?;
++    let case: Fixture = serde_json::from_str(&env::var("PROTEUS_E1_CASE_JSON")?)?;
++    let (name, other) = match case.backend {
++        Backend::Jsonl => ("jsonl", Backend::Sqlite),
++        Backend::Sqlite => ("sqlite", Backend::Jsonl),
++    };
++    let init = Init {
++        backend: case.backend,
++        config_root: case.config_root.clone(),
++        workspace: case.workspace_path.clone(),
++        prepared_root: case.prepared_root,
++        receiver_root: case.receiver_root,
++        profile: Profile {
++            path: case.config_root.join("synthetic-profile.json"),
++            file_sha256: Sha256::of_bytes(PROFILE),
++            effective_sha256: Sha256::of_bytes(b"fixture: effective selected configuration"),
++            role_path: vec!["primary".into(), "assistant".into()],
++            permission: PermissionMode::Normal,
++        },
++    };
++    init.validate()?;
++    // Fixture catalog config is separate from the stored synthetic profile
++    // pins above; this does not prove production AppConfig→receipt binding.
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("stock.json");
++    let descriptor = json!({
++        "command": worker, "cwd": dir.path(), "env": {"LANG": "C"},
++        "handshake_timeout_ms": 5000, "exports": {"session_storage": {(name): {"timeout_ms": 5000}}}
++    });
++    let trusted: ProcessComponentConfig = serde_json::from_value(descriptor.clone())?;
++    let selected = selected_export(&path, &descriptor, name).await?;
++    let classify =
++        |selected: &ProcessExportConfig, init: &Init, row: &StockRow, id: Option<Uuid>| {
++            observe_saved_http_owner(selected, &trusted, init, &row.session_dir, id)
++        };
++    let (retired, sibling) = (&case.retired, &case.sibling);
++    assert_ne!(retired.session.session_id, sibling.session.session_id);
++    let mut legacy_exact = 0;
++    let mut committed_genesis = 0;
++    let mut uuid_refusals = 0;
++    for (row, foreign, expected) in [
++        (sibling, retired, Response::LegacyExact),
++        (retired, sibling, Response::CommittedGenesis),
++    ] {
++        for id in [None, Some(row.session.session_id)] {
++            let actual = classify(&selected, &init, row, id)?;
++            assert_eq!(actual, expected);
++            match actual {
++                Response::CommittedGenesis => committed_genesis += 1,
++                Response::LegacyExact => legacy_exact += 1,
++            }
++        }
++        refused(
++            classify(&selected, &init, row, Some(foreign.session.session_id)),
++            "saved session id differs from physical slot",
++        );
++        uuid_refusals += 1;
++    }
++    let mut changed = init.clone();
++    changed.profile.effective_sha256 =
++        Sha256::of_bytes(b"fixture: alternate selected configuration");
++    refused(
++        classify(
++            &selected,
++            &changed,
++            retired,
++            Some(retired.session.session_id),
++        ),
++        "owner does not match effective selected profile, roles or mode",
++    );
++    let mut changed_backend = init.clone();
++    changed_backend.backend = other;
++    refused(
++        classify(&selected, &changed_backend, sibling, None),
++        "stock owner observation: selected storage export does not match backend",
++    );
++    let mut descriptor_refusals = 0;
++    for (key, replacement) in [
++        ("args", json!(["--changed"])),
++        ("env", json!({"LANG": "POSIX"})),
++    ] {
++        let mut altered = descriptor.clone();
++        altered[key] = replacement;
++        let different = selected_export(&path, &altered, name).await?;
++        refused(
++            classify(&different, &init, sibling, None),
++            "stock owner observation: selected component differs from trusted descriptor",
++        );
++        descriptor_refusals += 1;
++    }
++    println!(
++        "\nE1_ROUTING_JSON={}",
++        json!({
++            "backend": name, "retired_uuid": retired.session.session_id, "sibling_uuid": sibling.session.session_id,
++            "operations": { "legacy_exact": legacy_exact, "committed_genesis": committed_genesis,
++                "uuid_refusals": uuid_refusals, "profile_refusals": 1, "backend_refusals": 1,
++                "descriptor_refusals": descriptor_refusals }
++        })
++    );
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/app_server/startup/saved_owner.rs b/crates/proteus-core/src/app_server/startup/saved_owner.rs
+new file mode 100644
+index 0000000..85d9dd1
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/startup/saved_owner.rs
+@@ -0,0 +1,114 @@
++//! Closed startup seam for a host with an independently admitted matched stock
++//! installation. No profile, environment variable or HTTP field opts into it.
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::owner_resolution::{Init, Response};
++use uuid::Uuid;
++
++use super::{HttpStartTarget, http_start_target};
++use crate::{
++    contracts::storage_value_etag,
++    core::{
++        AppConfig, ModuleCatalog, config_selection, config_store_root, physical_config_path,
++        saved_stock_observation,
++    },
++    process_adapters::{ProcessComponentConfig, ProcessExportConfig},
++};
++
++/// The stock component and pins come from trusted host assembly, not the
++/// ordinary profile, a saved slot name, an environment or the worker reply.
++/// A producer for real installations is separate from this internal entry.
++pub(in crate::app_server) struct AdmittedSavedOwner {
++    pub(in crate::app_server) component_id: String,
++    pub(in crate::app_server) component: ProcessComponentConfig,
++    pub(in crate::app_server) init: Init,
++}
++
++/// Neither variant is a writer lease, a confirmed receiver, or proof that
++/// this address will still identify the same occupant when a writer opens.
++pub(in crate::app_server) enum ObservedSavedHttp {
++    LegacyExact(PathBuf, Option<Uuid>),
++    MustRouteNew(PathBuf, Option<Uuid>),
++}
++
++/// No catalog search for an alternative slot and no ordinary storage Open.
++/// This is also the exact non-async boundary exercised with both real workers.
++pub(super) fn observe_saved_http_owner(
++    selected: &ProcessExportConfig,
++    trusted: &ProcessComponentConfig,
++    init: &Init,
++    saved: &Path,
++    expected_id: Option<Uuid>,
++) -> Result<Response> {
++    let request = saved_stock_observation::request(init, saved, expected_id)?;
++    selected.observe_matched_stock(trusted, init, &request)
++}
++
++/// Resolve only an explicitly admitted saved-target startup. Unlike ordinary
++/// preferred-tab startup, errors cannot fall back to latest. A caller must
++/// compare the exact opened identity and owning lease before continuing a
++/// legacy result; a committed result needs the real verified receiver.
++pub(in crate::app_server) async fn inspect_http_saved_start(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: PathBuf,
++    resume: Option<PathBuf>,
++    fresh: bool,
++    preferred: Option<PathBuf>,
++    expected_id: Option<Uuid>,
++    admitted: AdmittedSavedOwner,
++) -> Result<ObservedSavedHttp> {
++    let saved = match http_start_target(resume, fresh, preferred)? {
++        HttpStartTarget::Explicit(path) | HttpStartTarget::Preferred(path) => path,
++        HttpStartTarget::Fresh | HttpStartTarget::Latest => {
++            anyhow::bail!("private stock observation requires an exact saved target")
++        }
++    };
++    tokio::task::spawn_blocking(move || {
++        let init = &admitted.init;
++        init.validate()?;
++        let profile = &init.profile;
++        ensure!(
++            cwd.as_os_str() == init.workspace.as_os_str()
++                && config_store_root(&config_path).as_os_str() == init.config_root.as_os_str()
++                && physical_config_path(&config_path).as_os_str() == profile.path.as_os_str()
++                && config_selection(&config_path)? == profile.role_path
++                && config.permissions.mode == profile.permission,
++            "startup coordinates or selected roles differ from admitted stock profile"
++        );
++        // AppConfig serde omits the resolved tool boundary; this is the same
++        // domain and preimage as the loaded-profile witness, including None.
++        let effective = storage_value_etag(&serde_json::to_value((
++            "proteus-loaded-profile/v0",
++            &config,
++            &config.behavior_tools,
++        ))?)?;
++        ensure!(
++            effective == profile.effective_sha256.as_str(),
++            "startup effective profile differs from admitted stock profile"
++        );
++        let module_id = config
++            .modules
++            .session_storage
++            .as_deref()
++            .context("no session storage module selected for observation")?;
++        // Local, declarative catalog only. No discovery, normal storage
++        // connection, model or alternative component is launched here.
++        let catalog = ModuleCatalog::from_config(&config)?;
++        let component = catalog
++            .components
++            .iter()
++            .find(|candidate| candidate.component_id() == admitted.component_id)
++            .context("admitted stock component is not present in the loaded catalog")?;
++        let selected = component.export("session_storage", module_id)?;
++        let observed =
++            observe_saved_http_owner(&selected, &admitted.component, init, &saved, expected_id)?;
++        Ok(match observed {
++            Response::LegacyExact => ObservedSavedHttp::LegacyExact(saved, expected_id),
++            Response::CommittedGenesis => ObservedSavedHttp::MustRouteNew(saved, expected_id),
++        })
++    })
++    .await
++    .context("saved HTTP owner observation task failed")?
++}
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index 6ec79ab..2a2921b 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -41,6 +41,8 @@ pub(crate) use runtime::MigratedTextBirth;
+ pub(crate) use runtime::{MigratedTextSeedStore, migrated_text_test_selection};
+ #[cfg(test)]
+ pub(crate) use session_store::migrated_text as migrated_text_test_port;
++#[cfg(feature = "private-conversation")]
++pub(crate) mod saved_stock_observation;
+ mod session_journal;
+ mod session_store;
+ mod tool_orchestrator;
+diff --git a/crates/proteus-core/src/core/saved_stock_observation.rs b/crates/proteus-core/src/core/saved_stock_observation.rs
+new file mode 100644
+index 0000000..b4172e1
+--- /dev/null
++++ b/crates/proteus-core/src/core/saved_stock_observation.rs
+@@ -0,0 +1,110 @@
++//! Translate a saved stock tab into a private observation, never a storage open.
++//! The caller supplies the same physical roots it admitted for the matched
++//! worker. A spelling match is not proof of ownership; only the worker can
++//! inspect its pinned stock metadata and classify that slot.
++
++use std::path::{Component, Path, PathBuf};
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::owner_resolution::{Init, Request};
++use uuid::Uuid;
++
++use super::session_store::encode_resolved_workspace_path;
++
++pub(crate) fn request(
++    admitted: &Init,
++    saved: &Path,
++    expected_session_id: Option<Uuid>,
++) -> Result<Request> {
++    fn exact_root(path: &Path) -> bool {
++        path.is_absolute()
++            && !path.as_os_str().as_encoded_bytes().contains(&0)
++            && !path.components().any(|c| c == Component::ParentDir)
++            && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
++    }
++
++    ensure!(
++        exact_root(&admitted.config_root) && exact_root(&admitted.workspace),
++        "invalid admitted stock coordinates"
++    );
++    let basename = saved
++        .file_name()
++        .and_then(|s| s.to_str())
++        .context("missing exact saved stock basename")?;
++    let expected = admitted
++        .config_root
++        .join("sessions")
++        .join(encode_resolved_workspace_path(&admitted.workspace)?)
++        .join(basename);
++    // Path equality normalizes redundant separators, '.' and trailing slashes.
++    // A saved public selector is an exact descriptor, not a path expression.
++    ensure!(
++        expected.as_os_str() == saved.as_os_str(),
++        "saved directory differs from the selected stock slot"
++    );
++    Request::saved_basename(basename, expected_session_id)
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn admitted() -> Init {
++        // Nothing below these coordinates needs to exist.
++        serde_json::from_value(json!({
++            "backend": "sqlite", "config_root": "/cfg", "workspace": "/proj/a|b",
++            "prepared_root": "/stage", "receiver_root": "/receiver",
++            "profile": {"path": "/cfg/profile", "file_sha256": "0".repeat(64),
++                "effective_sha256": "1".repeat(64), "role_path": ["default"], "permission": "normal"}
++        })).unwrap()
++    }
++
++    #[test]
++    fn saved_stock_request_keeps_the_exact_slot_and_optional_uuid() {
++        let admitted = admitted();
++        let saved = Path::new("/cfg/sessions/proj|a%7Cb/0000000042");
++        let id = Uuid::from_u128(42);
++        for expected in [None, Some(id)] {
++            assert_eq!(
++                request(&admitted, saved, expected).unwrap(),
++                Request::saved_basename("0000000042", expected).unwrap()
++            );
++        }
++    }
++
++    #[test]
++    fn saved_stock_request_rejects_directory_aliases_and_foreign_coordinates() {
++        let admitted = admitted();
++        for saved in [
++            "0000000042",
++            "/other/sessions/proj|a%7Cb/0000000042",
++            "/cfg/sessions/other/0000000042",
++            "/cfg/sessions/proj|a%7cb/0000000042",
++            "/cfg/sessions/proj|a%7Cb/0000000042/journal.jsonl",
++            "/cfg/other/../sessions/proj|a%7Cb/0000000042",
++            "/cfg/./sessions/proj|a%7Cb/0000000042",
++            "/cfg//sessions/proj|a%7Cb/0000000042",
++            "/cfg/sessions/proj|a%7Cb/0000000042/",
++            "/cfg/sessions/proj|a%7Cb/0000000042/.",
++            "/cfg/sessions/proj|a%7Cb/42",
++            "/cfg/sessions/proj|a%7Cb/000000000x",
++        ] {
++            assert!(
++                request(&admitted, Path::new(saved), None).is_err(),
++                "{saved}"
++            );
++        }
++    }
++
++    #[test]
++    fn saved_stock_request_never_normalizes_the_admitted_roots() {
++        let mut admitted = admitted();
++        let saved = Path::new("/cfg/sessions/proj|a%7Cb/0000000042");
++        admitted.workspace = "/proj/./a|b".into();
++        assert!(request(&admitted, saved, None).is_err());
++        admitted.workspace = "/proj/a|b".into();
++        admitted.config_root = "/cfg/".into();
++        assert!(request(&admitted, saved, None).is_err());
++    }
++}
+diff --git a/crates/proteus-core/src/core/session_store.rs b/crates/proteus-core/src/core/session_store.rs
+index a67ed95..073fe70 100644
+--- a/crates/proteus-core/src/core/session_store.rs
++++ b/crates/proteus-core/src/core/session_store.rs
+@@ -34,6 +34,8 @@ pub(crate) use remote::{
+         transcript_role,
+     },
+ };
++#[cfg(feature = "private-conversation")]
++pub(in crate::core) use workspace_dir::encode_resolved_workspace_path;
+ pub use workspace_dir::{decode_workspace_path, encode_workspace_path};
+ pub(crate) mod read_cache {
+     pub(crate) use super::remote::view::RemoteCacheSource as SourceFingerprint;
+diff --git a/crates/proteus-core/src/core/session_store/workspace_dir.rs b/crates/proteus-core/src/core/session_store/workspace_dir.rs
+index 0cc6b86..9b954a8 100644
+--- a/crates/proteus-core/src/core/session_store/workspace_dir.rs
++++ b/crates/proteus-core/src/core/session_store/workspace_dir.rs
+@@ -6,6 +6,11 @@ const ROOT_WORKSPACE_DIR: &str = "%2F";
+ 
+ pub fn encode_workspace_path(path: &Path) -> Result<String> {
+     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
++    encode_resolved_workspace_path(&path)
++}
++
++/// Encode an already resolved workspace without consulting the filesystem.
++pub(in crate::core) fn encode_resolved_workspace_path(path: &Path) -> Result<String> {
+     if !path.is_absolute() {
+         bail!("workspace path must be absolute: {}", path.display());
+     }
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index d26972b..d0245cb 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -23,6 +23,9 @@ use super::sandbox::{resolve_process_cwd, resolve_sandbox};
+ 
+ const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+ 
++#[cfg(feature = "private-conversation")]
++mod stock_owner_observer;
++
+ #[cfg(any(test, feature = "local-aggregate-lab"))]
+ mod record_store_client;
+ #[cfg(any(test, feature = "local-aggregate-lab"))]
+@@ -258,6 +261,23 @@ impl ProcessComponentConfig {
+         self.sandbox.validate(path)
+     }
+ 
++    fn connect_broker(
++        &self,
++        process: ProcessSpec,
++        binding: ProcessComponentBinding,
++    ) -> Result<ComponentBroker> {
++        ComponentBroker::connect(
++            process,
++            binding,
++            self.transport
++                .unwrap_or_default()
++                .apply(ComponentBrokerOptions {
++                    handshake_timeout: self.handshake_timeout(),
++                    ..ComponentBrokerOptions::default()
++                })?,
++        )
++    }
++
+     fn handshake_timeout(&self) -> Duration {
+         Duration::from_millis(
+             self.handshake_timeout_ms
+@@ -411,17 +431,7 @@ impl ProcessComponentLauncher {
+         } else {
+             process
+         };
+-        ComponentBroker::connect(
+-            process,
+-            self.binding.clone(),
+-            self.config
+-                .transport
+-                .unwrap_or_default()
+-                .apply(ComponentBrokerOptions {
+-                    handshake_timeout: self.config.handshake_timeout(),
+-                    ..ComponentBrokerOptions::default()
+-                })?,
+-        )
++        self.config.connect_broker(process, self.binding.clone())
+     }
+ 
+     pub(crate) fn component_id(&self) -> &str {
+diff --git a/crates/proteus-core/src/process_adapters/config/stock_owner_observer.rs b/crates/proteus-core/src/process_adapters/config/stock_owner_observer.rs
+new file mode 100644
+index 0000000..ce6defe
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/stock_owner_observer.rs
+@@ -0,0 +1,108 @@
++//! Matched, private bootstrap observation. No runtime storage writer is opened.
++use anyhow::{Context, Result, bail, ensure};
++use proteus_contracts::{
++    contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
++    record_store::{
++        INTERNAL_WORKER_ENV,
++        owner_resolution::{Backend, Init, Request, Response},
++    },
++    standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
++};
++use proteus_module_protocol::{
++    ProcessComponentBinding, ProcessExportBinding, UnaryProcessFamily,
++    private_owner_resolution::{MODE, MODULE_ID, OwnerResolutionFamily},
++    v3::InvocationTerminal,
++};
++use std::path::Path;
++
++use super::{ProcessComponentConfig, ProcessExportConfig};
++
++impl ProcessExportConfig {
++    /// Blocking, one-shot, and private to host assembly. The independent
++    /// descriptor denotes a host-provisioned, immutable matched installation.
++    /// It must not be reconstructed from the ordinary profile being compared.
++    pub(crate) fn observe_matched_stock(
++        &self,
++        trusted_component: &ProcessComponentConfig,
++        init: &Init,
++        request: &Request,
++    ) -> Result<Response> {
++        init.validate()?;
++        request.validate()?;
++        let actual = &self.launcher.config;
++        ensure!(
++            actual == trusted_component,
++            "stock owner observation: selected component differs from trusted descriptor"
++        );
++        ensure!(
++            Path::new(actual.command()).is_absolute(),
++            "stock owner observation requires an absolute trusted executable"
++        );
++        let expected_id = match init.backend {
++            Backend::Jsonl => "jsonl",
++            Backend::Sqlite => "sqlite",
++        };
++        let selected = self.binding();
++        ensure!(
++            selected.slot == "session_storage"
++                && selected.module_id == expected_id
++                && selected.contract_version == PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
++            "stock owner observation: selected storage export does not match backend"
++        );
++        let target = selected.export_ref();
++        let source = self.launcher.binding();
++        ensure!(
++            source.export(&target)? == selected
++                && PROCESS_CONTRACT_AUTHORITIES.contains(&source.authority(&target)?)
++                && selected
++                    .module_config
++                    .as_object()
++                    .is_some_and(|cfg| cfg.is_empty()),
++            "stock owner observation requires an admitted stock storage export with its stock configuration"
++        );
++        // Ordinary validation (including sandbox and reserved environment)
++        // applies to the complete original descriptor BEFORE setting internal
++        // worker mode. Do not project or synthesize a weaker process spec.
++        let config = actual.clone();
++        config.validate_for(self.component_id(), "matched stock owner observation")?;
++        let process = config
++            .process_spec(&init.workspace)?
++            .env(INTERNAL_WORKER_ENV, MODE);
++        let family = OwnerResolutionFamily::CONTRACT;
++        let authority = family.authority();
++        let only = ProcessExportBinding::new(
++            authority.slot,
++            MODULE_ID,
++            authority.contract_version,
++            serde_json::to_value(init)?,
++        )?;
++        let target = only.export_ref();
++        let binding = ProcessComponentBinding::new(self.component_id(), [only], &[*authority])?;
++        // Fresh broker, never the runtime's shared storage connection. Its
++        // only method has no callbacks and both outcomes are observations.
++        let broker = config.connect_broker(process, binding)?;
++        let answer = broker.invoke_bootstrap(
++            &target,
++            family.method(),
++            serde_json::to_value(request)?,
++            self.timeout(30_000),
++        )?;
++        let value = match answer {
++            InvocationTerminal::Success(value) => value,
++            InvocationTerminal::ModuleError(error) => {
++                bail!("stock owner observation rejected: {error}")
++            }
++            InvocationTerminal::Canceled => bail!("stock owner observation canceled"),
++            InvocationTerminal::TimedOut => bail!("stock owner observation timed out"),
++            InvocationTerminal::ComponentLost(_) => bail!("stock owner observation worker lost"),
++        };
++        // A blocking bootstrap call must not turn an intervening worker loss
++        // into a successful observation from a replacement incarnation.
++        let snapshot = broker.snapshot()?;
++        ensure!(
++            snapshot.generation == 1 && snapshot.pid.is_some() && snapshot.last_failure.is_none(),
++            "stock owner observation changed worker generation"
++        );
++        serde_json::from_value(value).context("invalid private stock owner observation result")
++    }
++}
