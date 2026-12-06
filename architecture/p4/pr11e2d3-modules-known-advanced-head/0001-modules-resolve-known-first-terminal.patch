@@ -1,0 +1,848 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index 1d934fc..7e0b844 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -197,22 +197,7 @@ impl SqliteConversationWriter {
+         binding: &ConversationBinding,
+         expected: ExpectedTip<'_>,
+     ) -> Result<Self> {
+-        let tip = expected.boundary;
+-        let valid = match expected.terminal {
+-            None => tip.sequence == 0 && tip.history_revision == binding.base_history_revision,
+-            Some(pin) => {
+-                tip.sequence > 0
+-                    && valid_sha256(pin.record_sha256)
+-                    && attempt::validate_owner(pin.owner).is_ok()
+-            }
+-        };
+-        if !valid
+-            || tip.sequence >= i64::MAX as u64
+-            || tip.history_revision < binding.base_history_revision
+-            || tip.history_revision > i64::MAX as u64
+-        {
+-            return Err(ConversationVerificationError::InvalidTip.into());
+-        }
++        validate_tip(binding, expected)?;
+         Self::open_verified(root, binding, true, |read| {
+             let (head, pending) = check_prefix_header(read, binding)?;
+             let terminal = verify_terminal_prefix(
+@@ -222,16 +207,7 @@ impl SqliteConversationWriter {
+                 expected.terminal.map(|pin| pin.owner.terminal_operation_id),
+                 |receipt, _| receipt,
+             )?;
+-            if head != tip {
+-                return Err(ConversationVerificationError::StaleHead {
+-                    expected: tip,
+-                    actual: head,
+-                }
+-                .into());
+-            }
+-            if pending {
+-                return Err(ConversationVerificationError::PendingAttempt.into());
+-            }
++            require_quiescent_head(head, pending, expected.boundary)?;
+             if let Some(pin) = expected.terminal {
+                 let receipt = terminal.ok_or(ConversationVerificationError::TerminalPinMismatch)?;
+                 if receipt.current != head || receipt.record_sha256 != pin.record_sha256 {
+@@ -395,6 +371,79 @@ fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<C
+     Ok(db)
+ }
+ 
++/// Observe the one independently selected terminal only if it is the current,
++/// quiescent head in the same read transaction. A successful result is always
++/// `Committed`, with the stored attempt, receipt and literal body. It is not a
++/// writer lease or a guarantee that the live head cannot change after reading.
++/// SQLite may require or manage sidecars when reading a WAL carrier.
++pub fn read_quiescent_terminal(
++    root: &Path,
++    binding: &ConversationBinding,
++    expected: Boundary,
++    pin: TerminalPin<'_>,
++) -> Result<OwnedTerminalStatus> {
++    validate_tip(
++        binding,
++        ExpectedTip {
++            boundary: expected,
++            terminal: Some(pin),
++        },
++    )?;
++    let db = open_read_transaction(root, binding)?;
++    let (head, pending) = check_prefix_header(&db, binding)?;
++    // Check the entire dense prefix, even when this selection is stale. Do
++    // not copy an older or unpinned body just to report a typed refusal.
++    let find = (head == expected && !pending).then_some(pin.owner.terminal_operation_id);
++    let terminal = verify_terminal_prefix(&db, binding, head, find, |receipt, body| {
++        (receipt.current == head && receipt.record_sha256 == pin.record_sha256)
++            .then(|| (receipt, body.to_vec()))
++    })?;
++    require_quiescent_head(head, pending, expected)?;
++    let (receipt, body) = terminal
++        .flatten()
++        .ok_or(ConversationVerificationError::TerminalPinMismatch)?;
++    let open = attempt::verify_tip_owner(&db, binding, pin.owner, &receipt)?;
++    Ok(OwnedTerminalStatus::Committed {
++        open,
++        receipt,
++        body,
++    })
++}
++
++fn validate_tip(binding: &ConversationBinding, expected: ExpectedTip<'_>) -> Result<()> {
++    let tip = expected.boundary;
++    let valid = match expected.terminal {
++        None => tip.sequence == 0 && tip.history_revision == binding.base_history_revision,
++        Some(pin) => {
++            tip.sequence > 0
++                && valid_sha256(pin.record_sha256)
++                && attempt::validate_owner(pin.owner).is_ok()
++        }
++    };
++    if !valid
++        || tip.sequence >= i64::MAX as u64
++        || tip.history_revision < binding.base_history_revision
++        || tip.history_revision > i64::MAX as u64
++    {
++        return Err(ConversationVerificationError::InvalidTip.into());
++    }
++    Ok(())
++}
++
++fn require_quiescent_head(head: Boundary, pending: bool, tip: Boundary) -> Result<()> {
++    if head != tip {
++        return Err(ConversationVerificationError::StaleHead {
++            expected: tip,
++            actual: head,
++        }
++        .into());
++    }
++    if pending {
++        return Err(ConversationVerificationError::PendingAttempt.into());
++    }
++    Ok(())
++}
++
+ fn verify_prefix<T>(
+     db: &Connection,
+     binding: &ConversationBinding,
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index 5bbec45..58382c6 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -387,14 +387,10 @@ pub(super) fn verify_tip_owner(
+     binding: &ConversationBinding,
+     owner: AttemptOwner,
+     terminal: &TurnReceipt,
+-) -> Result<()> {
+-    let matches = with_open(db, binding, owner.opened_id, |found| {
+-        Ok(found.receipt.owner == owner && found.receipt.previous == terminal.previous)
+-    })?;
+-    if matches != Some(true) {
+-        return Err(ConversationVerificationError::ForeignOwner.into());
+-    }
+-    Ok(())
++) -> Result<AttemptReceipt> {
++    with_open(db, binding, owner.opened_id, |found| Ok(found.receipt))?
++        .filter(|found| found.owner == owner && found.previous == terminal.previous)
++        .ok_or_else(|| ConversationVerificationError::ForeignOwner.into())
+ }
+ 
+ // Returns whether the verified admitted prefix extends one row past the
+diff --git a/storage/record-store/src/sqlite_conversation/tests.rs b/storage/record-store/src/sqlite_conversation/tests.rs
+index c39b641..e71d308 100644
+--- a/storage/record-store/src/sqlite_conversation/tests.rs
++++ b/storage/record-store/src/sqlite_conversation/tests.rs
+@@ -532,3 +532,99 @@ fn owned_status_does_not_confuse_missing_pending_foreign_or_earlier_commits() {
+         Some(&ConversationVerificationError::ForeignOwner)
+     );
+ }
++
++#[test]
++fn exact_read_returns_literal_current_terminal_without_a_writer() {
++    let root = private_root();
++    let bind = binding();
++    let first = owner();
++    let initial = boundary(0, bind.base_history_revision);
++    let mut writer = SqliteConversationWriter::create(root.path(), &bind).unwrap();
++    let opened = admit(&mut writer, first, initial);
++    // Opaque bytes make accidental JSON reconstruction visible.
++    let literal = b"closed terminal\0\xff\n ";
++    let done = writer
++        .finish_attempt(first, 0, request(first, initial, 5, literal))
++        .unwrap();
++
++    let (_, slot) = paths(root.path(), &bind).unwrap();
++    let file = existing_database(&slot).unwrap();
++    let lock = ownership_path(&slot).unwrap();
++    let close_rollback = |writer: SqliteConversationWriter| {
++        drop(writer);
++        // Only normalize this owned synthetic fixture, outside the reader.
++        let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
++        let mode: String = db
++            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
++            .unwrap();
++        assert_eq!(mode, "delete");
++        drop(db);
++        assert_eq!(&fs::read(&file).unwrap()[18..20], &[1, 1]);
++        assert_eq!(fs::read_dir(&slot).unwrap().count(), 1);
++    };
++    close_rollback(writer);
++    let before = (fs::read(&file).unwrap(), fs::read(&lock).unwrap());
++
++    let read = |expected: ExpectedTip<'_>| {
++        read_quiescent_terminal(
++            root.path(),
++            &bind,
++            expected.boundary,
++            expected.terminal.unwrap(),
++        )
++    };
++    let original = OwnedTerminalStatus::Committed {
++        open: opened,
++        receipt: done.clone(),
++        body: literal.to_vec(),
++    };
++    assert_eq!(read(tip(first, &done)).unwrap(), original);
++    let other_sha = "0".repeat(64);
++    let wrong_digest = ExpectedTip {
++        boundary: done.current,
++        terminal: Some(TerminalPin {
++            owner: first,
++            record_sha256: &other_sha,
++        }),
++    };
++    assert_eq!(
++        read(wrong_digest).unwrap_err().downcast_ref(),
++        Some(&ConversationVerificationError::TerminalPinMismatch),
++    );
++    let other_owner = AttemptOwner {
++        execution_id: Uuid::new_v4(),
++        ..first
++    };
++    assert_eq!(
++        read(tip(other_owner, &done)).unwrap_err().downcast_ref(),
++        Some(&ConversationVerificationError::ForeignOwner),
++    );
++    assert_eq!((fs::read(&file).unwrap(), fs::read(&lock).unwrap()), before);
++    assert_eq!(fs::read_dir(&slot).unwrap().count(), 1);
++
++    let second = owner();
++    let mut writer = SqliteConversationWriter::open(root.path(), &bind).unwrap();
++    admit(&mut writer, second, done.current);
++    close_rollback(writer);
++    assert_eq!(
++        read(tip(first, &done)).unwrap_err().downcast_ref(),
++        Some(&ConversationVerificationError::PendingAttempt),
++    );
++
++    let mut writer = SqliteConversationWriter::open(root.path(), &bind).unwrap();
++    let advanced = writer
++        .finish_attempt(second, 0, request(second, done.current, 6, b"second"))
++        .unwrap();
++    close_rollback(writer);
++    assert_eq!(
++        read(tip(first, &done)).unwrap_err().downcast_ref(),
++        Some(&ConversationVerificationError::StaleHead {
++            expected: done.current,
++            actual: advanced.current,
++        }),
++    );
++    assert_eq!(
++        read_owned_terminal_status(root.path(), &bind, first).unwrap(),
++        original
++    );
++}
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index a8c427d..7e1bd29 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -2,6 +2,8 @@
+ use super::*;
+ use proteus_contracts::contracts::session_storage::StorageResumeState;
+ 
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++mod advanced_projection;
+ #[cfg(unix)]
+ mod audit;
+ #[cfg(unix)]
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection.rs b/storage/session-storage/src/service/handoff/advanced_projection.rs
+new file mode 100644
+index 0000000..39bb4e4
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/advanced_projection.rs
+@@ -0,0 +1,385 @@
++//! Pure projection from the separately verified sealed base and one known
++//! current receiving terminal. Never selects a source, opens a database,
++//! replays work, or returns execution/ownership authority.
++use std::collections::HashSet;
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    contracts::{ExecutionAttribution, StorageResumeState, StorageRevision, storage_value_etag},
++    domain::{AgentOutput, RecordId},
++    model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
++    record_store::{
++        conversation::{self as wire, Sha256, TerminalReceipt},
++        owner_resolution::VerifiedSeed,
++    },
++};
++use record_store::sqlite_conversation as disk;
++use serde::{Deserialize, Serialize};
++
++/// The caller must independently verify the genesis selection and seals, and
++/// read the *exact current quiescent* receiver tip for the admitted binding.
++/// An ordinary read by historical operation ID or a nominal `VerifiedSeed`
++/// alone is not authority. This leaf cross-checks those results against the
++/// externally pinned receipt, then appends in the original owned history.
++pub(super) fn project_first_terminal(
++    mut sealed: VerifiedSeed,
++    receiver: &disk::ConversationBinding,
++    expected: &TerminalReceipt,
++    observed: disk::OwnedTerminalStatus,
++) -> Result<StorageResumeState> {
++    sealed.binding.validate()?;
++    expected.validate()?;
++    ensure!(
++        sealed.binding.scope == receiver.scope
++            && sealed.binding.log_id.into_uuid() == receiver.log_id
++            && sealed.binding.session_id == receiver.session_id
++            && sealed.binding.incarnation == receiver.generation
++            && sealed.base_seal_sha256.as_str() == receiver.base_seal_sha256
++            && sealed.source_cutoff.history_revision == receiver.base_history_revision
++            && sealed.seed.conversation.revision == sealed.source_cutoff
++            && sealed.seed.usage.session_id == receiver.session_id
++            && !sealed.seed.conversation.messages.is_empty()
++            && storage_value_etag(&serde_json::to_value(&sealed.seed)?)?
++                == sealed.canonical_seed_sha256.as_str(),
++        "sealed source seed differs from the verified receiving base"
++    );
++    ensure!(
++        expected.predecessor.session_seq == 0
++            && expected.predecessor.history_revision == receiver.base_history_revision
++            && expected.current.session_seq == 1
++            && receiver.base_history_revision.checked_add(1)
++                == Some(expected.current.history_revision),
++        "expected terminal is not the first append to the sealed base"
++    );
++
++    let disk::OwnedTerminalStatus::Committed {
++        open,
++        receipt,
++        body,
++    } = observed
++    else {
++        anyhow::bail!("selected receiving terminal is not committed");
++    };
++    ensure!(
++        open.owner.opened_id == expected.owner.opened_id
++            && open.owner.execution_id == expected.owner.execution_id.into_uuid()
++            && open.owner.terminal_operation_id == expected.owner.terminal_operation_id
++            && open.previous == boundary(expected.predecessor)
++            && receipt.generation == receiver.generation
++            && receipt.operation_id == expected.owner.terminal_operation_id
++            && receipt.previous == boundary(expected.predecessor)
++            && receipt.current == boundary(expected.current)
++            && receipt.record_sha256 == expected.record_sha256.as_str()
++            && !body.is_empty()
++            && body.len() <= wire::MAX_BODY_BYTES
++            && Sha256::of_bytes(&body) == expected.body_sha256,
++        "physical receiving terminal differs from the independently confirmed receipt"
++    );
++
++    let Envelope::<TurnV1> { body: typed, .. } = serde_json::from_slice(&body)?;
++    // Re-encode the entire envelope with its recomputed inner hash, so one
++    // literal comparison checks both canonical form and the inner seal.
++    ensure!(
++        canonical_payload(&typed)? == body,
++        "receiving terminal canonical bytes or inner digest differ"
++    );
++    let agent = typed
++        .binding
++        .attribution
++        .agent
++        .context("receiving append has no recorded history turn")?;
++    ensure!(
++        typed.version == 1
++            && typed.expected == expected.predecessor
++            && typed.binding.operation_id == expected.owner.terminal_operation_id
++            && typed.binding.opened_record_id == expected.owner.opened_id
++            && typed.binding.attribution.execution_id == expected.owner.execution_id
++            && agent.session_id == receiver.session_id
++            && !agent.thread_id.is_nil()
++            && !agent.turn_id.is_nil()
++            && sealed.seed.last_history_turn != Some(agent.turn_id),
++        "receiving terminal has a foreign or unrecorded root attribution"
++    );
++
++    let History::Append { messages } = typed.history;
++    validate_append(&sealed.seed.conversation.messages, &messages)?;
++    sealed.seed.conversation.messages.extend(messages);
++    sealed.seed.conversation.revision = expected.current;
++    sealed.seed.last_history_turn = Some(agent.turn_id);
++    // V1 does not establish post-turn usage/context or interruption state.
++    // Preserve these sealed prefix slices without inventing new observations.
++    Ok(sealed.seed)
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Envelope<T> {
++    body: T,
++    body_sha256: Sha256,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct TurnV1 {
++    version: u8,
++    binding: TurnBinding,
++    expected: StorageRevision,
++    history: History,
++    output: AgentOutput,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct TurnBinding {
++    operation_id: RecordId,
++    opened_record_id: RecordId,
++    attribution: ExecutionAttribution,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum History {
++    Append { messages: Vec<CanonicalMessage> },
++}
++
++fn canonical_payload(body: &TurnV1) -> Result<Vec<u8>> {
++    let mut body = serde_json::to_value(body)?;
++    body.sort_all_objects();
++    let body_sha256 = Sha256::new(storage_value_etag(&body)?)?;
++    Ok(serde_json::to_vec(&Envelope { body, body_sha256 })?)
++}
++
++fn validate_append(prefix: &[CanonicalMessage], messages: &[CanonicalMessage]) -> Result<()> {
++    ensure!(
++        matches!(messages, [input, answer]
++            if input.role == MessageRole::User && answer.role == MessageRole::Assistant),
++        "receiving terminal is not one user/assistant append"
++    );
++    let mut message_ids = HashSet::with_capacity(2);
++    let mut part_ids = HashSet::new();
++    for message in messages {
++        ensure!(
++            !message.id.is_nil()
++                && message_ids.insert(message.id)
++                && message.name.is_none()
++                && message.tool_call_id.is_none()
++                && message.metadata.is_null()
++                && !message.parts.is_empty()
++                && message.parts.iter().all(|part| {
++                    !part.part_id.is_nil()
++                        && part_ids.insert(part.part_id)
++                        && part.scope == PartScope::Conversation
++                        && matches!(&part.payload, ContentPart::Text { .. })
++                }),
++            "receiving append has unsupported content or duplicate identities"
++        );
++    }
++    ensure!(
++        !prefix.iter().any(|message| {
++            message_ids.contains(&message.id)
++                || message
++                    .parts
++                    .iter()
++                    .any(|part| part_ids.contains(&part.part_id))
++        }),
++        "receiving append collides with the sealed history identities"
++    );
++    Ok(())
++}
++
++fn boundary(value: StorageRevision) -> disk::Boundary {
++    disk::Boundary {
++        sequence: value.session_seq,
++        history_revision: value.history_revision,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use proteus_contracts::{
++        contracts::{ModelContextObservation, StorageConversation, WorkflowHistoryInterruption},
++        domain::{ExecutionId, SessionUsageSnapshot},
++        record_store::LogId,
++    };
++    use uuid::Uuid;
++
++    struct Fixture {
++        sealed: VerifiedSeed,
++        receiver: disk::ConversationBinding,
++        expected: TerminalReceipt,
++        observed: disk::OwnedTerminalStatus,
++        expected_messages: Vec<CanonicalMessage>,
++    }
++
++    // The exact reader's physical checking is exercised separately; this
++    // fixture represents its typed result before the semantic projection.
++    fn fixture(colliding_suffix: bool) -> Result<Fixture> {
++        let id = Uuid::from_u128;
++        let source_cutoff = StorageRevision {
++            session_seq: 9,
++            history_revision: 4,
++        };
++        let predecessor = StorageRevision {
++            session_seq: 0,
++            history_revision: 4,
++        };
++        let current = StorageRevision {
++            session_seq: 1,
++            history_revision: 5,
++        };
++        let binding = wire::Binding {
++            scope: id(1),
++            log_id: LogId::from_uuid(id(2)),
++            session_id: id(3),
++            incarnation: id(4),
++        };
++        let base_seal_sha256 = Sha256::of_bytes(b"independent base seal");
++        let receiver = disk::ConversationBinding {
++            scope: binding.scope,
++            log_id: binding.log_id.into_uuid(),
++            session_id: binding.session_id,
++            generation: binding.incarnation,
++            base_history_revision: source_cutoff.history_revision,
++            base_seal_sha256: base_seal_sha256.as_str().to_owned(),
++        };
++        let first = CanonicalMessage::text(MessageRole::User, "original").with_id(id(5));
++        let seed = StorageResumeState {
++            conversation: StorageConversation {
++                messages: vec![first.clone()],
++                revision: source_cutoff,
++                model_context: vec![ModelContextObservation::Usage {
++                    total_tokens: 7,
++                    last_tokens: 7,
++                }],
++            },
++            usage: SessionUsageSnapshot {
++                session_id: binding.session_id,
++                revision: 2,
++                latest_turn_id: Some(id(6)),
++                requests: vec![],
++            },
++            last_history_turn: Some(id(6)),
++            interrupted_turns: vec![WorkflowHistoryInterruption {
++                turn_id: id(7),
++                after_message_id: first.id,
++            }],
++        };
++        let sealed = VerifiedSeed {
++            owner_selection_sha256: Sha256::of_bytes(b"independent owner selection"),
++            binding,
++            source_cutoff,
++            base_seal_sha256,
++            canonical_seed_sha256: Sha256::new(storage_value_etag(&serde_json::to_value(&seed)?)?)?,
++            seed,
++        };
++        let owner = wire::AttemptOwner {
++            opened_id: id(8),
++            execution_id: ExecutionId::from_uuid(id(9)),
++            terminal_operation_id: id(10),
++        };
++        let input_id = if colliding_suffix { first.id } else { id(13) };
++        let messages = vec![
++            CanonicalMessage::text(MessageRole::User, "known input").with_id(input_id),
++            CanonicalMessage::text(MessageRole::Assistant, "stored answer").with_id(id(14)),
++        ];
++        let expected_messages = [vec![first], messages.clone()].concat();
++        let body = canonical_payload(&TurnV1 {
++            version: 1,
++            binding: TurnBinding {
++                operation_id: owner.terminal_operation_id,
++                opened_record_id: owner.opened_id,
++                attribution: ExecutionAttribution::for_turn(
++                    owner.execution_id,
++                    binding.session_id,
++                    id(11),
++                    id(12),
++                ),
++            },
++            expected: predecessor,
++            history: History::Append { messages },
++            output: AgentOutput::text("typed output is not transcript"),
++        })?;
++        let expected = TerminalReceipt {
++            owner,
++            predecessor,
++            current,
++            record_sha256: Sha256::of_bytes(b"independent confirmed physical digest"),
++            body_sha256: Sha256::of_bytes(&body),
++        };
++        let observed = disk::OwnedTerminalStatus::Committed {
++            open: disk::AttemptReceipt {
++                owner: disk::AttemptOwner {
++                    opened_id: owner.opened_id,
++                    execution_id: owner.execution_id.into_uuid(),
++                    terminal_operation_id: owner.terminal_operation_id,
++                },
++                previous: boundary(predecessor),
++                fact_count: 4,
++            },
++            receipt: disk::TurnReceipt {
++                operation_id: owner.terminal_operation_id,
++                generation: binding.incarnation,
++                previous: boundary(predecessor),
++                current: boundary(current),
++                record_sha256: expected.record_sha256.as_str().to_owned(),
++            },
++            body,
++        };
++        Ok(Fixture {
++            sealed,
++            receiver,
++            expected,
++            observed,
++            expected_messages,
++        })
++    }
++
++    #[test]
++    fn first_terminal_uses_receiver_revision_and_keeps_sealed_non_history_state() -> Result<()> {
++        let Fixture {
++            sealed,
++            receiver,
++            expected,
++            observed,
++            expected_messages,
++        } = fixture(false)?;
++        let original = sealed.seed.clone();
++        let advanced = project_first_terminal(sealed, &receiver, &expected, observed)?;
++        assert_eq!(advanced.conversation.revision, expected.current);
++        assert_eq!(advanced.conversation.messages, expected_messages);
++        assert_eq!(advanced.last_history_turn, Some(Uuid::from_u128(12)));
++        assert_eq!(
++            advanced.conversation.model_context,
++            original.conversation.model_context
++        );
++        assert_eq!(advanced.usage, original.usage);
++        assert_eq!(advanced.interrupted_turns, original.interrupted_turns);
++        Ok(())
++    }
++
++    #[test]
++    fn wrong_record_digest_and_suffix_identity_collision_are_not_projected() -> Result<()> {
++        let Fixture {
++            sealed,
++            receiver,
++            mut expected,
++            observed,
++            ..
++        } = fixture(false)?;
++        expected.record_sha256 = Sha256::of_bytes(b"a different physical receipt");
++        assert!(
++            project_first_terminal(sealed, &receiver, &expected, observed).is_err(),
++            "a foreign record digest must not produce a projection"
++        );
++        let Fixture {
++            sealed,
++            receiver,
++            expected,
++            observed,
++            ..
++        } = fixture(true)?;
++        assert!(project_first_terminal(sealed, &receiver, &expected, observed).is_err());
++        Ok(())
++    }
++}
+diff --git a/storage/session-storage/src/service/handoff/owner_resolution.rs b/storage/session-storage/src/service/handoff/owner_resolution.rs
+index 81e481b..72b60f0 100644
+--- a/storage/session-storage/src/service/handoff/owner_resolution.rs
++++ b/storage/session-storage/src/service/handoff/owner_resolution.rs
+@@ -1,9 +1,10 @@
+ //! Private observation for an already selected stock session. Not a route,
+ //! write grant, or proof that either writer remains quiescent after return.
+ use super::{bundle::PreparedSessionBundle, *};
+-use proteus_contracts::domain::PermissionMode;
++use proteus_contracts::{domain::PermissionMode, record_store::conversation::TerminalReceipt};
+ use record_store::sqlite_conversation::{
+-    Boundary, ConversationBinding, ExpectedTip, SqliteConversationWriter,
++    AttemptOwner, Boundary, ConversationBinding, ExpectedTip, OwnedTerminalStatus,
++    SqliteConversationWriter, TerminalPin, read_quiescent_terminal,
+ };
+ use std::{
+     fs,
+@@ -55,6 +56,7 @@ struct CommittedView {
+     binding: ConversationBinding,
+     cutoff: StorageRevision,
+     seed: Option<(StorageResumeState, String)>,
++    observed_terminal: Option<OwnedTerminalStatus>,
+ }
+ 
+ enum Selection<'a> {
+@@ -87,6 +89,7 @@ impl StorageService {
+             prepared_root,
+             receiver_root,
+             None,
++            None,
+         )?;
+         Ok(if result.is_some() {
+             ExactOwner::CommittedGenesis
+@@ -107,6 +110,7 @@ impl StorageService {
+         prepared_root: &Path,
+         receiver_root: &Path,
+         seed_budget: Option<usize>,
++        expected_terminal: Option<&TerminalReceipt>,
+     ) -> Result<Option<CommittedView>> {
+         canonical_dir(config_root)?;
+         canonical_dir(workspace)?;
+@@ -238,21 +242,50 @@ impl StorageService {
+             base_history_revision: owner.receiver_base_revision,
+             base_seal_sha256: owner.receiver_base_sha256,
+         };
+-        // This version proves exactly the committed genesis. A progressed tip is
+-        // not interpreted as legacy and must be resolved by a later consumer.
+-        let tip = ExpectedTip {
+-            boundary: Boundary {
+-                sequence: 0,
+-                history_revision: binding.base_history_revision,
+-            },
+-            terminal: None,
+-        };
+-        let _receiver_lock =
++        let observed_terminal = if let Some(expected) = expected_terminal {
++            expected.validate()?;
++            ensure!(
++                expected.predecessor.session_seq == 0
++                    && expected.predecessor.history_revision == binding.base_history_revision
++                    && binding.base_history_revision.checked_add(1)
++                        == Some(expected.current.history_revision),
++                "selected terminal is not the first append to the committed base"
++            );
++            let pin = TerminalPin {
++                owner: AttemptOwner {
++                    opened_id: expected.owner.opened_id,
++                    execution_id: expected.owner.execution_id.into_uuid(),
++                    terminal_operation_id: expected.owner.terminal_operation_id,
++                },
++                record_sha256: expected.record_sha256.as_str(),
++            };
++            Some(read_quiescent_terminal(
++                receiver_root,
++                &binding,
++                Boundary {
++                    sequence: expected.current.session_seq,
++                    history_revision: expected.current.history_revision,
++                },
++                pin,
++            )?)
++        } else {
++            // Genesis-only operation keeps the existing quiescence contract.
++            // A progressed tip is not interpreted as legacy.
++            let tip = ExpectedTip {
++                boundary: Boundary {
++                    sequence: 0,
++                    history_revision: binding.base_history_revision,
++                },
++                terminal: None,
++            };
+             SqliteConversationWriter::open_quiescent(receiver_root, &binding, tip)?;
++            None
++        };
+         Ok(Some(CommittedView {
+             binding,
+             cutoff: owner.donor_revision,
+             seed,
++            observed_terminal,
+         }))
+     }
+ }
+@@ -297,7 +330,7 @@ impl BoundOwnerObserver {
+                 expected: *expected_session_id,
+             },
+         };
+-        let result = self.selected(selection, None)?;
++        let result = self.selected(selection, None, None)?;
+         Ok(if result.is_some() {
+             wire::Response::CommittedGenesis
+         } else {
+@@ -309,6 +342,7 @@ impl BoundOwnerObserver {
+         &self,
+         selection: Selection<'_>,
+         seed_budget: Option<usize>,
++        expected_terminal: Option<&TerminalReceipt>,
+     ) -> Result<Option<CommittedView>> {
+         let pins = &self.pins;
+         let profile = &pins.profile;
+@@ -326,12 +360,43 @@ impl BoundOwnerObserver {
+             &pins.prepared_root,
+             &pins.receiver_root,
+             seed_budget,
++            expected_terminal,
+         )
+     }
+ 
+     /// Only the committed genesis is a seed. Never open legacy storage or
+     /// substitute an unpinned sibling when the requested identity is stale.
+     pub fn read_seed(&self, request: wire::ReadSeed) -> Result<wire::VerifiedSeed> {
++        let (seed, _, _) = self.read_exact_base(&request, None)?;
++        Ok(seed)
++    }
++
++    /// Separate internal read of one known first append. Neither a default
++    /// head lookup nor a stock-worker RPC exposes it. The caller owns the
++    /// independently confirmed terminal expectation; reading cannot mint one.
++    pub(crate) fn read_first_committed(
++        &self,
++        request: &wire::ReadSeed,
++        expected: &TerminalReceipt,
++    ) -> Result<StorageResumeState> {
++        let (base, binding, observed) = self.read_exact_base(request, Some(expected))?;
++        super::advanced_projection::project_first_terminal(
++            base,
++            &binding,
++            expected,
++            observed.context("expected terminal is unavailable")?,
++        )
++    }
++
++    fn read_exact_base(
++        &self,
++        request: &wire::ReadSeed,
++        expected_terminal: Option<&TerminalReceipt>,
++    ) -> Result<(
++        wire::VerifiedSeed,
++        ConversationBinding,
++        Option<OwnedTerminalStatus>,
++    )> {
+         use proteus_contracts::record_store::{LogId, conversation::Binding};
+         request.validate()?;
+         let selection = Selection::SavedSlot {
+@@ -339,7 +404,11 @@ impl BoundOwnerObserver {
+             expected: Some(request.expected_session_id),
+         };
+         let view = self
+-            .selected(selection, Some(wire::MAX_SEED_REPLY_BYTES))?
++            .selected(
++                selection,
++                Some(wire::MAX_SEED_REPLY_BYTES),
++                expected_terminal,
++            )?
+             .context("seed read requires a committed receiver")?;
+         let (seed, digest) = view.seed.context("verified seed is absent")?;
+         let binding = view.binding;
+@@ -352,11 +421,11 @@ impl BoundOwnerObserver {
+             },
+             source_cutoff: view.cutoff,
+             owner_selection_sha256: request.selection_sha256(&self.pins)?,
+-            base_seal_sha256: wire::Sha256::new(binding.base_seal_sha256)?,
++            base_seal_sha256: wire::Sha256::new(binding.base_seal_sha256.clone())?,
+             canonical_seed_sha256: wire::Sha256::new(digest)?,
+             seed,
+         };
+-        result.validate_for(&self.pins, &request)?;
+-        Ok(result)
++        result.validate_for(&self.pins, request)?;
++        Ok((result, binding, view.observed_terminal))
+     }
+ }
