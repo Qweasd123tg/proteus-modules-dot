@@ -1,0 +1,1027 @@
+diff --git a/crates/proteus-kernel/src/cancellation.rs b/crates/proteus-kernel/src/cancellation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f637fce9a711a6ce352d6822194e3fdcb20dc3e
+--- /dev/null
++++ b/crates/proteus-kernel/src/cancellation.rs
+@@ -0,0 +1,209 @@
++use std::{
++    fmt,
++    sync::{
++        Arc, Mutex, Weak,
++        atomic::{AtomicBool, Ordering},
++    },
++};
++
++use tokio::sync::Notify;
++
++#[derive(Clone, Default)]
++pub struct CancellationToken {
++    inner: Arc<CancellationState>,
++}
++
++#[derive(Default)]
++struct CancellationState {
++    cancelled: AtomicBool,
++    notify: Notify,
++    /// Дочерние токены (`child_token`): cancel родителя каскадится вниз,
++    /// cancel ребёнка родителя не трогает. Weak — жизнью ребёнка владеет
++    /// его собственный держатель, родитель только доставляет cancel.
++    children: Mutex<Vec<Weak<CancellationState>>>,
++}
++
++impl fmt::Debug for CancellationToken {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("CancellationToken")
++            .field("cancelled", &self.is_cancelled())
++            .finish()
++    }
++}
++
++impl CancellationToken {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn cancel(&self) {
++        cancel_state(&self.inner);
++    }
++
++    pub fn is_cancelled(&self) -> bool {
++        self.inner.cancelled.load(Ordering::SeqCst)
++    }
++
++    pub async fn cancelled(&self) {
++        wait_for_cancellation(&self.inner, || {}).await;
++    }
++
++    /// Дочерний токен: отменяется вместе с родителем, но его собственный
++    /// `cancel()` не влияет на родителя. Основа per-child cancellation
++    /// (например, отмена одного субагента без отмены родительского turn-а).
++    pub fn child_token(&self) -> Self {
++        let child = Arc::new(CancellationState::default());
++        {
++            let mut children = self
++                .inner
++                .children
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            children.retain(|entry| entry.strong_count() > 0);
++            children.push(Arc::downgrade(&child));
++        }
++        // Закрывает гонку: cancel родителя мог пройти до регистрации ребёнка
++        // и не увидеть его в списке.
++        if self.is_cancelled() {
++            cancel_state(&child);
++        }
++        Self { inner: child }
++    }
++}
++
++async fn wait_for_cancellation(state: &Arc<CancellationState>, waiter_registered: impl FnOnce()) {
++    // `notify_waiters` does not leave a permit for a future waiter. Register
++    // first, then inspect the durable flag, so cancellation in either order is
++    // observed. The callback lets the unit test force that exact interleaving.
++    let notified = state.notify.notified();
++    waiter_registered();
++    if state.cancelled.load(Ordering::SeqCst) {
++        return;
++    }
++    notified.await;
++}
++
++fn cancel_state(state: &Arc<CancellationState>) {
++    if state.cancelled.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    state.notify.notify_waiters();
++    let children = {
++        let mut children = state
++            .children
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        std::mem::take(&mut *children)
++    };
++    for child in children {
++        if let Some(child) = child.upgrade() {
++            cancel_state(&child);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn cancellation_token_wakes_waiters() {
++        let token = CancellationToken::new();
++        let waiter = token.clone();
++        let (tx, rx) = tokio::sync::oneshot::channel();
++
++        tokio::spawn(async move {
++            waiter.cancelled().await;
++            tx.send(()).expect("send wake");
++        });
++
++        token.cancel();
++        rx.await.expect("waiter should wake");
++        assert!(token.is_cancelled());
++    }
++
++    #[tokio::test]
++    async fn cancellation_token_returns_immediately_after_cancel() {
++        let token = CancellationToken::new();
++        token.cancel();
++
++        token.cancelled().await;
++
++        assert!(token.is_cancelled());
++    }
++
++    #[tokio::test]
++    async fn cancellation_between_waiter_registration_and_flag_check_is_observed() {
++        let token = CancellationToken::new();
++        let cancel = token.clone();
++
++        tokio::time::timeout(
++            std::time::Duration::from_secs(1),
++            wait_for_cancellation(&token.inner, move || cancel.cancel()),
++        )
++        .await
++        .expect("cancellation after waiter registration must not be lost");
++
++        assert!(token.is_cancelled());
++    }
++
++    #[tokio::test]
++    async fn cancellation_wakes_all_registered_waiters() {
++        let token = CancellationToken::new();
++        let mut waiters = Vec::new();
++        for _ in 0..8 {
++            let waiter = token.clone();
++            waiters.push(tokio::spawn(async move { waiter.cancelled().await }));
++        }
++
++        token.cancel();
++        for waiter in waiters {
++            tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
++                .await
++                .expect("every registered waiter must wake")
++                .expect("waiter task must complete");
++        }
++    }
++
++    #[tokio::test]
++    async fn parent_cancel_propagates_to_child_tokens() {
++        let parent = CancellationToken::new();
++        let child = parent.child_token();
++        let grandchild = child.child_token();
++
++        let waiter = grandchild.clone();
++        let (tx, rx) = tokio::sync::oneshot::channel();
++        tokio::spawn(async move {
++            waiter.cancelled().await;
++            tx.send(()).expect("send wake");
++        });
++
++        parent.cancel();
++        rx.await.expect("grandchild waiter should wake");
++        assert!(child.is_cancelled());
++        assert!(grandchild.is_cancelled());
++    }
++
++    #[test]
++    fn child_cancel_does_not_affect_parent() {
++        let parent = CancellationToken::new();
++        let child = parent.child_token();
++        let sibling = parent.child_token();
++
++        child.cancel();
++
++        assert!(child.is_cancelled());
++        assert!(!parent.is_cancelled());
++        assert!(!sibling.is_cancelled());
++    }
++
++    #[test]
++    fn child_token_of_cancelled_parent_is_already_cancelled() {
++        let parent = CancellationToken::new();
++        parent.cancel();
++
++        let child = parent.child_token();
++
++        assert!(child.is_cancelled());
++    }
++}
+diff --git a/crates/proteus-kernel/src/execution_scope.rs b/crates/proteus-kernel/src/execution_scope.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..db3d73c0cec2e9cf5f87f449d2fa3eedfb923bc8
+--- /dev/null
++++ b/crates/proteus-kernel/src/execution_scope.rs
+@@ -0,0 +1,175 @@
++use proteus_kernel_contracts::ids::{ExecutionId, new_execution_id};
++
++use crate::CancellationToken;
++
++/// Generic identity and cancellation boundary for one logical workload.
++///
++/// The scope deliberately owns no runtime services, chat identity, history or
++/// process-broker lineage.
++#[derive(Debug, Clone)]
++pub struct ExecutionScope {
++    pub execution_id: ExecutionId,
++    pub cancellation: CancellationToken,
++}
++
++/// Local kernel transition failure; domain errors retain their exact meaning.
++#[derive(Debug, PartialEq, Eq)]
++pub enum AcceptanceError<E> {
++    Cancelled,
++    Domain(E),
++}
++
++impl ExecutionScope {
++    pub fn new(execution_id: ExecutionId, cancellation: CancellationToken) -> Self {
++        Self {
++            execution_id,
++            cancellation,
++        }
++    }
++
++    pub fn fresh(cancellation: CancellationToken) -> Self {
++        Self::new(new_execution_id(), cancellation)
++    }
++
++    /// Creates a targeted cancellation view of the same logical execution.
++    /// This is not a child execution and therefore preserves `ExecutionId`.
++    pub fn child_cancellation_scope(&self) -> Self {
++        Self::new(self.execution_id, self.cancellation.child_token())
++    }
++}
++
++/// One execution with its original domain-selected binding, not a live registry.
++/// Reload, policy and concrete binding types remain the caller's responsibility.
++pub struct AdmittedExecution<Binding> {
++    scope: ExecutionScope,
++    binding: Binding,
++}
++
++impl<Binding> AdmittedExecution<Binding> {
++    pub fn new(scope: ExecutionScope, binding: Binding) -> Self {
++        Self { scope, binding }
++    }
++
++    pub fn scope(&self) -> &ExecutionScope {
++        &self.scope
++    }
++
++    pub fn binding(&self) -> &Binding {
++        &self.binding
++    }
++
++    /// Move a computed candidate to its domain port with the admitted binding.
++    ///
++    /// Consuming the admission makes the handoff single-use. Cancellation
++    /// observed before the handoff prevents entry into the port. After the
++    /// check, the single attempt is awaited even if cancellation arrives.
++    /// Only the domain can resolve an uncertain commit; this does not retry
++    /// or interpret the receipt.
++    pub async fn accept_candidate<Candidate, Receipt, Error>(
++        self,
++        candidate: Candidate,
++        accept: impl AsyncFnOnce(&Binding, Candidate) -> Result<Receipt, Error>,
++    ) -> Result<Receipt, AcceptanceError<Error>> {
++        if self.scope.cancellation.is_cancelled() {
++            return Err(AcceptanceError::Cancelled);
++        }
++        accept(&self.binding, candidate)
++            .await
++            .map_err(AcceptanceError::Domain)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn canceled_candidate_never_enters_domain_acceptance() {
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++        scope.cancellation.cancel();
++
++        let result = AdmittedExecution::new(scope, ())
++            .accept_candidate(42, async |_, _| -> Result<(), ()> {
++                panic!("a canceled candidate must not enter the acceptance port")
++            })
++            .await;
++
++        assert_eq!(result, Err(AcceptanceError::Cancelled));
++    }
++
++    #[tokio::test]
++    async fn cancellation_during_acceptance_preserves_the_receipt() {
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++
++        let result = AdmittedExecution::new(scope.clone(), ())
++            .accept_candidate(String::from("result"), async |_, candidate| {
++                scope.cancellation.cancel();
++                tokio::task::yield_now().await;
++                Ok::<_, ()>(candidate)
++            })
++            .await;
++
++        assert_eq!(result, Ok(String::from("result")));
++    }
++
++    #[tokio::test]
++    async fn uncertain_domain_outcome_is_neither_cancellation_nor_retry() {
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++        let mut attempts = 0;
++
++        let result = AdmittedExecution::new(scope.clone(), ())
++            .accept_candidate(42, async |_, _| {
++                attempts += 1;
++                scope.cancellation.cancel();
++                tokio::task::yield_now().await;
++                Err::<(), _>("receipt unconfirmed")
++            })
++            .await;
++
++        assert_eq!(attempts, 1);
++        assert_eq!(result, Err(AcceptanceError::Domain("receipt unconfirmed")));
++    }
++
++    #[tokio::test]
++    async fn acceptance_receives_the_original_binding_after_selection_changes() {
++        use std::sync::Arc;
++
++        let mut current = Arc::new(String::from("old"));
++        let first = AdmittedExecution::new(
++            ExecutionScope::fresh(CancellationToken::new()),
++            Arc::clone(&current),
++        );
++        let dispatched_binding = Arc::clone(first.binding());
++        current = Arc::new(String::from("new"));
++        let second = AdmittedExecution::new(
++            ExecutionScope::fresh(CancellationToken::new()),
++            Arc::clone(&current),
++        );
++        let accepted = first
++            .accept_candidate((), async |binding, ()| {
++                assert!(Arc::ptr_eq(binding, &dispatched_binding));
++                Ok::<_, ()>(Arc::clone(binding))
++            })
++            .await
++            .unwrap();
++
++        assert!(Arc::ptr_eq(&accepted, &dispatched_binding));
++        assert!(!Arc::ptr_eq(&accepted, second.binding()));
++        assert_eq!(second.binding().as_str(), "new");
++    }
++
++    #[test]
++    fn child_cancellation_retains_execution_identity_and_stays_local() {
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++        let child = scope.child_cancellation_scope();
++        let sibling = scope.child_cancellation_scope();
++
++        assert_eq!(scope.execution_id, child.execution_id);
++        assert_eq!(scope.execution_id, sibling.execution_id);
++        child.cancellation.cancel();
++        assert!(!scope.cancellation.is_cancelled());
++        assert!(!sibling.cancellation.is_cancelled());
++        scope.cancellation.cancel();
++        assert!(sibling.cancellation.is_cancelled());
++    }
++}
+diff --git a/crates/proteus-kernel/src/lib.rs b/crates/proteus-kernel/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..faab5c00260413d0fd04e853dd88f463940c2e26
+--- /dev/null
++++ b/crates/proteus-kernel/src/lib.rs
+@@ -0,0 +1,10 @@
++//! Execution primitives shared by Core and its compatibility contracts.
++//! The scope contains no assembly state, domain context or service authority.
++
++#![forbid(unsafe_code)]
++
++mod cancellation;
++mod execution_scope;
++
++pub use cancellation::CancellationToken;
++pub use execution_scope::{AcceptanceError, AdmittedExecution, ExecutionScope};
+diff --git a/crates/proteus-model-contracts/Cargo.toml b/crates/proteus-model-contracts/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..02e7fc92d6121181bc31712aa2340066fa90af5a
+--- /dev/null
++++ b/crates/proteus-model-contracts/Cargo.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "proteus-model-contracts"
++version = "0.1.0-alpha.2"
++edition = "2024"
++
++[dependencies]
++serde = { version = "1", features = ["derive"] }
+diff --git a/crates/proteus-model-contracts/src/capabilities.rs b/crates/proteus-model-contracts/src/capabilities.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58a37fb43bbc6903b03183fcd58227c8b9c5b532
+--- /dev/null
++++ b/crates/proteus-model-contracts/src/capabilities.rs
+@@ -0,0 +1,134 @@
++use serde::{Deserialize, Serialize};
++
++use crate::HostedToolKind;
++
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++#[non_exhaustive]
++pub struct ModelCapabilities {
++    /// Native checkpoint generation through `ModelOperation::Compact`.
++    #[serde(default)]
++    pub supports_compaction: bool,
++    pub supports_tools: bool,
++    pub supports_parallel_tool_calls: bool,
++    pub supports_freeform_tools: bool,
++    pub supports_streaming: bool,
++    pub supports_json_schema: bool,
++    pub supports_system_role: bool,
++    pub supports_developer_role: bool,
++    pub supports_cache_hints: bool,
++    pub supports_reasoning_config: bool,
++    pub supports_image_input: bool,
++    pub supports_file_input: bool,
++    /// Provider-hosted tool kinds accepted by this concrete endpoint/model.
++    /// Enabled tool instances are supplied separately by `Model`.
++    pub provider_hosted_tools: Vec<HostedToolKind>,
++    pub max_input_tokens: Option<u32>,
++    pub max_output_tokens: Option<u32>,
++}
++
++impl ModelCapabilities {
++    /// Базовая capability: только текст + tools, без streaming/image/etc.
++    pub fn basic_text_and_tools() -> Self {
++        Self {
++            supports_compaction: false,
++            supports_tools: true,
++            supports_parallel_tool_calls: false,
++            supports_freeform_tools: false,
++            supports_streaming: false,
++            supports_json_schema: false,
++            supports_system_role: true,
++            supports_developer_role: true,
++            supports_cache_hints: false,
++            supports_reasoning_config: false,
++            supports_image_input: false,
++            supports_file_input: false,
++            provider_hosted_tools: Vec::new(),
++            max_input_tokens: Some(16_000),
++            max_output_tokens: Some(2_048),
++        }
++    }
++
++    /// Пустые capabilities — всё false. Используется как fallback.
++    pub fn empty() -> Self {
++        Self {
++            supports_compaction: false,
++            supports_tools: false,
++            supports_parallel_tool_calls: false,
++            supports_freeform_tools: false,
++            supports_streaming: false,
++            supports_json_schema: false,
++            supports_system_role: false,
++            supports_developer_role: false,
++            supports_cache_hints: false,
++            supports_reasoning_config: false,
++            supports_image_input: false,
++            supports_file_input: false,
++            provider_hosted_tools: Vec::new(),
++            max_input_tokens: None,
++            max_output_tokens: None,
++        }
++    }
++
++    pub fn with_compaction(mut self, value: bool) -> Self {
++        self.supports_compaction = value;
++        self
++    }
++
++    pub fn with_tools(mut self, value: bool) -> Self {
++        self.supports_tools = value;
++        self
++    }
++    pub fn with_parallel_tool_calls(mut self, value: bool) -> Self {
++        self.supports_parallel_tool_calls = value;
++        self
++    }
++    pub fn with_freeform_tools(mut self, value: bool) -> Self {
++        self.supports_freeform_tools = value;
++        self
++    }
++    pub fn with_streaming(mut self, value: bool) -> Self {
++        self.supports_streaming = value;
++        self
++    }
++    pub fn with_json_schema(mut self, value: bool) -> Self {
++        self.supports_json_schema = value;
++        self
++    }
++    pub fn with_system_role(mut self, value: bool) -> Self {
++        self.supports_system_role = value;
++        self
++    }
++    pub fn with_developer_role(mut self, value: bool) -> Self {
++        self.supports_developer_role = value;
++        self
++    }
++    pub fn with_cache_hints(mut self, value: bool) -> Self {
++        self.supports_cache_hints = value;
++        self
++    }
++    pub fn with_reasoning_config(mut self, value: bool) -> Self {
++        self.supports_reasoning_config = value;
++        self
++    }
++    pub fn with_image_input(mut self, value: bool) -> Self {
++        self.supports_image_input = value;
++        self
++    }
++    pub fn with_file_input(mut self, value: bool) -> Self {
++        self.supports_file_input = value;
++        self
++    }
++    pub fn with_provider_hosted_tools(mut self, value: Vec<HostedToolKind>) -> Self {
++        self.provider_hosted_tools = value;
++        self
++    }
++    pub fn with_max_input_tokens(mut self, value: Option<u32>) -> Self {
++        self.max_input_tokens = value;
++        self
++    }
++    pub fn with_max_output_tokens(mut self, value: Option<u32>) -> Self {
++        self.max_output_tokens = value;
++        self
++    }
++}
+diff --git a/crates/proteus-model-contracts/src/lib.rs b/crates/proteus-model-contracts/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..591b4c774587e0ab7c2182e700cce945a813ee1a
+--- /dev/null
++++ b/crates/proteus-model-contracts/src/lib.rs
+@@ -0,0 +1,25 @@
++//! Provider-neutral capability metadata. No execution authority or transport.
++
++mod capabilities;
++pub use capabilities::ModelCapabilities;
++
++use serde::{Deserialize, Serialize};
++
++/// Provider-neutral identity of a tool executed inside a model-provider
++/// request rather than by the local tool runtime.
++#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
++#[serde(rename_all = "snake_case")]
++#[non_exhaustive]
++pub enum HostedToolKind {
++    WebSearch,
++    FileSearch,
++}
++
++impl HostedToolKind {
++    pub const fn as_str(self) -> &'static str {
++        match self {
++            Self::WebSearch => "web_search",
++            Self::FileSearch => "file_search",
++        }
++    }
++}
+diff --git a/crates/proteus-module-protocol/Cargo.toml b/crates/proteus-module-protocol/Cargo.toml
+index a2bec9cdfd02422d8d0c85643384721f7e8bbd1e..29745ff071ba9bd7c8783b86a2441bb11e20eb09 100644
+--- a/crates/proteus-module-protocol/Cargo.toml
++++ b/crates/proteus-module-protocol/Cargo.toml
+@@ -6,23 +6,17 @@ edition = "2024"
+ [features]
+ default = ["host"]
+ host = ["dep:proteus-process-host", "dep:tokio"]
+-conformance-cli = ["host", "dep:clap"]
+-
+-[[bin]]
+-name = "proteus-component-conformance"
+-path = "src/bin/proteus-component-conformance.rs"
+-required-features = ["conformance-cli"]
+ 
+ [dependencies]
+-proteus-contracts = { path = "../proteus-contracts" }
++proteus-kernel-contracts = { path = "../proteus-kernel-contracts" }
+ proteus-process-host = { path = "../proteus-process-host", optional = true }
+ anyhow = "1"
+-clap = { version = "4", features = ["derive"], optional = true }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
+ 
+ [dev-dependencies]
++proteus-contracts = { path = "../proteus-contracts" }
+ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+ 
+ [[test]]
+@@ -32,3 +26,7 @@ required-features = ["host"]
+ [[test]]
+ name = "startup_deadline"
+ required-features = ["host"]
++
++[[test]]
++name = "neutral_authority"
++required-features = ["host"]
+diff --git a/crates/proteus-module-protocol/src/authority.rs b/crates/proteus-module-protocol/src/authority.rs
+deleted file mode 100644
+index 3a0bad3bfba715fc25cd1ab9fb4a4303bf699ef4..0000000000000000000000000000000000000000
+--- a/crates/proteus-module-protocol/src/authority.rs
++++ /dev/null
+@@ -1,387 +0,0 @@
+-use proteus_contracts::contracts::{
+-    CONTEXT_HOST_PROVIDER_METHOD, MODEL_HOST_EMIT_METHOD, OPERATION_HOST_COMPLETE_MODEL_METHOD,
+-    OPERATION_HOST_EXECUTE_TOOL_METHOD, PROCESS_CONTEXT_BUILD_METHOD,
+-    PROCESS_CONTEXT_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD,
+-    PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_METHOD,
+-    PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, PROCESS_MODEL_CATALOG_METHOD,
+-    PROCESS_MODEL_CONTRACT_VERSION, PROCESS_MODEL_DESCRIBE_METHOD, PROCESS_MODEL_QUOTA_METHOD,
+-    PROCESS_MODEL_STREAM_METHOD, PROCESS_POLICY_CONTRACT_VERSION, PROCESS_POLICY_EVALUATE_METHOD,
+-    PROCESS_POLICY_VISIBILITY_METHOD, PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD,
+-    PROCESS_TOOL_LIST_METHOD, PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD,
+-    ProcessModuleComposition, TOOL_HOST_READ_CONVERSATION_METHOD,
+-    WORKFLOW_HOST_BUILD_CONTEXT_METHOD, WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
+-    WORKFLOW_HOST_EMIT_EVENT_METHOD, WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
+-    WORKFLOW_HOST_EXECUTE_TOOLS_METHOD, WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
+-    WORKFLOW_HOST_PREPARE_CONTEXT_METHOD, WORKFLOW_HOST_RUNTIME_STATUS_METHOD,
+-    WORKFLOW_HOST_SELECT_TOOLS_METHOD, WORKFLOW_HOST_START_MODEL_STREAM_METHOD,
+-    WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
+-};
+-
+-const NO_HOST_METHODS: &[&str] = &[];
+-const NO_PROTOCOL_FEATURES: &[&str] = &[];
+-const HOOK_HOST_METHODS: &[&str] = &[
+-    OPERATION_HOST_COMPLETE_MODEL_METHOD,
+-    OPERATION_HOST_EXECUTE_TOOL_METHOD,
+-    proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD,
+-];
+-const POLICY_METHODS: &[&str] = &[
+-    PROCESS_POLICY_EVALUATE_METHOD,
+-    PROCESS_POLICY_VISIBILITY_METHOD,
+-];
+-const CONTEXT_METHODS: &[&str] = &[PROCESS_CONTEXT_BUILD_METHOD];
+-const CONTEXT_HOST_METHODS: &[&str] = &[CONTEXT_HOST_PROVIDER_METHOD];
+-const CONTEXT_PROVIDER_METHODS: &[&str] = &[
+-    PROCESS_CONTEXT_PROVIDER_METHOD,
+-    PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD,
+-];
+-const TOOL_METHODS: &[&str] = &[
+-    PROCESS_TOOL_LIST_METHOD,
+-    PROCESS_TOOL_INVOKE_METHOD,
+-    proteus_contracts::contracts::PROCESS_TOOL_TERMINAL_METHOD,
+-];
+-const WORKFLOW_METHODS: &[&str] = &[PROCESS_WORKFLOW_METHOD];
+-const WORKFLOW_HOST_METHODS: &[&str] = &[
+-    proteus_contracts::contracts::WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD,
+-    WORKFLOW_HOST_START_MODEL_STREAM_METHOD,
+-    WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
+-    WORKFLOW_HOST_RUNTIME_STATUS_METHOD,
+-    WORKFLOW_HOST_BUILD_CONTEXT_METHOD,
+-    WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
+-    WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
+-    WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
+-    WORKFLOW_HOST_SELECT_TOOLS_METHOD,
+-    WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
+-    WORKFLOW_HOST_EXECUTE_TOOLS_METHOD,
+-    WORKFLOW_HOST_EMIT_EVENT_METHOD,
+-];
+-
+-/// One host-defined process contract and its complete callback authority.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub struct ProcessContractAuthority {
+-    pub slot: &'static str,
+-    pub contract_version: &'static str,
+-    pub composition: ProcessModuleComposition,
+-    pub module_methods: &'static [&'static str],
+-    /// Optional method -> per-export acknowledgement required at admission.
+-    pub module_method_features: &'static [(&'static str, &'static str)],
+-    pub host_methods: &'static [&'static str],
+-    pub host_features: &'static [&'static str],
+-    pub required_features: &'static [&'static str],
+-}
+-
+-impl ProcessContractAuthority {
+-    pub fn allows_host_method(self, method: &str) -> bool {
+-        self.host_methods.contains(&method)
+-    }
+-
+-    pub fn allows_module_method(self, method: &str) -> bool {
+-        self.module_methods.contains(&method)
+-    }
+-
+-    #[cfg(any(feature = "host", test))]
+-    pub(crate) fn feature_for_module_method(self, method: &str) -> Option<&'static str> {
+-        self.module_method_features
+-            .iter()
+-            .find_map(|(candidate, feature)| (*candidate == method).then_some(*feature))
+-    }
+-}
+-
+-/// Single source of truth for slot contracts admitted to Component Runtime v2.
+-/// More slots are added only together with their contract and
+-/// conformance evidence.
+-pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
+-    ProcessContractAuthority {
+-        slot: "session_storage",
+-        contract_version: proteus_contracts::contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::SelectOne,
+-        module_methods: &[proteus_contracts::contracts::PROCESS_SESSION_STORAGE_EXECUTE_METHOD],
+-        module_method_features: &[],
+-        host_methods: NO_HOST_METHODS,
+-        host_features: &[proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE],
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "model",
+-        contract_version: PROCESS_MODEL_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::SelectOne,
+-        module_methods: &[
+-            PROCESS_MODEL_DESCRIBE_METHOD,
+-            PROCESS_MODEL_CATALOG_METHOD,
+-            PROCESS_MODEL_QUOTA_METHOD,
+-            PROCESS_MODEL_STREAM_METHOD,
+-            proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
+-        ],
+-        module_method_features: &[
+-            (
+-                proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
+-                proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
+-            ),
+-            (
+-                PROCESS_MODEL_CATALOG_METHOD,
+-                proteus_contracts::contracts::MODEL_CATALOG_FEATURE,
+-            ),
+-            (
+-                PROCESS_MODEL_QUOTA_METHOD,
+-                proteus_contracts::contracts::MODEL_QUOTA_FEATURE,
+-            ),
+-        ],
+-        host_methods: &[MODEL_HOST_EMIT_METHOD],
+-        host_features: &[
+-            proteus_contracts::contracts::MODEL_CATALOG_FEATURE,
+-            proteus_contracts::contracts::MODEL_QUOTA_FEATURE,
+-            proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
+-        ],
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "hook",
+-        contract_version: PROCESS_HOOK_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::OrderedMany,
+-        module_methods: &[PROCESS_HOOK_INVOKE_METHOD],
+-        module_method_features: &[],
+-        host_methods: HOOK_HOST_METHODS,
+-        host_features: &[
+-            proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
+-        ],
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "policy",
+-        contract_version: PROCESS_POLICY_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::SelectOne,
+-        module_methods: POLICY_METHODS,
+-        module_method_features: &[],
+-        host_methods: NO_HOST_METHODS,
+-        host_features: NO_PROTOCOL_FEATURES,
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "context",
+-        contract_version: PROCESS_CONTEXT_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::SelectOne,
+-        module_methods: CONTEXT_METHODS,
+-        module_method_features: &[],
+-        host_methods: CONTEXT_HOST_METHODS,
+-        host_features: NO_PROTOCOL_FEATURES,
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "context_provider",
+-        contract_version: PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::OrderedMany,
+-        module_methods: CONTEXT_PROVIDER_METHODS,
+-        module_method_features: &[],
+-        host_methods: NO_HOST_METHODS,
+-        host_features: NO_PROTOCOL_FEATURES,
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "tool",
+-        contract_version: PROCESS_TOOL_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::OrderedMany,
+-        module_methods: TOOL_METHODS,
+-        module_method_features: &[(
+-            proteus_contracts::contracts::PROCESS_TOOL_TERMINAL_METHOD,
+-            proteus_contracts::contracts::TOOL_TERMINAL_FEATURE,
+-        )],
+-        host_methods: &[
+-            proteus_contracts::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD,
+-            OPERATION_HOST_COMPLETE_MODEL_METHOD,
+-            OPERATION_HOST_EXECUTE_TOOL_METHOD,
+-            TOOL_HOST_READ_CONVERSATION_METHOD,
+-            proteus_contracts::contracts::TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
+-        ],
+-        host_features: &[proteus_contracts::contracts::TOOL_TERMINAL_FEATURE],
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-    ProcessContractAuthority {
+-        slot: "workflow",
+-        contract_version: PROCESS_WORKFLOW_CONTRACT_VERSION,
+-        composition: ProcessModuleComposition::SelectOne,
+-        module_methods: WORKFLOW_METHODS,
+-        module_method_features: &[],
+-        host_methods: WORKFLOW_HOST_METHODS,
+-        host_features: NO_PROTOCOL_FEATURES,
+-        required_features: NO_PROTOCOL_FEATURES,
+-    },
+-];
+-
+-pub fn process_contract_authority(
+-    slot: &str,
+-    contract_version: &str,
+-) -> Option<&'static ProcessContractAuthority> {
+-    PROCESS_CONTRACT_AUTHORITIES
+-        .iter()
+-        .find(|authority| authority.slot == slot && authority.contract_version == contract_version)
+-}
+-
+-/// Current admitted contract for a configured export slot. Component config
+-/// names the slot and module id; the host, not the module, supplies the exact
+-/// contract version and authority during handshake.
+-pub fn current_process_contract_authority(slot: &str) -> Option<&'static ProcessContractAuthority> {
+-    PROCESS_CONTRACT_AUTHORITIES
+-        .iter()
+-        .find(|authority| authority.slot == slot)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use std::collections::BTreeSet;
+-
+-    use super::*;
+-
+-    #[test]
+-    fn admitted_contract_keys_are_unique() {
+-        let keys = PROCESS_CONTRACT_AUTHORITIES
+-            .iter()
+-            .map(|authority| (authority.slot, authority.contract_version))
+-            .collect::<BTreeSet<_>>();
+-
+-        assert_eq!(keys.len(), PROCESS_CONTRACT_AUTHORITIES.len());
+-        let slots = PROCESS_CONTRACT_AUTHORITIES
+-            .iter()
+-            .map(|authority| authority.slot)
+-            .collect::<BTreeSet<_>>();
+-        assert_eq!(
+-            slots.len(),
+-            PROCESS_CONTRACT_AUTHORITIES.len(),
+-            "component config requires exactly one current contract per slot"
+-        );
+-        for authority in PROCESS_CONTRACT_AUTHORITIES {
+-            let mut feature_methods = BTreeSet::new();
+-            for (method, feature) in authority.module_method_features {
+-                assert!(authority.module_methods.contains(method));
+-                assert!(authority.host_features.contains(feature));
+-                assert!(
+-                    feature_methods.insert(method),
+-                    "ambiguous method acknowledgement"
+-                );
+-            }
+-            assert!(
+-                authority
+-                    .required_features
+-                    .iter()
+-                    .all(|feature| authority.host_features.contains(feature)),
+-                "required feature must also be offered by {}/{}",
+-                authority.slot,
+-                authority.contract_version
+-            );
+-        }
+-    }
+-
+-    #[test]
+-    fn session_storage_is_selected_and_cannot_call_execution_services() {
+-        let authority = current_process_contract_authority("session_storage").unwrap();
+-        assert_eq!(authority.contract_version, "v2");
+-        assert_eq!(authority.composition, ProcessModuleComposition::SelectOne);
+-        assert_eq!(authority.module_methods, ["execute"]);
+-        assert!(authority.host_methods.is_empty());
+-        assert_eq!(
+-            authority.host_features,
+-            [proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE]
+-        );
+-        assert!(authority.required_features.is_empty());
+-        for method in [
+-            OPERATION_HOST_COMPLETE_MODEL_METHOD,
+-            OPERATION_HOST_EXECUTE_TOOL_METHOD,
+-            TOOL_HOST_READ_CONVERSATION_METHOD,
+-            WORKFLOW_HOST_EMIT_EVENT_METHOD,
+-        ] {
+-            assert!(!authority.allows_host_method(method));
+-        }
+-    }
+-
+-    #[test]
+-    fn context_provider_authority_is_module_id_independent() {
+-        let authority = process_contract_authority(
+-            "context_provider",
+-            PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+-        )
+-        .expect("provider authority");
+-
+-        assert_eq!(authority.composition, ProcessModuleComposition::OrderedMany);
+-        assert_eq!(
+-            authority.module_methods,
+-            [
+-                PROCESS_CONTEXT_PROVIDER_METHOD,
+-                PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD
+-            ]
+-        );
+-        assert!(authority.host_methods.is_empty());
+-    }
+-
+-    #[test]
+-    fn hooks_are_ordered_and_have_bound_operation_callbacks() {
+-        let authority = process_contract_authority("hook", PROCESS_HOOK_CONTRACT_VERSION).unwrap();
+-        assert_eq!(authority.composition, ProcessModuleComposition::OrderedMany);
+-        assert_eq!(authority.module_methods, [PROCESS_HOOK_INVOKE_METHOD]);
+-        assert_eq!(authority.host_methods, HOOK_HOST_METHODS);
+-        assert_eq!(
+-            authority.host_features,
+-            [proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE]
+-        );
+-        assert!(authority.required_features.is_empty());
+-        assert!(process_contract_authority("hook", "v5").is_none());
+-    }
+-
+-    #[test]
+-    fn local_input_estimation_is_optional_for_models_and_hook_only_for_callbacks() {
+-        let method = proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD;
+-        for authority in PROCESS_CONTRACT_AUTHORITIES {
+-            assert_eq!(
+-                authority.allows_host_method(method),
+-                authority.slot == "hook"
+-            );
+-        }
+-        let model = current_process_contract_authority("model").unwrap();
+-        assert_eq!(
+-            model.feature_for_module_method(
+-                proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD
+-            ),
+-            Some(proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE)
+-        );
+-        assert!(model.required_features.is_empty());
+-        assert_eq!(model.contract_version, "v14");
+-    }
+-
+-    #[test]
+-    fn tool_exposure_is_not_a_process_contract() {
+-        assert!(current_process_contract_authority("tool_exposure").is_none());
+-        for version in ["v3", "v4", "v6"] {
+-            assert!(process_contract_authority("tool_exposure", version).is_none());
+-        }
+-    }
+-
+-    #[test]
+-    fn workflow_authority_is_complete_and_module_id_independent() {
+-        let authority = process_contract_authority("workflow", PROCESS_WORKFLOW_CONTRACT_VERSION)
+-            .expect("workflow authority");
+-
+-        assert_eq!(authority.composition, ProcessModuleComposition::SelectOne);
+-        assert_eq!(authority.module_methods, [PROCESS_WORKFLOW_METHOD]);
+-        assert_eq!(authority.host_methods, WORKFLOW_HOST_METHODS);
+-        for other in PROCESS_CONTRACT_AUTHORITIES
+-            .iter()
+-            .filter(|item| item.slot != "workflow")
+-        {
+-            assert!(!other.allows_host_method(WORKFLOW_HOST_START_MODEL_STREAM_METHOD));
+-            assert!(!other.allows_host_method(WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD));
+-        }
+-    }
+-
+-    #[test]
+-    fn typed_boundaries_require_current_contract_versions() {
+-        for (slot, previous, current) in [
+-            ("context", "v2", "v3"),
+-            ("context_provider", "v3", "v4"),
+-            ("model", "v13", "v14"),
+-            ("workflow", "v22", "v23"),
+-            ("hook", "v7", "v8"),
+-            ("tool", "v6", "v7"),
+-            ("policy", "v1", "v2"),
+-        ] {
+-            assert!(process_contract_authority(slot, previous).is_none());
+-            assert!(process_contract_authority(slot, current).is_some());
+-        }
+-    }
+-}
