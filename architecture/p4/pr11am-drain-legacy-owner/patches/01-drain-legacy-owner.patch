@@ -1,0 +1,324 @@
+diff --git a/crates/proteus-core/src/app_server/control_plane.rs b/crates/proteus-core/src/app_server/control_plane.rs
+index 3002933..d1327ae 100644
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -66,6 +66,35 @@ impl AppServerHandle {
+         .await
+     }
+ 
++    /// Stop and confirm release of this legacy owner's writer only. The
++    /// migration caller still has to fence the actual slot and verify its
++    /// final contents before switching storage. This is not an HTTP route.
++    #[cfg(any(test, feature = "private-conversation"))]
++    #[allow(dead_code, reason = "stock launch does not select migration yet")]
++    pub(crate) async fn drain_legacy_source_until(
++        &self,
++        deadline: tokio::time::Instant,
++    ) -> Result<uuid::Uuid> {
++        use anyhow::Context as _;
++
++        let store = self
++            .runtime
++            .session_store()
++            .ok_or_else(|| anyhow::anyhow!("legacy source has no session storage"))?;
++        anyhow::ensure!(
++            tokio::time::Instant::now() < deadline,
++            "legacy handoff deadline expired"
++        );
++        self.profile_stop.cancel();
++        self.close_runs_for_handoff_until(deadline).await?;
++        // As with owned deletion, let an already admitted metadata/settings
++        // writer finish. Retired storage will not issue a new writer lease.
++        let _settings = tokio::time::timeout_at(deadline, self.settings_transition.lock())
++            .await
++            .context("legacy settings did not settle before handoff deadline")?;
++        store.retire_writer_for_handoff_until(deadline).await
++    }
++
+     pub async fn shutdown(&self) {
+         self.profile_stop.cancel();
+         self.close_runs().await;
+diff --git a/crates/proteus-core/src/app_server/ownership_tests.rs b/crates/proteus-core/src/app_server/ownership_tests.rs
+index 4523cde..000f5e3 100644
+--- a/crates/proteus-core/src/app_server/ownership_tests.rs
++++ b/crates/proteus-core/src/app_server/ownership_tests.rs
+@@ -49,3 +49,53 @@ async fn direct_owned_delete_closes_admission_and_retires_retained_store() {
+         "OWNERSHIP_DIRECT_DELETE: no late recreation"
+     );
+ }
++
++#[tokio::test]
++async fn legacy_owner_drains_and_releases_committed_source() {
++    use std::time::Duration;
++
++    let config = tempfile::tempdir().expect("config");
++    let workspace = tempfile::tempdir().expect("workspace");
++    let server = AgentAppServer::launch(
++        crate::test_model::config(),
++        workspace.path().to_owned(),
++        Some(&config.path().join("config.toml")),
++    )
++    .await
++    .expect("server");
++    let store = server.runtime.session_store().expect("store").clone();
++    let thread = new_thread_id();
++    let message = CanonicalMessage::text(MessageRole::User, "committed legacy message");
++    store
++        .append_history(thread, None, std::slice::from_ref(&message))
++        .await
++        .expect("committed source");
++    let before = store.journal_snapshot().expect("source snapshot");
++    let directory = store.session_dir().to_owned();
++    server
++        .drain_legacy_source_until(tokio::time::Instant::now() + Duration::from_secs(10))
++        .await
++        .expect("owner writer release confirmed");
++
++    let after = crate::core::SessionStore::open(store.storage_service(), directory)
++        .expect("source remains openable for reading")
++        .journal_snapshot()
++        .expect("final source snapshot");
++    assert_eq!(after.session, before.session);
++    assert_eq!(after.revision, before.revision);
++    assert_eq!(after.content_sha256, before.content_sha256);
++
++    let error = server
++        .send_user_message("a new turn".to_owned())
++        .await
++        .expect_err("drained owner no longer admits turns");
++    assert!(
++        error.to_string().contains("session is shutting down"),
++        "{error:#}"
++    );
++    let error = store
++        .append_history(thread, None, &[message])
++        .await
++        .expect_err("retained source handle cannot acquire a writer");
++    assert!(error.to_string().contains("retired"), "{error:#}");
++}
+diff --git a/crates/proteus-core/src/app_server/runs.rs b/crates/proteus-core/src/app_server/runs.rs
+index fbf0348..e965948 100644
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -431,27 +431,28 @@ impl AppServerHandle {
+         task.await?
+     }
+ 
++    async fn close_run_admission_and_cancel(&self) -> Vec<watch::Receiver<bool>> {
++        let mut runs = self.runs.lock().await;
++        runs.closed = true;
++        let mut settled: Vec<_> = runs
++            .operations
++            .values()
++            .map(|operation| {
++                operation.cancellation.cancel();
++                operation.settled.clone()
++            })
++            .collect();
++        if let Some(run) = runs.active.as_mut() {
++            run.info.status = AppRunStatus::CancelRequested;
++            run.cancellation.cancel();
++            settled.push(run.settled.clone());
++        }
++        runs.publish(self);
++        settled
++    }
++
+     pub(super) async fn close_runs(&self) {
+-        let settled = {
+-            let mut runs = self.runs.lock().await;
+-            runs.closed = true;
+-            let mut settled: Vec<_> = runs
+-                .operations
+-                .values()
+-                .map(|operation| {
+-                    operation.cancellation.cancel();
+-                    operation.settled.clone()
+-                })
+-                .collect();
+-            if let Some(run) = runs.active.as_mut() {
+-                run.info.status = AppRunStatus::CancelRequested;
+-                run.cancellation.cancel();
+-                settled.push(run.settled.clone());
+-            }
+-            runs.publish(self);
+-            settled
+-        };
+-        for mut settled in settled {
++        for mut settled in self.close_run_admission_and_cancel().await {
+             // Wait for the runtime task, not the HTTP/stdout response consumer.
+             // A deleted session must not be recreated by late settlement writes.
+             let _ = settled.wait_for(|done| *done).await;
+@@ -461,6 +462,33 @@ impl AppServerHandle {
+         let _admission = self.message_admission.lock().await;
+     }
+ 
++    /// A handoff must not advance on a missing settlement acknowledgment.
++    /// Once closed, admission stays closed even if the caller times out.
++    #[cfg(any(test, feature = "private-conversation"))]
++    pub(super) async fn close_runs_for_handoff_until(&self, deadline: Instant) -> Result<()> {
++        let expired = || anyhow!("source run drain deadline elapsed");
++        if Instant::now() >= deadline {
++            return Err(expired());
++        }
++        tokio::time::timeout_at(deadline, async {
++            for mut settled in self.close_run_admission_and_cancel().await {
++                settled
++                    .wait_for(|done| *done)
++                    .await
++                    .map_err(|_| anyhow!("source run ended without confirming settlement"))?;
++            }
++            let _admission = self.message_admission.lock().await;
++            // A timeout can still poll a ready future at the deadline.
++            anyhow::ensure!(
++                Instant::now() < deadline,
++                "source run drain deadline elapsed"
++            );
++            Ok(())
++        })
++        .await
++        .map_err(|_| expired())?
++    }
++
+     pub(super) async fn running_run_ids(&self) -> Vec<String> {
+         let runs = self.runs.lock().await;
+         runs.active
+diff --git a/crates/proteus-core/src/app_server/runs/tests.rs b/crates/proteus-core/src/app_server/runs/tests.rs
+index a5ab203..1e4bc8e 100644
+--- a/crates/proteus-core/src/app_server/runs/tests.rs
++++ b/crates/proteus-core/src/app_server/runs/tests.rs
+@@ -168,6 +168,49 @@ async fn shutdown_closes_admission_while_send_waits_for_finalization() {
+     server.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn handoff_waits_for_run_settlement_and_attachment_admission() {
++    use std::{
++        future::{Future, poll_fn},
++        task::Poll,
++    };
++
++    let root = tempfile::tempdir().unwrap();
++    let server =
++        crate::app_server::AgentAppServer::launch(finalization_config(), root.path().into(), None)
++            .await
++            .unwrap();
++    let cancellation = CancellationToken::new();
++    let (confirm, settled) = watch::channel(false);
++    server
++        .register_test_run_until("source", cancellation.clone(), settled)
++        .await;
++    let mut handoff =
++        Box::pin(server.close_runs_for_handoff_until(Instant::now() + Duration::from_secs(5)));
++
++    // Admission is still unlocked: the outstanding settlement alone prevents handoff.
++    assert!(
++        poll_fn(|cx| Poll::Ready(handoff.as_mut().poll(cx)))
++            .await
++            .is_pending()
++    );
++    assert!(cancellation.is_cancelled());
++
++    let preparing_attachment = server.message_admission.lock().await;
++    server.runs.lock().await.active = None;
++    confirm.send_replace(true);
++    // Settlement is now confirmed; only the attachment lock remains.
++    assert!(
++        poll_fn(|cx| Poll::Ready(handoff.as_mut().poll(cx)))
++            .await
++            .is_pending()
++    );
++    drop(preparing_attachment);
++    bounded(handoff).await.unwrap();
++    assert!(server.runs.lock().await.closed);
++    server.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn rotation_reserves_only_idle_registry_and_closes_future_admission() {
+     let root = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer.rs b/crates/proteus-core/src/core/session_store/remote/writer.rs
+index 37fab90..d981c6b 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -270,10 +270,59 @@ impl RemoteSessionStore {
+         tokio::spawn(async move { operation(&mut writer).await }).await?
+     }
+ 
++    /// Release this shared handle's token, not every writer of the storage slot.
++    /// A later reader must acquire the physical slot before accepting a final cutoff.
++    pub(crate) async fn retire_writer_for_handoff_until(
++        &self,
++        deadline: tokio::time::Instant,
++    ) -> Result<uuid::Uuid> {
++        use tokio::time::{Instant, timeout_at};
++        let expired = || anyhow!("session writer retirement deadline elapsed");
++        let retire = self.transaction(move |writer| {
++            Box::pin(async move {
++                ensure!(
++                    Instant::now() < deadline,
++                    "session writer retirement deadline elapsed"
++                );
++                ensure!(!writer.retired, "session writer has been retired");
++                writer.retired = true;
++                writer.display_capture = None;
++                // Never acquire a token merely to manufacture a successful handoff.
++                let lease = writer
++                    .lease
++                    .clone()
++                    .ok_or_else(|| anyhow!("no owned session writer token to release"))?;
++                let generation = lease.generation;
++                let response = timeout_at(
++                    deadline,
++                    writer.service.execute(Request::ReleaseWriter { lease }),
++                )
++                .await
++                .map_err(|_| expired())??;
++                ensure!(
++                    matches!(response, Response::Done),
++                    "storage did not acknowledge releasing the session writer"
++                );
++                // On an uncertain response keep the token only for best-effort cleanup in Drop.
++                writer.lease = None;
++                Ok(generation)
++            })
++        });
++        let generation = timeout_at(deadline, retire)
++            .await
++            .map_err(|_| expired())??;
++        ensure!(
++            Instant::now() < deadline,
++            "session writer retirement deadline elapsed"
++        );
++        Ok(generation)
++    }
++
+     pub(crate) async fn begin_display_capture(&self) {
+         let mut writer = self.handles.writer.lock().await;
+         writer.display_capture = None;
+-        if writer.lease.is_some()
++        if !writer.retired
++            && writer.lease.is_some()
+             && let Some(records) = DisplayRecordWriter::new()
+             && let Some(start) = writer.display_source().await
+         {
+@@ -416,7 +465,7 @@ impl RemoteSessionStore {
+     }
+     pub(crate) async fn history_revision(&self) -> Result<u64> {
+         let writer = self.handles.writer.lock().await;
+-        if writer.lease.is_some() {
++        if !writer.retired && writer.lease.is_some() {
+             return Ok(writer.revision.history_revision);
+         }
+         drop(writer);
+@@ -513,7 +562,9 @@ impl RemoteSessionStore {
+         let _ = self
+             .transaction(|writer| {
+                 Box::pin(async move {
+-                    if let Some(lease) = writer.lease.clone() {
++                    if !writer.retired
++                        && let Some(lease) = writer.lease.clone()
++                    {
+                         writer
+                             .service
+                             .execute(Request::HibernateWriter { lease })

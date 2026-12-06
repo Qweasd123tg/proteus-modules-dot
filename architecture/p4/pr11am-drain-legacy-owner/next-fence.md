@@ -1,0 +1,5 @@
+# What the confirmed writer release does not establish
+
+At the next gate, use the existing source-slot OS lease and hold it across final source verification and handoff publication. Check the persisted generation and exact canonical identity against the legacy owner's receipt. Read the final standard snapshot while the fence is held and compare both revision coordinates and the content hash to the staged source. The already-committed import must not become active if its source changed. Keep old readers and writers fail-closed after the authoritative switch; an inactive or missing ledger is not an authorization to resume an old writer.
+
+Then prove the supported launch path: normal Core starts the selected test chat, writes one new turn, and a new process reopens it without a double write. For Desktop lifecycle coverage exercise its null-stdin process-group SIGTERM with the existing shutdown budget, not the previous test-only stdin controller. Keep old and selected Portable persistence assertions separate.
