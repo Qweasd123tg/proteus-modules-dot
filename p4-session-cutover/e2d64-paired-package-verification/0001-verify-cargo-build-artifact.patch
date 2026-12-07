@@ -1,0 +1,206 @@
+diff --git a/scripts/release_artifact.py b/scripts/release_artifact.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7f13520671a777642233490e5bd75dad9165a5a
+--- /dev/null
++++ b/scripts/release_artifact.py
+@@ -0,0 +1,89 @@
++"""Read-only release staging evidence, not a package index or installation authority."""
++import hashlib
++import json
++import os
++from pathlib import Path
++import stat
++
++
++# These opt-in features identify non-shipping witnesses in the pinned workspaces.
++_NONSHIPPING = {"private-installed-fixture", "private-installed-pilot", "private-installed-e2d56"}
++
++
++def _features(names):
++    if (not isinstance(names, (list, tuple, set, frozenset))
++            or any(not isinstance(name, str) or not name for name in names)
++            or len(set(names)) != len(names) or _NONSHIPPING.intersection(names)):
++        raise ValueError("invalid or non-shipping Cargo features")
++    return sorted(names)
++
++
++def _regular(path):
++    path = Path(path)
++    if not path.is_absolute() or path != path.resolve() or not path.is_file():
++        raise ValueError(f"expected absolute regular file without symlinks: {path}")
++    return path
++
++
++def _observe(path):
++    # Cargo can hard-link an ordinary executable into its deps directory.
++    # Check the selected file, not its hard-link count.
++    path = _regular(path)
++    with path.open("rb") as handle:
++        def stamp(st):
++            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
++
++        before = os.fstat(handle.fileno())
++        if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o111 or not before.st_size:
++            raise ValueError(f"expected a nonempty executable: {path}")
++        digest = hashlib.file_digest(handle, "sha256").hexdigest()
++        if stamp(before) != stamp(os.fstat(handle.fileno())) or stamp(before) != stamp(path.stat()):
++            raise ValueError(f"executable changed during hashing: {path}")
++    return digest, before.st_size
++
++
++def verify_cargo_artifact(events, *, manifest, binary, expected_features, staged_executable=None,
++                          expected_opt_level=None):
++    """Fingerprint one completed Cargo output; optionally compare its staged copy.
++
++    Caller supplies the exact crate manifest and a feature allowlist, checks the
++    Cargo command/exit status and pins sources. This does not attest an old log
++    to a source revision, target triple, profile name, or running installation.
++    """
++    manifest = _regular(manifest)
++    if manifest.name != "Cargo.toml" or not isinstance(binary, str) or not binary or Path(binary).name != binary:
++        raise ValueError("expected a crate manifest and binary name")
++    required = _features(expected_features)
++    if expected_opt_level is not None and expected_opt_level not in ("0", "1", "2", "3", "s", "z"):
++        raise ValueError("invalid expected Cargo optimization level")
++    executable = None
++    finished = False
++    for line in events:
++        event = json.loads(line)
++        if finished or not isinstance(event, dict) or not isinstance(event.get("reason"), str):
++            raise ValueError("invalid or trailing Cargo event")
++        if event["reason"] == "build-finished":
++            if event.get("success") is not True:
++                raise ValueError("Cargo build did not finish successfully")
++            finished = True
++        elif event["reason"] == "compiler-artifact" and event.get("manifest_path") == str(manifest):
++            target, profile = event.get("target"), event.get("profile")
++            if not isinstance(target, dict) or not isinstance(profile, dict):
++                raise ValueError("malformed Cargo artifact")
++            if target.get("name") != binary or target.get("kind") != ["bin"] or profile.get("test") is not False:
++                continue
++            if executable is not None:
++                raise ValueError("expected one matching Cargo executable, received multiple")
++            if (not isinstance(event.get("features"), list) or _features(event["features"]) != required):
++                raise ValueError("Cargo artifact features do not match the expected set")
++            if expected_opt_level is not None and profile.get("opt_level") != expected_opt_level:
++                raise ValueError("Cargo artifact optimization level does not match")
++            executable = event.get("executable")
++            if not isinstance(executable, str) or not executable:
++                raise ValueError("missing Cargo executable path")
++    if not finished or executable is None:
++        raise ValueError("missing successful build-finished or matching Cargo executable")
++    digest, size = _observe(executable)
++    if staged_executable is not None and (digest, size) != _observe(staged_executable):
++        raise ValueError("staged executable differs from the Cargo output")
++    return {"binary": binary, "cargo_features": required, "sha256": digest, "bytes": size}
+diff --git a/scripts/test_release_artifact.py b/scripts/test_release_artifact.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1da1d8e46b86e8a683e161da0c1930abe434e0df
+--- /dev/null
++++ b/scripts/test_release_artifact.py
+@@ -0,0 +1,105 @@
++"""Cargo emits JSON events, not an install manifest. Exercise that exact boundary."""
++import hashlib
++import json
++from pathlib import Path
++import tempfile
++import unittest
++
++from release_artifact import verify_cargo_artifact
++
++
++class CargoArtifactTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name).resolve()
++        self.manifest = self.root / "Cargo.toml"
++        self.manifest.touch()
++        self.exe = self.root / "out" / "proteus"
++        self.staged = self.root / "stage" / "proteus"
++        for path in (self.exe, self.staged):
++            path.parent.mkdir()
++            path.write_bytes(b"synthetic executable")
++            path.chmod(0o755)
++        self.required = ["private-installed-diagnosis", "private-conversation"]
++        self.art = {"reason": "compiler-artifact", "manifest_path": str(self.manifest),
++                    "target": {"name": "proteus", "kind": ["bin"]},
++                    "features": self.required, "executable": str(self.exe),
++                    "profile": {"opt_level": "3", "test": False}}
++        self.done = {"reason": "build-finished", "success": True}
++
++    def check(self, rows, **kwargs):
++        args = dict(manifest=self.manifest, binary="proteus", expected_features=self.required,
++                    staged_executable=self.staged, expected_opt_level="3")
++        return verify_cargo_artifact(map(json.dumps, rows), **(args | kwargs))
++
++    def test_one_bin_among_other_artifacts_diagnostic_and_tests(self):
++        unrelated = self.art | {"manifest_path": str(self.root / "elsewhere" / "Cargo.toml")}
++        lib = self.art | {"target": {"name": "proteus", "kind": ["lib"]}}
++        test = self.art | {"profile": {"test": True, "opt_level": "3"}}
++        receipt = self.check([unrelated, lib, test, {"reason": "compiler-message"},
++                              self.art, self.done])
++        self.assertEqual(receipt, {"binary": "proteus", "cargo_features": sorted(self.required),
++                                   "bytes": self.exe.stat().st_size,
++                                   "sha256": hashlib.sha256(self.exe.read_bytes()).hexdigest()})
++        for rejected in (unrelated, lib, test, self.art | {"target": {"name": "other", "kind": ["bin"]}}):
++            with self.subTest(rejected=rejected), self.assertRaises(ValueError):
++                self.check([rejected, self.done])
++
++    def test_exact_feature_set_and_release_optimization(self):
++        for field, value in (("features", self.required[:1]), ("features", self.required * 2),
++                             ("features", [*self.required, "unrequested"]), ("features", None),
++                             ("profile", {"test": False, "opt_level": "0"}),
++                             ("profile", {"test": 0, "opt_level": "3"})):
++            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
++                self.check([self.art | {field: value}, self.done])
++        for witness in ("private-installed-fixture", "private-installed-pilot", "private-installed-e2d56"):
++            features = [*self.required, witness]
++            with self.subTest(witness=witness), self.assertRaisesRegex(ValueError, "non-shipping"):
++                self.check([self.art | {"features": features}, self.done], expected_features=features)
++
++    def test_requires_one_final_success_and_one_artifact(self):
++        for events in ([], [self.art], [self.done], [self.art, self.art, self.done],
++                       [self.art, self.done, self.done], [self.done, self.art],
++                       [self.art, self.done | {"success": 1}], [self.art, self.done | {"success": False}]):
++            with self.subTest(events=events), self.assertRaises(ValueError):
++                self.check(events)
++
++    def test_cargo_output_alone_for_separate_pair_verification(self):
++        self.staged.unlink()
++        result = self.check([self.art, self.done], staged_executable=None)
++        self.assertEqual(result["sha256"], hashlib.sha256(self.exe.read_bytes()).hexdigest())
++
++    def test_missing_changed_or_non_executable_staging(self):
++        for path in (self.staged, self.exe):
++            with self.subTest(path=path):
++                data = path.read_bytes()
++                path.unlink()
++                with self.assertRaises(ValueError):
++                    self.check([self.art, self.done])
++                path.write_bytes(data)
++                path.chmod(0o644)
++                with self.assertRaises(ValueError):
++                    self.check([self.art, self.done])
++                path.write_bytes(bytes(len(data)))
++                path.chmod(0o755)
++                with self.assertRaises(ValueError):
++                    self.check([self.art, self.done])
++                path.write_bytes(data)
++
++    def test_alias_and_relative_cargo_path_are_not_physical_selection(self):
++        alias = self.root / "current"
++        alias.symlink_to(self.exe.parent, target_is_directory=True)
++        for name in (str(alias / "proteus"), "out/proteus", "", None):
++            with self.subTest(name=name), self.assertRaises(ValueError):
++                self.check([self.art | {"executable": name}, self.done])
++
++    def test_rejects_non_cargo_stdout(self):
++        with self.assertRaises(ValueError):
++            verify_cargo_artifact(["not json", json.dumps(self.art), json.dumps(self.done)],
++                                  manifest=self.manifest, binary="proteus",
++                                  expected_features=self.required, staged_executable=self.staged)
++
++
++if __name__ == "__main__":
++    unittest.main()
