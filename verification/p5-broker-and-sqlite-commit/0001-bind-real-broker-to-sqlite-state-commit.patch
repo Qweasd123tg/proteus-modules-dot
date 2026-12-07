@@ -1,0 +1,401 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,3 +9,8 @@
+ [dev-dependencies]
+ rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled"] }
+ tempfile = "=3.27.0"
++proteus-contracts = { path = "core/crates/proteus-contracts" }
++proteus-module-protocol = { path = "core/crates/proteus-module-protocol" }
++proteus-process-host = { path = "core/crates/proteus-process-host" }
++serde_json = "=1.0.151"
++tokio = { version = "=1.52.2", features = ["macros", "rt", "time"] }
+diff --git a/src/epoch_store.rs b/src/epoch_store.rs
+--- a/src/epoch_store.rs
++++ b/src/epoch_store.rs
+@@ -4,7 +4,9 @@
+     time::Duration,
+ };
+ 
+-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
++use rusqlite::{
++    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
++};
+ 
+ const APP_ID: i64 = 0x5053_5445;
+ const FORMAT: i64 = 1;
+@@ -137,6 +139,15 @@
+         admitted_export: &Export,
+         request: Bump<'_>,
+     ) -> Result<Ack> {
++        self.prepare_bump(lease, admitted_export, request)?.commit()
++    }
++
++    fn prepare_bump<'db, 'request>(
++        &'db mut self,
++        lease: Option<&'request Lease>,
++        admitted_export: &Export,
++        request: Bump<'request>,
++    ) -> Result<PreparedBump<'db, 'request>> {
+         let lease = lease.ok_or(Rejected::NoLease)?;
+         let owner = &lease.owner;
+         if &owner.export != admitted_export {
+@@ -159,6 +170,19 @@
+         let tx = self
+             .db
+             .transaction_with_behavior(TransactionBehavior::Immediate)?;
++        Ok(PreparedBump { tx, owner, request })
++    }
++}
++
++struct PreparedBump<'db, 'request> {
++    tx: Transaction<'db>,
++    owner: &'request Owner,
++    request: Bump<'request>,
++}
++
++impl PreparedBump<'_, '_> {
++    fn commit(self) -> Result<Ack> {
++        let Self { tx, owner, request } = self;
+         // Acquire the writer lock before checking the durable owner record. A
+         // rotation cannot slip between this check, the row CAS and receipt.
+         if owner != &read_owner(&tx)? {
+@@ -285,4 +309,5 @@
+     })
+ }
+ 
++mod broker_bridge;
+ mod tests;
+diff --git a/src/epoch_store/tests.rs b/src/epoch_store/tests.rs
+--- a/src/epoch_store/tests.rs
++++ b/src/epoch_store/tests.rs
+@@ -1,14 +1,20 @@
+ use super::*;
+ 
+ fn installed_fixture() -> (tempfile::TempDir, std::path::PathBuf, Owner, Connection) {
++    installed_fixture_for(Export {
++        slot: "tool".into(),
++        module: "fixture.counter".into(),
++    })
++}
++
++pub(super) fn installed_fixture_for(
++    export: Export,
++) -> (tempfile::TempDir, std::path::PathBuf, Owner, Connection) {
+     let temp = tempfile::tempdir().unwrap();
+     let path = temp.path().join("private-state.sqlite");
+     let owner = Owner {
+         instance: "fixture-install".into(),
+-        export: Export {
+-            slot: "tool".into(),
+-            module: "fixture.counter".into(),
+-        },
++        export,
+         epoch: 1,
+     };
+     let mut installer = Connection::open(&path).unwrap();
+diff --git a/src/epoch_store/broker_bridge.rs b/src/epoch_store/broker_bridge.rs
+new file mode 100644
+--- /dev/null
++++ b/src/epoch_store/broker_bridge.rs
+@@ -0,0 +1,300 @@
++//! Composes actual broker admission with the existing SQLite fixture. No state
++//! messages are sent to the worker. All requests are fixed synthetic counters.
++use super::*;
++use proteus_contracts::contracts::{
++    PROCESS_CONTEXT_BUILD_METHOD, PROCESS_CONTEXT_CONTRACT_VERSION,
++    PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD, ProcessComponentExportRef,
++};
++use proteus_module_protocol::{
++    ProcessComponentBinding, ProcessExportBinding,
++    v3::{
++        CancelCause, ComponentBroker, ComponentBrokerOptions, InvocationHandle, InvocationTerminal,
++    },
++};
++use proteus_process_host::ProcessSpec;
++use serde_json::json;
++
++#[derive(Debug)]
++enum BridgeRejection {
++    ForeignBroker,
++    OtherGeneration,
++    OtherExport,
++    NoLiveWorker,
++    Store(Rejected),
++}
++
++impl From<Rejected> for BridgeRejection {
++    fn from(error: Rejected) -> Self {
++        Self::Store(error)
++    }
++}
++
++type BridgeResult<T> = std::result::Result<T, BridgeRejection>;
++
++// The handle and broker are paired at start in this trusted fixture; a
++// deserialized InvocationRef, PID or worker payload cannot construct one.
++struct AdmittedFixture {
++    broker: Arc<ComponentBroker>,
++    handle: InvocationHandle,
++}
++
++impl AdmittedFixture {
++    async fn begin(broker: &Arc<ComponentBroker>, target: &Export, method: &str) -> Self {
++        let export = ProcessComponentExportRef::new(&target.slot, &target.module);
++        let mut handle = broker
++            .start_invocation(
++                &export,
++                method,
++                json!({"op":"wait_cancel", "delay_ms":60000, "notify_started":true}),
++                Duration::from_secs(45),
++            )
++            .await
++            .unwrap();
++        {
++            let mut notifications = handle.notifications().unwrap();
++            let started = tokio::time::timeout(Duration::from_secs(5), notifications.recv())
++                .await
++                .unwrap()
++                .expect("fixture worker must report an actual start");
++            assert_eq!(started.params["value"]["started"], json!(true));
++        }
++        Self {
++            broker: Arc::clone(broker),
++            handle,
++        }
++    }
++
++    fn export(&self) -> Export {
++        let admitted = self.handle.invocation().target();
++        Export {
++            slot: admitted.slot.clone(),
++            module: admitted.module_id.clone(),
++        }
++    }
++
++    fn check_worker(&self) -> BridgeResult<()> {
++        let snapshot = self
++            .broker
++            .snapshot()
++            .map_err(|_| BridgeRejection::NoLiveWorker)?;
++        if snapshot.generation != self.handle.generation() {
++            return Err(BridgeRejection::OtherGeneration);
++        }
++        // In this controlled test, the worker is held by a pending synthetic
++        // call. BrokerSnapshot has an active count, not per-invocation liveness.
++        if snapshot.pid != Some(self.handle.pid()) || snapshot.active_invocations == 0 {
++            return Err(BridgeRejection::NoLiveWorker);
++        }
++        Ok(())
++    }
++
++    async fn cancel(mut self) {
++        self.handle
++            .cancel_handle()
++            .cancel_async(CancelCause::User)
++            .await
++            .unwrap();
++        assert_eq!(
++            self.handle.result().await.unwrap(),
++            InvocationTerminal::Canceled
++        );
++    }
++}
++
++struct BoundLease {
++    durable: Lease,
++    broker: Weak<ComponentBroker>,
++    generation: u64,
++}
++
++impl BoundLease {
++    fn issue(
++        store: &Store,
++        approved: Option<&Owner>,
++        call: &AdmittedFixture,
++    ) -> BridgeResult<Self> {
++        call.check_worker()?;
++        let durable = store.issue(approved, &call.export())?;
++        Ok(Self {
++            durable,
++            broker: Arc::downgrade(&call.broker),
++            generation: call.handle.generation(),
++        })
++    }
++
++    fn commit(
++        &self,
++        store: &mut Store,
++        call: &AdmittedFixture,
++        bump: Bump<'_>,
++    ) -> BridgeResult<Ack> {
++        if !self.broker.ptr_eq(&Arc::downgrade(&call.broker)) {
++            return Err(BridgeRejection::ForeignBroker);
++        }
++        if self.generation != call.handle.generation() {
++            return Err(BridgeRejection::OtherGeneration);
++        }
++        let export = call.export();
++        if export != self.durable.owner.export {
++            return Err(BridgeRejection::OtherExport);
++        }
++        let pending = store.prepare_bump(Some(&self.durable), &export, bump)?;
++        call.check_worker()?; // check the real worker with SQLite writer lock held.
++        Ok(pending.commit()?) // verify persisted owner/epoch, then CAS and ACK.
++    }
++}
++
++fn fixture_broker() -> Arc<ComponentBroker> {
++    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("core/crates/proteus-module-protocol/tests/fixtures/multiplex_worker.py");
++    assert!(fixture.is_file(), "exact Core fixture checkout is required");
++    let binding = ProcessComponentBinding::new(
++        "private-state-bridge-fixture",
++        [
++            ProcessExportBinding::new(
++                "workflow",
++                "fixture.workflow",
++                PROCESS_WORKFLOW_CONTRACT_VERSION,
++                json!({}),
++            )
++            .unwrap(),
++            ProcessExportBinding::new(
++                "context",
++                "fixture.context",
++                PROCESS_CONTEXT_CONTRACT_VERSION,
++                json!({}),
++            )
++            .unwrap(),
++        ],
++    )
++    .unwrap();
++    Arc::new(
++        ComponentBroker::connect(
++            ProcessSpec::new("python3").arg(fixture.to_str().unwrap()),
++            binding,
++            ComponentBrokerOptions::default(),
++        )
++        .unwrap(),
++    )
++}
++
++#[tokio::test]
++async fn one_commit_checks_real_worker_and_durable_epoch() {
++    let (_temp, path, mut owner, mut installer) = super::tests::installed_fixture_for(Export {
++        slot: "workflow".into(),
++        module: "fixture.workflow".into(),
++    });
++    let target = owner.export.clone();
++    let other_export = Export {
++        slot: "context".into(),
++        module: "fixture.context".into(),
++    };
++    let broker = fixture_broker();
++    let old = AdmittedFixture::begin(&broker, &target, PROCESS_WORKFLOW_METHOD).await;
++    let other = AdmittedFixture::begin(&broker, &other_export, PROCESS_CONTEXT_BUILD_METHOD).await;
++    let new_broker = fixture_broker();
++    let fresh = AdmittedFixture::begin(&new_broker, &target, PROCESS_WORKFLOW_METHOD).await;
++    assert_eq!(old.handle.pid(), other.handle.pid());
++    assert_eq!(old.handle.generation(), other.handle.generation());
++    assert_eq!(old.handle.generation(), 1);
++    assert_eq!(old.handle.generation(), fresh.handle.generation());
++    assert_eq!(old.handle.id(), fresh.handle.id());
++
++    let initial = Bump {
++        operation: "00000000000000000000000000000001",
++        expected: 0,
++        delta: 3,
++    };
++    let next = Bump {
++        expected: 1,
++        delta: 5,
++        ..initial
++    };
++    let mut store = Store::open_existing(&path).unwrap();
++    assert!(matches!(
++        BoundLease::issue(&store, None, &old),
++        Err(BridgeRejection::Store(Rejected::NoLease))
++    ));
++    let old_lease = BoundLease::issue(&store, Some(&owner), &old).unwrap();
++    assert_eq!(
++        old_lease.commit(&mut store, &old, initial).unwrap(),
++        Ack {
++            revision: 1,
++            value: 3
++        }
++    );
++    let before = std::fs::read(&path).unwrap();
++    assert!(matches!(
++        old_lease.commit(&mut store, &other, next),
++        Err(BridgeRejection::OtherExport)
++    ));
++    assert!(matches!(
++        old_lease.commit(&mut store, &fresh, next),
++        Err(BridgeRejection::ForeignBroker)
++    ));
++    assert_eq!(std::fs::read(&path).unwrap(), before);
++
++    owner = rotate_epoch(&mut installer, &owner).unwrap();
++    old.check_worker().unwrap();
++    let migrated = std::fs::read(&path).unwrap();
++    let changes = store.db.total_changes();
++    assert_eq!(broker.snapshot().unwrap().active_invocations, 2);
++    for request in [
++        initial,
++        Bump {
++            operation: "00000000000000000000000000000002",
++            ..next
++        },
++    ] {
++        assert!(matches!(
++            old_lease.commit(&mut store, &old, request),
++            Err(BridgeRejection::Store(Rejected::Revoked))
++        ));
++    }
++    old.check_worker().unwrap();
++    assert_eq!(broker.snapshot().unwrap().active_invocations, 2);
++    assert_eq!(store.db.total_changes(), changes);
++    assert_eq!(std::fs::read(&path).unwrap(), migrated);
++
++    let valid = BoundLease::issue(&store, Some(&owner), &fresh).unwrap();
++    let ack = Ack {
++        revision: 2,
++        value: 8,
++    };
++    assert_eq!(valid.commit(&mut store, &fresh, next).unwrap(), ack);
++    assert_eq!(valid.commit(&mut store, &fresh, next).unwrap(), ack);
++
++    // Isolate the other half of the fence: have a durably current owner
++    // lease from the first broker, then replace just its process generation.
++    let current_old_worker = BoundLease::issue(&store, Some(&owner), &old).unwrap();
++    old.cancel().await;
++    other.cancel().await;
++    assert!(broker.release_if_idle().await.unwrap());
++    let replacement = AdmittedFixture::begin(&broker, &target, PROCESS_WORKFLOW_METHOD).await;
++    assert_eq!(
++        replacement.handle.generation(),
++        current_old_worker.generation + 1
++    );
++    let committed = std::fs::read(&path).unwrap();
++    assert!(matches!(
++        current_old_worker.commit(&mut store, &replacement, next),
++        Err(BridgeRejection::OtherGeneration)
++    ));
++    let replacement_lease = BoundLease::issue(&store, Some(&owner), &replacement).unwrap();
++    assert_eq!(
++        replacement_lease
++            .commit(&mut store, &replacement, next)
++            .unwrap(),
++        ack
++    );
++    assert_eq!(std::fs::read(&path).unwrap(), committed);
++    assert_eq!(
++        store
++            .db
++            .query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_, i64>(0))
++            .unwrap(),
++        2
++    );
++    replacement.cancel().await;
++    fresh.cancel().await;
++}
