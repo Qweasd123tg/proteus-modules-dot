@@ -1,0 +1,3332 @@
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index 8c4b8fa1e6524e256861c54b7fb239b7add28bdc..8ac01377175d3982ea75add6c81958c18b9543e6 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -366,7 +366,7 @@ impl AppServerHandle {
+                 .await??;
+             // Inline: cancellation before settlement must not detach shutdown or
+             // remove storage underneath admitted runtime work.
+-            self.shutdown().await;
++            self.shutdown_checked().await?;
+             return self.delete_closed_session().await;
+         }
+         // A path alone never authorizes taking another local runtime's lease.
+@@ -380,6 +380,7 @@ impl AppServerHandle {
+     }
+ 
+     pub(crate) async fn delete_closed_session(&self) -> Result<bool> {
++        self.collaboration_owner.ensure_closed()?;
+         // A settings write owns session metadata and any last-used rollback
+         // until it publishes. Retire storage only after that owner settles.
+         let _settings = self.settings_transition.lock().await;
+@@ -906,6 +907,8 @@ impl AgentAppServer {
+             builder = builder.with_module_catalog(module_catalog);
+         }
+         let runtime = Arc::new(builder.build_async().await?);
++        let collaboration_owner = runtime.register_app_collaboration_owner()?;
++        assert!(runtime_events.1.set(collaboration_owner.clone()).is_ok());
+         let fresh_http_session = selection_is_new && defer_fresh_session;
+         if fresh_http_session && let Some(store) = runtime.session_store() {
+             store.defer_new_session_metadata().await;
+@@ -957,6 +960,7 @@ impl AgentAppServer {
+         let handle = AppServerHandle {
+             inner: Arc::new(AppServerState {
+                 runtime,
++                collaboration_owner,
+                 storage,
+                 // The assembly can share this immutable profile until a settings overlay is applied.
+                 config: RwLock::new(config),
+diff --git a/crates/proteus-core/src/app_server/acp/prompt.rs b/crates/proteus-core/src/app_server/acp/prompt.rs
+index b0654b7009454380afc6fe26c4d39d50043292b1..2ca83c6e9f03f3e9e19f85bddb2d9e359e4ad989 100644
+--- a/crates/proteus-core/src/app_server/acp/prompt.rs
++++ b/crates/proteus-core/src/app_server/acp/prompt.rs
+@@ -90,22 +90,8 @@ impl Prompt {
+         for update in self.projection.settle_tools() {
+             Self::send(cx, &self.session, update)?;
+         }
+-        // Runtime deadlines also cancel the token to stop child work. Preserve
+-        // the typed settlement cause instead of misreporting them as client cancel.
+-        let output = match result {
+-            Err(error)
+-                if crate::core::turn_settlement_status(
+-                    &error,
+-                    self.cancellation.is_cancelled(),
+-                ) == crate::core::TurnSettlementStatus::Canceled =>
+-            {
+-                return Ok(PromptResponse::new(StopReason::Cancelled));
+-            }
+-            Err(error) => return Err(internal(error)),
+-            Ok(_) if self.cancellation.is_cancelled() => {
+-                return Ok(PromptResponse::new(StopReason::Cancelled));
+-            }
+-            Ok(output) => output,
++        let Some(output) = settled_output(result, self.cancellation.is_cancelled())? else {
++            return Ok(PromptResponse::new(StopReason::Cancelled));
+         };
+         if let Some(update) = self.projection.fallback_output(output.text) {
+             Self::send(cx, &self.session, update)?;
+@@ -204,3 +190,35 @@ impl Prompt {
+         Ok(())
+     }
+ }
++
++fn settled_output(
++    result: anyhow::Result<AgentOutput>,
++    cancellation_is_set: bool,
++) -> Result<Option<AgentOutput>> {
++    match result {
++        // Runtime deadlines also cancel the token to stop child work. Preserve
++        // the typed settlement cause instead of reporting it as client cancel.
++        Err(error)
++            if crate::core::turn_settlement_status(&error, cancellation_is_set)
++                == crate::core::TurnSettlementStatus::Canceled =>
++        {
++            Ok(None)
++        }
++        Err(error) => Err(internal(error)),
++        // The ACP lease can still receive cancel while terminal notifications
++        // drain. It cannot change an already settled successful outcome.
++        Ok(output) => Ok(Some(output)),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn settled_success_is_authoritative_after_late_cancel() {
++        let output = AgentOutput::new("done", serde_json::json!({"fixture": true}));
++        let actual = settled_output(Ok(output.clone()), true).unwrap();
++        assert_eq!(actual, Some(output));
++    }
++}
+diff --git a/crates/proteus-core/src/app_server/control_plane.rs b/crates/proteus-core/src/app_server/control_plane.rs
+index 3002933eb9d2d923ee9176d3fbd11702ee6495b9..3ce83ea7c48282891aa63c115ec542de2a59bcfb 100644
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -67,8 +67,24 @@ impl AppServerHandle {
+     }
+ 
+     pub async fn shutdown(&self) {
++        if let Err(error) = self.shutdown_checked().await {
++            eprintln!("warning: app-server shutdown not confirmed: {error:#}");
++        }
++    }
++
++    pub(super) async fn shutdown_checked(&self) -> Result<()> {
++        self.settle_shutdown().await?;
++        self.events.send_required(AppServerEvent::Shutdown).await
++    }
++
++    /// Rotation settles the real owner without publishing its terminal
++    /// event to the transport that will carry a different session.
++    pub(super) async fn settle_shutdown(&self) -> Result<()> {
+         self.profile_stop.cancel();
++        let owner_close = self.collaboration_owner.begin_close();
+         self.close_runs().await;
++        // Preserve the original root-run drain order. A detached peer may
++        // still be waiting on the AppServer's approval or input forwarding.
+         approvals::deny_pending_approvals(
+             self.pending_approvals.clone(),
+             &self.events,
+@@ -76,6 +92,7 @@ impl AppServerHandle {
+         )
+         .await;
+         resolve_pending_user_inputs_empty(self.pending_user_inputs.clone(), &self.events).await;
+-        let _ = self.events.send_required(AppServerEvent::Shutdown).await;
++        owner_close?;
++        self.collaboration_owner.settle().await
+     }
+ }
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index d9ca5558e19e24d3d233c773ad1ae4947b863b60..6c4241b150d4c02c366ec7d7afc7af42b10ee28e 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -353,7 +353,10 @@ impl AppEventPublisher {
+ /// Bound after runtime assembly, before start_session/admission. No intermediate
+ /// broadcast queue can lose deltas from the authoritative in-memory view.
+ #[derive(Default)]
+-pub(in crate::app_server) struct RuntimeEventSink(pub OnceLock<AppEventPublisher>);
++pub(in crate::app_server) struct RuntimeEventSink(
++    pub OnceLock<AppEventPublisher>,
++    pub OnceLock<Arc<crate::core::AppCollaborationOwner>>,
++);
+ 
+ #[async_trait::async_trait]
+ impl EventSink for RuntimeEventSink {
+diff --git a/crates/proteus-core/src/app_server/handle.rs b/crates/proteus-core/src/app_server/handle.rs
+index 1141c34aaf94f5f032a9625850d8a57e6bc39e86..ab9d07b1ceb55ad323592a9de57fc4d786019693 100644
+--- a/crates/proteus-core/src/app_server/handle.rs
++++ b/crates/proteus-core/src/app_server/handle.rs
+@@ -18,6 +18,7 @@ pub struct AppServerHandle {
+ #[doc(hidden)]
+ pub struct AppServerState {
+     pub(super) runtime: Arc<AgentRuntime>,
++    pub(super) collaboration_owner: Arc<crate::core::AppCollaborationOwner>,
+     pub(super) storage: Option<crate::core::StorageService>,
+     pub(super) config: RwLock<Arc<AppConfig>>,
+     pub(super) config_path: Option<PathBuf>,
+diff --git a/crates/proteus-core/src/app_server/http/commands.rs b/crates/proteus-core/src/app_server/http/commands.rs
+index e27111b63d5b8363cc50e1d539841fe8e5c6fdc2..b84359ca673a59e90eca4f4a738c8074225837c9 100644
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -1,7 +1,7 @@
+ use std::path::PathBuf;
+ 
+ use crate::app_server::runs::SendDispatch;
+-use anyhow::{Result, anyhow};
++use anyhow::{Context as _, Result, anyhow};
+ use serde_json::{Value, json};
+ 
+ use crate::{
+@@ -18,9 +18,11 @@ pub(super) async fn execute_app_request(
+     query: Option<&str>,
+ ) -> StdioOutput {
+     if matches!(request, StdioRequest::Shutdown { .. }) {
+-        shutdown_all_servers(state).await;
+-        let _ = state.shutdown.send(());
+-        return command_response(request.id(), Ok(None));
++        let result = shutdown_all_servers(state).await;
++        if result.is_ok() {
++            let _ = state.shutdown.send(());
++        }
++        return command_response(request.id(), result.map(|()| None));
+     }
+     match super::sessions::server_for_query(state, query).await {
+         Ok(server) => execute_session_request(state, &server, request).await,
+@@ -252,11 +254,21 @@ pub(super) async fn execute_set_session_setting(
+     command_response(command.id, result)
+ }
+ 
+-pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
++async fn shutdown_all_servers(state: &HttpAppState) -> Result<()> {
++    let mut first_failure = Ok(());
+     for server in state.all_servers().await {
+-        server.shutdown().await;
++        let result = server.shutdown_checked().await;
+         state.emit_session_activity_for_server(&server).await;
++        if first_failure.is_ok() {
++            first_failure = result.with_context(|| {
++                format!(
++                    "HTTP shutdown could not confirm session {}",
++                    server.session_id()
++                )
++            });
++        }
+     }
++    first_failure
+ }
+ 
+ async fn execute_cancel(
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index f23b790bf457b6bc638e25d9d30668183a758fad..2e4b8464d7d56189f57c842bd8374ad3a56f5226 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -230,7 +230,7 @@ pub(super) async fn execute_delete_session(
+             // Keep the owner's lease throughout terminal settlement. Removing a
+             // cache entry is not ownership release: other handles remain valid
+             // references to the generation that owned deletion will retire.
+-            server.shutdown().await;
++            server.shutdown_checked().await?;
+             state.remove_session_server(&session_dir).await;
+             server.delete_closed_session().await?
+         } else {
+diff --git a/crates/proteus-core/src/app_server/http/tests/live.rs b/crates/proteus-core/src/app_server/http/tests/live.rs
+index 3e610b36d13d1c1464d2154f23c1b8387d543ca8..43f1c7557b8b65b6ed4307f800d87130724e6561 100644
+--- a/crates/proteus-core/src/app_server/http/tests/live.rs
++++ b/crates/proteus-core/src/app_server/http/tests/live.rs
+@@ -180,3 +180,77 @@ async fn delete_waits_for_settlement_and_closes_admission_on_existing_handles()
+         "a cached handle cannot recreate deleted storage"
+     );
+ }
++
++#[tokio::test]
++async fn shutdown_with_unsettled_owner_withholds_process_stop_and_retains_session() {
++    let (state, server, _config_dir) = test_state().await;
++    server.start_session().await.unwrap();
++    server
++        .send_user_message("local shutdown witness".into())
++        .await
++        .unwrap();
++    let session_dir = server.session_dir_path().unwrap();
++    let store = server.runtime.session_store().unwrap();
++    let before = store.load_messages().unwrap();
++    assert_eq!(before.len(), 2);
++    let mut process_stop = state.shutdown.subscribe();
++    let mut session_events = server.subscribe();
++
++    // Real pre-attach reservation under this incoming session's exact owner.
++    // Only the test wait duration is shorter; neither the error nor terminal
++    // disposition is injected, and no worker is dispatched.
++    let pending = server
++        .collaboration_owner
++        .hold_launch_for_shutdown_test(Duration::ZERO)
++        .unwrap();
++    let response = route_request(state.clone(), authed_json_request("/shutdown", Value::Null))
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert!(matches!(
++        response_output(response).await,
++        StdioOutput::Response { ok: false, error: Some(error), .. }
++            if error.contains("settlement not confirmed")
++    ));
++    assert!(matches!(
++        process_stop.try_recv(),
++        Err(broadcast::error::TryRecvError::Empty)
++    ));
++    while let Ok(event) = session_events.try_recv() {
++        assert!(!matches!(event, AppServerEvent::Shutdown));
++    }
++    // The independent live deletion path must also keep this owner.
++    let deletion = route_request(
++        state.clone(),
++        authed_json_request("/delete-session", json!({"session_dir": session_dir})),
++    )
++    .await
++    .unwrap();
++    assert!(matches!(
++        response_output(deletion).await,
++        StdioOutput::Response { ok: false, error: Some(error), .. }
++            if error.contains("settlement not confirmed")
++    ));
++    let registered = state.server_for_session_dir(&session_dir).await.unwrap();
++    assert!(Arc::ptr_eq(&server.inner, &registered.inner));
++    assert!(session_dir.exists());
++    assert_eq!(
++        serde_json::to_value(store.load_messages().unwrap()).unwrap(),
++        serde_json::to_value(before).unwrap(),
++    );
++    assert!(server.delete_closed_session().await.is_err());
++
++    // Release only the real reservation guard, then explicitly make a new
++    // request. The normal successful wire response and process signal remain.
++    drop(pending);
++    let response = route_request(state, authed_json_request("/shutdown", Value::Null))
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert!(matches!(
++        response_output(response).await,
++        StdioOutput::Response { ok: true, .. }
++    ));
++    assert!(process_stop.try_recv().is_ok());
++    assert!(session_dir.exists(), "closing does not delete history");
++}
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index 14ab4637327463a1ad8e4a48c60cdeec98b163dc..594cea4bb6e1bd7a52fef8cf7323fffc1bae68ba 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -658,12 +658,36 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
+ 
+ #[tokio::test]
+ async fn live_history_matches_cold_journal_after_turn_settlement() {
++    use crate::{
++        core::{JournalEntry, TurnSettlementStatus},
++        domain::AgentOutput,
++    };
++
+     let (state, server, _config_dir) = dogfood_loop_state().await;
+-    server
+-        .send_user_message("hello".to_owned())
+-        .await
+-        .expect("settled turn");
+     let session_dir = server.session_dir_path().expect("session directory");
++    let sent = route_request(
++        state.clone(),
++        authed_json_request(
++            "/send",
++            json!({"id": "settled-send", "text": "hello", "session_dir": &session_dir}),
++        ),
++    )
++    .await
++    .expect("send response");
++    assert_eq!(sent.status(), StatusCode::OK);
++    let StdioOutput::Response {
++        id,
++        ok,
++        output,
++        error,
++    } = response_output(sent).await
++    else {
++        panic!("expected an ordinary send reply");
++    };
++    assert_eq!(id.as_deref(), Some("settled-send"));
++    assert!(ok, "send should succeed: {error:?}");
++    let output: AgentOutput = serde_json::from_value(output.expect("settled output")).unwrap();
++
+     let uri = format!("/history?session_dir={}", session_dir.display());
+     let live_response = route_request(state.clone(), authed_get_request(&uri))
+         .await
+@@ -676,6 +700,27 @@ async fn live_history_matches_cold_journal_after_turn_settlement() {
+     assert!(live.iter().all(|message| message.timestamp_ms.is_some()));
+     let journal_path = session_dir.join("journal.jsonl");
+     let journal = std::fs::read(&journal_path).unwrap();
++    let records = server
++        .runtime
++        .session_store()
++        .expect("session store")
++        .load_validated_records()
++        .expect("canonical journal");
++    let mut opened = records
++        .iter()
++        .filter(|record| matches!(&record.entry, JournalEntry::TurnOpened(_)));
++    let turn = opened.next().expect("opened turn");
++    assert!(turn.turn_id.is_some());
++    assert!(opened.next().is_none(), "exactly one turn accepted");
++    let mut settled = records.iter().filter_map(|record| match &record.entry {
++        JournalEntry::TurnSettled(settled) => Some((record, settled)),
++        _ => None,
++    });
++    let (record, settlement) = settled.next().expect("settled turn");
++    assert!(settled.next().is_none(), "exactly one terminal outcome");
++    assert_eq!(record.turn_id, turn.turn_id);
++    assert_eq!(settlement.status, TurnSettlementStatus::Success);
++    assert_eq!(settlement.output.as_ref(), Some(&output));
+ 
+     server.shutdown().await;
+     state.remove_session_server(&session_dir).await;
+diff --git a/crates/proteus-core/src/app_server/profile_watch/tests.rs b/crates/proteus-core/src/app_server/profile_watch/tests.rs
+index c42a82d89b6dcf848cc4436c7868c7178c0596a7..4208b7443b6e92bb465b79e3cc5b27edca564e0e 100644
+--- a/crates/proteus-core/src/app_server/profile_watch/tests.rs
++++ b/crates/proteus-core/src/app_server/profile_watch/tests.rs
+@@ -1,3 +1,6 @@
++#[cfg(unix)]
++mod collaboration_reload;
++
+ use super::*;
+ use crate::{
+     app_server::AgentAppServer,
+diff --git a/crates/proteus-core/src/app_server/profile_watch/tests/collaboration_reload.rs b/crates/proteus-core/src/app_server/profile_watch/tests/collaboration_reload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5a43df6a34e67d65a7b7f6627769e1430858e8b
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/profile_watch/tests/collaboration_reload.rs
+@@ -0,0 +1,308 @@
++use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
++
++use anyhow::{Result, bail};
++use async_trait::async_trait;
++use serde_json::json;
++
++use super::{AgentAppServer, AppConfig, AppServerEvent, AppServerHandle};
++use crate::{
++    contracts::{
++        AgentDeliveryDisposition, AgentLifecycleStatus, AgentListSnapshot, AgentMessageReceipt,
++        AgentSpawnReceipt, AgentWaitSnapshot, Workflow, WorkflowInvocationContext, WorkflowOutput,
++    },
++    core::{PreparedAssembly, ToolOrchestrator},
++    domain::{AgentOutput, AgentTask, Event, ToolCall, ToolResult, new_call_id},
++    model_standard::{CanonicalMessage, MessageRole},
++};
++
++const TARGET: &str = "reload_peer";
++const WORKFLOW: &str = "test_collaboration_reload";
++const WAIT: Duration = Duration::from_secs(6);
++
++/// The ordinary root turn invokes exactly one fixed, local fixture operation.
++struct ProfileProbe;
++
++#[async_trait]
++impl Workflow for ProfileProbe {
++    async fn run(
++        &self,
++        task: AgentTask,
++        _history: Vec<CanonicalMessage>,
++        ctx: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        let (tool, args) = match task.text.as_str() {
++            "spawn" => (
++                "spawn_agent",
++                json!({"task_name": TARGET, "message": "initial", "agent_type": "helper"}),
++            ),
++            "list" => ("list_agents", json!({"path_prefix":TARGET})),
++            "followup" => (
++                "followup_task",
++                json!({"target":TARGET, "message":"local hello"}),
++            ),
++            "wait" => ("wait_agent", json!({"timeout_ms":4000})),
++            "poll" => ("wait_agent", json!({"timeout_ms":0})),
++            _ => bail!("unknown profile probe"),
++        };
++        let result = ToolOrchestrator::default()
++            .execute(
++                &ctx.into_agent()?,
++                &task,
++                ToolCall::new(new_call_id(), tool, args),
++            )
++            .await?;
++        let text = serde_json::to_string(&result)?;
++        Ok(WorkflowOutput::new(
++            AgentOutput::text(&text),
++            vec![CanonicalMessage::text(MessageRole::Assistant, text)],
++        ))
++    }
++}
++
++async fn probe(server: &AppServerHandle, action: &str) -> ToolResult {
++    let output = tokio::time::timeout(WAIT, server.send_user_message(action.to_owned()))
++        .await
++        .expect("fixture parent turn must finish")
++        .unwrap();
++    serde_json::from_str(&output.text).unwrap()
++}
++
++fn response<T: serde::de::DeserializeOwned>(result: ToolResult) -> T {
++    assert!(result.ok, "{result:?}");
++    serde_json::from_str(&result.output).unwrap()
++}
++
++async fn reached_marker(path: &Path) {
++    tokio::time::timeout(WAIT, async {
++        while !path.exists() {
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .unwrap_or_else(|_| panic!("peer did not produce {}", path.display()));
++}
++
++// Reuse the existing stdio identity handshake. This peer never runs a model or
++// a tool, and only responds to two short fixture messages. A marker, not a
++// guessed delay, holds the original physical process across profile publication.
++fn write_peer(path: &Path) {
++    let startup = include_str!(concat!(
++        env!("CARGO_MANIFEST_DIR"),
++        "/tests/fixtures/agent_session_start.py"
++    ));
++    std::fs::write(
++        path,
++        format!(
++            r#"#!/usr/bin/env python3
++import json
++import os
++import pathlib
++import sys
++import time
++
++os.chdir(sys.argv[sys.argv.index("--cwd") + 1])
++with pathlib.Path("launched").open("a") as f:
++    print(os.getpid(), file=f)
++{startup}
++initial = None
++for line in sys.stdin:
++    request = json.loads(line)
++    assert request["type"] == "send"
++    if initial is None:
++        assert request["text"] == "initial"
++        initial = request["id"]
++        pathlib.Path("in_flight").touch()
++        continue
++    assert request["text"].endswith("\nlocal hello")
++    print(json.dumps({{"type":"response", "id":request["id"], "ok":True,
++                      "output":{{"queued":True, "accepted":True}}, "error":None}}), flush=True)
++    pathlib.Path("message_received").write_text(str(os.getpid()))
++    deadline = time.monotonic() + 12
++    while not pathlib.Path("release").exists():
++        assert time.monotonic() < deadline
++        time.sleep(0.005)
++    print(json.dumps({{"type":"response", "id":initial, "ok":True,
++                      "output":{{"text":"one terminal", "metadata":None}}, "error":None}}), flush=True)
++"#
++        ),
++    )
++    .unwrap();
++    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
++}
++
++fn catalog(config: &AppConfig) -> crate::core::ModuleCatalog {
++    let mut catalog = crate::test_support::module_catalog_for(config);
++    catalog.register_test_workflow(WORKFLOW, Arc::new(ProfileProbe));
++    catalog
++}
++
++#[tokio::test]
++async fn published_role_change_keeps_the_live_peer_but_does_not_resume_the_removed_role() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = root.path().join("workspace");
++    std::fs::create_dir(&cwd).unwrap();
++    let peer = root.path().join("peer.py");
++    write_peer(&peer);
++    let child = root.path().join("child.json");
++    let mut config = AppConfig {
++        active_provider: None,
++        providers: Default::default(),
++        ..AppConfig::default()
++    };
++    // No model, session store, shell or file tool is needed for this witness.
++    std::fs::write(&child, serde_json::to_vec(&config).unwrap()).unwrap();
++    crate::test_support::select_test_modules(&mut config, WORKFLOW);
++    config.tools.enabled.clear();
++    config.agent_control = serde_json::from_value(json!({
++        "binary":peer, "surface":"collaboration", "max_parallel":1, "max_idle_processes":1,
++        "roles":[{"name":"helper", "description":"read-only local fixture", "config":child,
++                  "parallel_safe":true, "max_processes":1, "timeout_ms":30_000}]
++    }))
++    .unwrap();
++    let a = root.path().join("a.json");
++    std::fs::write(&a, serde_json::to_vec(&config).unwrap()).unwrap();
++    let loaded = AppConfig::load(Some(&a)).await.unwrap();
++    // Do not start a background watcher: the test invokes the actual publication
++    // boundary after loading both external profiles, with a deterministic ordering.
++    let server = AgentAppServer::launch_with_module_catalog(
++        loaded.clone(),
++        cwd.clone(),
++        None,
++        catalog(&loaded),
++    )
++    .await
++    .unwrap();
++    let mut events = server.subscribe();
++    let started: AgentSpawnReceipt = response(probe(&server, "spawn").await);
++    assert_eq!(started.path.as_str(), "/root/reload_peer");
++    reached_marker(&cwd.join("in_flight")).await;
++
++    // Keep the original pool alive to make this a real rejected resume, not a
++    // false pass from an already-evicted task id. Calls still use the new epoch.
++    let old = server.runtime.snapshot().await;
++    config.agent_control.roles[0].name = "replacement".into();
++    let b = root.path().join("b.json");
++    std::fs::write(&b, serde_json::to_vec(&config).unwrap()).unwrap();
++    let loaded = AppConfig::load(Some(&b)).await.unwrap();
++    let prepared =
++        PreparedAssembly::from_catalog(loaded.clone(), cwd.clone(), Some(&b), catalog(&loaded))
++            .unwrap();
++    let report = server
++        .publish_profile(prepared, None, || async { Ok(()) })
++        .await
++        .unwrap();
++    assert_eq!(report.old_epoch, old.epoch.as_u64());
++    assert!(report.new_epoch > report.old_epoch);
++    let new = server.runtime.snapshot().await;
++    assert_eq!(new.epoch.as_u64(), report.new_epoch);
++    let roles = new.registry.agent_control.as_ref().unwrap().profiles();
++    assert_eq!(roles.len(), 1);
++    assert_eq!(roles[0].name, "replacement");
++
++    let live: AgentListSnapshot = response(probe(&server, "list").await);
++    let [live] = live.agents.as_slice() else {
++        panic!("exactly one live peer")
++    };
++    assert_eq!(live.status, AgentLifecycleStatus::Running);
++    assert_eq!(live.path, started.path);
++    assert_eq!(live.generation, started.generation);
++    let delivery: AgentMessageReceipt = response(probe(&server, "followup").await);
++    assert_eq!(delivery.path, started.path);
++    assert_eq!(delivery.delivery, AgentDeliveryDisposition::Queued);
++    assert!(!delivery.turn_started);
++    reached_marker(&cwd.join("message_received")).await;
++    std::fs::write(cwd.join("release"), "").unwrap();
++
++    let finished: AgentWaitSnapshot = response(probe(&server, "wait").await);
++    assert!(!finished.timed_out);
++    let [finished] = finished.agents.as_slice() else {
++        panic!("exactly one completion")
++    };
++    assert_eq!(finished.status, AgentLifecycleStatus::Completed);
++    assert_eq!(finished.generation, started.generation);
++    assert_eq!(finished.path, started.path);
++    assert_eq!(finished.summary.as_deref(), Some("one terminal"));
++    let child_thread_id = finished
++        .child_thread_id
++        .expect("old pool retained its task");
++
++    let rejected = probe(&server, "followup").await;
++    assert!(!rejected.ok, "{rejected:?}");
++    assert!(
++        rejected
++            .error
++            .as_deref()
++            .unwrap_or_default()
++            .contains("unknown agent profile: helper"),
++        "{rejected:?}",
++    );
++    let empty: AgentWaitSnapshot = response(probe(&server, "poll").await);
++    assert!(
++        empty.agents.is_empty(),
++        "terminal completion must be delivered once"
++    );
++    let settled: AgentListSnapshot = response(probe(&server, "list").await);
++    assert_eq!(settled.agents.len(), 1);
++    assert_eq!(settled.agents[0].generation, started.generation);
++    assert_eq!(settled.agents[0].child_thread_id, Some(child_thread_id));
++    assert_eq!(settled.agents[0].status, AgentLifecycleStatus::Completed);
++
++    let launched = std::fs::read_to_string(cwd.join("launched")).unwrap();
++    assert_eq!(
++        launched.lines().count(),
++        1,
++        "reload must not launch another peer"
++    );
++    assert_eq!(
++        std::fs::read_to_string(cwd.join("message_received")).unwrap(),
++        launched.trim(),
++        "message must reach the original physical process",
++    );
++    let mut launches = Vec::new();
++    let mut terminals = Vec::new();
++    let mut observed_publication = false;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            AppServerEvent::ModulesReloaded {
++                old_epoch,
++                new_epoch,
++                ..
++            } => {
++                assert_eq!((old_epoch, new_epoch), (report.old_epoch, report.new_epoch));
++                observed_publication = true;
++            }
++            AppServerEvent::Runtime { envelope } if envelope.session_id == server.session_id() => {
++                match envelope.event {
++                    Event::SubagentStarted {
++                        child_thread_id,
++                        role,
++                        ..
++                    } => {
++                        assert!(
++                            !observed_publication,
++                            "the only child must precede publication"
++                        );
++                        launches.push((child_thread_id, role));
++                    }
++                    Event::SubagentFinished {
++                        child_thread_id,
++                        status,
++                        ..
++                    } => {
++                        assert!(
++                            observed_publication,
++                            "old child must finish after new epoch"
++                        );
++                        terminals.push((child_thread_id, status));
++                    }
++                    _ => {}
++                }
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(launches, [(child_thread_id, "helper".to_owned())]);
++    assert_eq!(terminals, [(child_thread_id, "completed".to_owned())]);
++    drop(old);
++    server.shutdown().await;
++}
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 3053f2cc6224816db47fbbd562b40b3048c9662d..aac5fb1b7af01f6d4461a58c0101574e4dee059a 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -236,12 +236,12 @@ pub(super) fn refresh_in_background(
+         return;
+     };
+     tokio::spawn(async move {
+-        let result: anyhow::Result<()> = async {
++        let projection: anyhow::Result<Option<CompletedTranscript>> = async {
+             let Some(store) = server.runtime.session_store().cloned() else {
+-                return Ok(());
++                return Ok(None);
+             };
+             let Some(read) = server.runtime.refresh_cached_resume(cached_source).await? else {
+-                return Ok(());
++                return Ok(None);
+             };
+             let transcript = tokio::task::spawn_blocking(move || {
+                 let view = store.project_validated_view(read, cfg!(unix), |source| {
+@@ -254,10 +254,22 @@ pub(super) fn refresh_in_background(
+                 })
+             })
+             .await??;
+-            server.events.refresh_history(&baseline, transcript)?;
+-            Ok(())
++            Ok(Some(transcript))
+         }
+         .await;
++
++        // Both shutdown and idle session rotation close admission under runs.
++        // Serialize only final publication with that edge, never storage reads.
++        let runs = server.runs.lock().await;
++        let publish = !runs.is_closed();
++        let result = if publish {
++            projection.and_then(|transcript| match transcript {
++                Some(transcript) => server.events.refresh_history(&baseline, transcript),
++                None => Ok(()),
++            })
++        } else {
++            Err(anyhow::anyhow!("session is shutting down"))
++        };
+         if let Some(ready) = ready {
+             ready.send_replace(Some(
+                 result
+@@ -266,7 +278,7 @@ pub(super) fn refresh_in_background(
+                     .map_err(|error| format!("{error:#}").into()),
+             ));
+         }
+-        if let Err(error) = result {
++        if publish && let Err(error) = result {
+             let message = format!("Не удалось обновить сохранённую историю: {error:#}");
+             eprintln!("warning: {message}");
+             let _ = server.events.send(AppServerEvent::Error { message });
+diff --git a/crates/proteus-core/src/app_server/runs.rs b/crates/proteus-core/src/app_server/runs.rs
+index faf8b14495cbf61f35a5a7d8e8fc7a2c7bd47c0b..db15257a68483dfb56396cbd616432c52f6e28f1 100644
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -64,6 +64,10 @@ impl RunRegistry {
+             .filter(|run| run.info.status != AppRunStatus::Canceled)
+     }
+ 
++    pub(super) fn is_closed(&self) -> bool {
++        self.closed
++    }
++
+     fn is_idle(&self) -> bool {
+         !self.closed && self.active.is_none() && self.operations.is_empty()
+     }
+@@ -409,15 +413,17 @@ impl AppServerHandle {
+             } else {
+                 runs.publish(&server);
+             }
+-            let snapshot = server.events.publish_snapshot();
+-            let result = if canceled_was_published {
+-                if let Err(error) = snapshot {
++            // A snapshot describes the outcome but does not own it. Keep
++            // the original reply (including any failure to settle durably).
++            if let Err(error) = server.events.publish_snapshot() {
++                if canceled_was_published {
+                     eprintln!("warning: stopped turn snapshot could not be published: {error:#}");
++                } else {
++                    let _ = server.events.send(AppServerEvent::Error {
++                        message: format!("Не удалось показать историю после хода. {error:#}"),
++                    });
+                 }
+-                result
+-            } else {
+-                snapshot.and(result)
+-            };
++            }
+             drop(runs);
+             settled_tx.send_replace(true);
+             if let Some(reply) = result.transpose() {
+diff --git a/crates/proteus-core/src/app_server/runs/tests.rs b/crates/proteus-core/src/app_server/runs/tests.rs
+index a5ab2032f1abe72ee99ac1065e3f8f07e5a6f45e..c998826019b69ed803caef6259c32b592985e60d 100644
+--- a/crates/proteus-core/src/app_server/runs/tests.rs
++++ b/crates/proteus-core/src/app_server/runs/tests.rs
+@@ -278,3 +278,150 @@ async fn worker_reclamation_ignores_a_deadline_from_an_earlier_idle_period() {
+     );
+     server.shutdown().await;
+ }
++
++#[tokio::test]
++async fn acknowledged_turn_result_survives_presentation_failure() {
++    use crate::{
++        contracts::{
++            SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
++        },
++        core::{JournalEntry, SessionStore, StorageService},
++    };
++    use std::sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    };
++
++    struct ProjectionFault {
++        backing: StorageService,
++        armed: AtomicBool,
++        failures: AtomicUsize,
++    }
++
++    #[async_trait::async_trait]
++    impl SessionStorage for ProjectionFault {
++        fn supports_display_projection(&self) -> bool {
++            self.backing.supports_display_projection()
++        }
++
++        fn supports_display_tail(&self) -> bool {
++            self.backing.supports_display_tail()
++        }
++
++        async fn execute(&self, request: Request) -> Result<Response> {
++            let response = self.backing.execute(request).await?;
++            if matches!(
++                &response,
++                Response::Committed { ack } if matches!(
++                    &ack.record.entry,
++                    JournalEntry::TurnSettled(settled)
++                        if settled.status == TurnSettlementStatus::Success
++                )
++            ) {
++                self.armed.store(true, Ordering::SeqCst);
++            }
++            Ok(response)
++        }
++
++        fn execute_blocking(&self, request: Request) -> Result<Response> {
++            if self.armed.load(Ordering::SeqCst) {
++                match request {
++                    Request::ReadCache { .. } => return Ok(Response::Metadata { document: None }),
++                    Request::OpenDisplaySnapshot { .. } | Request::OpenSnapshot { .. } => {
++                        self.failures.fetch_add(1, Ordering::SeqCst);
++                        anyhow::bail!("synthetic post-commit projection read failure");
++                    }
++                    _ => {}
++                }
++            }
++            self.backing.execute_blocking(request)
++        }
++    }
++
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let backing = crate::test_support::storage(cwd.path());
++    let fault = Arc::new(ProjectionFault {
++        backing: backing.clone(),
++        armed: AtomicBool::new(false),
++        failures: AtomicUsize::new(0),
++    });
++    let config_path = root.path().join("config.toml");
++    let server = crate::app_server::AgentAppServer::launch_http_draft(
++        finalization_config().into(),
++        cwd.path().into(),
++        Some(&config_path),
++        Some(fault.clone()),
++    )
++    .await
++    .unwrap();
++    let mut events = server.subscribe();
++    let SendDispatch::Started(reply) = bounded(server.dispatch_user_message(
++        Some("projection-fault".into()),
++        "complete normally",
++        Default::default(),
++        CancellationToken::new(),
++    ))
++    .await
++    .unwrap() else {
++        panic!("idle session must admit the turn");
++    };
++    let reply = bounded(reply).await.unwrap();
++    assert!(
++        fault.armed.load(Ordering::SeqCst),
++        "settlement must be acknowledged"
++    );
++    assert!(
++        fault.failures.load(Ordering::SeqCst) > 0,
++        "projection fault must be exercised"
++    );
++
++    let store = SessionStore::open(backing, server.session_dir_path().unwrap()).unwrap();
++    let expected = AgentOutput::text("completed");
++    let records = store.load_records().unwrap();
++    let settlements: Vec<_> = records
++        .iter()
++        .filter_map(|record| match &record.entry {
++            JournalEntry::TurnSettled(settled) => Some(settled),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(settlements.len(), 1);
++    assert_eq!(settlements[0].status, TurnSettlementStatus::Success);
++    assert_eq!(settlements[0].output.as_ref(), Some(&expected));
++    assert_eq!(
++        server.runs.lock().await.last.as_ref().unwrap().status,
++        AppRunStatus::Success
++    );
++    assert!(
++        server
++            .transcript()
++            .await
++            .unwrap_err()
++            .to_string()
++            .contains("synthetic post-commit projection read failure")
++    );
++
++    assert_eq!(
++        reply.expect("presentation cannot replace the acknowledged outcome"),
++        expected
++    );
++    let mut output_count = 0;
++    let mut reported_projection = false;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            AppServerEvent::TurnOutput { output } => {
++                assert_eq!(*output, expected);
++                output_count += 1;
++            }
++            AppServerEvent::Error { message } => {
++                reported_projection |=
++                    message.contains("synthetic post-commit projection read failure");
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(output_count, 1);
++    assert!(reported_projection);
++    server.shutdown().await;
++}
+diff --git a/crates/proteus-core/src/app_server/stdio.rs b/crates/proteus-core/src/app_server/stdio.rs
+index 8950d142ef1052cbaeddf1d12feb6379c44f3198..4d92330df19fbd3f4e74871da3984aa0733dcc62 100644
+--- a/crates/proteus-core/src/app_server/stdio.rs
++++ b/crates/proteus-core/src/app_server/stdio.rs
+@@ -41,7 +41,7 @@ pub async fn run_stdio_app_server(
+     fresh_session: bool,
+     parent_session_id: Option<crate::domain::SessionId>,
+ ) -> Result<()> {
+-    let original_config = Arc::new(config);
++    let config = Arc::new(config);
+     let original_cwd = cwd.clone();
+     let (output_tx, mut output_rx) = mpsc::channel::<WriterOutput>(256);
+     let peer_output = (parent_session_id.is_some()
+@@ -54,7 +54,7 @@ pub async fn run_stdio_app_server(
+             "parent session requires a fresh stdio session"
+         );
+         super::AgentAppServer::launch_child(
+-            original_config.clone(),
++            config,
+             cwd,
+             config_path.as_deref(),
+             parent_session_id,
+@@ -63,7 +63,7 @@ pub async fn run_stdio_app_server(
+         .await?
+     } else {
+         super::startup::launch_selected(
+-            original_config.clone(),
++            config,
+             cwd,
+             config_path.as_deref(),
+             resume_session_dir,
+@@ -95,7 +95,7 @@ pub async fn run_stdio_app_server(
+ 
+     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+     let mut line = String::new();
+-    let mut shutdown_requested = false;
++    let mut shutdown_result = None;
+     // Command/tool preparation happens before RunRegistry admission. Count the
+     // entire request so rotation cannot retire its runtime midway.
+     let mut commands = tokio::task::JoinSet::new();
+@@ -143,17 +143,28 @@ pub async fn run_stdio_app_server(
+                     send_stdio_response(&output_tx, id, Err(error)).await;
+                     continue;
+                 }
++                if let Err(error) = server.settle_shutdown().await {
++                    send_stdio_response(&output_tx, id, Err(error)).await;
++                    continue;
++                }
++                // Settlement has stopped the profile watcher. Carry only the
++                // latest published baseline, never an effective per-chat overlay
++                // or an unvalidated disk edit. Synchronize with publication before
++                // releasing the old runtime or starting the new one.
++                let next_config = {
++                    let _transition = server.settings_transition.lock().await;
++                    server.config.read().await.clone()
++                };
+                 // Do not publish the retired runtime's Shutdown to the next
+                 // logical task. Release it before launching replacement modules.
+                 session::stop_bridge(bridge).await;
+                 server.events.detach_process_peer();
+-                server.shutdown().await;
+                 drop(server);
+                 let replacement = async {
+                     let next = match parent_session_id {
+                         Some(parent) => {
+                             super::AgentAppServer::launch_child(
+-                                original_config.clone(),
++                                next_config,
+                                 original_cwd.clone(),
+                                 config_path.as_deref(),
+                                 parent,
+@@ -163,7 +174,7 @@ pub async fn run_stdio_app_server(
+                         }
+                         None => {
+                             super::AgentAppServer::launch_shared(
+-                                original_config.clone(),
++                                next_config,
+                                 original_cwd.clone(),
+                                 config_path.as_deref(),
+                             )
+@@ -403,26 +414,34 @@ pub async fn run_stdio_app_server(
+                 send_stdio_response(&output_tx, id, result).await;
+             }
+             StdioRequest::Shutdown { .. } => {
+-                shutdown_requested = true;
+-                server.shutdown().await;
+-                send_stdio_response(&output_tx, id, Ok(None)).await;
++                let result = server.shutdown_checked().await;
++                let response = result
++                    .as_ref()
++                    .map(|_| None)
++                    .map_err(|error| anyhow::anyhow!("{error:#}"));
++                send_stdio_response(&output_tx, id, response).await;
++                shutdown_result = Some(result);
+                 break;
+             }
+         }
+     }
+ 
+-    if !shutdown_requested {
+-        server.shutdown().await;
+-    }
++    let shutdown_result = match shutdown_result {
++        Some(result) => result,
++        None => server.shutdown_checked().await,
++    };
+     // Keep EOF semantics: service requests admitted before disconnect finish
+-    // normally; session-owned commands and tools already settled in shutdown.
++    // normally. A failed shutdown has no Shutdown event to close the bridge.
+     while commands.join_next().await.is_some() {}
+-    if let Some(bridge) = bridge {
++    if shutdown_result.is_err() {
++        session::stop_bridge(bridge).await;
++        server.events.detach_process_peer();
++    } else if let Some(bridge) = bridge {
+         let _ = bridge.await;
+     }
+     drop(output_tx);
+     writer.await??;
+-    Ok(())
++    shutdown_result
+ }
+ 
+ fn parse_stdio_line(line: &str) -> Option<serde_json::Result<StdioRequest>> {
+diff --git a/crates/proteus-core/src/app_server/tests/startup.rs b/crates/proteus-core/src/app_server/tests/startup.rs
+index 18728bd0d5402873dad62f4323b449c2ada68085..7dea2fb3f7a0fc9ef66fcbbfd329f7c7752c5865 100644
+--- a/crates/proteus-core/src/app_server/tests/startup.rs
++++ b/crates/proteus-core/src/app_server/tests/startup.rs
+@@ -332,8 +332,13 @@ async fn launch_or_resume_latest_uses_last_non_empty_workspace_session() {
+     handle.shutdown().await;
+ }
+ 
+-#[tokio::test]
+-async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
++async fn resumed_preview_with_blocked_history() -> (
++    AppServerHandle,
++    tempfile::TempDir,
++    tempfile::TempDir,
++    std::sync::mpsc::Sender<()>,
++    tokio::sync::oneshot::Receiver<()>,
++) {
+     use crate::contracts::{
+         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+     };
+@@ -343,6 +348,7 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     struct BlockingProjection {
+         storage: crate::core::StorageService,
+         gate: Mutex<mpsc::Receiver<()>>,
++        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+     }
+     #[async_trait::async_trait]
+     impl SessionStorage for BlockingProjection {
+@@ -381,6 +387,9 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+                     }],
+                 }),
+                 Request::OpenDisplaySnapshot { .. } => {
++                    if let Some(entered) = self.entered.lock().unwrap().take() {
++                        let _ = entered.send(());
++                    }
+                     self.gate
+                         .lock()
+                         .unwrap()
+@@ -397,9 +406,11 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     let config = root.path().join("config.toml");
+     let store = saved_startup_store(root.path(), workspace.path(), "verified").await;
+     let (release, gate) = mpsc::channel();
++    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+     let service = Arc::new(BlockingProjection {
+         storage: store.storage_service(),
+         gate: Mutex::new(gate),
++        entered: Mutex::new(Some(entered_tx)),
+     });
+     let handle = tokio::time::timeout(
+         Duration::from_secs(5),
+@@ -416,6 +427,13 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     .await
+     .expect("opening the chat must not wait for strict history")
+     .unwrap();
++    (handle, root, workspace, release, entered)
++}
++
++#[tokio::test]
++async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
++    let (handle, _root, _workspace, release, _entered) =
++        resumed_preview_with_blocked_history().await;
+     let history = handle.events.completed_history().unwrap();
+     assert!(history.provisional);
+     assert!(history.cursor.is_none());
+@@ -431,6 +449,62 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     handle.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn shutdown_fences_deferred_display_history_publication() {
++    let (handle, _root, _workspace, release, entered) =
++        resumed_preview_with_blocked_history().await;
++    tokio::time::timeout(Duration::from_secs(2), entered)
++        .await
++        .expect("deferred read must be in flight")
++        .unwrap();
++    let baseline = handle.events.completed_history().unwrap();
++    assert!(baseline.provisional);
++    let mut ready = handle.display_refresh.clone().unwrap();
++
++    // The existing blocking storage gate remains closed until after shutdown.
++    // Shutting down must not wait for the background storage read.
++    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
++        .await
++        .expect("shutdown must not drain deferred projection");
++    release.send(()).unwrap();
++
++    let status = tokio::time::timeout(Duration::from_secs(2), ready.wait_for(Option::is_some))
++        .await
++        .expect("closed projection must settle")
++        .unwrap();
++    let error = status.as_ref().unwrap().as_ref().unwrap_err();
++    assert_eq!(error.as_ref(), "session is shutting down");
++    let after = handle.events.completed_history().unwrap();
++    assert!(Arc::ptr_eq(&baseline, &after));
++}
++
++#[tokio::test]
++async fn idle_session_rotation_fences_deferred_display_history_publication() {
++    let (handle, _root, _workspace, release, entered) =
++        resumed_preview_with_blocked_history().await;
++    tokio::time::timeout(Duration::from_secs(2), entered)
++        .await
++        .expect("deferred read must be in flight")
++        .unwrap();
++    let baseline = handle.events.completed_history().unwrap();
++    let mut ready = handle.display_refresh.clone().unwrap();
++
++    handle.close_idle_runs().await.unwrap();
++    release.send(()).unwrap();
++    let status = tokio::time::timeout(Duration::from_secs(2), ready.wait_for(Option::is_some))
++        .await
++        .expect("closed projection must settle")
++        .unwrap();
++    let error = status.as_ref().unwrap().as_ref().unwrap_err();
++    assert_eq!(error.as_ref(), "session is shutting down");
++    assert!(Arc::ptr_eq(
++        &baseline,
++        &handle.events.completed_history().unwrap()
++    ));
++    drop(status);
++    handle.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn launch_or_resume_latest_starts_fresh_when_all_persisted_sessions_are_unusable() {
+     let cwd = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-core/src/cli_app.rs b/crates/proteus-core/src/cli_app.rs
+index 57cdd4b0f29f82bcf9fae6f80016bdf276fc3d25..11a5e7a34cc48033ba3807e9dda2c8fc119b611a 100644
+--- a/crates/proteus-core/src/cli_app.rs
++++ b/crates/proteus-core/src/cli_app.rs
+@@ -6,6 +6,7 @@ use std::{
+     time::Duration,
+ };
+ 
++use crate::shutdown_limits::APP_COLLABORATION_SETTLE_DEADLINE;
+ use anyhow::{Context, Result, anyhow, bail};
+ use proteus_contracts::{
+     app_protocol::{AppServerEvent, StdioOutput, StdioRequest},
+@@ -115,9 +116,16 @@ impl CliAppClient {
+         serde_json::from_value(value).context("decode command output")
+     }
+ 
+-    pub(crate) async fn shutdown(mut self) -> Result<()> {
++    pub(crate) async fn shutdown(self) -> Result<()> {
++        // Let the server report an unconfirmed owner settlement, while still
++        // bounding a silent child with a single write/ACK/exit deadline.
++        self.shutdown_with_timeout(APP_COLLABORATION_SETTLE_DEADLINE + Duration::from_secs(2))
++            .await
++    }
++
++    async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<()> {
+         let id = self.request_id("shutdown");
+-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
++        let deadline = tokio::time::Instant::now() + timeout;
+         let response = tokio::time::timeout_at(deadline, async {
+             let response = self.request(StdioRequest::Shutdown { id: Some(id) }).await;
+             let _ = self.stdin.shutdown().await;
+@@ -410,10 +418,13 @@ mod tests {
+             next_id: 1,
+             pending_control_responses: HashSet::new(),
+         };
+-        let error = tokio::time::timeout(Duration::from_secs(4), client.shutdown())
+-            .await
+-            .expect("shutdown itself must be bounded")
+-            .expect_err("silent child must timeout");
++        let error = tokio::time::timeout(
++            Duration::from_secs(4),
++            client.shutdown_with_timeout(Duration::from_secs(2)),
++        )
++        .await
++        .expect("shutdown itself must be bounded")
++        .expect_err("silent child must timeout");
+         assert!(error.to_string().contains("acknowledge shutdown"));
+         #[cfg(unix)]
+         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+@@ -438,7 +449,7 @@ mod tests {
+             next_id: 1,
+             pending_control_responses: HashSet::new(),
+         }
+-        .shutdown()
++        .shutdown_with_timeout(Duration::from_secs(2))
+         .await
+     }
+ 
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/control.rs b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+index 1c59981a87c6d8ee2115aaafb599f894f95ca9a7..1521a1a703193a1c1fe1770a1f71358557b633d3 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/control.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+@@ -1,10 +1,14 @@
+ use std::{
+-    collections::{BTreeMap, HashMap, VecDeque},
+-    sync::{Arc, Mutex, MutexGuard, OnceLock},
++    collections::{BTreeMap, HashMap, HashSet, VecDeque},
++    sync::{
++        Arc, Mutex, MutexGuard, OnceLock, Weak,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::Duration,
+ };
+ 
+ use super::super::{history::HistoryRetention, retain_summary};
+-use anyhow::{Result, anyhow, bail};
++use anyhow::{Context as _, Result, anyhow, bail, ensure};
+ use serde_json::Value;
+ use tokio::sync::Notify;
+ 
+@@ -14,6 +18,7 @@ use crate::{
+         AgentLifecycleStatus, AgentRecordSnapshot,
+     },
+     domain::{SessionId, ThreadId},
++    shutdown_limits::APP_COLLABORATION_SETTLE_DEADLINE,
+ };
+ 
+ const MAX_SESSIONS: usize = 64;
+@@ -32,6 +37,31 @@ pub(super) struct CollaborationControl {
+ struct ControlState {
+     sessions: HashMap<SessionId, SessionState>,
+     next_seq: u64,
++    app_owners: HashMap<AppOwnerKey, Weak<AppOwnerState>>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct AppOwnerKey {
++    session: SessionId,
++    thread: ThreadId,
++}
++
++#[derive(Default)]
++struct AppOwnerState {
++    closed: AtomicBool,
++    settled: AtomicBool,
++    changed: Notify,
++    #[cfg(test)]
++    test_settle_deadline: OnceLock<Duration>,
++}
++
++/// Private AppServer incarnation (not a durable session or an epoch).
++/// The runtime event sink pins this registration while an old callback can
++/// still start or publish work, even after other server handles go away.
++pub(crate) struct AppCollaborationOwner {
++    control: CollaborationControl,
++    key: AppOwnerKey,
++    state: Arc<AppOwnerState>,
+ }
+ 
+ struct SessionState {
+@@ -47,6 +77,7 @@ struct AgentRecord {
+     role: String,
+     handle: Option<AgentControlHandle>,
+     owner: Option<Arc<dyn AgentControlToolHost>>,
++    app_owner: Option<AppOwnerKey>,
+     interrupt_requested: bool,
+     generation: u64,
+     reserved_generation: Option<u64>,
+@@ -116,14 +147,26 @@ impl CollaborationControl {
+         CONTROL.get_or_init(Self::default).clone()
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn reserve(
+         &self,
+         session_id: SessionId,
+         task_name: &str,
+         role: &str,
++    ) -> Result<AgentReservation> {
++        self.reserve_for_turn(session_id, None, task_name, role)
++    }
++
++    pub(super) fn reserve_for_turn(
++        &self,
++        session_id: SessionId,
++        thread_id: Option<ThreadId>,
++        task_name: &str,
++        role: &str,
+     ) -> Result<AgentReservation> {
+         let path = AgentAddress::child(task_name)?.to_string();
+         let mut state = self.lock()?;
++        let app_owner = state.admit_app_owner(session_id, thread_id)?;
+         state.ensure_session(session_id)?;
+         let seq = state.next_seq;
+         state.next_seq = state.next_seq.wrapping_add(1);
+@@ -144,6 +187,7 @@ impl CollaborationControl {
+                 role: role.to_owned(),
+                 handle: None,
+                 owner: None,
++                app_owner,
+                 interrupt_requested: false,
+                 generation: 1,
+                 reserved_generation: None,
+@@ -186,10 +230,13 @@ impl CollaborationControl {
+     }
+ 
+     pub(super) fn release_reservation(&self, session_id: SessionId, path: &str) {
+-        if let Ok(mut state) = self.lock()
+-            && let Some(session) = state.sessions.get_mut(&session_id)
+-        {
+-            session.agents.remove(path);
++        if let Ok(mut state) = self.lock() {
++            let owner = state
++                .sessions
++                .get_mut(&session_id)
++                .and_then(|session| session.agents.remove(path))
++                .and_then(|record| record.app_owner);
++            state.owner_changed(owner);
+         }
+     }
+ 
+@@ -215,7 +262,10 @@ impl CollaborationControl {
+         }
+         record.handle = Some(handle);
+         record.owner = Some(owner);
+-        Ok(record.interrupt_requested)
++        let app_owner = record.app_owner;
++        let interrupt_requested = record.interrupt_requested;
++        state.owner_changed(app_owner);
++        Ok(interrupt_requested)
+     }
+ 
+     pub(super) fn complete(
+@@ -259,6 +309,7 @@ impl CollaborationControl {
+             // and is needed only while the child is addressable.
+             record.owner = None;
+             record.handle = None;
++            let app_owner = record.app_owner.take();
+             record.interrupt_requested = false;
+             let mut snapshot = view(path, record);
+             snapshot.summary = summary;
+@@ -268,7 +319,9 @@ impl CollaborationControl {
+                 history: record.history.clone(),
+             };
+             session.completions.push_back(completion);
+-            session.notify.clone()
++            let notify = session.notify.clone();
++            state.owner_changed(app_owner);
++            notify
+         };
+         notify.notify_waiters();
+     }
+@@ -348,13 +401,24 @@ impl CollaborationControl {
+         })
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn begin_followup(
+         &self,
+         session_id: SessionId,
+         target: &str,
++    ) -> Result<FollowupRequest> {
++        self.begin_followup_for_turn(session_id, None, target)
++    }
++
++    pub(super) fn begin_followup_for_turn(
++        &self,
++        session_id: SessionId,
++        thread_id: Option<ThreadId>,
++        target: &str,
+     ) -> Result<FollowupRequest> {
+         let path = normalize_target(target)?;
+         let mut state = self.lock()?;
++        let app_owner = state.admit_app_owner(session_id, thread_id)?;
+         let session = state
+             .sessions
+             .get_mut(&session_id)
+@@ -401,6 +465,7 @@ impl CollaborationControl {
+         };
+         let generation = record.generation.wrapping_add(1);
+         record.reserved_generation = Some(generation);
++        record.app_owner = app_owner;
+         Ok(FollowupRequest::Idle(IdleFollowup {
+             path,
+             task_name: record.task_name.clone(),
+@@ -436,6 +501,8 @@ impl CollaborationControl {
+         record.owner = Some(owner);
+         record.outcome = None;
+         record.interrupt_requested = false;
++        let app_owner = record.app_owner;
++        state.owner_changed(app_owner);
+         Ok(interrupt_requested)
+     }
+ 
+@@ -449,6 +516,8 @@ impl CollaborationControl {
+         {
+             record.reserved_generation = None;
+             record.interrupt_requested = false;
++            let app_owner = record.app_owner.take();
++            state.owner_changed(app_owner);
+         }
+     }
+ 
+@@ -483,7 +552,178 @@ impl CollaborationControl {
+     }
+ }
+ 
++impl AppCollaborationOwner {
++    pub(crate) fn register(session: SessionId, thread: ThreadId) -> Result<Arc<Self>> {
++        let control = CollaborationControl::shared();
++        let key = AppOwnerKey { session, thread };
++        let owner = Arc::new(AppOwnerState::default());
++        {
++            let mut state = control.lock()?;
++            // Retired AppServer lifetimes need no closed-ID tombstones.
++            state.app_owners.retain(|_, owner| owner.strong_count() > 0);
++            ensure!(
++                !state.app_owners.contains_key(&key),
++                "duplicate AppServer owner"
++            );
++            state.app_owners.insert(key, Arc::downgrade(&owner));
++        }
++        Ok(Arc::new(Self {
++            control,
++            key,
++            state: owner,
++        }))
++    }
++
++    pub(crate) fn begin_close(&self) -> Result<()> {
++        let mut state = self.control.lock()?;
++        // This flag and the reserve lookup are serialized by the same lock.
++        self.state.closed.store(true, Ordering::Relaxed);
++        if let Some(session) = state.sessions.get_mut(&self.key.session) {
++            for record in session
++                .agents
++                .values_mut()
++                .filter(|r| r.app_owner == Some(self.key))
++            {
++                // A previously reserved launch may still attach its real handle.
++                // The attach path starts the monitor and then cancels it.
++                record.interrupt_requested = true;
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) async fn settle(&self) -> Result<()> {
++        #[cfg(test)]
++        if let Some(deadline) = self.state.test_settle_deadline.get() {
++            return self.settle_within(*deadline).await;
++        }
++        self.settle_within(APP_COLLABORATION_SETTLE_DEADLINE).await
++    }
++
++    #[cfg(test)]
++    pub(crate) fn hold_launch_for_shutdown_test(
++        &self,
++        deadline: Duration,
++    ) -> Result<impl Send + use<>> {
++        let reservation = self.control.reserve_for_turn(
++            self.key.session,
++            Some(self.key.thread),
++            "held_shutdown_launch",
++            "local_test",
++        )?;
++        let guard = super::reservation::LaunchReservation::new(
++            self.control.clone(),
++            self.key.session,
++            reservation.path,
++            None,
++        );
++        self.state
++            .test_settle_deadline
++            .set(deadline)
++            .map_err(|_| anyhow!("test settlement deadline already selected"))?;
++        Ok(guard)
++    }
++
++    pub(super) async fn settle_within(&self, deadline: Duration) -> Result<()> {
++        tokio::time::timeout(deadline, self.wait_for_monitor())
++            .await
++            .with_context(|| {
++                format!(
++                    "collaboration owner settlement not confirmed within {} ms",
++                    deadline.as_millis()
++                )
++            })??;
++        // A timeout must not authorize later deletion merely because the
++        // last child settled after this call stopped observing it.
++        self.state.settled.store(true, Ordering::Release);
++        Ok(())
++    }
++
++    async fn wait_for_monitor(&self) -> Result<()> {
++        let mut requested = HashSet::new();
++        loop {
++            let changed = self.state.changed.notified();
++            tokio::pin!(changed);
++            changed.as_mut().enable();
++            let targets = {
++                let state = self.control.lock()?;
++                ensure!(
++                    self.state.closed.load(Ordering::Relaxed),
++                    "collaboration AppServer owner admission is still open"
++                );
++                let mut active = state.owned_records(self.key).peekable();
++                if active.peek().is_none() {
++                    return Ok(());
++                }
++                active
++                    .filter_map(|record| record.owner.clone().zip(record.handle.clone()))
++                    .filter(|(_, handle)| requested.insert(handle.spawn_id.clone()))
++                    .collect::<Vec<_>>()
++            };
++            // The host's cancel signals the actual child and closes its mailbox.
++            // Do not call wait_agent: the already attached monitor consumes
++            // the outcome and clears exact ownership after terminal publication.
++            futures_util::future::join_all(targets.into_iter().map(|(owner, handle)| async move {
++                if let Err(error) = owner.cancel_agent(&handle).await {
++                    // A natural finish may have consumed the exact handle
++                    // between the snapshot and this request. Observe the
++                    // monitor, never retarget or invent a terminal outcome.
++                    eprintln!("warning: collaboration cancel request did not apply: {error:#}");
++                }
++            }))
++            .await;
++            changed.await;
++        }
++    }
++
++    pub(crate) fn ensure_closed(&self) -> Result<()> {
++        let state = self.control.lock()?;
++        ensure!(
++            self.state.settled.load(Ordering::Acquire)
++                && state.owned_records(self.key).next().is_none(),
++            "collaboration AppServer owner settlement has not been confirmed"
++        );
++        Ok(())
++    }
++}
++
+ impl ControlState {
++    fn admit_app_owner(
++        &self,
++        session: SessionId,
++        thread: Option<ThreadId>,
++    ) -> Result<Option<AppOwnerKey>> {
++        let Some(thread) = thread else {
++            return Ok(None);
++        };
++        let key = AppOwnerKey { session, thread };
++        let Some(owner) = self.app_owners.get(&key).and_then(Weak::upgrade) else {
++            return Ok(None);
++        };
++        ensure!(
++            !owner.closed.load(Ordering::Relaxed),
++            "collaboration AppServer owner is shutting down"
++        );
++        Ok(Some(key))
++    }
++
++    fn owned_records(&self, key: AppOwnerKey) -> impl Iterator<Item = &AgentRecord> {
++        self.sessions
++            .get(&key.session)
++            .into_iter()
++            .flat_map(|session| session.agents.values())
++            .filter(move |record| record.app_owner == Some(key))
++    }
++
++    fn owner_changed(&self, owner: Option<AppOwnerKey>) {
++        if let Some(owner) = owner
++            .and_then(|key| self.app_owners.get(&key))
++            .and_then(Weak::upgrade)
++        {
++            owner.changed.notify_waiters();
++        }
++    }
++
+     fn ensure_session(&mut self, session_id: SessionId) -> Result<()> {
+         if self.sessions.contains_key(&session_id) {
+             return Ok(());
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/message.rs b/crates/proteus-core/src/core/agent_control/collaboration/message.rs
+index 53f1e186934832030b4972209ce8a18e5bd7ea6d..1834993d3350d18c789d0272c9e77356ed948f0c 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/message.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/message.rs
+@@ -11,7 +11,7 @@ use serde_json::json;
+ 
+ use super::{
+     control::{CollaborationControl, FollowupRequest, RunningAgent},
+-    host, json_result, required_string, session_id, spawn_monitor,
++    host, json_result, owning_thread, required_string, session_id, spawn_monitor,
+     spec::{followup_spec, send_message_spec},
+     tool_error,
+ };
+@@ -87,7 +87,11 @@ impl Tool for FollowupTaskTool {
+             Ok(message) => message,
+             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
+         };
+-        let followup = match self.control.begin_followup(session_id, target) {
++        let followup = match self.control.begin_followup_for_turn(
++            session_id,
++            owning_thread(&ctx, session_id),
++            target,
++        ) {
+             Ok(followup) => followup,
+             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
+         };
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/mod.rs b/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
+index fc5ff3162d5b5bcdbb594fde62b77a93518f8bed..e70f138a590cbc191019ca4bd1429b10d6fd6c32 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
+@@ -22,9 +22,10 @@ use crate::{
+         AgentLifecycleStatus, AgentListSnapshot, AgentProfile, AgentSpawnReceipt,
+         AgentWaitSnapshot, Tool, ToolContext, ToolRegistry, ToolSource,
+     },
+-    domain::{SessionId, ToolCall, ToolResult, ToolSpec},
++    domain::{SessionId, ThreadId, ToolCall, ToolResult, ToolSpec},
+ };
+ 
++pub(crate) use control::AppCollaborationOwner;
+ use control::CollaborationControl;
+ use message::{FollowupTaskTool, SendMessageTool};
+ use spec::{interrupt_spec, list_spec, spawn_spec, wait_spec};
+@@ -151,7 +152,12 @@ impl Tool for SpawnAgentTool {
+             Ok(options) => options,
+             Err(error) => return Ok(tool_error(call, "spawn_agent", error)),
+         };
+-        let reservation = match self.control.reserve(session_id, task_name, agent_type) {
++        let reservation = match self.control.reserve_for_turn(
++            session_id,
++            owning_thread(&ctx, session_id),
++            task_name,
++            agent_type,
++        ) {
+             Ok(reservation) => reservation,
+             Err(error) => return Ok(tool_error(call, "spawn_agent", error.to_string())),
+         };
+@@ -279,11 +285,14 @@ impl Tool for WaitAgentTool {
+                 format!("timeout_ms must be <= {MAX_WAIT_MS}"),
+             ));
+         }
+-        let notify = self.control.session_notify(session_id)?;
++        // A zero-timeout poll must not allocate a session slot (and evict
++        // another session's unread update). Blocking waits still register
++        // their notifier before reading the queue.
++        let notify = (timeout_ms != 0)
++            .then(|| self.control.session_notify(session_id))
++            .transpose()?;
+         let completed = self.control.drain_completions(session_id)?;
+-        let completed = if !completed.is_empty() || timeout_ms == 0 {
+-            completed
+-        } else {
++        let completed = if let Some(notify) = notify.filter(|_| completed.is_empty()) {
+             let control = self.control.clone();
+             tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+                 loop {
+@@ -302,6 +311,8 @@ impl Tool for WaitAgentTool {
+             })
+             .await
+             .unwrap_or_else(|_| Ok(Vec::new()))?
++        } else {
++            completed
+         };
+         let timed_out = completed.is_empty();
+         Ok(json_result(
+@@ -389,6 +400,14 @@ fn session_id(host: &Arc<dyn AgentControlToolHost>) -> Result<SessionId> {
+         .ok_or_else(|| anyhow!("collaboration tool requires a session-bound runtime host"))
+ }
+ 
++fn owning_thread(ctx: &ToolContext, session_id: SessionId) -> Option<ThreadId> {
++    ctx.attribution
++        .agent
++        .as_ref()
++        .filter(|turn| turn.session_id == session_id)
++        .map(|turn| turn.thread_id)
++}
++
+ fn required_string<'a>(call: &'a ToolCall, name: &str) -> Result<&'a str> {
+     call.args
+         .get(name)
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+index 342dc67a66023c3873bb2dd38d3612d75cc17617..95a5377fca6b12f8b67477ed8cfd6d0398cb62b4 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+@@ -6,6 +6,8 @@ use serde_json::{Value, json};
+ use super::control::{FollowupRequest, MAX_OUTSTANDING_COMPLETIONS};
+ use super::spec::{followup_spec, send_message_spec};
+ use super::*;
++#[cfg(unix)]
++mod owner_shutdown;
+ mod wait;
+ use crate::{
+     contracts::{
+@@ -759,3 +761,131 @@ async fn dropped_spawn_clears_the_facade_starting_record() {
+     );
+     host.finished.cancel();
+ }
++
++#[tokio::test]
++async fn closing_one_app_owner_settles_a_late_attach_without_canceling_the_other() {
++    use std::time::Duration;
++
++    let control = CollaborationControl::shared();
++    let session = new_session_id();
++    let old_thread = new_thread_id();
++    let current_thread = new_thread_id();
++    let old = AppCollaborationOwner::register(session, old_thread).unwrap();
++    let current = AppCollaborationOwner::register(session, current_thread).unwrap();
++    let old_host = Arc::new(TestHost::new(session));
++    let current_host = Arc::new(TestHost::new(session));
++    let mut old_ctx = context(old_host.clone());
++    let mut current_ctx = context(current_host.clone());
++    old_ctx.attribution = ExecutionAttribution::for_turn(
++        new_execution_id(),
++        session,
++        old_thread,
++        crate::domain::new_turn_id(),
++    );
++    current_ctx.attribution = ExecutionAttribution::for_turn(
++        new_execution_id(),
++        session,
++        current_thread,
++        crate::domain::new_turn_id(),
++    );
++    let entered = Arc::new(tokio::sync::Notify::new());
++    let release = Arc::new(tokio::sync::Notify::new());
++    *old_host.spawn_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
++
++    let spawn = Arc::new(SpawnAgentTool::new(vec![role()], 10_000, control.clone()));
++    let start = |name: &str| {
++        call(
++            "spawn_agent",
++            json!({
++                "task_name":name, "message":"synthetic inspection", "agent_type":"explore"
++            }),
++        )
++    };
++    let old_tool = spawn.clone();
++    let old_call = start("old");
++    let late_ctx = old_ctx.clone();
++    let old_launch = tokio::spawn(async move { old_tool.invoke(&old_call, old_ctx).await });
++    let within = Duration::from_secs(2);
++    tokio::time::timeout(within, entered.notified())
++        .await
++        .unwrap();
++    old.begin_close().unwrap();
++
++    let settled = old.settle();
++    tokio::pin!(settled);
++    assert!(
++        futures_util::poll!(settled.as_mut()).is_pending(),
++        "an admitted launch still needs its monitor or guard"
++    );
++    let mut late = spawn.invoke(&start("late"), late_ctx).await.unwrap();
++    assert!(!late.ok);
++    assert!(late.error.take().unwrap().contains("shutting down"));
++    assert_eq!(old_host.requests.lock().unwrap().len(), 1);
++    assert!(
++        spawn
++            .invoke(&start("current"), current_ctx)
++            .await
++            .unwrap()
++            .ok
++    );
++
++    release.notify_one();
++    assert!(
++        tokio::time::timeout(within, old_launch)
++            .await
++            .unwrap()
++            .unwrap()
++            .unwrap()
++            .ok
++    );
++    tokio::time::timeout(within, settled)
++        .await
++        .unwrap()
++        .unwrap();
++    old.ensure_closed().unwrap();
++    assert!(old_host.cancelled.is_cancelled());
++    assert!(control.running_agent(session, "old").is_err());
++    assert!(control.running_agent(session, "current").is_ok());
++    assert!(!current_host.cancelled.is_cancelled());
++
++    current.begin_close().unwrap();
++    tokio::time::timeout(within, current.settle())
++        .await
++        .unwrap()
++        .unwrap();
++}
++
++#[tokio::test]
++async fn owner_deadline_reports_unconfirmed_settlement_without_a_terminal_or_delete_guard() {
++    use std::time::Duration;
++
++    let control = CollaborationControl::shared();
++    let session = new_session_id();
++    let thread = new_thread_id();
++    let owner = AppCollaborationOwner::register(session, thread).unwrap();
++    let reservation = control
++        .reserve_for_turn(session, Some(thread), "pending", "explore")
++        .unwrap();
++    owner.begin_close().unwrap();
++
++    let error = owner
++        .settle_within(Duration::ZERO)
++        .await
++        .expect_err("the still-owned launch has not reached its monitor");
++    assert!(error.to_string().contains("settlement not confirmed"));
++    assert!(owner.ensure_closed().is_err());
++    assert_eq!(
++        control.list(session, Some("pending")).unwrap()[0].status,
++        AgentLifecycleStatus::Starting,
++    );
++    assert!(control.drain_completions(session).unwrap().is_empty());
++
++    control.release_reservation(session, &reservation.path);
++    assert!(
++        owner.ensure_closed().is_err(),
++        "late release is not a prior settlement receipt"
++    );
++    owner.settle().await.unwrap();
++    owner.ensure_closed().unwrap();
++    assert!(control.drain_completions(session).unwrap().is_empty());
++}
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/tests/owner_shutdown.rs b/crates/proteus-core/src/core/agent_control/collaboration/tests/owner_shutdown.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e893cc6bd217e8d9a90ae653a149c4d0d869eb8f
+--- /dev/null
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests/owner_shutdown.rs
+@@ -0,0 +1,204 @@
++//! App owner shutdown witness using the real collaboration monitor and Core peer.
++use std::{
++    path::{Path, PathBuf},
++    sync::Arc,
++    time::Duration,
++};
++
++use anyhow::{Result, ensure};
++use async_trait::async_trait;
++use serde_json::json;
++
++use super::CollaborationControl;
++use crate::{
++    app_server::{AgentAppServer, AppServerEvent},
++    contracts::{Workflow, WorkflowInvocationContext, WorkflowOutput},
++    core::{AppConfig, ToolOrchestrator},
++    domain::{AgentOutput, AgentTask, Event, ToolCall, new_call_id},
++    model_standard::{
++        CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, ModelCapabilities,
++    },
++};
++
++const CHILD: &str = "owner_close_witness";
++const CONFIGURED_PEER_DEADLINE_MS: u64 = 30_000;
++const WAIT: Duration = Duration::from_secs(6);
++
++struct SpawnOnePeer;
++
++#[async_trait]
++impl Workflow for SpawnOnePeer {
++    async fn run(
++        &self,
++        task: AgentTask,
++        _history: Vec<CanonicalMessage>,
++        ctx: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        let ctx = ctx.into_agent()?;
++        let result = ToolOrchestrator::default()
++            .execute(&ctx, &task, ToolCall::new(new_call_id(), "spawn_agent", json!({
++                "task_name": CHILD, "agent_type": "helper", "message": "local fixture probe",
++            })))
++            .await?;
++        ensure!(result.ok, "the ordinary spawn tool failed: {result:?}");
++        let message = CanonicalMessage::text(MessageRole::Assistant, "parent completed");
++        Ok(WorkflowOutput::new(
++            AgentOutput::text("parent completed"),
++            vec![message],
++        ))
++    }
++}
++
++fn write_peer_config(root: &Path, marker: &Path) -> PathBuf {
++    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++    let model = manifest
++        .join("tests/fixtures/process_model.py")
++        .canonicalize()
++        .unwrap();
++    let workflow = manifest
++        .join("../../examples/modules/agent-worker/agent.py")
++        .canonicalize()
++        .unwrap();
++    let mut config = crate::test_model::config();
++    config.modules.workflow = Some("python_agent_loop".into());
++    config.tools.enabled.clear();
++    config.components.insert(
++        "test-model".into(),
++        serde_json::from_value(json!({
++            "command":"python3", "args":["-B", model], "exports":{"model":{"fake":{}}},
++        }))
++        .unwrap(),
++    );
++    config.components.insert(
++        "owner-fixture-workflow".into(),
++        serde_json::from_value(json!({
++            "command":"python3", "args":["-B", workflow],
++            "exports":{"workflow":{"python_agent_loop":{}}},
++        }))
++        .unwrap(),
++    );
++    let terminal = CanonicalModelResponse::new(
++        CanonicalMessage::text(MessageRole::Assistant, "fixture terminal"),
++        vec![],
++        FinishReason::Stop,
++    );
++    config.module_config.entry("model".into()).or_default().insert("fake".into(), json!({
++        "descriptor":{"adapter_id":"fake","hosted_tools":[],
++                      "capabilities":ModelCapabilities::basic_text_and_tools().with_streaming(true)},
++        "marker":marker, "mode":"wait", "events":[],
++        "terminal":{"kind":"response","response":terminal},
++    }));
++    let path = root.join("peer.json");
++    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
++    path
++}
++
++#[tokio::test]
++async fn actual_owner_shutdown_settles_peer_after_parent_turn() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let marker = root.path().join("peer-model-marker");
++    let peer = write_peer_config(root.path(), &marker);
++    let binary = std::env::var_os("PROTEUS_TEST_BINARY")
++        .or_else(|| option_env!("CARGO_BIN_EXE_proteus").map(Into::into))
++        .map(PathBuf::from)
++        .expect("bind a prebuilt Proteus CLI with PROTEUS_TEST_BINARY")
++        .canonicalize()
++        .unwrap();
++    let mut config: AppConfig = crate::test_model::config();
++    crate::test_support::select_test_modules(&mut config, "owner_shutdown_witness");
++    // The collaboration facade is registered after ordinary tool resolution.
++    config.tools.enabled.clear();
++    config.behavior_tools = Some(vec!["spawn_agent".into()]);
++    config.agent_control = serde_json::from_value(json!({
++        "binary":binary,"surface":"collaboration","max_parallel":1,"max_idle_processes":0,
++        "roles":[{"name":"helper","description":"local fixture peer","config":peer,
++                  "parallel_safe":true,"max_processes":1,"timeout_ms":CONFIGURED_PEER_DEADLINE_MS}],
++    }))
++    .unwrap();
++    let path = root.path().join("parent.json");
++    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
++    let mut catalog = crate::test_support::module_catalog_for(&config);
++    catalog.register_test_workflow("owner_shutdown_witness", Arc::new(SpawnOnePeer));
++    let server = AgentAppServer::launch_with_module_catalog(
++        config,
++        cwd.path().to_owned(),
++        Some(&path),
++        catalog,
++    )
++    .await
++    .unwrap();
++
++    let view = server.subscribe();
++    let output = tokio::time::timeout(WAIT, server.send_user_message("start local probe".into()))
++        .await
++        .expect("parent turn did not terminate")
++        .unwrap();
++    assert_eq!(output.text, "parent completed");
++    tokio::time::timeout(WAIT, async {
++        while std::fs::read_to_string(&marker).as_deref().ok() != Some("started") {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .expect("the real peer did not reach its in-flight model request");
++    drop(view);
++
++    let control = CollaborationControl::shared();
++    let session_id = server.session_id();
++    let child_id = control
++        .running_agent(session_id, CHILD)
++        .unwrap()
++        .handle
++        .child_thread_id;
++    let mut observer = server.subscribe();
++    let stopped = tokio::time::timeout(WAIT, server.shutdown()).await;
++    // Capture all owner-shutdown evidence before any test cleanup would cancel
++    // the peer. A real cancellation is not inferred from a bool or a dropped view.
++    let marker_at_close = std::fs::read_to_string(&marker).unwrap_or_default();
++    let owner_still_has_child = control.running_agent(session_id, CHILD).is_ok();
++    let mut cancellation_event = false;
++    let mut shutdown_after_terminal = false;
++    while let Ok(event) = observer.try_recv() {
++        if matches!(&event, AppServerEvent::Shutdown) {
++            shutdown_after_terminal = cancellation_event;
++        }
++        if let AppServerEvent::Runtime { envelope } = event
++            && envelope.session_id == session_id
++            && matches!(envelope.event, Event::SubagentFinished { child_thread_id, status, .. }
++                if child_thread_id == child_id && status == "cancelled")
++        {
++            cancellation_event = true;
++        }
++    }
++    if let Ok(child) = control.running_agent(session_id, CHILD) {
++        // Red cleanup uses the actual peer control capability, but never
++        // contributes to the captured shutdown observation above.
++        child.owner.cancel_agent(&child.handle).await.unwrap();
++        tokio::time::timeout(WAIT, async {
++            while control.running_agent(session_id, CHILD).is_ok() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("failed to clean up the red-path peer");
++    }
++
++    stopped.expect("owner shutdown did not settle within its deadline");
++    assert_eq!(
++        marker_at_close, "canceled",
++        "Core owner closed before cancel reached the live peer"
++    );
++    assert!(
++        cancellation_event,
++        "the exact child never reached a cancelled terminal before shutdown returned"
++    );
++    assert!(
++        shutdown_after_terminal,
++        "Shutdown was not published after the real child terminal"
++    );
++    assert!(
++        !owner_still_has_child,
++        "the collaboration monitor did not settle the attached handle"
++    );
++}
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/tests/wait.rs b/crates/proteus-core/src/core/agent_control/collaboration/tests/wait.rs
+index bd6adf67ade9610c0041fb2475c282f23420d511..a9e5383652eaa49ab56ee5fe2810914a9b64e458 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests/wait.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests/wait.rs
+@@ -55,3 +55,36 @@ async fn competing_waiter_keeps_waiting_after_another_consumer_takes_the_update(
+         .unwrap();
+     assert_eq!(output(&empty)["timed_out"], true);
+ }
++
++#[tokio::test]
++async fn empty_nonblocking_wait_preserves_another_sessions_unread_completion() {
++    let control = CollaborationControl::default();
++    let first = Arc::new(TestHost::new(new_session_id()));
++    queue_completion(&control, first.clone(), "original");
++    // Fill the fixed session budget without consuming the oldest update.
++    for _ in 1..64 {
++        queue_completion(&control, Arc::new(TestHost::new(new_session_id())), "other");
++    }
++
++    let wait = WaitAgentTool::new(30_000, control);
++    let poll = call("wait_agent", json!({"timeout_ms":0}));
++    let fresh = context(Arc::new(TestHost::new(new_session_id())));
++    let mut unbound = fresh.clone();
++    unbound.agent_control = None;
++    let error = wait.invoke(&poll, unbound).await.unwrap_err();
++    assert!(
++        error
++            .to_string()
++            .contains("requires AgentControlToolHost capability")
++    );
++
++    let empty = wait.invoke(&poll, fresh).await.unwrap();
++    assert_eq!(output(&empty)["timed_out"], true);
++    assert!(output(&empty)["agents"].as_array().unwrap().is_empty());
++
++    let retained = wait.invoke(&poll, context(first)).await.unwrap();
++    let retained = output(&retained);
++    assert_eq!(retained["timed_out"], false);
++    assert_eq!(retained["agents"].as_array().unwrap().len(), 1);
++    assert_eq!(retained["agents"][0]["path"], "/root/original");
++}
+diff --git a/crates/proteus-core/src/core/agent_control/mod.rs b/crates/proteus-core/src/core/agent_control/mod.rs
+index ead7d65fa0da8aff6f500c28b42e3f294193266f..4dcc935fb3558f352f5125084e3d402c32cfb980 100644
+--- a/crates/proteus-core/src/core/agent_control/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/mod.rs
+@@ -26,6 +26,7 @@ use crate::contracts::{
+ };
+ 
+ use super::{AgentControlConfig, AgentControlSurface};
++pub(crate) use collaboration::AppCollaborationOwner;
+ use history::HistoryNotifier;
+ use process::ProcessAgentControl;
+ pub(crate) use process::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
+@@ -43,6 +44,10 @@ fn retain_summary(text: String, max_bytes: usize) -> String {
+     text[..text.floor_char_boundary(max_bytes)].to_owned()
+ }
+ 
++pub(crate) fn is_task_facade_source(source: &ToolSource) -> bool {
++    matches!(source, ToolSource::Builtin { provider } if provider == TASK_SOURCE)
++}
++
+ pub(crate) fn owns_tool_source(source: &ToolSource) -> bool {
+     matches!(source, ToolSource::Builtin { provider }
+         if provider == TASK_SOURCE || provider == COLLABORATION_SOURCE)
+@@ -127,3 +132,22 @@ fn requested_agent_target(request: &AgentControlRequest) -> Result<Option<AgentA
+         (false, None) => Ok(None),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn role_scheduler_accepts_only_the_builtin_task_source() {
++        assert!(is_task_facade_source(&ToolSource::builtin(TASK_SOURCE)));
++        assert!(!is_task_facade_source(&ToolSource::builtin(
++            COLLABORATION_SOURCE
++        )));
++        assert!(!is_task_facade_source(&ToolSource::Process {
++            owner: crate::contracts::ProcessToolOwner {
++                component_id: "fixture".into(),
++                module_id: "batch-probe".into(),
++            },
++        }));
++    }
++}
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index 3041663b2ce359f5a3728d5adba7cb34899cabd5..25b7dadc2723b3d44cd372f6b0f34e65703788fa 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -36,7 +36,9 @@ mod user_input;
+ pub(crate) mod workflow_host;
+ 
+ pub use agent_control::AgentControlRuntime;
+-pub(crate) use agent_control::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
++pub(crate) use agent_control::{
++    AppCollaborationOwner, PROCESS_PEER_EVENTS_ENV, process_peer_observes,
++};
+ pub use approval::HeadlessApprovalTransport;
+ pub use assembly::{
+     ASSEMBLY_PLAN_SCHEMA_VERSION, AssemblyCheck, AssemblyCheckSeverity, AssemblyComponentPlan,
+diff --git a/crates/proteus-core/src/core/runtime.rs b/crates/proteus-core/src/core/runtime.rs
+index ba5284993f70539a39809b6db543af4bae2b4d90..a624161dffa8bb0fa9d35967daaa718663716f8c 100644
+--- a/crates/proteus-core/src/core/runtime.rs
++++ b/crates/proteus-core/src/core/runtime.rs
+@@ -472,6 +472,12 @@ impl AgentRuntime {
+         self.session.session_id
+     }
+ 
++    pub(crate) fn register_app_collaboration_owner(
++        &self,
++    ) -> Result<Arc<super::AppCollaborationOwner>> {
++        super::AppCollaborationOwner::register(self.session.session_id, self.session.thread_id)
++    }
++
+     pub async fn usage_snapshot(&self) -> Result<Option<crate::domain::SessionUsageSnapshot>> {
+         match &self.session.session_store {
+             Some(store) => store.usage_snapshot().await.map(Some),
+diff --git a/crates/proteus-core/src/core/workflow_host.rs b/crates/proteus-core/src/core/workflow_host.rs
+index 04969f4a314d12dd36f2f29d5ec1fe0fbdc4f73d..55240f8c49b31e283a436eba8cb5f26e4b4eb3f2 100644
+--- a/crates/proteus-core/src/core/workflow_host.rs
++++ b/crates/proteus-core/src/core/workflow_host.rs
+@@ -22,7 +22,7 @@ use crate::{
+ 
+ use super::{
+     ToolOrchestrator,
+-    agent_control::{TASK_TOOL, calls_are_parallel_eligible},
++    agent_control::{TASK_TOOL, calls_are_parallel_eligible, is_task_facade_source},
+     model_call_scope::with_model_call_origin,
+ };
+ 
+@@ -379,9 +379,15 @@ async fn execute_tool_batch(
+     let specs = host
+         .detached_tools()
+         .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()));
++    let has_task_facade = host
++        .ctx
++        .execution()
++        .tools
++        .entry(TASK_TOOL)
++        .is_some_and(|entry| is_task_facade_source(&entry.source));
+     let ordinary_parallel = |call: &ToolCall| {
+-        // Task calls belong to the separate role-based scheduler, even
+-        // when a registered spec advertises ordinary parallel execution.
++        // Only the built-in task facade can use the role exception. Keep
++        // other tools named task serial, not in the ordinary parallel group.
+         call.name != TASK_TOOL
+             && specs
+                 .iter()
+@@ -392,7 +398,7 @@ async fn execute_tool_batch(
+     let mut results = Vec::with_capacity(calls.len());
+     let mut queue = calls.into_iter().peekable();
+     while let Some(call) = queue.next() {
+-        if call.name == TASK_TOOL {
++        if has_task_facade && call.name == TASK_TOOL {
+             let mut group = vec![call];
+             while queue.peek().is_some_and(|call| call.name == TASK_TOOL) {
+                 group.push(queue.next().expect("peeked task call"));
+diff --git a/crates/proteus-core/src/lib.rs b/crates/proteus-core/src/lib.rs
+index b4a0f647cc4dcf0d1ef7fed1633f7ea0bbc774a8..5b9403e1af61d4bed741ba22d8161f03d8b9b1cd 100644
+--- a/crates/proteus-core/src/lib.rs
++++ b/crates/proteus-core/src/lib.rs
+@@ -7,6 +7,7 @@ mod json_size;
+ pub(crate) mod memory_diagnostics;
+ mod path_gates;
+ pub mod process_adapters;
++mod shutdown_limits;
+ pub(crate) mod stubs;
+ pub(crate) mod tools;
+ 
+diff --git a/crates/proteus-core/src/main.rs b/crates/proteus-core/src/main.rs
+index 332672f22823080e8ce1e8e616ccdffe33f411a8..608cec581ffc2e16e2c5f7a587b7c2baeb3b2070 100644
+--- a/crates/proteus-core/src/main.rs
++++ b/crates/proteus-core/src/main.rs
+@@ -26,6 +26,7 @@ mod cli_doctor;
+ mod cli_init;
+ mod cli_prompt_replay;
+ mod process_memory;
++mod shutdown_limits;
+ 
+ use cli_app::CliAppClient;
+ use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index db34d6d2cf12c7d0339a43866cc6275fe598197a..fa51ce9c045347dae7df974184fd97297179ce37 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -1,17 +1,23 @@
+-use std::{path::Path, sync::Arc, time::Duration};
++use std::{
++    future::Future,
++    path::Path,
++    sync::Arc,
++    time::{Duration, Instant},
++};
+ 
+ use anyhow::{Context, Result, bail};
+ use proteus_module_protocol::v3::{
+     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerError,
+-    InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
++    ComponentBrokerErrorKind, InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
+ };
+ use serde::{Serialize, de::DeserializeOwned};
+ use serde_json::Value;
+ 
+-use crate::contracts::CancellationToken;
++use crate::contracts::{CancellationToken, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse};
+ 
+ use super::{
+     ProcessExportConfig, ProcessInvocationError, ProcessInvocationFailure,
++    hook::SharedContextInvocation,
+     invocation_scope::{current_parent, scoped_dispatcher},
+ };
+ 
+@@ -159,24 +165,128 @@ impl ProcessExportClient {
+         }
+         let value = self.encode(method, &params)?;
+         drop(params);
+-        let mut handle = {
+-            let start = self.start(method, value, dispatcher);
+-            tokio::pin!(start);
+-            cancellation.begin_wait();
+-            // Dropping pending admission closes its terminal receiver, including
+-            // while the broker is waiting for a restarted worker's handshake.
+-            loop {
+-                tokio::select! {
+-                    result = &mut start => break result,
+-                    canceled = cancellation.observe() => {
+-                        if canceled {
+-                            bail!("process module {:?}: {method} was canceled", self.module_id);
+-                        }
++        let handle = self
++            .wait_for_start(
++                method,
++                self.start(method, value, dispatcher),
++                &mut cancellation,
++            )
++            .await?;
++        self.finish_cancellable(method, handle, &mut cancellation)
++            .await
++    }
++
++    /// Both representations invoke the same Hook/v8 method under one parent,
++    /// dispatcher and deadline. Only the broker can deny the compact form
++    /// before dispatch; the admitted invocation is never retried.
++    pub(super) async fn invoke_shared_context_hook<F>(
++        &self,
++        params: SharedContextInvocation,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++        check: F,
++    ) -> Result<ProcessHookResponse>
++    where
++        F: Fn() -> bool,
++    {
++        let method = PROCESS_HOOK_INVOKE_METHOD;
++        let mut cancellation = CancellationSource::Check { check, poll: None };
++        if cancellation.is_cancelled() {
++            bail!("process module {:?}: {method} was canceled", self.module_id);
++        }
++        let value = self.encode(method, &params.compact())?;
++        let deadline = Instant::now()
++            .checked_add(self.timeout)
++            .context("component-v3 invocation deadline overflowed")?;
++        let parent = current_parent(&self.broker);
++        let dispatcher = scoped_dispatcher(&self.broker, dispatcher);
++        let start = self.broker.start_hook_shared_context_invocation(
++            parent.as_ref(),
++            &self.target,
++            value,
++            deadline,
++            dispatcher.clone(),
++        );
++        let handle = match self.wait_for_start(method, start, &mut cancellation).await {
++            Err(error)
++                if error
++                    .downcast_ref::<ComponentBrokerError>()
++                    .is_some_and(|error| {
++                        error.kind == ComponentBrokerErrorKind::UnsupportedFeature
++                    }) =>
++            {
++                let check_legacy_admission = || -> Result<()> {
++                    if cancellation.is_cancelled() {
++                        bail!("process module {:?}: {method} was canceled", self.module_id);
++                    }
++                    if Instant::now() >= deadline {
++                        return Err(ProcessInvocationError::new(
++                            self.module_id.as_str(),
++                            method,
++                            ProcessInvocationFailure::TimedOut,
++                        )
++                        .into());
++                    }
++                    Ok(())
++                };
++                check_legacy_admission()?;
++                let legacy = params.into_legacy();
++                let value = self.encode(method, &legacy)?;
++                drop(legacy);
++                check_legacy_admission()?;
++                let start = self.broker.start_hook_legacy_invocation(
++                    parent.as_ref(),
++                    &self.target,
++                    value,
++                    deadline,
++                    dispatcher,
++                );
++                self.wait_for_start(method, start, &mut cancellation)
++                    .await?
++            }
++            other => {
++                drop(params);
++                other?
++            }
++        };
++        self.finish_cancellable(method, handle, &mut cancellation)
++            .await
++    }
++
++    async fn wait_for_start<F>(
++        &self,
++        method: &str,
++        start: impl Future<Output = Result<InvocationHandle, ComponentBrokerError>>,
++        cancellation: &mut CancellationSource<'_, F>,
++    ) -> Result<InvocationHandle>
++    where
++        F: Fn() -> bool,
++    {
++        tokio::pin!(start);
++        cancellation.begin_wait();
++        // Dropping pending admission closes its terminal receiver, including
++        // while the broker is waiting for a restarted worker's handshake.
++        loop {
++            tokio::select! {
++                result = &mut start => return result.with_context(|| self.invocation_context(method)),
++                canceled = cancellation.observe() => {
++                    if canceled {
++                        bail!("process module {:?}: {method} was canceled", self.module_id);
+                     }
+                 }
+             }
+         }
+-        .with_context(|| self.invocation_context(method))?;
++    }
++
++    async fn finish_cancellable<R, F>(
++        &self,
++        method: &str,
++        mut handle: InvocationHandle,
++        cancellation: &mut CancellationSource<'_, F>,
++    ) -> Result<R>
++    where
++        R: DeserializeOwned,
++        F: Fn() -> bool,
++    {
+         let cancel = handle.cancel_handle();
+         let mut terminal = Box::pin(handle.result());
+         cancellation.begin_wait();
+diff --git a/crates/proteus-core/src/process_adapters/hook.rs b/crates/proteus-core/src/process_adapters/hook.rs
+index cad051b3a70f677d2fd9ff09b6050491e7c3e88d..4f95d2c1667fa428e5ad2a414ff2ccbda38af227 100644
+--- a/crates/proteus-core/src/process_adapters/hook.rs
++++ b/crates/proteus-core/src/process_adapters/hook.rs
+@@ -3,6 +3,7 @@ use crate::contracts::{
+     HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, HookEvent, HookHandler, HookHost, HookInput,
+     HookResponse, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse,
+ };
++use crate::model_standard::CanonicalMessage;
+ use anyhow::Result;
+ use async_trait::async_trait;
+ use serde::Serialize;
+@@ -37,7 +38,7 @@ impl ProcessHookAdapter {
+ #[async_trait]
+ impl HookHandler for ProcessHookAdapter {
+     async fn invoke(&self, mut input: HookInput, host: Arc<dyn HookHost>) -> Result<HookResponse> {
+-        let reuse_input_messages = match &mut input.event {
++        let shared_output = match &mut input.event {
+             HookEvent::BeforeContext { input, output, .. }
+                 if !host.is_cancelled()
+                     && !output.changed
+@@ -47,28 +48,69 @@ impl HookHandler for ProcessHookAdapter {
+                         .client
+                         .supports_feature(HOOK_SHARED_CONTEXT_MESSAGES_FEATURE) =>
+             {
+-                output.messages = Vec::new();
+-                Some(true)
++                Some(std::mem::take(&mut output.messages))
+             }
+             _ => None,
+         };
+-        let response: ProcessHookResponse = self
+-            .client
+-            .invoke_with_dispatcher_and_cancel_check(
+-                PROCESS_HOOK_INVOKE_METHOD,
+-                &HookInvocation {
+-                    input: &input,
+-                    reuse_input_messages,
+-                },
+-                Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
+-                move || host.is_cancelled(),
+-            )
+-            .await
+-            .map_err(decode_hook_failure)?;
++        let dispatcher = Arc::new(super::operation_host::OperationHost::Hook(host.clone()));
++        let canceled = move || host.is_cancelled();
++        let response: ProcessHookResponse = match shared_output {
++            Some(original_output) => {
++                self.client
++                    .invoke_shared_context_hook(
++                        SharedContextInvocation {
++                            input,
++                            original_output,
++                        },
++                        dispatcher,
++                        canceled,
++                    )
++                    .await
++            }
++            None => {
++                self.client
++                    .invoke_with_dispatcher_and_cancel_check(
++                        PROCESS_HOOK_INVOKE_METHOD,
++                        &HookInvocation {
++                            input: &input,
++                            reuse_input_messages: None,
++                        },
++                        dispatcher,
++                        canceled,
++                    )
++                    .await
++            }
++        }
++        .map_err(decode_hook_failure)?;
+         Ok(response.result)
+     }
+ }
+ 
++/// A compact candidate plus the original typed output, not a second JSON
++/// request. Equality permits the shortcut but cannot recover the exact
++/// legacy wire representation (for example, signed zero in tool arguments).
++pub(super) struct SharedContextInvocation {
++    input: HookInput,
++    original_output: Vec<CanonicalMessage>,
++}
++
++impl SharedContextInvocation {
++    pub(super) fn compact(&self) -> impl Serialize + '_ {
++        HookInvocation {
++            input: &self.input,
++            reuse_input_messages: Some(true),
++        }
++    }
++
++    pub(super) fn into_legacy(mut self) -> HookInput {
++        let HookEvent::BeforeContext { output, .. } = &mut self.input.event else {
++            unreachable!("only context-hook invocations are compacted");
++        };
++        output.messages = self.original_output;
++        self.input
++    }
++}
++
+ #[derive(Serialize)]
+ struct HookInvocation<'a> {
+     #[serde(flatten)]
+@@ -131,6 +173,146 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn legacy_candidate_restores_the_exact_original_typed_output() {
++        let mut message = CanonicalMessage::text(MessageRole::User, "probe");
++        message.metadata = json!({"marker": 0.0});
++        let mut original = message.clone();
++        original.metadata = json!({"marker": -0.0});
++        let mut input = HookInput {
++            event: HookEvent::BeforeContext {
++                input: ContextPreparationInput::new(vec![message], None),
++                output: ContextPreparationOutput::unchanged(vec![original]),
++                model_capabilities: None,
++                target: None,
++            },
++            attribution: ExecutionAttribution::detached(new_execution_id()),
++            cwd: ".".into(),
++            conversation: None,
++        };
++        let expected = serde_json::to_vec(
++            &serde_json::to_value(HookInvocation {
++                input: &input,
++                reuse_input_messages: None,
++            })
++            .unwrap(),
++        )
++        .unwrap();
++        let HookEvent::BeforeContext { output, .. } = &mut input.event else {
++            unreachable!();
++        };
++        let candidate = SharedContextInvocation {
++            original_output: std::mem::take(&mut output.messages),
++            input,
++        };
++        let compact = serde_json::to_value(candidate.compact()).unwrap();
++        assert_eq!(compact["reuse_input_messages"], true);
++        assert_eq!(compact["event"]["output"]["messages"], json!([]));
++        let legacy = serde_json::to_value(candidate.into_legacy()).unwrap();
++        assert!(legacy.get("reuse_input_messages").is_none());
++        assert_eq!(serde_json::to_vec(&legacy).unwrap(), expected);
++    }
++
++    fn admission_fixture(workspace: &Path, marker: &Path, mode: &str) -> ProcessHookAdapter {
++        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("tests/fixtures/process_hook_admission_regression.py");
++        let config: ProcessComponentConfig = serde_json::from_value(json!({
++            "command": "python3",
++            "args": ["-B", fixture, mode, marker],
++            "exports": {"hook": {"fixture": {}}}
++        }))
++        .unwrap();
++        let binding =
++            ProcessExportBinding::new("hook", "fixture", PROCESS_HOOK_CONTRACT_VERSION, json!({}))
++                .unwrap();
++        let launcher =
++            ProcessComponentLauncher::new("hook-admission", config, vec![binding]).unwrap();
++        ProcessHookAdapter::new(
++            launcher.export("hook", "fixture").unwrap(),
++            workspace,
++            5_000,
++        )
++        .unwrap()
++    }
++
++    fn admission_input(workspace: &Path) -> HookInput {
++        let messages = vec![CanonicalMessage::text(MessageRole::User, "fixture")];
++        HookInput {
++            event: HookEvent::BeforeContext {
++                input: ContextPreparationInput::new(messages.clone(), None),
++                output: ContextPreparationOutput::unchanged(messages),
++                model_capabilities: None,
++                target: None,
++            },
++            attribution: ExecutionAttribution::detached(new_execution_id()),
++            cwd: workspace.into(),
++            conversation: None,
++        }
++    }
++
++    #[tokio::test]
++    async fn prepared_shared_hook_falls_back_once_on_legacy_replacement() {
++        use crate::process_adapters::operation_host::OperationHost;
++
++        let workspace = tempfile::tempdir().unwrap();
++        let marker = workspace.path().join("hook-dispatches");
++        let adapter = admission_fixture(workspace.path(), &marker, "replacement");
++        assert!(
++            adapter
++                .client
++                .supports_feature(HOOK_SHARED_CONTEXT_MESSAGES_FEATURE)
++        );
++        let mut input = admission_input(workspace.path());
++        let HookEvent::BeforeContext { output, .. } = &mut input.event else {
++            unreachable!();
++        };
++        let candidate = SharedContextInvocation {
++            original_output: std::mem::take(&mut output.messages),
++            input,
++        };
++        // Explicitly retire the worker that justified the prepared form.
++        // Keep the real Core client, broker and provider; no predicate seam.
++        adapter.client.reset();
++        let result = adapter
++            .client
++            .invoke_shared_context_hook(
++                candidate,
++                Arc::new(OperationHost::Hook(Arc::new(NoCallbacks))),
++                || false,
++            )
++            .await
++            .unwrap();
++        assert!(matches!(result.result, HookResponse::Continue));
++        assert_eq!(
++            std::fs::read_to_string(marker).unwrap(),
++            "init:shared\ninit:legacy\ndispatch:full\n",
++        );
++    }
++
++    #[tokio::test]
++    async fn accepted_shared_context_hook_error_is_not_retried_as_legacy() {
++        use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
++
++        let workspace = tempfile::tempdir().unwrap();
++        let marker = workspace.path().join("hook-dispatches");
++        let adapter = admission_fixture(workspace.path(), &marker, "accepted_error");
++        let error = adapter
++            .invoke(admission_input(workspace.path()), Arc::new(NoCallbacks))
++            .await
++            .unwrap_err();
++        let invocation = error.downcast_ref::<ProcessInvocationError>().unwrap();
++        let ProcessInvocationFailure::Module(rpc) = invocation.failure() else {
++            panic!("expected the accepted hook's terminal module error, got {error:#}");
++        };
++        assert_eq!(rpc.code, -32601);
++        // Record each dispatch before replying so a second invocation cannot
++        // disappear merely because its terminal returns the same error.
++        assert_eq!(
++            std::fs::read_to_string(marker).unwrap(),
++            "init:shared\ndispatch:compact\n"
++        );
++    }
++
+     #[tokio::test]
+     async fn unchanged_context_crosses_the_default_frame_budget_without_a_duplicate() {
+         let workspace = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-core/src/process_adapters/model.rs b/crates/proteus-core/src/process_adapters/model.rs
+index d8c22a4915bdcbe9acbd18a5ba5ab57d7123519d..b92a5febe472f480493908377e771d4c966f88ad 100644
+--- a/crates/proteus-core/src/process_adapters/model.rs
++++ b/crates/proteus-core/src/process_adapters/model.rs
+@@ -145,7 +145,7 @@ impl ProcessExportClient {
+     }
+ }
+ 
+-// A stream can be dropped before its first poll, including by BoundModel cancellation.
++// Explicit metadata cancellation on drop. Stream cancellation is owned by the broker result receiver.
+ struct CancelOnDrop(Option<InvocationCancelHandle>);
+ 
+ impl CancelOnDrop {
+@@ -313,7 +313,9 @@ impl Model for ProcessModel {
+                 sink,
+             )
+             .await?;
+-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
++        // Before the first poll the handle owns the result receiver; once
++        // polled, handle.result() owns it. Its Drop wakes the broker to cancel
++        // an abandoned invocation without waiting for a control ACK here.
+         Ok(Box::pin(async_stream::try_stream! {
+             let mut terminal = Box::pin(handle.result());
+             let mut received = 0u64;
+@@ -337,7 +339,6 @@ impl Model for ProcessModel {
+                 if event.is_err() { client.reset(); }
+                 received += 1; yield event?;
+             }
+-            guard.disarm();
+             let output: ProcessModelOutput = client.decode(PROCESS_MODEL_STREAM_METHOD, terminal?).map_err(model_invocation_error)?;
+             if output.event_count != received {
+                 client.reset();
+diff --git a/crates/proteus-core/src/shutdown_limits.rs b/crates/proteus-core/src/shutdown_limits.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b0e85c5395028eecdb6623589ae9d26dcc63984
+--- /dev/null
++++ b/crates/proteus-core/src/shutdown_limits.rs
+@@ -0,0 +1,7 @@
++//! Private stop budget shared by the Core library and its supervised CLI.
++
++use std::time::Duration;
++
++// This limits only the AppServer's collaboration settlement wait, not the
++// process-peer cancellation grace. Expiry does not prove a child stopped.
++pub(crate) const APP_COLLABORATION_SETTLE_DEADLINE: Duration = Duration::from_secs(10);
+diff --git a/crates/proteus-core/tests/fixtures/process_hook_admission_regression.py b/crates/proteus-core/tests/fixtures/process_hook_admission_regression.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ae0bacc318237e83583797aacfccb634c6cd2e0
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/process_hook_admission_regression.py
+@@ -0,0 +1,57 @@
++"""Local Hook/v8 fixture for candidate admission and no-retry checks."""
++import json
++import sys
++from pathlib import Path
++
++mode, path = sys.argv[1:3]
++marker = Path(path)
++feature = "hook_shared_context_messages_v1"
++
++
++def record(event):
++    with marker.open("a") as file:
++        file.write(event + "\n")
++
++
++for line in sys.stdin:
++    frame = json.loads(line)
++    if "id" not in frame:
++        continue
++    if frame["method"] == "initialize":
++        request = frame["params"]
++        export = request["exports"][0]
++        assert feature in export["host_features"]
++        generation = int(frame["id"].split(":")[1])
++        shared = mode == "accepted_error" or generation == 1
++        record("init:shared" if shared else "init:legacy")
++        terminal = {"result": {
++            "protocol_version": "v3",
++            "component_id": request["component_id"],
++            "exports": [{
++                "slot": "hook", "module_id": export["module_id"],
++                "contract_version": "v8", "composition": "ordered_many",
++                "module_features": [feature] if shared else [], "config_schema": None,
++            }],
++        }}
++    else:
++        assert frame["method"] == "hook.invoke"
++        payload = frame["params"]["params"]
++        compact = payload.get("reuse_input_messages") is True
++        record("dispatch:compact" if compact else "dispatch:full")
++        assert payload["event"]["event"] == "before_context"
++        output = payload["event"]["output"]["messages"]
++        if compact:
++            assert output == []
++        else:
++            assert output and output == payload["event"]["input"]["messages"]
++        if mode == "accepted_error":
++            terminal = {"error": {
++                "code": -32601, "message": "fixture accepted the hook and returned an error",
++            }}
++        elif not shared and compact:
++            terminal = {"error": {
++                "code": -32602, "message": "legacy hook requires the full context",
++            }}
++        else:
++            terminal = {"result": {"result": {"action": "continue"}}}
++    print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], **terminal}), flush=True)
+diff --git a/crates/proteus-core/tests/model_process.rs b/crates/proteus-core/tests/model_process.rs
+index 39e126cb2a72ce3f658d442a2530f783470de330..8eb5f87e528c391e0900b6de4a011740f40cc81d 100644
+--- a/crates/proteus-core/tests/model_process.rs
++++ b/crates/proteus-core/tests/model_process.rs
+@@ -260,6 +260,15 @@ async fn marker_is_one_of(marker: &Path, expected: &[&str]) {
+ 
+ #[tokio::test]
+ async fn dropped_unpolled_stream_cancels_without_killing_sibling_export() {
++    drop_stream_while_provider_waits(false).await;
++}
++
++#[tokio::test]
++async fn dropped_polled_stream_cancels_without_killing_sibling_export() {
++    drop_stream_while_provider_waits(true).await;
++}
++
++async fn drop_stream_while_provider_waits(poll_stream: bool) {
+     let cwd = tempfile::tempdir().unwrap();
+     let marker = cwd.path().join("cancel");
+     let mut pending = settings();
+@@ -288,8 +297,14 @@ async fn dropped_unpolled_stream_cancels_without_killing_sibling_export() {
+     let sibling = catalog
+         .build_model_adapter(&sibling_config, cwd.path())
+         .unwrap();
+-    let stream = adapter.stream(request("pending")).await.unwrap();
++    let mut stream = adapter.stream(request("pending")).await.unwrap();
+     marker_is(&marker, "started").await;
++    if poll_stream {
++        // No events and no terminal until cancel. Polling next must also
++        // poll handle.result(), which moves the receiver into its future.
++        let mut next = Box::pin(stream.next());
++        assert!(futures_util::poll!(&mut next).is_pending());
++    }
+     drop(stream);
+     marker_is(&marker, "canceled").await;
+     assert_eq!(
+diff --git a/crates/proteus-core/tests/process_agent_pool/rotation.rs b/crates/proteus-core/tests/process_agent_pool/rotation.rs
+index 3cc9556a3783a8221b7e58ea96ecc2b3d8f77bf6..6f5d08b6647de54bc72162f5d61507d3ee49dd8b 100644
+--- a/crates/proteus-core/tests/process_agent_pool/rotation.rs
++++ b/crates/proteus-core/tests/process_agent_pool/rotation.rs
+@@ -201,6 +201,73 @@ async fn idle_rotation_keeps_process_and_new_bridge_serves_next_turn() {
+     peer.child.kill().await.unwrap();
+ }
+ 
++#[tokio::test]
++async fn idle_rotation_keeps_published_profile_but_not_per_chat_permission() {
++    let home = tempfile::tempdir().unwrap();
++    let workspace = tempfile::tempdir().unwrap();
++    let config = write_child_config(home.path());
++    let source = std::fs::read_to_string(&config).unwrap();
++    let named = |name: &str| format!("{source}\n[profile]\nname = {name:?}\n");
++    std::fs::write(&config, named("boot marker")).unwrap();
++    let mut peer = Peer::launch(&config, workspace.path());
++    let pid = peer.child.id().unwrap();
++    let first = peer.identity().await;
++
++    // The old owner must have published the new baseline before rotation.
++    std::fs::write(&config, named("published marker")).unwrap();
++    tokio::time::timeout(Duration::from_secs(10), async {
++        loop {
++            if let StdioOutput::Event { event } = peer.next().await
++                && matches!(*event, AppServerEvent::ModulesReloaded { .. })
++            {
++                break;
++            }
++        }
++    })
++    .await
++    .expect("valid edited profile was not published");
++    peer.send(StdioRequest::SetPermissionMode {
++        id: Some("old-chat-mode".into()),
++        mode: proteus_contracts::domain::PermissionMode::Plan,
++    })
++    .await;
++    assert!(peer.response("old-chat-mode").await.0);
++    peer.send(StdioRequest::ConfigSummary {
++        id: Some("before".into()),
++    })
++    .await;
++    let (ok, before) = peer.response("before").await;
++    assert!(ok);
++    let before = before.unwrap();
++    assert_eq!(before["profile"], "published marker");
++    assert_eq!(before["permission_mode"], "Plan");
++
++    // A still-invalid editor buffer prevents a later watcher tick from
++    // hiding a rollback to the original baseline, and must not block rotation.
++    std::fs::write(&config, "[profile\n").unwrap();
++    peer.send(StdioRequest::NewSession {
++        id: Some("rotate".into()),
++    })
++    .await;
++    let second = peer.identity().await;
++    let (ok, response) = peer.response("rotate").await;
++    assert!(ok);
++    assert_eq!(response.unwrap(), json!(second));
++    assert_ne!(first.session_id, second.session_id);
++    assert_eq!(peer.child.id(), Some(pid));
++
++    peer.send(StdioRequest::ConfigSummary {
++        id: Some("after".into()),
++    })
++    .await;
++    let (ok, after) = peer.response("after").await;
++    assert!(ok);
++    let after = after.unwrap();
++    assert_eq!(after["profile"], "published marker");
++    assert_eq!(after["permission_mode"], "Normal");
++    peer.child.kill().await.unwrap();
++}
++
+ #[tokio::test]
+ async fn active_module_command_rejects_rotation_then_idle_rotation_succeeds() {
+     let home = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-module-protocol/src/v3/broker.rs b/crates/proteus-module-protocol/src/v3/broker.rs
+index 6503400af8731f9a0478e284839fa28a5fefd2b8..bf62b52c1240382a906d21a6b4c8e6ec5cd32972 100644
+--- a/crates/proteus-module-protocol/src/v3/broker.rs
++++ b/crates/proteus-module-protocol/src/v3/broker.rs
+@@ -9,7 +9,7 @@ use std::{
+ };
+ 
+ use anyhow::{Context, Result};
+-use proteus_contracts::contracts::ProcessComponentExportRef;
++use proteus_contracts::contracts::{PROCESS_HOOK_INVOKE_METHOD, ProcessComponentExportRef};
+ use proteus_process_host::{ProcessSpec, ProcessWake};
+ use serde_json::Value;
+ use tokio::{runtime::Handle, sync::oneshot};
+@@ -30,7 +30,15 @@ use super::{
+ 
+ const COMMAND_ACK_SLACK: Duration = Duration::from_secs(2);
+ 
++#[derive(Clone, Copy, Default)]
++pub(super) enum StartRepresentation {
++    #[default]
++    Base,
++    SharedHookContext,
++}
++
+ pub(crate) struct StartRequest {
++    pub(super) representation: StartRepresentation,
+     pub(super) expected_generation: Option<u64>,
+     pub(super) target: ProcessComponentExportRef,
+     pub(super) method: String,
+@@ -356,6 +364,77 @@ impl ComponentBroker {
+         .await
+     }
+ 
++    /// Host-internal variant of ordinary hook admission. A legacy export
++    /// rejects this representation before the broker assigns an invocation ID.
++    #[doc(hidden)]
++    pub async fn start_hook_shared_context_invocation(
++        &self,
++        parent: Option<&InvocationRef>,
++        target: &ProcessComponentExportRef,
++        params: Value,
++        deadline: Instant,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++    ) -> Result<InvocationHandle, ComponentBrokerError> {
++        self.start_hook_context_invocation(
++            parent,
++            target,
++            params,
++            deadline,
++            dispatcher,
++            StartRepresentation::SharedHookContext,
++        )
++        .await
++    }
++
++    /// Host-internal full-context admission with the original call deadline.
++    #[doc(hidden)]
++    pub async fn start_hook_legacy_invocation(
++        &self,
++        parent: Option<&InvocationRef>,
++        target: &ProcessComponentExportRef,
++        params: Value,
++        deadline: Instant,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++    ) -> Result<InvocationHandle, ComponentBrokerError> {
++        self.start_hook_context_invocation(
++            parent,
++            target,
++            params,
++            deadline,
++            dispatcher,
++            StartRepresentation::Base,
++        )
++        .await
++    }
++
++    async fn start_hook_context_invocation(
++        &self,
++        parent: Option<&InvocationRef>,
++        target: &ProcessComponentExportRef,
++        params: Value,
++        deadline: Instant,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++        representation: StartRepresentation,
++    ) -> Result<InvocationHandle, ComponentBrokerError> {
++        if target.slot != "hook" {
++            return Err(ComponentBrokerError::new(
++                ComponentBrokerErrorKind::InvalidInput,
++                "hook context representation requires a hook export",
++            ));
++        }
++        self.start_async_until(
++            parent.cloned(),
++            None,
++            target,
++            PROCESS_HOOK_INVOKE_METHOD,
++            params,
++            deadline,
++            dispatcher,
++            representation,
++        )
++        .await
++    }
++
+     async fn start_async(
+         &self,
+         parent: Option<InvocationRef>,
+@@ -367,18 +446,43 @@ impl ComponentBroker {
+         dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
+     ) -> Result<InvocationHandle, ComponentBrokerError> {
+         validate_call(method, timeout)?;
+-        let executor = Handle::try_current().map_err(|_| {
+-            ComponentBrokerError::new(
+-                ComponentBrokerErrorKind::RuntimeUnavailable,
+-                "component-v3 runtime invocation requires an active Tokio runtime",
+-            )
+-        })?;
+         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+             ComponentBrokerError::new(
+                 ComponentBrokerErrorKind::InvalidInput,
+                 "component-v3 invocation deadline overflowed",
+             )
+         })?;
++        self.start_async_until(
++            parent,
++            expected_generation,
++            target,
++            method,
++            params,
++            deadline,
++            dispatcher,
++            StartRepresentation::Base,
++        )
++        .await
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    async fn start_async_until(
++        &self,
++        parent: Option<InvocationRef>,
++        expected_generation: Option<u64>,
++        target: &ProcessComponentExportRef,
++        method: &str,
++        params: Value,
++        deadline: Instant,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++        representation: StartRepresentation,
++    ) -> Result<InvocationHandle, ComponentBrokerError> {
++        let executor = Handle::try_current().map_err(|_| {
++            ComponentBrokerError::new(
++                ComponentBrokerErrorKind::RuntimeUnavailable,
++                "component-v3 runtime invocation requires an active Tokio runtime",
++            )
++        })?;
+         let (terminal_tx, terminal_rx) = oneshot::channel();
+         let terminal_rx =
+             super::invocation::TerminalReceiver::new(terminal_rx, self.inner.control_tx.wake());
+@@ -387,6 +491,7 @@ impl ComponentBroker {
+         let handle_sink = notifications.clone();
+         let (ack_tx, ack_rx) = oneshot::channel();
+         let request = StartRequest {
++            representation,
+             expected_generation,
+             target: target.clone(),
+             method: method.to_owned(),
+@@ -530,6 +635,7 @@ impl ComponentBroker {
+             NotificationSink::channel(self.inner.options.notification_limits);
+         let (ack_tx, ack_rx) = mpsc::channel();
+         let request = StartRequest {
++            representation: StartRepresentation::Base,
+             expected_generation: None,
+             target: target.clone(),
+             method: method.to_owned(),
+diff --git a/crates/proteus-module-protocol/src/v3/runtime.rs b/crates/proteus-module-protocol/src/v3/runtime.rs
+index b1961d16fcce290e775399ca424d0222b4791145..82291c835e172efbe9c61b0e0879c2340a384d5f 100644
+--- a/crates/proteus-module-protocol/src/v3/runtime.rs
++++ b/crates/proteus-module-protocol/src/v3/runtime.rs
+@@ -7,10 +7,15 @@ use std::{
+ };
+ 
+ use anyhow::Result;
++use proteus_contracts::contracts::{
++    HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD,
++};
+ use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
+ 
+ use super::{
+-    broker::{ComponentBrokerSnapshot, ControlCommand, RootCommand, StartRequest},
++    broker::{
++        ComponentBrokerSnapshot, ControlCommand, RootCommand, StartRepresentation, StartRequest,
++    },
+     handshake::initialize_transport,
+     invocation::{
+         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
+@@ -383,6 +388,23 @@ impl LoopState {
+             )));
+             return;
+         }
++        let feature = match request.representation {
++            StartRepresentation::Base => authority.feature_for_module_method(&request.method),
++            StartRepresentation::SharedHookContext
++                if authority.slot == "hook"
++                    && authority.contract_version == PROCESS_HOOK_CONTRACT_VERSION
++                    && request.method == PROCESS_HOOK_INVOKE_METHOD =>
++            {
++                Some(HOOK_SHARED_CONTEXT_MESSAGES_FEATURE)
++            }
++            StartRepresentation::SharedHookContext => {
++                request.ack.send(Err(ComponentBrokerError::new(
++                    ComponentBrokerErrorKind::InvalidInput,
++                    "shared hook context is only available for Hook/v8 hook.invoke",
++                )));
++                return;
++            }
++        };
+         let pid = match self.ensure_worker() {
+             Ok(pid) => pid,
+             Err(error) => {
+@@ -399,7 +421,7 @@ impl LoopState {
+         if request.terminal.receiver_dropped() {
+             return;
+         }
+-        if let Some(feature) = authority.feature_for_module_method(&request.method) {
++        if let Some(feature) = feature {
+             let acknowledged = self
+                 .worker
+                 .as_ref()
+diff --git a/crates/proteus-module-protocol/src/v3/runtime_tests.rs b/crates/proteus-module-protocol/src/v3/runtime_tests.rs
+index 5b3b2532d1bfbb83a4c790a2be92ff6222418033..2829396c8cc347e09dfb8053f2ac8574887931b2 100644
+--- a/crates/proteus-module-protocol/src/v3/runtime_tests.rs
++++ b/crates/proteus-module-protocol/src/v3/runtime_tests.rs
+@@ -9,7 +9,8 @@ use std::{
+ 
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::contracts::{
+-    MODEL_CATALOG_FEATURE, MODEL_QUOTA_FEATURE, PROCESS_MODEL_CATALOG_METHOD,
++    HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, MODEL_CATALOG_FEATURE, MODEL_QUOTA_FEATURE,
++    PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, PROCESS_MODEL_CATALOG_METHOD,
+     PROCESS_MODEL_CONTRACT_VERSION, PROCESS_MODEL_DESCRIBE_METHOD, PROCESS_MODEL_QUOTA_METHOD,
+     PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD,
+ };
+@@ -18,7 +19,7 @@ use serde_json::{Value, json};
+ use tokio::sync::oneshot;
+ 
+ use crate::v3::{
+-    broker::{StartAck, StartRequest},
++    broker::{StartAck, StartRepresentation, StartRequest},
+     config::ComponentBrokerOptions,
+     invocation::{
+         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
+@@ -73,6 +74,7 @@ fn request(
+     let (notifications, _) = NotificationSink::channel(state.options.notification_limits);
+     (
+         StartRequest {
++            representation: StartRepresentation::Base,
+             expected_generation: None,
+             target: state.binding.exports[0].export_ref(),
+             method: PROCESS_WORKFLOW_METHOD.to_owned(),
+@@ -437,6 +439,131 @@ fn finish_feature_call(
+     Ok(meta)
+ }
+ 
++#[test]
++fn shared_hook_context_admission_uses_live_exact_export_and_keeps_nesting() -> Result<()> {
++    let mut state = state(fixture())?;
++    state.binding = ProcessComponentBinding::new(
++        "shared-hook-admission",
++        [
++            ProcessExportBinding::new(
++                "workflow",
++                "parent",
++                PROCESS_WORKFLOW_CONTRACT_VERSION,
++                json!({}),
++            )?,
++            ProcessExportBinding::new(
++                "hook",
++                "changing",
++                PROCESS_HOOK_CONTRACT_VERSION,
++                json!({
++                    "features_by_generation": {"1": [HOOK_SHARED_CONTEXT_MESSAGES_FEATURE], "2": []}
++                }),
++            )?,
++            ProcessExportBinding::new(
++                "hook",
++                "sibling",
++                PROCESS_HOOK_CONTRACT_VERSION,
++                json!({
++                    "features": [HOOK_SHARED_CONTEXT_MESSAGES_FEATURE]
++                }),
++            )?,
++        ],
++    )?;
++    state.ensure_worker()?;
++    ensure!(state.generation == 1);
++    ensure!(
++        state.worker.as_ref().unwrap().manifest.exports[1].module_features
++            == [HOOK_SHARED_CONTEXT_MESSAGES_FEATURE]
++    );
++    state.reset_generation(ComponentFailure::Shutdown);
++
++    let compact = json!({
++        "reuse_input_messages": true,
++        "event": {"event": "before_context", "input": {"messages": ["synthetic"]},
++                  "output": {"messages": [], "changed": false}}
++    });
++    let next_id = state.next_host_sequence;
++    let (mut shared, ack, result) = feature_request(&state, 1, PROCESS_HOOK_INVOKE_METHOD, None);
++    shared.representation = StartRepresentation::SharedHookContext;
++    shared.params = compact.clone();
++    let deadline = shared.deadline;
++    state.accept_start(shared);
++    let error = ack
++        .recv_timeout(WAIT)?
++        .err()
++        .context("legacy generation accepted shared data")?;
++    ensure!(error.kind == ComponentBrokerErrorKind::UnsupportedFeature);
++    ensure!(state.generation == 2 && state.next_host_sequence == next_id);
++    ensure!(!state.runtime_started);
++    ensure!(matches!(
++        result.try_recv(),
++        Err(mpsc::TryRecvError::Disconnected)
++    ));
++    assert_clean(&state)?;
++    let worker = state.worker.as_ref().unwrap();
++    ensure!(worker.manifest.exports[1].module_features.is_empty());
++    ensure!(worker.manifest.exports[2].module_features == [HOOK_SHARED_CONTEXT_MESSAGES_FEATURE]);
++
++    // Same deadline, ordinary path, and the legacy full shape. The fixture
++    // echoes exactly what crossed stdin and the next ID belongs to this call.
++    let full = json!({
++        "event": {"event": "before_context", "input": {"messages": ["synthetic"]},
++                  "output": {"messages": ["synthetic"], "changed": false}}
++    });
++    let (mut legacy, ack, result) = feature_request(&state, 1, PROCESS_HOOK_INVOKE_METHOD, None);
++    legacy.params = full.clone();
++    legacy.deadline = deadline;
++    state.accept_start(legacy);
++    let admitted = ack.recv_timeout(WAIT)??;
++    ensure!(admitted.invocation.deadline == deadline && admitted.invocation.generation == 2);
++    ensure!(state.next_host_sequence == next_id + 1);
++    let frame = receive(&mut state)?;
++    ensure!(frame["id"] == admitted.invocation.id());
++    state.handle_frame(frame);
++    terminal(
++        &result,
++        InvocationTerminal::Success(json!({"pid": admitted.pid, "value": full})),
++    )?;
++    assert_clean(&state)?;
++
++    // Only the acknowledged sibling may use the representation. A real
++    // active parent supplies the nested lane and its inherited deadline.
++    let (parent, parent_result) = admit(&mut state, json!({"op": "wait_cancel"}), None)?;
++    let (mut nested, ack, result) = feature_request(
++        &state,
++        2,
++        PROCESS_HOOK_INVOKE_METHOD,
++        Some(parent.invocation.clone()),
++    );
++    nested.representation = StartRepresentation::SharedHookContext;
++    nested.params = compact.clone();
++    nested.deadline = parent.invocation.deadline + Duration::from_secs(1);
++    state.accept_start(nested);
++    let admitted = ack.recv_timeout(WAIT)??;
++    ensure!(admitted.invocation.parent_id.as_deref() == Some(parent.invocation.id()));
++    ensure!(admitted.invocation.root_id == parent.invocation.id());
++    ensure!(
++        admitted.invocation.depth == 1
++            && admitted.invocation.deadline == parent.invocation.deadline
++    );
++    ensure!(!state.pending[admitted.invocation.id()].side_control);
++    let frame = receive(&mut state)?;
++    ensure!(frame["id"] == admitted.invocation.id());
++    state.handle_frame(frame);
++    terminal(
++        &result,
++        InvocationTerminal::Success(json!({"pid": admitted.pid, "value": compact})),
++    )?;
++    ensure!(state.worker.as_ref().unwrap().pid == parent.pid);
++    state.reset_generation(ComponentFailure::Shutdown);
++    terminal(
++        &parent_result,
++        InvocationTerminal::ComponentLost(ComponentFailure::Shutdown),
++    )?;
++    assert_clean(&state)?;
++    Ok(())
++}
++
+ #[test]
+ fn optional_admission_uses_current_generation_and_exact_export_not_a_previous_manifest()
+ -> Result<()> {
