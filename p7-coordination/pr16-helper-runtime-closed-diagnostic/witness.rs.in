@@ -1,0 +1,298 @@
+#![allow(dead_code)]
+mod contracts {
+    pub use proteus_contracts::contracts::*;
+}
+mod domain {
+    pub use proteus_contracts::domain::*;
+}
+mod agent_control {
+    use crate::contracts::*;
+    use crate::domain::{new_session_id, new_thread_id};
+    use std::sync::Arc;
+
+    fn retain_summary(s: String, max: usize) -> String {
+        if s.capacity() <= max {
+            s
+        } else {
+            s[..s.floor_char_boundary(max)].to_owned()
+        }
+    }
+    #[path = "@ROOT@/history.rs"]
+    mod history;
+    mod process {
+        pub(super) mod child {
+            use crate::domain::SessionId;
+            use std::path::Path;
+            pub struct ChildProcess;
+            impl ChildProcess {
+                pub fn is_alive(&mut self) -> bool {
+                    true
+                }
+                pub fn spawn(
+                    _: &Path,
+                    _: &str,
+                    _: &[String],
+                    _: &Path,
+                    _: SessionId,
+                    _: u64,
+                ) -> anyhow::Result<Self> {
+                    panic!("no process should be spawned by diagnostic witness")
+                }
+            }
+        }
+        mod config {
+            pub struct ProcessRoleConfig {
+                pub config: String,
+                pub args: Vec<String>,
+            }
+        }
+        #[path = "@ROOT@/process/pool.rs"]
+        mod pool;
+        pub(super) struct WitnessPool(pool::ProcessPool);
+        impl WitnessPool {
+            pub(super) fn new() -> Self {
+                Self(pool::ProcessPool::new(1))
+            }
+            pub(super) fn release(
+                &mut self,
+                id: u64,
+                owner: crate::domain::SessionId,
+                task_id: String,
+                history: super::history::HistoryRetention,
+            ) {
+                let child = pool::PooledChild {
+                    id,
+                    child: child::ChildProcess,
+                    cwd: std::path::PathBuf::from("/"),
+                    role: "leaf".to_owned(),
+                    parent_session_id: owner,
+                    used: true,
+                };
+                assert!(
+                    self.0
+                        .release(child, true, owner, task_id, history)
+                        .retained
+                );
+            }
+        }
+    }
+    pub mod collaboration {
+        use super::*;
+        #[path = "@ROOT@/collaboration/control.rs"]
+        mod control;
+        #[path = "@ROOT@/collaboration/message.rs"]
+        mod message;
+        #[path = "@ROOT@/collaboration/reservation.rs"]
+        mod reservation;
+        #[path = "@ROOT@/collaboration/spec.rs"]
+        mod spec;
+        use crate::domain::{AgentTask, SessionId, ToolCall, ToolResult, new_execution_id};
+        use anyhow::{Result, anyhow};
+        use control::{CollaborationControl, FollowupRequest};
+        use serde_json::{Value, json};
+        use std::{path::PathBuf, sync::Mutex};
+        include!("@HELPERS@");
+        use history::{HistoryExpiry, HistoryRetention};
+        use process::WitnessPool;
+
+        struct DummyHost {
+            owner: SessionId,
+            close_on_spawn: Mutex<Option<WitnessPool>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentControlToolHost for DummyHost {
+            fn session_id(&self) -> Option<SessionId> {
+                Some(self.owner)
+            }
+            async fn run_agent(&self, _: AgentControlRequest) -> Result<AgentControlResult> {
+                panic!("unexpected attempt to execute a helper")
+            }
+            async fn spawn_agent(
+                &self,
+                request: AgentControlRequest,
+            ) -> Result<AgentControlHandle> {
+                assert!(request.metadata["task_id"].is_string(), "no fresh fallback");
+                drop(
+                    self.close_on_spawn
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("only reserved spawn may run"),
+                );
+                Err(anyhow!("fixture controller closed during reservation"))
+            }
+        }
+
+        fn check_followup_expiry_race() {
+            let control = CollaborationControl::default();
+            let owner = new_session_id();
+            let thread = new_thread_id();
+            let res = control.reserve(owner, "late", "leaf").unwrap();
+            let history = HistoryRetention::new();
+            control.bind_history(owner, &res.path, history.clone());
+            control
+                .attach(
+                    owner,
+                    &res.path,
+                    res.generation,
+                    AgentControlHandle::new("first", "leaf", thread),
+                    Arc::new(DummyHost {
+                        owner,
+                        close_on_spawn: Mutex::new(None),
+                    }),
+                )
+                .unwrap();
+            let mut pool = WitnessPool::new();
+            pool.release(3, owner, thread.to_string(), history.clone());
+            control.complete(
+                owner,
+                &res.path,
+                res.generation,
+                Ok(
+                    AgentControlResult::new("done", AgentLifecycleStatus::Completed)
+                        .with_child_thread_id(thread)
+                        .with_metadata(json!({"resumable":true})),
+                ),
+            );
+            let tool = message::FollowupTaskTool::new(2000, control.clone());
+            let cwd = PathBuf::from("/");
+            let mut ctx = ToolContext::new(
+                cwd.clone(),
+                ExecutionAttribution::detached(new_execution_id()),
+            );
+            ctx.task = Some(AgentTask::new("test existing helper", cwd));
+            ctx.agent_control = Some(Arc::new(DummyHost {
+                owner,
+                close_on_spawn: Mutex::new(Some(pool)),
+            }));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let expected = "collaboration agent '/root/late' has no resumable task id: the original helper runtime was closed";
+            // Host expires the lease after begin_followup reserves it. A later
+            // call observes the same error before reaching the host, no fallback.
+            for id in ["raced", "after"] {
+                let call = ToolCall::new(
+                    id,
+                    "followup_task",
+                    json!({"target":"late","message":"fixed test"}),
+                );
+                let result = runtime.block_on(tool.invoke(&call, ctx.clone())).unwrap();
+                assert!(!result.ok);
+                assert_eq!(result.error.as_deref(), Some(expected));
+                let state = control.list(owner, Some("late")).unwrap();
+                assert_eq!(state[0].generation, 1);
+                assert_eq!(state[0].child_thread_id, None);
+            }
+            assert_eq!(history.expiry(), Some(HistoryExpiry::ControllerClosed));
+        }
+        pub fn run() {
+            let control = CollaborationControl::default();
+            let owner = new_session_id();
+            let mut pool = WitnessPool::new();
+            let notify = control.session_notify(owner).unwrap();
+            let mut rows = Vec::new();
+            for (id, label) in [(1_u64, "evicted"), (2, "retained")] {
+                let thread = new_thread_id();
+                let reservation = control.reserve(owner, label, "leaf").unwrap();
+                let history = HistoryRetention::new();
+                control.bind_history(owner, &reservation.path, history.clone());
+                control
+                    .attach(
+                        owner,
+                        &reservation.path,
+                        reservation.generation,
+                        AgentControlHandle::new(label, "leaf", thread),
+                        Arc::new(DummyHost {
+                            owner,
+                            close_on_spawn: Mutex::new(None),
+                        }),
+                    )
+                    .unwrap();
+                pool.release(id, owner, thread.to_string(), history.clone());
+                control.complete(
+                    owner,
+                    &reservation.path,
+                    reservation.generation,
+                    Ok(
+                        AgentControlResult::new("kept summary", AgentLifecycleStatus::Completed)
+                            .with_child_thread_id(thread)
+                            .with_metadata(serde_json::json!({"resumable":true})),
+                    ),
+                );
+                rows.push((reservation.path, history, thread));
+            }
+            let (evicted, eviction, _) = &rows[0];
+            let (retained, kept, thread) = &rows[1];
+            assert_eq!(eviction.expiry(), Some(HistoryExpiry::NotRetained));
+            assert_eq!(kept.expiry(), None);
+            assert_eq!(
+                control.list(owner, Some(retained)).unwrap()[0].child_thread_id,
+                Some(*thread)
+            );
+            match control.begin_followup(owner, retained) {
+                Ok(FollowupRequest::Idle(next)) => {
+                    assert_eq!(next.task_id, thread.to_string());
+                    control.abort_followup(owner, &next.path, next.generation);
+                }
+                _ => panic!("retained target should still be resumable"),
+            }
+            drop(pool);
+            assert_eq!(
+                control.history_expiry(owner, retained).unwrap(),
+                Some(HistoryExpiry::ControllerClosed)
+            );
+            assert_eq!(
+                control.history_expiry(owner, evicted).unwrap(),
+                Some(HistoryExpiry::NotRetained)
+            );
+            let error = |path| match control.begin_followup(owner, path) {
+                Ok(_) => panic!("expired target must not be reserved"),
+                Err(err) => err.to_string(),
+            };
+            assert_eq!(
+                error(evicted),
+                "collaboration agent '/root/evicted' has no resumable task id"
+            );
+            assert_eq!(
+                error(retained),
+                "collaboration agent '/root/retained' has no resumable task id: the original helper runtime was closed"
+            );
+            let listed = control.list(owner, None).unwrap();
+            let queued = control
+                .drain_owned_completions(owner, &notify)
+                .unwrap()
+                .unwrap();
+            assert_eq!(listed.len(), 2);
+            assert_eq!(queued.len(), 2);
+            for row in listed.iter().chain(&queued) {
+                assert_eq!(row.child_thread_id, None);
+                assert_eq!(row.generation, 1);
+                assert_eq!(row.status, AgentLifecycleStatus::Completed);
+            }
+            assert!(
+                queued
+                    .iter()
+                    .all(|row| row.summary.as_deref() == Some("kept summary"))
+            );
+            assert!(
+                control
+                    .drain_owned_completions(owner, &notify)
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+            kept.expire();
+            eviction.expire_with(HistoryExpiry::ControllerClosed);
+            assert_eq!(kept.expiry(), Some(HistoryExpiry::ControllerClosed));
+            assert_eq!(eviction.expiry(), Some(HistoryExpiry::NotRetained));
+            check_followup_expiry_race();
+            println!(
+                "PASS: live reservation / LRU vs closed controller / typed refusal / unchanged terminal snapshots / first expiry wins / real Tool::invoke expiry race"
+            );
+        }
+    }
+}
+fn main() {
+    agent_control::collaboration::run();
+}
