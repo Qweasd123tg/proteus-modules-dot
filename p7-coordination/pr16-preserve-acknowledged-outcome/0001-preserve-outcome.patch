@@ -1,0 +1,180 @@
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -409,15 +409,17 @@
+             } else {
+                 runs.publish(&server);
+             }
+-            let snapshot = server.events.publish_snapshot();
+-            let result = if canceled_was_published {
+-                if let Err(error) = snapshot {
++            // A snapshot describes the outcome but does not own it. Keep
++            // the original reply (including any failure to settle durably).
++            if let Err(error) = server.events.publish_snapshot() {
++                if canceled_was_published {
+                     eprintln!("warning: stopped turn snapshot could not be published: {error:#}");
++                } else {
++                    let _ = server.events.send(AppServerEvent::Error {
++                        message: format!("Не удалось показать историю после хода. {error:#}"),
++                    });
+                 }
+-                result
+-            } else {
+-                snapshot.and(result)
+-            };
++            }
+             drop(runs);
+             settled_tx.send_replace(true);
+             if let Some(reply) = result.transpose() {
+--- a/crates/proteus-core/src/app_server/runs/tests.rs
++++ b/crates/proteus-core/src/app_server/runs/tests.rs
+@@ -278,3 +278,150 @@
+     );
+     server.shutdown().await;
+ }
++
++#[tokio::test]
++async fn acknowledged_turn_result_survives_presentation_failure() {
++    use crate::{
++        contracts::{
++            SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
++        },
++        core::{JournalEntry, SessionStore, StorageService},
++    };
++    use std::sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    };
++
++    struct ProjectionFault {
++        backing: StorageService,
++        armed: AtomicBool,
++        failures: AtomicUsize,
++    }
++
++    #[async_trait::async_trait]
++    impl SessionStorage for ProjectionFault {
++        fn supports_display_projection(&self) -> bool {
++            self.backing.supports_display_projection()
++        }
++
++        fn supports_display_tail(&self) -> bool {
++            self.backing.supports_display_tail()
++        }
++
++        async fn execute(&self, request: Request) -> Result<Response> {
++            let response = self.backing.execute(request).await?;
++            if matches!(
++                &response,
++                Response::Committed { ack } if matches!(
++                    &ack.record.entry,
++                    JournalEntry::TurnSettled(settled)
++                        if settled.status == TurnSettlementStatus::Success
++                )
++            ) {
++                self.armed.store(true, Ordering::SeqCst);
++            }
++            Ok(response)
++        }
++
++        fn execute_blocking(&self, request: Request) -> Result<Response> {
++            if self.armed.load(Ordering::SeqCst) {
++                match request {
++                    Request::ReadCache { .. } => return Ok(Response::Metadata { document: None }),
++                    Request::OpenDisplaySnapshot { .. } | Request::OpenSnapshot { .. } => {
++                        self.failures.fetch_add(1, Ordering::SeqCst);
++                        anyhow::bail!("synthetic post-commit projection read failure");
++                    }
++                    _ => {}
++                }
++            }
++            self.backing.execute_blocking(request)
++        }
++    }
++
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let backing = crate::test_support::storage(cwd.path());
++    let fault = Arc::new(ProjectionFault {
++        backing: backing.clone(),
++        armed: AtomicBool::new(false),
++        failures: AtomicUsize::new(0),
++    });
++    let config_path = root.path().join("config.toml");
++    let server = crate::app_server::AgentAppServer::launch_http_draft(
++        finalization_config().into(),
++        cwd.path().into(),
++        Some(&config_path),
++        Some(fault.clone()),
++    )
++    .await
++    .unwrap();
++    let mut events = server.subscribe();
++    let SendDispatch::Started(reply) = bounded(server.dispatch_user_message(
++        Some("projection-fault".into()),
++        "complete normally",
++        Default::default(),
++        CancellationToken::new(),
++    ))
++    .await
++    .unwrap() else {
++        panic!("idle session must admit the turn");
++    };
++    let reply = bounded(reply).await.unwrap();
++    assert!(
++        fault.armed.load(Ordering::SeqCst),
++        "settlement must be acknowledged"
++    );
++    assert!(
++        fault.failures.load(Ordering::SeqCst) > 0,
++        "projection fault must be exercised"
++    );
++
++    let store = SessionStore::open(backing, server.session_dir_path().unwrap()).unwrap();
++    let expected = AgentOutput::text("completed");
++    let records = store.load_records().unwrap();
++    let settlements: Vec<_> = records
++        .iter()
++        .filter_map(|record| match &record.entry {
++            JournalEntry::TurnSettled(settled) => Some(settled),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(settlements.len(), 1);
++    assert_eq!(settlements[0].status, TurnSettlementStatus::Success);
++    assert_eq!(settlements[0].output.as_ref(), Some(&expected));
++    assert_eq!(
++        server.runs.lock().await.last.as_ref().unwrap().status,
++        AppRunStatus::Success
++    );
++    assert!(
++        server
++            .transcript()
++            .await
++            .unwrap_err()
++            .to_string()
++            .contains("synthetic post-commit projection read failure")
++    );
++
++    assert_eq!(
++        reply.expect("presentation cannot replace the acknowledged outcome"),
++        expected
++    );
++    let mut output_count = 0;
++    let mut reported_projection = false;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            AppServerEvent::TurnOutput { output } => {
++                assert_eq!(*output, expected);
++                output_count += 1;
++            }
++            AppServerEvent::Error { message } => {
++                reported_projection |=
++                    message.contains("synthetic post-commit projection read failure");
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(output_count, 1);
++    assert!(reported_projection);
++    server.shutdown().await;
++}
