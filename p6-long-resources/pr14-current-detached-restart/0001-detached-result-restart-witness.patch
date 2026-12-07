@@ -1,0 +1,438 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests.rs b/crates/proteus-core/src/core/runtime/tests.rs
+index e337de803d62d0cd002c41ad5c4e878e22f2624c..f8180dbb0412a9a5b27bc7a41147024b1601a5a7 100644
+--- a/crates/proteus-core/src/core/runtime/tests.rs
++++ b/crates/proteus-core/src/core/runtime/tests.rs
+@@ -19,6 +19,8 @@ use crate::{
+ mod admission_latency;
+ mod clear_history;
+ mod config_snapshot;
++#[cfg(unix)]
++mod durable_result_witness;
+ mod execution;
+ mod interruption;
+ mod reasoning_reload;
+diff --git a/crates/proteus-core/src/core/runtime/tests/durable_result_witness.rs b/crates/proteus-core/src/core/runtime/tests/durable_result_witness.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2cb1a116f27fc414b99817a60771d0a02d19138
+--- /dev/null
++++ b/crates/proteus-core/src/core/runtime/tests/durable_result_witness.rs
+@@ -0,0 +1,315 @@
++//! Private test host for one typed operation, not an installed or public API.
++use std::{
++    io::Write,
++    os::unix::fs::PermissionsExt,
++    path::{Path, PathBuf},
++    process::{Command, Output, Stdio},
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++};
++
++use anyhow::{Context, Result, ensure};
++use async_trait::async_trait;
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++
++use super::{AgentRuntime, AppConfig, test_catalog};
++use crate::{
++    contracts::{
++        ApprovalPolicy, CancellationToken, PolicyContext, PolicyVisibilityContext, Tool,
++        ToolContext, ToolRegistry, ToolSource,
++    },
++    domain::{PolicyDecision, ToolCall, ToolResult, ToolSafety, ToolSpec},
++};
++
++const TOOL: &str = "p6_fixture_sum";
++const SCHEMA: &str = "sum/v1";
++const COMMITTED: &str = "00000000-0000-0000-0000-000000000601";
++const PENDING: &str = "00000000-0000-0000-0000-000000000602";
++const UNSEEN: &str = "00000000-0000-0000-0000-000000000603";
++const LOST_ACK: i32 = 74;
++const CHILD: &str = "core::runtime::tests::durable_result_witness::private_app_child";
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct SumInput {
++    values: [i32; 4],
++}
++
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct SumResult {
++    count: u32,
++    sum: i64,
++}
++
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Receipt {
++    operation_id: String,
++    schema: String,
++    bytes: usize,
++    sha256: String,
++}
++
++#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
++enum ReadBack {
++    Unknown {},
++    Unconfirmed {},
++    Accepted {
++        operation_id: String,
++        schema: String,
++        bytes: usize,
++        sha256: String,
++        body: SumResult,
++    },
++}
++
++fn digest_hex(bytes: &[u8]) -> String {
++    ring::digest::digest(&ring::digest::SHA256, bytes)
++        .as_ref()
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect()
++}
++
++struct SumTool(Arc<AtomicUsize>);
++
++#[async_trait]
++impl Tool for SumTool {
++    fn spec(&self) -> ToolSpec {
++        ToolSpec::new(
++            TOOL,
++            "P6 synthetic four-integer sum",
++            json!({
++                "type": "object", "required": ["values"], "additionalProperties": false,
++                "properties": {"values": {"type":"array", "items":{"type":"integer"},
++                    "minItems":4, "maxItems":4}}
++            }),
++            ToolSafety::ReadOnly,
++        )
++    }
++
++    async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
++        ensure!(
++            ctx.attribution.agent.is_none(),
++            "expected detached execution"
++        );
++        self.0.fetch_add(1, Ordering::Relaxed);
++        let args: SumInput = serde_json::from_value(call.args.clone())?;
++        let sum = args.values.into_iter().map(i64::from).sum();
++        Ok(ToolResult::ok(
++            call.id.clone(),
++            serde_json::to_string(&SumResult { count: 4, sum })?,
++        ))
++    }
++}
++
++struct OnlyFixture;
++
++impl OnlyFixture {
++    fn decision(name: &str) -> PolicyDecision {
++        if name == TOOL {
++            PolicyDecision::Allow
++        } else {
++            PolicyDecision::Deny {
++                reason: "not the fixed P6 test primitive".into(),
++            }
++        }
++    }
++}
++
++impl ApprovalPolicy for OnlyFixture {
++    fn evaluate(&self, call: &ToolCall, _: &PolicyContext) -> PolicyDecision {
++        Self::decision(&call.name)
++    }
++
++    fn evaluate_visibility(&self, ctx: &PolicyVisibilityContext) -> PolicyDecision {
++        Self::decision(&ctx.tool_spec.name)
++    }
++}
++
++fn store(root: &Path, mode: &str, operation: &str, body: Option<&[u8]>) -> Result<Value> {
++    let mut child = Command::new("/usr/bin/python3")
++        .args([
++            "-I",
++            "-c",
++            include_str!("../../../../tests/fixtures/p6_result_sqlite.py"),
++        ])
++        .arg(root)
++        .args([mode, operation])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()?;
++    if let Some(body) = body {
++        let mut input = child.stdin.take().context("store stdin")?;
++        input.write_all(body)?;
++    }
++    let out = child.wait_with_output()?;
++    ensure!(
++        out.status.success(),
++        "storage fixture failed: {}",
++        String::from_utf8_lossy(&out.stderr)
++    );
++    Ok(serde_json::from_slice(&out.stdout)?)
++}
++
++async fn write_once(root: &Path, operation: &str) -> Result<bool> {
++    let reservation = store(root, "reserve", operation, None)?;
++    if reservation["status"] != "reserved" {
++        assert_eq!(reservation["status"], "already_reserved");
++        return Ok(false);
++    }
++
++    let calls = Arc::new(AtomicUsize::new(0));
++    let cwd = tempfile::tempdir()?;
++    let runtime = AgentRuntime::builder(AppConfig::default(), cwd.path().to_path_buf())
++        .with_module_catalog(test_catalog())
++        .build()?;
++    {
++        let mut state = runtime.services.execution_state.write().await;
++        let mut tools = ToolRegistry::new();
++        tools.register_arc(
++            ToolSource::Dynamic {
++                origin: "p6-test-only".into(),
++            },
++            Arc::new(SumTool(calls.clone())),
++        )?;
++        state.registry_mut().tools = tools;
++        state.registry_mut().policy = Arc::new(OnlyFixture);
++    }
++    assert!(runtime.session_dir().is_none());
++    let outcome = runtime
++        .execute_tool(
++            ToolCall::new(operation, TOOL, json!({"values":[2,3,-4,10]})),
++            CancellationToken::new(),
++        )
++        .await?;
++    assert!(outcome.ok && outcome.call_id == operation);
++    let result: SumResult = serde_json::from_str(&outcome.output)?;
++    assert_eq!(calls.load(Ordering::Relaxed), 1);
++    assert_eq!(runtime.history_len().await, 0);
++    let body = serde_json::to_vec(&result)?;
++    let receipt: Receipt = serde_json::from_value(store(root, "commit", operation, Some(&body))?)?;
++    assert_eq!(
++        receipt,
++        Receipt {
++            operation_id: operation.into(),
++            schema: SCHEMA.into(),
++            bytes: body.len(),
++            sha256: digest_hex(&body),
++        }
++    );
++    Ok(true)
++}
++
++#[tokio::test]
++#[ignore = "internal subprocess entry selected only by the parent witness"]
++async fn private_app_child() -> Result<()> {
++    let root = PathBuf::from(std::env::var_os("PROTEUS_P6_WITNESS_ROOT").context("fixture root")?);
++    let op = std::env::var("PROTEUS_P6_WITNESS_OPERATION")?;
++    match std::env::var("PROTEUS_P6_WITNESS_ROLE")?.as_str() {
++        "pending" => {
++            assert_eq!(store(&root, "reserve", &op, None)?["status"], "reserved");
++            std::process::exit(LOST_ACK);
++        }
++        "writer" => {
++            assert!(write_once(&root, &op).await?);
++            // COMMIT succeeded, but this Core process never sends a receipt to the caller.
++            std::process::exit(LOST_ACK);
++        }
++        "retry" => assert!(!write_once(&root, &op).await?),
++        "reader" => {
++            // No runtime, model, tool, workspace, writer handle or expected result here.
++            let read: ReadBack = serde_json::from_value(store(&root, "read", &op, None)?)?;
++            if let ReadBack::Accepted {
++                operation_id,
++                schema,
++                bytes,
++                sha256,
++                body,
++            } = &read
++            {
++                let encoded = serde_json::to_vec(body)?;
++                assert_eq!(operation_id, &op);
++                assert_eq!(schema, SCHEMA);
++                assert_eq!(encoded.len(), *bytes);
++                assert_eq!(&digest_hex(&encoded), sha256);
++            }
++            println!("P6_READBACK:{}", serde_json::to_string(&read)?);
++        }
++        other => anyhow::bail!("unknown fixture role {other}"),
++    }
++    Ok(())
++}
++
++fn child(root: &Path, role: &str, op: &str) -> Result<Output> {
++    Ok(Command::new(std::env::current_exe()?)
++        .args([
++            "--exact",
++            CHILD,
++            "--ignored",
++            "--nocapture",
++            "--test-threads=1",
++        ])
++        .env("PROTEUS_P6_WITNESS_ROOT", root)
++        .env("PROTEUS_P6_WITNESS_OPERATION", op)
++        .env("PROTEUS_P6_WITNESS_ROLE", role)
++        .output()?)
++}
++
++fn read_back(root: &Path, op: &str) -> Result<ReadBack> {
++    let out = child(root, "reader", op)?;
++    ensure!(out.status.success(), "reader failed: {:?}", out);
++    let stdout = String::from_utf8(out.stdout)?;
++    let raw = stdout
++        .split_once("P6_READBACK:")
++        .context("missing readback")?
++        .1
++        .lines()
++        .next()
++        .context("empty readback")?;
++    Ok(serde_json::from_str(raw)?)
++}
++
++#[test]
++fn detached_typed_result_survives_new_core_process_after_lost_ack() -> Result<()> {
++    let root = tempfile::tempdir()?;
++    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
++    assert_eq!(
++        store(root.path(), "init", COMMITTED, None)?["status"],
++        "initialized"
++    );
++
++    let pending = child(root.path(), "pending", PENDING)?;
++    assert_eq!(pending.status.code(), Some(LOST_ACK), "{pending:?}");
++    assert_eq!(read_back(root.path(), PENDING)?, ReadBack::Unconfirmed {});
++    assert!(child(root.path(), "retry", PENDING)?.status.success());
++
++    let writer = child(root.path(), "writer", COMMITTED)?;
++    assert_eq!(writer.status.code(), Some(LOST_ACK), "{writer:?}");
++    assert!(!String::from_utf8(writer.stdout)?.contains("P6_READBACK:"));
++    // Command::output waited for the writer to exit before the reader was spawned.
++    let expected = SumResult { count: 4, sum: 11 };
++    let bytes = serde_json::to_vec(&expected)?;
++    let found = read_back(root.path(), COMMITTED)?;
++    assert_eq!(
++        found,
++        ReadBack::Accepted {
++            operation_id: COMMITTED.into(),
++            schema: SCHEMA.into(),
++            bytes: bytes.len(),
++            sha256: digest_hex(&bytes),
++            body: expected,
++        }
++    );
++    assert_eq!(read_back(root.path(), UNSEEN)?, ReadBack::Unknown {});
++    let retry = child(root.path(), "retry", COMMITTED)?;
++    assert!(retry.status.success(), "{retry:?}");
++    assert_eq!(read_back(root.path(), COMMITTED)?, found);
++    Ok(())
++}
+diff --git a/crates/proteus-core/tests/fixtures/p6_result_sqlite.py b/crates/proteus-core/tests/fixtures/p6_result_sqlite.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a9653ca8082d67b87e9283fe41ac0ff64fd9a99
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/p6_result_sqlite.py
+@@ -0,0 +1,98 @@
++"""Private P6 fixture. Fixed local database and bounded typed BLOB; no public worker."""
++from contextlib import closing
++import hashlib
++import json
++import os
++from pathlib import Path
++import sqlite3
++import stat
++import sys
++import uuid
++
++root = Path(sys.argv[1])
++mode, operation = sys.argv[2:]
++assert str(uuid.UUID(operation)) == operation
++info = root.lstat()
++assert root.is_absolute() and root.resolve() == root
++assert stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
++assert stat.S_IMODE(info.st_mode) == 0o700
++dbfile = root / "result.sqlite3"
++limit = 65536
++schema = "sum/v1"
++
++if mode == "init":
++    os.close(os.open(dbfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
++info = dbfile.lstat()
++assert stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
++assert stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
++connection_mode = "ro" if mode == "read" else "rw"
++
++with closing(sqlite3.connect(dbfile.as_uri() + "?mode=" + connection_mode,
++                            uri=True, isolation_level=None)) as db:
++    if mode != "read":
++        db.execute("PRAGMA synchronous=FULL")
++    assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
++    if mode == "init":
++        db.execute("""CREATE TABLE result(
++            operation TEXT PRIMARY KEY, schema TEXT NOT NULL,
++            nonce INTEGER NOT NULL CHECK(nonce IN (0,1)),
++            bytes INTEGER, sha256 TEXT, body BLOB,
++            CHECK((nonce=0 AND bytes IS NULL AND sha256 IS NULL AND body IS NULL)
++                OR (nonce=1 AND bytes IS NOT NULL AND bytes BETWEEN 1 AND 65536
++                    AND sha256 IS NOT NULL AND length(sha256)=64
++                    AND typeof(body)='blob' AND length(body)=bytes))
++        )""")
++        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        reply = {"status": "initialized"}
++    elif mode == "reserve":
++        db.execute("BEGIN IMMEDIATE")
++        inserted = db.execute(
++            "INSERT INTO result (operation,schema,nonce) VALUES (?,?,0) "
++            "ON CONFLICT(operation) DO NOTHING", (operation, schema)
++        ).rowcount
++        db.execute("COMMIT")
++        reply = {"status": "reserved" if inserted else "already_reserved"}
++    elif mode == "commit":
++        body = sys.stdin.buffer.read(limit + 1)
++        assert 0 < len(body) <= limit
++        decoded = json.loads(body)
++        assert set(decoded) == {"count", "sum"}
++        assert type(decoded["count"]) is int and decoded["count"] == 4
++        assert type(decoded["sum"]) is int and -(1 << 33) <= decoded["sum"] < 1 << 33
++        assert body == json.dumps(decoded, separators=(",", ":")).encode()
++        sha = hashlib.sha256(body).hexdigest()
++        db.execute("BEGIN IMMEDIATE")
++        updated = db.execute(
++            "UPDATE result SET nonce=1,bytes=?,sha256=?,body=? "
++            "WHERE operation=? AND schema=? AND nonce=0",
++            (len(body), sha, body, operation, schema),
++        )
++        assert updated.rowcount == 1
++        db.execute("COMMIT")
++        reply = {"operation_id": operation, "schema": schema, "bytes": len(body), "sha256": sha}
++    elif mode == "read":
++        db.execute("PRAGMA query_only=ON")
++        row = db.execute(
++            "SELECT schema,nonce,bytes,sha256,CASE WHEN length(body) <= ? THEN body END "
++            "FROM result WHERE operation=?", (limit, operation),
++        ).fetchone()
++        if row is None:
++            reply = {"status": "unknown"}
++        elif row[1] == 0:
++            assert row[0] == schema
++            reply = {"status": "unconfirmed"}
++        else:
++            kind, nonce, size, sha, body = row
++            assert kind == schema and nonce == 1
++            assert body is not None and len(body) == size and 0 < size <= limit
++            assert hashlib.sha256(body).hexdigest() == sha
++            reply = {"status": "accepted", "operation_id": operation, "schema": kind,
++                     "bytes": size, "sha256": sha, "body": json.loads(body)}
++    else:
++        raise AssertionError("invalid fixture mode")
++
++print(json.dumps(reply, separators=(",", ":")))
