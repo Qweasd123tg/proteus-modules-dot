@@ -1,0 +1,168 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs b/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs
+index 9cab56a45c019a3b82de7bfe885a25d79276c6a4..1e6e53f1e9e4e5279d162ab3df02e9b36256cfee 100644
+--- a/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs
++++ b/crates/proteus-core/src/core/runtime/tests/execution/stream_pressure.rs
+@@ -3,7 +3,7 @@
+ use super::*;
+ use crate::{
+     contracts::{ExecutionScope, ProcessModelDescriptor, WorkflowModelStreamItem},
+-    core::{RuntimeRegistry, workflow_host::WorkflowHostRuntime},
++    core::{ModuleCatalog, RuntimeRegistry, workflow_host::WorkflowHostRuntime},
+     domain::ModelRef,
+     model_standard::{
+         CanonicalModelResponse, ContentPart, FinishReason, ModelCapabilities, ModelStreamEvent,
+@@ -57,6 +57,7 @@ enum Hold {
+     Timed(u64),
+     UntilByteWaitThenDrain,
+     UntilByteWaitThenClose,
++    UntilByteWaitThenDropOwner,
+ }
+ 
+ async fn run_case(bad_count: bool, hold: Hold) -> Result<()> {
+@@ -114,23 +115,49 @@ async fn run_case(bad_count: bool, hold: Hold) -> Result<()> {
+     );
+     let provider = "pressure";
+     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
++    let mut settings = json!({
++        "descriptor":ProcessModelDescriptor {adapter_id:"approval-pressure".into(),
++            capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true),
++            hosted_tools:vec![]},
++        "mode":"approval_pressure", "pressure_release":release, "pressure_dataset":dataset,
++        "pressure_bad_count":bad_count,"marker":marker
++    });
++    let pid = cwd.path().join("worker-pid");
++    let catalog = cwd.path().join("provider-catalog");
++    if matches!(hold, Hold::UntilByteWaitThenDropOwner) {
++        settings["pid_marker"] = json!(pid);
++        settings["catalog_path"] = json!(catalog);
++        fs::write(&catalog, br#"{"models":[]}"#)?;
++    }
+     let config: AppConfig = serde_json::from_value(json!({
+         "active_provider":"test",
+         "providers":{"test":{"provider":provider,"model":"fixture","stream":true}},
+         "runtime":{"model_timeout_ms":DEADLINE_MS},
+         "components":{"test":{"command":"python3","args":["-B", fixture],
+             "exports":{"model":{provider:{"timeout_ms":DEADLINE_MS}}}}},
+-        "module_config":{"model":{provider:{
+-            "descriptor":ProcessModelDescriptor {adapter_id:"approval-pressure".into(),
+-                capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true),
+-                hosted_tools:vec![]},
+-            "mode":"approval_pressure", "pressure_release":release, "pressure_dataset":dataset,
+-            "pressure_bad_count":bad_count,"marker":marker
+-        }}}
++        "module_config":{"model":{provider:settings}}
+     }))?;
+     let root = cwd.path().to_path_buf();
+-    let mut registry =
+-        tokio::task::spawn_blocking(move || RuntimeRegistry::from_config(&config, root)).await??;
++    let (mut registry, broker) = tokio::task::spawn_blocking(move || -> Result<_> {
++        let catalog = ModuleCatalog::from_config(&config)?;
++        let broker = if matches!(hold, Hold::UntilByteWaitThenDropOwner) {
++            Some(
++                catalog
++                    .components
++                    .iter()
++                    .find_map(|launcher| launcher.export("model", provider).ok())
++                    .ok_or_else(|| anyhow::anyhow!("missing configured provider"))?
++                    .connect(&root)?,
++            )
++        } else {
++            None
++        };
++        Ok((
++            RuntimeRegistry::from_catalog(&config, root, catalog)?,
++            broker,
++        ))
++    })
++    .await??;
+     registry.tools = one_tool_registry(Arc::new(LabeledTool("approved-once")));
+     registry.policy = Arc::new(AskPolicy);
+     let approval = Arc::new(HeldApproval::default());
+@@ -146,6 +173,68 @@ async fn run_case(bad_count: bool, hold: Hold) -> Result<()> {
+     let request = CanonicalModelRequest::new(ModelRef::new(provider, "fixture"), vec![input]);
+     let started = Instant::now();
+     let cursor = timeout(WAIT, host.start_model_stream(request)).await??;
++    if matches!(hold, Hold::UntilByteWaitThenDropOwner) {
++        // No outstanding tool future, cloned host, explicit close(), or cursor reads.
++        fs::write(&release, b"go")?;
++        first_ack(&marker).await?;
++        timeout(WAIT, host.wait_for_model_stream_byte_pressure(&cursor)).await??;
++        let broker = broker.expect("owner-drop diagnostic broker");
++        let before = broker.snapshot()?;
++        assert_eq!(before.pid, Some(fs::read_to_string(&pid)?.trim().parse()?));
++        assert_eq!(before.active_invocations, 1);
++        assert_eq!(before.last_failure, None);
++        assert_eq!(Arc::strong_count(&host), 1);
++        drop(host);
++        // Either event is a real worker-side receipt, not a quiet queue or a timer.
++        let terminal_marker = timeout(Duration::from_secs(3), async {
++            loop {
++                let seen = fs::read_to_string(&marker)?;
++                if matches!(seen.as_str(), "canceled" | "consumer_closed") {
++                    return Ok::<_, anyhow::Error>(seen);
++                }
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        })
++        .await??;
++        anyhow::ensure!(
++            started.elapsed() < Duration::from_millis(DEADLINE_MS),
++            "provider deadline is not an owner-drop receipt"
++        );
++        // New value exists only after cancellation: this must cross the process boundary.
++        fs::write(&catalog, br#"{"models":[{"id":"after-drop","display_name":"After drop","description":null,"hidden":false,"reasoning_efforts":[],"default_reasoning_effort":null}]}"#)?;
++        let catalog = timeout(WAIT, registry.model_catalog()).await??;
++        assert_eq!(
++            serde_json::to_value(catalog)?["models"][0]["id"],
++            "after-drop"
++        );
++        let after = broker.snapshot()?;
++        assert_eq!(
++            (
++                after.pending_invocations,
++                after.pending_callbacks,
++                after.active_invocations
++            ),
++            (0, 0, 0)
++        );
++        assert_eq!(
++            after.pid,
++            fs::read_to_string(&pid)?
++                .lines()
++                .last()
++                .map(str::parse)
++                .transpose()?
++        );
++        // A full broker reset is valid if the old RPC cannot settle safely.
++        // Keep the actual generation and reason in stdout rather than requiring PID reuse.
++        if before.pid != after.pid {
++            assert!(after.generation > before.generation);
++            assert!(after.last_failure.is_some());
++        } else {
++            assert_eq!(after.generation, before.generation);
++        }
++        eprintln!("owner termination: {terminal_marker}; before: {before:?}; after: {after:?}");
++        return Ok(());
++    }
+     let task = AgentTask::new("approval probe", cwd.path().to_owned());
+     let tool = tokio::spawn({
+         let host = host.clone();
+@@ -164,7 +253,7 @@ async fn run_case(bad_count: bool, hold: Hold) -> Result<()> {
+     let at_first = started.elapsed().as_millis();
+     match hold {
+         Hold::Timed(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+-        Hold::UntilByteWaitThenDrain | Hold::UntilByteWaitThenClose => {
++        _ => {
+             timeout(WAIT, host.wait_for_model_stream_byte_pressure(&cursor)).await??;
+         }
+     }
+@@ -260,3 +349,9 @@ async fn real_v14_byte_pressure_then_drain_or_close_without_reading() -> Result<
+     run_case(false, Hold::UntilByteWaitThenDrain).await?;
+     run_case(false, Hold::UntilByteWaitThenClose).await
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[ignore = "real Model/v14 owner loss at a blocked byte reservation"]
++async fn real_v14_last_workflow_host_drop_cancels_provider_at_byte_pressure() -> Result<()> {
++    run_case(false, Hold::UntilByteWaitThenDropOwner).await
++}
