@@ -1,0 +1,5 @@
+# P8: preflight the bundled executable before replacing a renderer
+
+Missing or non-executable package-owned relative commands are rejected before publication. Both existing ZIP and catalog staging paths call the same check. Normal executable lookup for bare commands, absolute paths and parent-relative launch paths, and interpreter arguments are intentionally unchanged. No worker is launched during this check.
+
+Exact Desktop base `85bfbe765abe8c43f08b4ad76935e7a767fe5012`; candidate applies cleanly forward and reverse. [Isolated native proof](native.log): **2/2**. Compiled the exact staged executable preflight and folder publication bodies; a minimal command-field manifest parser substitutes for the full app parser in the harness. A replacement that omits the worker or removes executable permission leaves old bytes/mode and no staging folder. A valid replacement succeeds, externally-resolved commands retain their old behavior. No actual ZIP decoder, full manifest feature admission, GPUI, Desktop package installer, or external commands were exercised by this oracle. Full source ZIP fixture is included in the patch for later integration.
