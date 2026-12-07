@@ -1,0 +1,444 @@
+diff --git a/src/launch/early.rs b/src/launch/early.rs
+index c7534fe3c07c24446a38a2df0e66143148fda51f..a7e4003182554daa7ac092aa6b24ade71a192143 100644
+--- a/src/launch/early.rs
++++ b/src/launch/early.rs
+@@ -1,5 +1,5 @@
+ //! Classify the explicit synthetic invocation before any legacy startup work.
+-//! This does not open, canonicalize, install or verify a fixture.
++//! Parsing is inert. Only explicit into_owned checks a separately pinned fixture.
+ use std::{
+     ffi::{OsStr, OsString},
+     path::{Component, PathBuf},
+@@ -10,10 +10,17 @@ const FLAG: &str = "--internal-synthetic-paired-startup";
+ #[derive(Debug, PartialEq, Eq)]
+ pub(crate) struct FixtureRequest {
+     pub(crate) unverified_root: PathBuf,
++    pass: RequestedPass,
+ }
+ 
+-/// Internal grammar: the marker is the *first* token and the only operand is
+-/// an exact absolute fixture-root spelling. Only a nonmarker may return None.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum RequestedPass {
++    ConfirmOnly,
++    WriteOnce,
++}
++
++/// Internal grammar: the marker is the *first* token, then an exact absolute
++/// fixture root and optionally --write-once. Only a nonmarker may return None.
+ /// Leave other stock arguments (including marker text in a value) untouched.
+ pub(crate) fn synthetic_request(
+     args: impl IntoIterator<Item = OsString>,
+@@ -22,27 +29,357 @@ pub(crate) fn synthetic_request(
+     if args.next().as_deref() != Some(OsStr::new(FLAG)) {
+         return None;
+     }
+-    Some(match (args.next(), args.next()) {
+-        (Some(raw), None) => {
+-            let path = PathBuf::from(&raw);
+-            if !path.is_absolute()
+-                || !path
+-                    .components()
+-                    .any(|part| matches!(part, Component::Normal(_)))
+-                || path
+-                    .components()
+-                    .any(|part| matches!(part, Component::ParentDir))
+-                || path.components().collect::<PathBuf>().as_os_str() != raw.as_os_str()
+-            {
+-                Err("expected exact absolute synthetic fixture root")
+-            } else {
+-                Ok(FixtureRequest {
+-                    unverified_root: path,
+-                })
++    Some((|| {
++        let raw = args
++            .next()
++            .ok_or("expected explicit synthetic fixture root")?;
++        let pass = match (args.next().as_deref(), args.next()) {
++            (None, None) => RequestedPass::ConfirmOnly,
++            (Some(flag), None) if flag == OsStr::new("--write-once") => RequestedPass::WriteOnce,
++            _ => return Err("only --write-once may follow the synthetic fixture root"),
++        };
++        let path = PathBuf::from(&raw);
++        if !path.is_absolute()
++            || !path
++                .components()
++                .any(|part| matches!(part, Component::Normal(_)))
++            || path
++                .components()
++                .any(|part| matches!(part, Component::ParentDir))
++            || path.components().collect::<PathBuf>().as_os_str() != raw.as_os_str()
++        {
++            return Err("expected exact absolute synthetic fixture root");
++        }
++        Ok(FixtureRequest {
++            unverified_root: path,
++            pass,
++        })
++    })())
++}
++
++/// Owned inputs to the paired runner, not a permit to launch Core, access
++/// live user data or skip the installed server's target/admission checks.
++/// Keep the separate pilot custody and scoped native reaper in the runner.
++pub(crate) struct OwnedPairedFixture {
++    root: PathBuf,
++    workspace: PathBuf,
++    profile: PathBuf,
++    xdg_config_home: PathBuf,
++    prefs_path: PathBuf,
++    paired_binary: PathBuf,
++    paired_binary_sha256: String,
++    logical_window: uuid::Uuid,
++    requested_pass: RequestedPass,
++    write_target: Option<(PathBuf, uuid::Uuid)>,
++}
++
++impl OwnedPairedFixture {
++    pub(crate) fn root(&self) -> &std::path::Path {
++        &self.root
++    }
++    pub(crate) fn workspace(&self) -> &std::path::Path {
++        &self.workspace
++    }
++    pub(crate) fn profile(&self) -> &std::path::Path {
++        &self.profile
++    }
++    pub(crate) fn xdg_config_home(&self) -> &std::path::Path {
++        &self.xdg_config_home
++    }
++    pub(crate) fn prefs_path(&self) -> &std::path::Path {
++        &self.prefs_path
++    }
++    pub(crate) fn paired_binary(&self) -> &std::path::Path {
++        &self.paired_binary
++    }
++    pub(crate) fn paired_binary_sha256(&self) -> &str {
++        &self.paired_binary_sha256
++    }
++    pub(crate) fn logical_window(&self) -> uuid::Uuid {
++        self.logical_window
++    }
++    pub(crate) fn requested_pass(&self) -> RequestedPass {
++        self.requested_pass
++    }
++    pub(crate) fn write_target(&self) -> Option<(&std::path::Path, uuid::Uuid)> {
++        self.write_target
++            .as_ref()
++            .map(|(path, id)| (path.as_path(), *id))
++    }
++}
++
++impl FixtureRequest {
++    pub(crate) fn into_owned(self) -> anyhow::Result<OwnedPairedFixture> {
++        #[cfg(target_os = "linux")]
++        {
++            linux::verify(self)
++        }
++        #[cfg(not(target_os = "linux"))]
++        anyhow::bail!("synthetic paired startup is only available on Linux");
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod linux {
++    use super::*;
++    use anyhow::{Context as _, Result, ensure};
++    use serde::Deserialize;
++    use sha2::{Digest, Sha256};
++    use std::{
++        fs::{self, File, OpenOptions},
++        io::{Read, Write},
++        os::unix::fs::{MetadataExt, OpenOptionsExt},
++        path::Path,
++    };
++
++    const MANIFEST_MAX: u64 = 16 * 1024;
++    const CORE_MAX: u64 = 512 * 1024 * 1024;
++    const PROFILE_MAX: u64 = 1024 * 1024;
++
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Manifest {
++        version: u8,
++        backend: Backend,
++        release_stamp: String,
++        logical_window: uuid::Uuid,
++        core_sha256: String,
++        profile_sha256: String,
++        write_target: Option<WriteTarget>,
++    }
++
++    #[derive(Deserialize)]
++    #[serde(rename_all = "lowercase")]
++    enum Backend {
++        Jsonl,
++        Sqlite,
++    }
++
++    impl Backend {
++        fn directory(self) -> &'static str {
++            match self {
++                Self::Jsonl => "jsonl",
++                Self::Sqlite => "sqlite",
+             }
+         }
+-        _ => Err("expected only an explicit synthetic fixture root"),
+-    })
++    }
++
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct WriteTarget {
++        alias_relative: PathBuf,
++        session_id: uuid::Uuid,
++    }
++
++    pub(super) fn verify(request: FixtureRequest) -> Result<OwnedPairedFixture> {
++        // A receipt lying beside arbitrary binaries is not authority. The
++        // exact tester's manifest is pinned in the independently built client.
++        // No CLI or runtime environment variable can fill in a missing pin.
++        let expected_manifest = option_env!("PROTEUS_E78_FIXTURE_MANIFEST_SHA256")
++            .context("no independent synthetic fixture build pin")?;
++        ensure!(
++            sha256_text(expected_manifest),
++            "invalid synthetic fixture build pin"
++        );
++        let root = request.unverified_root;
++        ensure!(
++            root.parent() == Some(Path::new("/tmp"))
++                && root
++                    .file_name()
++                    .and_then(OsStr::to_str)
++                    .and_then(|name| name.strip_prefix("proteus-e2d56-"))
++                    .is_some_and(|suffix| !suffix.is_empty()
++                        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())),
++            "expected the original disposable E65 fixture root under /tmp"
++        );
++        // SAFETY: geteuid consumes no memory and has no process side effects.
++        let uid = unsafe { libc::geteuid() };
++        check_dir(&root, uid)?;
++        ensure!(
++            fs::metadata(&root)?.mode() & 0o777 == 0o700,
++            "synthetic fixture root must be owner-only"
++        );
++        for (key, child) in [
++            ("HOME", "home"),
++            ("XDG_CONFIG_HOME", "xdg-config"),
++            ("XDG_STATE_HOME", "xdg-state"),
++            ("XDG_CACHE_HOME", "xdg-cache"),
++            ("XDG_DATA_HOME", "xdg-data"),
++        ] {
++            let expected = root.join(child);
++            check_dir(&expected, uid)?;
++            ensure!(
++                std::env::var_os(key).as_deref() == Some(expected.as_os_str()),
++                "synthetic fixture requires isolated {key}"
++            );
++        }
++        let mut manifest = Vec::new();
++        checked_file(&root.join("manifest.json"), uid, MANIFEST_MAX)?
++            .take(MANIFEST_MAX + 1)
++            .read_to_end(&mut manifest)?;
++        ensure!(
++            manifest.len() as u64 <= MANIFEST_MAX
++                && format!("{:x}", Sha256::digest(&manifest)) == expected_manifest,
++            "synthetic manifest differs from independent build pin"
++        );
++        let manifest: Manifest = serde_json::from_slice(&manifest)?;
++        ensure!(
++            manifest.version == 1 && !manifest.logical_window.is_nil(),
++            "invalid synthetic fixture manifest"
++        );
++        let lane = root.join(manifest.backend.directory());
++        check_dir(&lane, uid)?;
++        let workspace = lane.join("workspace");
++        check_dir(&workspace, uid)?;
++        let xdg_config_home = root.join("xdg-config");
++        let app_config = xdg_config_home.join(crate::APP_ID);
++        check_dir(&app_config, uid)?;
++        let prefs_path = app_config.join("preferences.json");
++        // This process does not read user prefs or parse any layout. Custody
++        // and strict bound prefs loading happen only inside the paired runner.
++        let _ = checked_file(&prefs_path, uid, PROFILE_MAX)?;
++
++        let profile = lane.join("config/profile.json");
++        check_dir(&lane.join("config"), uid)?;
++        check_pin(&profile, uid, PROFILE_MAX, &manifest.profile_sha256)?;
++        ensure!(
++            release_stamp(&manifest.release_stamp),
++            "invalid physical fixture release stamp"
++        );
++        let runtime = root.join("runtime");
++        check_dir(&runtime, uid)?;
++        let releases = runtime.join("releases");
++        check_dir(&releases, uid)?;
++        let release = releases.join(&manifest.release_stamp);
++        check_dir(&release, uid)?;
++        let paired_binary = release.join("proteus");
++        check_pin(&paired_binary, uid, CORE_MAX, &manifest.core_sha256)?;
++        ensure!(
++            fs::metadata(&paired_binary)?.mode() & 0o100 != 0,
++            "pinned Core is not executable"
++        );
++
++        let write_target = match request.pass {
++            RequestedPass::ConfirmOnly => None,
++            RequestedPass::WriteOnce => {
++                let write = manifest
++                    .write_target
++                    .context("no independently pinned synthetic write target")?;
++                ensure!(
++                    !write.session_id.is_nil()
++                        && write
++                            .alias_relative
++                            .components()
++                            .all(|c| matches!(c, Component::Normal(_)))
++                        && !write.alias_relative.as_os_str().is_empty()
++                        && write
++                            .alias_relative
++                            .components()
++                            .collect::<PathBuf>()
++                            .as_os_str()
++                            == write.alias_relative.as_os_str(),
++                    "invalid exact synthetic write target"
++                );
++                let alias = root.join(write.alias_relative);
++                ensure!(
++                    alias != lane && alias.starts_with(&lane),
++                    "synthetic target outside pinned backend"
++                );
++                check_dir(&alias, uid)?;
++                Some((alias, write.session_id))
++            }
++        };
++        Ok(OwnedPairedFixture {
++            root,
++            workspace,
++            profile,
++            xdg_config_home,
++            prefs_path,
++            paired_binary,
++            paired_binary_sha256: manifest.core_sha256,
++            logical_window: manifest.logical_window,
++            requested_pass: request.pass,
++            write_target,
++        })
++    }
++
++    fn release_stamp(text: &str) -> bool {
++        let Some((stamp, generation)) = text.split_once('-') else {
++            return false;
++        };
++        let bytes = stamp.as_bytes();
++        bytes.len() == 16
++            && bytes[8] == b'T'
++            && bytes[15] == b'Z'
++            && bytes[..8].iter().all(u8::is_ascii_digit)
++            && bytes[9..15].iter().all(u8::is_ascii_digit)
++            && !generation.is_empty()
++            && generation.len() <= 16
++            && generation.bytes().all(|b| b.is_ascii_digit())
++    }
++
++    fn sha256_text(text: &str) -> bool {
++        text.len() == 64
++            && text
++                .bytes()
++                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++    }
++
++    fn check_dir(path: &Path, uid: u32) -> Result<()> {
++        let info = fs::symlink_metadata(path)?;
++        ensure!(
++            info.is_dir()
++                && info.uid() == uid
++                && info.mode() & 0o022 == 0
++                && path.canonicalize()?.as_os_str() == path.as_os_str(),
++            "unsafe synthetic fixture directory"
++        );
++        Ok(())
++    }
++
++    fn checked_file(path: &Path, uid: u32, bound: u64) -> Result<File> {
++        ensure!(
++            path.canonicalize()?.as_os_str() == path.as_os_str(),
++            "redirected synthetic fixture file"
++        );
++        let f = OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
++            .open(path)?;
++        let info = f.metadata()?;
++        ensure!(
++            info.is_file()
++                && info.uid() == uid
++                && info.mode() & 0o022 == 0
++                && info.nlink() == 1
++                && info.len() <= bound,
++            "unsafe or oversize synthetic fixture file"
++        );
++        Ok(f)
++    }
++
++    fn check_pin(path: &Path, uid: u32, bound: u64, pin: &str) -> Result<()> {
++        ensure!(sha256_text(pin), "missing exact synthetic object pin");
++        let f = checked_file(path, uid, bound)?;
++        let mut hash = Sha256::new();
++        let result = std::io::copy(&mut f.take(bound + 1), &mut HashOutput(&mut hash))?;
++        ensure!(
++            result <= bound && format!("{:x}", hash.finalize()) == pin,
++            "paired fixture object differs from its build pin"
++        );
++        Ok(())
++    }
++
++    struct HashOutput<'a>(&'a mut Sha256);
++    impl Write for HashOutput<'_> {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.update(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
+ }
+ 
+ #[cfg(all(test, unix))]
+@@ -89,5 +426,8 @@ mod tests {
+         let root = "/never-created-proteus-fixture/example";
+         let fixture = parse(&[FLAG, root]).unwrap().unwrap();
+         assert_eq!(fixture.unverified_root.as_os_str(), OsStr::new(root));
++        assert_eq!(fixture.pass, RequestedPass::ConfirmOnly);
++        let armed = parse(&[FLAG, root, "--write-once"]).unwrap().unwrap();
++        assert_eq!(armed.pass, RequestedPass::WriteOnce);
+     }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 0059195b375b8fbff4020a8e37205cbfcd0d43a7..9f02e8d1cc7af65a18d375212723c34e8d6f4329 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -42,12 +42,17 @@ fn main() {
+     // Explicit synthetic requests must never fall through to the old loader,
+     // recents, graphics, pre-graphics Preparation or ordinary backend.
+     if let Some(request) = launch::early::synthetic_request(std::env::args_os().skip(1)) {
+-        let why = match request {
+-            Ok(_) => "synthetic paired startup is not wired in this build",
+-            Err(error) => error,
++        let result = match request {
++            Ok(request) => request
++                .into_owned()
++                .and_then(ui::run_synthetic_paired_startup),
++            Err(error) => Err(anyhow::anyhow!(error)),
+         };
+-        eprintln!("proteus-native: {why}");
+-        std::process::exit(2);
++        if let Err(error) = result {
++            eprintln!("proteus-native synthetic paired startup: {error:#}");
++            std::process::exit(2);
++        }
++        return;
+     }
+     if version::requested() {
+         println!("{}", version::LABEL);
