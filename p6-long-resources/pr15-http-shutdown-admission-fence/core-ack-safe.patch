@@ -1,0 +1,315 @@
+diff --git a/crates/proteus-core/src/app_server/http/commands.rs b/crates/proteus-core/src/app_server/http/commands.rs
+index a5d1c0e..b0db7a8 100644
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -19,7 +19,6 @@ pub(super) async fn execute_app_request(
+ ) -> StdioOutput {
+     if matches!(request, StdioRequest::Shutdown { .. }) {
+         let result = shutdown_all_servers(state).await;
+-        let _ = state.shutdown.send(());
+         return command_response(request.id(), result.map(|()| None));
+     }
+     match super::sessions::server_for_query(state, query).await {
+@@ -251,9 +250,32 @@ pub(super) async fn execute_set_session_setting(
+     command_response(command.id, result)
+ }
+ 
++struct StopProcessOnDrop(tokio::sync::broadcast::Sender<()>);
++
++impl Drop for StopProcessOnDrop {
++    fn drop(&mut self) {
++        let _ = self.0.send(());
++    }
++}
++
+ async fn shutdown_all_servers(state: &HttpAppState) -> Result<()> {
++    let state = state.clone();
++    // Only the command that seals admission owns the process stop. Move that
++    // ownership to the waiter together with the result, so normal replies have
++    // the same chance to flush as before. If the waiter disconnects, the
++    // detached task's output is dropped instead, after settlement.
++    let (result, _stop) = tokio::spawn(async move {
++        let servers = state.begin_process_shutdown().await?;
++        let stop = StopProcessOnDrop(state.shutdown.clone());
++        let result = close_owned_servers(&state, servers).await;
++        Ok::<_, anyhow::Error>((result, stop))
++    })
++    .await??;
++    result
++}
++
++async fn close_owned_servers(state: &HttpAppState, servers: Vec<AppServerHandle>) -> Result<()> {
+     // Process-owner command, not client/SSE disconnect, profile rotation or deletion.
+-    let servers = state.all_servers().await;
+     for server in &servers {
+         server.begin_shutdown().await;
+     }
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index aca9103..d4aedd0 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -167,7 +167,7 @@ pub(super) async fn execute_new_session(
+         {
+             next.set_permission_mode(mode).await?;
+         }
+-        state.remember_server(next.clone()).await;
++        state.remember_server(next.clone()).await?;
+         session_opened(state, &next).await
+     }
+     .await;
+@@ -282,7 +282,7 @@ async fn resume_session(
+         true,
+     )
+     .await?;
+-    state.remember_server(next.clone()).await;
++    state.remember_server(next.clone()).await?;
+     session_opened(state, &next).await
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index c865eeb..40f13a9 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -46,7 +46,7 @@ pub(super) async fn session_summaries(
+     .await??;
+     // Merge against one roster, without holding the directory mutex while
+     // reading activity or history from a session.
+-    let live = state.session_servers.lock().await.clone();
++    let live = state.live_servers().await;
+     let mut matched_live = HashSet::new();
+     let mut summaries = stored_summaries;
+ 
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index 87e135f..80c0a3f 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -23,6 +23,12 @@ pub(super) struct HttpLaunchContext {
+     pub(super) initial_session_dir: Option<PathBuf>,
+ }
+ 
++#[derive(Default)]
++struct SessionRegistry {
++    servers: HashMap<PathBuf, AppServerHandle>,
++    closing: bool,
++}
++
+ #[derive(Clone)]
+ pub(super) struct HttpAppState {
+     pub(super) launch: Arc<HttpLaunchContext>,
+@@ -30,7 +36,7 @@ pub(super) struct HttpAppState {
+     // Only operations on the same session must wait for terminal settlement.
+     // Owners/waiters keep gates alive; the registry keeps only weak references.
+     session_lifecycle: Arc<StdMutex<PathGates>>,
+-    pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
++    session_registry: Arc<Mutex<SessionRegistry>>,
+     activity_events: broadcast::Sender<Arc<AppServerEvent>>,
+     watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
+     pub(super) shutdown: broadcast::Sender<()>,
+@@ -80,7 +86,10 @@ impl HttpAppState {
+             launch: Arc::new(launch),
+             storage: server.storage.clone(),
+             session_lifecycle: Arc::default(),
+-            session_servers: Arc::new(Mutex::new(session_servers)),
++            session_registry: Arc::new(Mutex::new(SessionRegistry {
++                servers: session_servers,
++                closing: false,
++            })),
+             activity_events,
+             watched_sessions: Arc::new(StdMutex::new(HashSet::new())),
+             shutdown,
+@@ -108,16 +117,28 @@ impl HttpAppState {
+         gate.lock_owned().await
+     }
+ 
+-    pub(super) async fn remember_server(&self, server: AppServerHandle) {
++    pub(super) async fn remember_server(&self, server: AppServerHandle) -> anyhow::Result<()> {
+         if let Some(session_dir) = server.session_dir_path() {
+-            let key = session_key(session_dir.clone());
+-            self.session_servers
+-                .lock()
+-                .await
+-                .insert(key.clone(), server.clone());
++            let key = session_key(session_dir);
++            let inserted = {
++                let mut registry = self.session_registry.lock().await;
++                if registry.closing {
++                    false
++                } else {
++                    registry.servers.insert(key.clone(), server.clone());
++                    true
++                }
++            };
++            if !inserted {
++                // A racing launch never became addressable. Close its normal
++                // runtime outside the registry lock; do not delete its storage.
++                server.shutdown().await;
++                anyhow::bail!("app-server shutting down");
++            }
+             self.watch_server(&server, key.clone());
+             self.emit_session_activity_for_dir(&key).await;
+         }
++        Ok(())
+     }
+ 
+     /// Resolve caller spelling through live descriptors first. This also works
+@@ -125,12 +146,13 @@ impl HttpAppState {
+     pub(super) async fn resolve_session_dir(&self, path: PathBuf) -> anyhow::Result<PathBuf> {
+         let key = session_key(path.clone());
+         {
+-            let servers = self.session_servers.lock().await;
++            let registry = self.session_registry.lock().await;
++            let servers = &registry.servers;
+             if servers.contains_key(&key) {
+                 return Ok(key);
+             }
+             // The journal locator is a compatibility alias, not a registry key.
+-            for (dir, server) in servers.iter() {
++            for (dir, server) in servers {
+                 if server
+                     .runtime
+                     .session_store()
+@@ -162,7 +184,7 @@ impl HttpAppState {
+             .lock()
+             .expect("session watcher lock")
+             .remove(&key);
+-        self.session_servers.lock().await.remove(&key)
++        self.session_registry.lock().await.servers.remove(&key)
+     }
+ 
+     pub(super) async fn server_for_session_dir(
+@@ -170,16 +192,30 @@ impl HttpAppState {
+         session_dir: &Path,
+     ) -> Option<AppServerHandle> {
+         let key = session_key(session_dir.to_path_buf());
+-        self.session_servers.lock().await.get(&key).cloned()
+-    }
+-
+-    pub(super) async fn all_servers(&self) -> Vec<AppServerHandle> {
+-        self.session_servers
++        self.session_registry
+             .lock()
+             .await
+-            .values()
++            .servers
++            .get(&key)
+             .cloned()
+-            .collect()
++    }
++
++    pub(super) async fn live_servers(&self) -> HashMap<PathBuf, AppServerHandle> {
++        self.session_registry.lock().await.servers.clone()
++    }
++
++    #[cfg(test)]
++    pub(super) async fn all_servers(&self) -> Vec<AppServerHandle> {
++        self.live_servers().await.into_values().collect()
++    }
++
++    /// Claim explicit process shutdown and take its owned-session snapshot
++    /// in the same critical section as session publication.
++    pub(super) async fn begin_process_shutdown(&self) -> anyhow::Result<Vec<AppServerHandle>> {
++        let mut registry = self.session_registry.lock().await;
++        anyhow::ensure!(!registry.closing, "app-server already shutting down");
++        registry.closing = true;
++        Ok(registry.servers.values().cloned().collect())
+     }
+ 
+     pub(super) async fn activity_for_server(&self, server: &AppServerHandle) -> AppSessionActivity {
+@@ -219,7 +255,7 @@ impl HttpAppState {
+             }
+         }
+ 
+-        let registry = Arc::downgrade(&self.session_servers);
++        let registry = Arc::downgrade(&self.session_registry);
+         let watched = Arc::downgrade(&server.inner);
+         let activity = self.activity_events.clone();
+         let mut shutdown = self.shutdown.subscribe();
+@@ -227,8 +263,9 @@ impl HttpAppState {
+         tokio::spawn(async move {
+             let registered_server = async || {
+                 let registry = registry.upgrade()?;
+-                let servers = registry.lock().await;
+-                servers
++                let registry = registry.lock().await;
++                registry
++                    .servers
+                     .get(&session_dir)
+                     .filter(|server| Arc::as_ptr(&server.inner) == watched.as_ptr())
+                     .cloned()
+diff --git a/crates/proteus-core/src/app_server/http/tests/sessions.rs b/crates/proteus-core/src/app_server/http/tests/sessions.rs
+index 4c4a29a..49a9508 100644
+--- a/crates/proteus-core/src/app_server/http/tests/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/tests/sessions.rs
+@@ -212,8 +212,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
+     )
+     .await
+     .unwrap();
+-    state.remember_server(draft.clone()).await;
+-    state.remember_server(foreign.clone()).await;
++    state.remember_server(draft.clone()).await.unwrap();
++    state.remember_server(foreign.clone()).await.unwrap();
+     assert!(!draft.session_dir_path().unwrap().exists());
+     let _ = draft.events.send(AppServerEvent::UserMessageSubmitted {
+         text: input,
+@@ -765,3 +765,61 @@ async fn new_session_loads_published_profile_before_starting_components() {
+     next.shutdown().await;
+     server.shutdown().await;
+ }
++
++#[tokio::test]
++async fn owning_shutdown_fences_late_addresses_and_outlives_its_http_waiter() {
++    use std::time::Duration;
++
++    let cwd = tempfile::tempdir().unwrap();
++    let cfg = tempfile::tempdir().unwrap();
++    let config_path = cfg.path().join("config.toml");
++    async fn launch(cwd: &std::path::Path, config: &std::path::Path) -> AppServerHandle {
++        AgentAppServer::launch(crate::test_model::config(), cwd.to_owned(), Some(config))
++            .await
++            .unwrap()
++    }
++    let server = launch(cwd.path(), &config_path).await;
++    let late = launch(cwd.path(), &config_path).await;
++    let late_path = late.session_dir_path().unwrap();
++    let (shutdown, mut stopped) = broadcast::channel(4);
++    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
++    let admission = server.message_admission.lock().await;
++    let first = tokio::spawn({
++        let state = state.clone();
++        async move { route_request(state, authed_json_request("/shutdown", json!({}))).await }
++    });
++    // Once the registered server begins closing it is already in the sealed
++    // snapshot. Hold its admission guard so this order needs no scheduler sleeps.
++    tokio::time::timeout(Duration::from_secs(1), server.profile_stop.cancelled())
++        .await
++        .unwrap();
++    first.abort();
++    assert!(matches!(first.await, Err(e) if e.is_cancelled()));
++
++    let response = route_request(
++        state.clone(),
++        authed_json_request("/request", json!({"type":"shutdown","id":"repeat"})),
++    )
++    .await
++    .unwrap();
++    let output = response_output(response).await;
++    assert!(matches!(output, StdioOutput::Response { ok: false, .. }));
++    assert!(matches!(
++        stopped.try_recv(),
++        Err(broadcast::error::TryRecvError::Empty)
++    ));
++    assert!(state.remember_server(late.clone()).await.is_err());
++    assert!(late.profile_stop.is_cancelled());
++    assert!(state.server_for_session_dir(&late_path).await.is_none());
++    assert_eq!(state.all_servers().await.len(), 1);
++
++    drop(admission);
++    tokio::time::timeout(Duration::from_secs(1), stopped.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    assert!(matches!(
++        stopped.try_recv(),
++        Err(broadcast::error::TryRecvError::Empty)
++    ));
++}
