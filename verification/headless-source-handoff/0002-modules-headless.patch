@@ -1,0 +1,265 @@
+diff --git a/storage/session-storage/src/metadata.rs b/storage/session-storage/src/metadata.rs
+index 178169d..2d21373 100644
+--- a/storage/session-storage/src/metadata.rs
++++ b/storage/session-storage/src/metadata.rs
+@@ -150,41 +150,50 @@ fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<Storage
+         })
+         .transpose()
+ }
+-fn store(
+-    dir: &Path,
+-    operation_id: Uuid,
+-    value: serde_json::Value,
+-) -> Result<(StorageMetadataDocument, StoredDocument)> {
+-    let bytes = serde_json::to_vec(&value)?;
+-    ensure!(
+-        bytes.len() <= SESSION_STORAGE_MAX_METADATA_BYTES,
+-        "metadata document exceeds maximum"
+-    );
+-    let object_sha256 = sha256_hex(&bytes);
+-    let path = metadata_object_path(dir, &object_sha256);
+-    if path.try_exists()? {
++struct PreparedDocument {
++    document: StorageMetadataDocument,
++    stored: StoredDocument,
++    bytes: Vec<u8>,
++}
++
++impl PreparedDocument {
++    fn new(operation_id: Uuid, value: serde_json::Value) -> Result<Self> {
++        let bytes = serde_json::to_vec(&value)?;
+         ensure!(
+-            bounded_file_eq(&path, &bytes, SESSION_STORAGE_MAX_METADATA_BYTES)?,
+-            "metadata object collision"
++            bytes.len() <= SESSION_STORAGE_MAX_METADATA_BYTES,
++            "metadata document exceeds maximum"
+         );
+-    } else {
+-        atomic_write(&path, &bytes)?;
++        let object_sha256 = sha256_hex(&bytes);
++        // Persisted etags hash the raw UUID followed by these same JSON bytes.
++        let mut etag = Context::new(&SHA256);
++        etag.update(operation_id.as_bytes());
++        etag.update(&bytes);
++        let etag = digest_hex(etag.finish());
++        Ok(Self {
++            document: StorageMetadataDocument {
++                etag: etag.clone(),
++                value,
++            },
++            stored: StoredDocument {
++                etag,
++                object_sha256,
++            },
++            bytes,
++        })
++    }
++
++    fn publish(self, dir: &Path) -> Result<StorageMetadataDocument> {
++        let path = metadata_object_path(dir, &self.stored.object_sha256);
++        if path.try_exists()? {
++            ensure!(
++                bounded_file_eq(&path, &self.bytes, SESSION_STORAGE_MAX_METADATA_BYTES)?,
++                "metadata object collision"
++            );
++        } else {
++            atomic_write(&path, &self.bytes)?;
++        }
++        Ok(self.document)
+     }
+-    // Persisted etags hash the raw UUID followed by these same JSON bytes.
+-    let mut etag = Context::new(&SHA256);
+-    etag.update(operation_id.as_bytes());
+-    etag.update(&bytes);
+-    let etag = digest_hex(etag.finish());
+-    Ok((
+-        StorageMetadataDocument {
+-            etag: etag.clone(),
+-            value,
+-        },
+-        StoredDocument {
+-            etag,
+-            object_sha256,
+-        },
+-    ))
+ }
+ /// Import compatibility stays inside storage. No consumer guesses local files.
+ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
+@@ -232,6 +241,19 @@ pub(crate) fn compare_exchange(
+     key: String,
+     expected: Option<String>,
+     value: Option<serde_json::Value>,
++) -> Result<Option<StorageMetadataDocument>> {
++    compare_exchange_with_body(dir, operation_id, key, expected, value, || Ok(()))
++}
++
++/// Run an admitted object write before publishing metadata that references it.
++/// The caller must hold the same writer authority required by compare_exchange.
++pub(super) fn compare_exchange_with_body(
++    dir: &Path,
++    operation_id: Uuid,
++    key: String,
++    expected: Option<String>,
++    value: Option<serde_json::Value>,
++    publish_body: impl FnOnce() -> Result<()>,
+ ) -> Result<Option<StorageMetadataDocument>> {
+     let request_hash = hash_request(&(&key, &expected, &value))?;
+     let mut envelope: Envelope = load(dir)?;
+@@ -240,7 +262,9 @@ pub(crate) fn compare_exchange(
+             receipt.request_sha256 == request_hash,
+             "metadata operation id conflicts with earlier content"
+         );
+-        return hydrate(dir, receipt.document.as_ref());
++        let document = hydrate(dir, receipt.document.as_ref())?;
++        publish_body()?;
++        return Ok(document);
+     }
+     let actual = if let Some(document) = envelope.documents.get(&key) {
+         hydrate(dir, document.as_ref())?
+@@ -249,10 +273,10 @@ pub(crate) fn compare_exchange(
+     };
+     // Consume the verified old document before serializing its replacement.
+     ensure!(actual.map(|d| d.etag) == expected, "metadata etag conflict");
+-    let (document, stored) = value
+-        .map(|value| store(dir, operation_id, value))
+-        .transpose()?
+-        .unzip();
++    let prepared = value
++        .map(|value| PreparedDocument::new(operation_id, value))
++        .transpose()?;
++    let stored = prepared.as_ref().map(|doc| doc.stored.clone());
+     envelope.documents.insert(key, stored.clone());
+     envelope.receipts.insert(
+         operation_id,
+@@ -266,6 +290,8 @@ pub(crate) fn compare_exchange(
+         bytes.len() <= MAX_ENVELOPE,
+         "metadata document/operation ledger exceeds maximum"
+     );
++    publish_body()?;
++    let document = prepared.map(|doc| doc.publish(dir)).transpose()?;
+     atomic_write(&dir.join(FILE), &bytes)?;
+     Ok(document)
+ }
+diff --git a/storage/session-storage/src/service/objects.rs b/storage/session-storage/src/service/objects.rs
+index c03ca14..ea79098 100644
+--- a/storage/session-storage/src/service/objects.rs
++++ b/storage/session-storage/src/service/objects.rs
+@@ -98,22 +98,28 @@ impl State {
+                 && crate::io::sha256_matches(&bytes, &expected.sha256),
+             "blob size/hash mismatch"
+         );
+-        if path.try_exists()? {
+-            ensure!(
+-                crate::io::bounded_file_eq(&path, &bytes, SESSION_STORAGE_MAX_BLOB_BYTES as usize)?,
+-                "content-addressed blob collision"
+-            );
+-        } else {
+-            crate::io::atomic_write(&path, &bytes)?;
+-        }
+-        // The receipt only needs the validated descriptor, not the blob body.
+-        drop(bytes);
+-        crate::metadata::compare_exchange(
++        let target = &path;
++        crate::metadata::compare_exchange_with_body(
+             &dir,
+             operation_id,
+             format!(".blob-operation-{operation_id}"),
+             None,
+             Some(serde_json::to_value(&expected)?),
++            move || {
++                if target.try_exists()? {
++                    ensure!(
++                        crate::io::bounded_file_eq(
++                            target,
++                            &bytes,
++                            SESSION_STORAGE_MAX_BLOB_BYTES as usize,
++                        )?,
++                        "content-addressed blob collision"
++                    );
++                } else {
++                    crate::io::atomic_write(target, &bytes)?;
++                }
++                Ok(())
++            },
+         )?;
+         Ok(SessionStorageResponse::Blob {
+             blob: expected,
+diff --git a/storage/session-storage/src/tests/metadata.rs b/storage/session-storage/src/tests/metadata.rs
+index e8555c6..716e56a 100644
+--- a/storage/session-storage/src/tests/metadata.rs
++++ b/storage/session-storage/src/tests/metadata.rs
+@@ -987,3 +987,74 @@ fn empty_sqlite_wal_does_not_change_descriptor_recency() {
+         );
+     }
+ }
++
++#[test]
++fn conflicting_blob_retry_does_not_publish_an_unreferenced_body() {
++    use base64::{Engine, engine::general_purpose::STANDARD};
++
++    for kind in backends() {
++        let f = Fixture::new(kind);
++        let operation_id = uuid::Uuid::new_v4();
++        let request = |lease, bytes: &[u8]| SessionStorageRequest::PutBlob {
++            lease,
++            operation_id,
++            data_base64: STANDARD.encode(bytes),
++            expected: StorageBlobRef {
++                sha256: crate::io::sha256_hex(bytes),
++                bytes: bytes.len() as u64,
++            },
++        };
++        let original = b"synthetic attachment A";
++        let changed = b"modified attachment B";
++        let accepted = f
++            .service
++            .execute(request(f.lease.clone(), original))
++            .unwrap();
++        let SessionStorageResponse::Blob {
++            local_path: Some(path),
++            ..
++        } = &accepted
++        else {
++            panic!("expected installed attachment");
++        };
++        let ledger = path
++            .parent()
++            .unwrap()
++            .parent()
++            .unwrap()
++            .join(".storage-metadata.json");
++        let before = std::fs::read(&ledger).unwrap();
++        f.service
++            .execute(SessionStorageRequest::ReleaseWriter {
++                lease: f.lease.clone(),
++            })
++            .unwrap();
++
++        let cold = StorageService::new(kind);
++        let SessionStorageResponse::Writer { lease, .. } = cold
++            .execute(SessionStorageRequest::AcquireWriter {
++                session: f.descriptor.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("expected a new writer lease");
++        };
++        assert_eq!(
++            cold.execute(request(lease.clone(), original)).unwrap(),
++            accepted
++        );
++        let error = cold.execute(request(lease, changed)).unwrap_err();
++        assert!(
++            error
++                .to_string()
++                .contains("metadata operation id conflicts")
++        );
++        assert_eq!(std::fs::read(&ledger).unwrap(), before);
++        assert_eq!(std::fs::read(path).unwrap(), original);
++        let wrong_path = path.with_file_name(crate::io::sha256_hex(changed));
++        assert!(
++            !wrong_path.try_exists().unwrap(),
++            "rejected retry published a second body"
++        );
++    }
++}
