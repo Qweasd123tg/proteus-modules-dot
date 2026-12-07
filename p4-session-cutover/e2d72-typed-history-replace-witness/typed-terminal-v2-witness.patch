@@ -1,0 +1,502 @@
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection.rs b/storage/session-storage/src/service/handoff/advanced_projection.rs
+index 087e3ca..6cf7ad7 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection.rs
+@@ -244,7 +244,7 @@ enum History {
+     Append { messages: Vec<CanonicalMessage> },
+ }
+ 
+-fn canonical_payload(body: &TurnV1) -> Result<Vec<u8>> {
++fn canonical_payload(body: &impl Serialize) -> Result<Vec<u8>> {
+     let mut body = serde_json::to_value(body)?;
+     body.sort_all_objects();
+     let body_sha256 = Sha256::new(storage_value_etag(&body)?)?;
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected.rs
+index 1d4dc77..38ed0e3 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection/selected.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected.rs
+@@ -3,6 +3,9 @@
+ use super::super::owner_resolution::FencedProgressStock;
+ use super::*;
+ 
++#[cfg(test)]
++mod terminal_v2;
++
+ pub(in crate::service::handoff) fn prepare_text(
+     stock: &FencedProgressStock,
+     owner: wire::AttemptOwner,
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs
+new file mode 100644
+index 0000000..302c933
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs
+@@ -0,0 +1,137 @@
++//! Test-only selected terminal replacement codec and semantic validator.
++//! The live Finish and cold owner projections still accept V1 only.
++
++use super::*;
++use proteus_contracts::contracts::{
++    ContextPreparationInput, ContextPreparationOutput, validate_context_preparation_output,
++};
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct TurnV2 {
++    version: u8,
++    binding: TurnBinding,
++    expected: StorageRevision,
++    history: HistoryV2,
++    output: AgentOutput,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum HistoryV2 {
++    Replace {
++        messages: Vec<CanonicalMessage>,
++        context_effect: ContextEffect,
++    },
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum ContextEffect {
++    HistoryCompacted,
++}
++
++struct ValidatedReplace {
++    messages: Vec<CanonicalMessage>,
++    output: AgentOutput,
++    revision: StorageRevision,
++    turn_id: proteus_contracts::domain::TurnId,
++}
++
++fn decode(bytes: &[u8]) -> Result<TurnV2> {
++    ensure!(
++        !bytes.is_empty() && bytes.len() <= wire::MAX_BODY_BYTES,
++        "replacement exceeds selected terminal byte budget"
++    );
++    let Envelope::<TurnV2> { mut body, .. } = serde_json::from_slice(bytes)?;
++    ensure!(body.version == 2, "replacement requires terminal V2");
++
++    let HistoryV2::Replace { messages, .. } = &mut body.history;
++    *messages = proteus_session_semantics::redacted_history(messages)?;
++    // Match Core's journal redaction path, including the output envelope.
++    let mut projected = serde_json::json!({ "output": body.output });
++    proteus_session_semantics::redact_sensitive_values(&mut projected);
++    body.output = serde_json::from_value(projected["output"].take())?;
++    ensure!(
++        canonical_payload(&body)? == bytes,
++        "replacement canonical bytes or inner digest differ"
++    );
++    Ok(body)
++}
++
++/// Validate against the exact Open already checked by the selected admission
++/// parser and the caller's current, fenced predecessor. An admitted User is
++/// never derived from the replacement. Physical fact count is not client data.
++fn validate(
++    typed: TurnV2,
++    admitted: &AdmittedText,
++    predecessor: StorageRevision,
++    prior: &StorageResumeState,
++    physical_open: &disk::AttemptReceipt,
++) -> Result<ValidatedReplace> {
++    let owner = physical_open.owner;
++    let agent = typed
++        .binding
++        .attribution
++        .agent
++        .context("replacement has no root attribution")?;
++    ensure!(
++        physical_open.fact_count == 0
++            && physical_open.previous == boundary(predecessor)
++            && admitted.expected == predecessor
++            && typed.expected == predecessor
++            && typed.binding == admitted.binding
++            && typed.binding.opened_record_id == owner.opened_id
++            && typed.binding.operation_id == owner.terminal_operation_id
++            && typed.binding.attribution.execution_id.into_uuid() == owner.execution_id
++            && agent.session_id == prior.usage.session_id
++            && prior.conversation.revision.history_revision == predecessor.history_revision
++            && prior.interrupted_turns.is_empty(),
++        "replacement differs from the admitted terminal-only predecessor"
++    );
++
++    let next = |n: u64| {
++        n.checked_add(1)
++            .filter(|n| *n <= i64::MAX as u64)
++            .context("replacement counter exceeds signed storage range")
++    };
++    let revision = StorageRevision {
++        session_seq: next(predecessor.session_seq)?,
++        history_revision: next(predecessor.history_revision)?,
++    };
++    let HistoryV2::Replace {
++        messages,
++        context_effect: ContextEffect::HistoryCompacted,
++    } = typed.history;
++    let mut ids = HashSet::with_capacity(messages.len());
++    let mut parts = HashSet::with_capacity(messages.len());
++    for message in &messages {
++        ensure!(
++            matches!(message.role, MessageRole::User | MessageRole::Assistant),
++            "replacement is outside the selected text profile"
++        );
++        validate_message(&mut ids, &mut parts, message)?;
++    }
++
++    let mut original = prior.conversation.messages.clone();
++    original.push(admitted.input.clone());
++    let original = ContextPreparationInput::new(original, None);
++    let replacement = ContextPreparationOutput::changed(messages, None);
++    validate_context_preparation_output(&original, &replacement)?;
++    ensure!(
++        replacement.messages != original.messages
++            && replacement
++                .messages
++                .iter()
++                .any(|row| row == &admitted.input),
++        "replacement must change history and preserve the exact admitted User"
++    );
++    Ok(ValidatedReplace {
++        messages: replacement.messages,
++        output: typed.output,
++        revision,
++        turn_id: agent.turn_id,
++    })
++}
++
++mod tests;
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs
+new file mode 100644
+index 0000000..681ab18
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs
+@@ -0,0 +1,326 @@
++use super::*;
++use disk::{
++    Boundary, SqliteConversationWriter, TerminalPin, TurnAppend, read_quiescent_terminal_with_open,
++};
++use proteus_contracts::{
++    contracts::{StorageConversation, WorkflowHistoryInterruption},
++    domain::{AgentTask, ExecutionId, SessionUsageSnapshot},
++    record_store::LogId,
++    storage::journal::{JournalEntry, TurnOpened},
++};
++use serde_json::json;
++use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
++use uuid::Uuid;
++
++const PREDECESSOR: StorageRevision = StorageRevision {
++    session_seq: 0,
++    history_revision: 4,
++};
++
++fn message(id: u128, role: MessageRole, text: &str) -> CanonicalMessage {
++    let mut message = CanonicalMessage::text(role, text).with_id(Uuid::from_u128(id));
++    message.parts[0].part_id = Uuid::from_u128(id + 100);
++    message
++}
++
++struct Fixture {
++    seed: VerifiedSeed,
++    owner: disk::AttemptOwner,
++    open: Vec<u8>,
++    terminal: TurnV2,
++    input: CanonicalMessage,
++}
++
++impl Fixture {
++    fn new() -> Result<Self> {
++        let id = Uuid::from_u128;
++        let owner = disk::AttemptOwner {
++            opened_id: id(20),
++            execution_id: id(21),
++            terminal_operation_id: id(22),
++        };
++        let session_id = id(5);
++        let binder = || TurnBinding {
++            operation_id: owner.terminal_operation_id,
++            opened_record_id: owner.opened_id,
++            attribution: ExecutionAttribution::for_turn(
++                ExecutionId::from_uuid(owner.execution_id),
++                session_id,
++                id(6),
++                id(7),
++            ),
++        };
++        let input = message(50, MessageRole::User, "exact admitted text");
++        let mut open = serde_json::to_value(OpenV1 {
++            version: 1,
++            binding: binder(),
++            input: input.clone(),
++            opened: JournalEntry::TurnOpened(TurnOpened {
++                task: AgentTask::new("exact admitted text", PathBuf::from("/fixture")),
++                intent: None,
++                base_history_revision: PREDECESSOR.history_revision,
++                module_epoch: 0,
++                config_snapshot: json!({}),
++            }),
++        })?;
++        open.sort_all_objects();
++
++        let cutoff = StorageRevision {
++            session_seq: 17,
++            history_revision: PREDECESSOR.history_revision,
++        };
++        let seed = StorageResumeState {
++            conversation: StorageConversation {
++                messages: vec![message(51, MessageRole::User, "original material")],
++                revision: cutoff,
++                model_context: vec![],
++            },
++            last_history_turn: Some(id(3)),
++            usage: SessionUsageSnapshot {
++                session_id,
++                revision: 0,
++                latest_turn_id: None,
++                requests: vec![],
++            },
++            interrupted_turns: vec![],
++        };
++        let seed = VerifiedSeed {
++            owner_selection_sha256: Sha256::of_bytes(b"fixture selection"),
++            source_cutoff: cutoff,
++            binding: wire::Binding {
++                scope: id(1),
++                log_id: LogId::from_uuid(id(2)),
++                session_id,
++                incarnation: id(4),
++            },
++            base_seal_sha256: Sha256::of_bytes(b"fixture base"),
++            canonical_seed_sha256: Sha256::new(storage_value_etag(&serde_json::to_value(&seed)?)?)?,
++            seed,
++        };
++        let terminal = TurnV2 {
++            version: 2,
++            binding: binder(),
++            expected: PREDECESSOR,
++            history: HistoryV2::Replace {
++                messages: vec![
++                    message(52, MessageRole::Assistant, "summary"),
++                    input.clone(),
++                ],
++                context_effect: ContextEffect::HistoryCompacted,
++            },
++            output: AgentOutput::text("literal result"),
++        };
++        Ok(Self {
++            seed,
++            owner,
++            open: serde_json::to_vec(&open)?,
++            terminal,
++            input,
++        })
++    }
++
++    fn prove(&self, terminal: &[u8], open: &[u8], facts: u64) -> Result<ValidatedReplace> {
++        let admitted = admit_live_text(
++            TextBase::Sealed(&self.seed),
++            wire_owner(self.owner),
++            PREDECESSOR,
++            open,
++        )?;
++        validate(
++            decode(terminal)?,
++            &admitted,
++            PREDECESSOR,
++            &self.seed.seed,
++            &disk::AttemptReceipt {
++                owner: self.owner,
++                previous: boundary(PREDECESSOR),
++                fact_count: facts,
++            },
++        )
++    }
++}
++
++fn wire_owner(owner: disk::AttemptOwner) -> wire::AttemptOwner {
++    wire::AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: ExecutionId::from_uuid(owner.execution_id),
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
++
++#[test]
++fn typed_replace_uses_same_row_open_in_the_real_read_transaction() -> Result<()> {
++    let fixture = Fixture::new()?;
++    let root = tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()?;
++    let seed = &fixture.seed;
++    let binding = disk::ConversationBinding {
++        scope: seed.binding.scope,
++        log_id: seed.binding.log_id.into_uuid(),
++        session_id: seed.binding.session_id,
++        generation: seed.binding.incarnation,
++        base_history_revision: PREDECESSOR.history_revision,
++        base_seal_sha256: seed.base_seal_sha256.as_str().to_owned(),
++    };
++    let mut writer = SqliteConversationWriter::create(root.path(), &binding)?;
++    let prior = boundary(PREDECESSOR);
++    writer.open_attempt(fixture.owner, prior, &fixture.open)?;
++    let terminal = canonical_payload(&fixture.terminal)?;
++    let done = writer.finish_attempt(
++        fixture.owner,
++        0,
++        TurnAppend {
++            operation_id: fixture.owner.terminal_operation_id,
++            expected: prior,
++            history_revision: PREDECESSOR.history_revision + 1,
++            body: &terminal,
++        },
++    )?;
++    drop(writer);
++    let mut inspected = None;
++    read_quiescent_terminal_with_open(
++        root.path(),
++        &binding,
++        done.current,
++        TerminalPin {
++            owner: fixture.owner,
++            record_sha256: &done.record_sha256,
++        },
++        Some(&mut |open, receipt, literal| {
++            assert_eq!(&done, receipt);
++            assert_eq!(literal, terminal.as_slice());
++            let physical = open.receipt().clone();
++            let typed = decode(literal)?;
++            inspected = Some(open.with_literal(|original| {
++                assert_eq!(original, fixture.open.as_slice());
++                let admitted = admit_live_text(
++                    TextBase::Sealed(seed),
++                    wire_owner(physical.owner),
++                    PREDECESSOR,
++                    original,
++                )?;
++                validate(typed, &admitted, PREDECESSOR, &seed.seed, &physical)
++            })?);
++            Ok(())
++        }),
++    )?;
++    let inspected = inspected.context("physical reader did not inspect the exact Open")?;
++    assert_eq!(
++        boundary(inspected.revision),
++        Boundary {
++            sequence: 1,
++            history_revision: 5,
++        }
++    );
++    assert_eq!(inspected.turn_id, Uuid::from_u128(7));
++    assert_eq!(inspected.output.text, "literal result");
++    assert_eq!(inspected.messages.len(), 2); // unchanged length vs history + admitted User
++    assert_eq!(inspected.messages[1], fixture.input);
++    assert_ne!(
++        inspected.messages[0],
++        fixture.seed.seed.conversation.messages[0]
++    );
++    // Baseline V1 worker decoder still refuses the stored V2 literal.
++    assert!(decode_terminal(&terminal).is_err());
++    Ok(())
++}
++
++#[test]
++fn typed_replace_requires_supported_pair_strict_envelope_and_redaction() -> Result<()> {
++    let mut fixture = Fixture::new()?;
++    let can = canonical_payload(&fixture.terminal)?;
++    assert!(decode(&can).is_ok());
++    let mut uncanonical = can.clone();
++    uncanonical.push(b'\n');
++    assert!(decode(&uncanonical).is_err());
++    let mut forged: serde_json::Value = serde_json::from_slice(&can)?;
++    forged["body_sha256"] = serde_json::to_value(Sha256::of_bytes(b"other body"))?;
++    assert!(decode(&serde_json::to_vec(&forged)?).is_err());
++    let mut body = serde_json::to_value(&fixture.terminal)?;
++    for (key, value) in [
++        ("context_effect", json!("never_seen")),
++        ("kind", json!("append")),
++        ("kind", json!("no_change")),
++        ("ignored_extra", json!(true)),
++    ] {
++        let mut altered = body.clone();
++        altered["history"][key] = value;
++        assert!(decode(&canonical_payload(&altered)?).is_err(), "{key}");
++    }
++    body["history"]
++        .as_object_mut()
++        .unwrap()
++        .remove("context_effect");
++    assert!(decode(&canonical_payload(&body)?).is_err());
++
++    fixture.terminal.version = 1;
++    assert!(decode(&canonical_payload(&fixture.terminal)?).is_err());
++    fixture.terminal.version = 2;
++    fixture.terminal.output.metadata = json!({"api_key": "synthetic placeholder"});
++    assert!(decode(&canonical_payload(&fixture.terminal)?).is_err());
++    fixture.terminal.output.metadata = json!({"api_key": "[REDACTED]"});
++    assert!(decode(&canonical_payload(&fixture.terminal)?).is_ok());
++    Ok(())
++}
++
++#[test]
++fn typed_replace_rejects_fact_count_and_admission_or_history_mismatch() -> Result<()> {
++    let mut f = Fixture::new()?;
++    let valid = canonical_payload(&f.terminal)?;
++    assert!(f.prove(&valid, &f.open, 0).is_ok());
++    assert!(f.prove(&valid, b"opaque Open", 0).is_err());
++    assert!(f.prove(&valid, &f.open, 1).is_err());
++    let mut changed_open: serde_json::Value = serde_json::from_slice(&f.open)?;
++    changed_open["input"]["id"] = json!(Uuid::from_u128(500));
++    changed_open.sort_all_objects();
++    assert!(
++        f.prove(&valid, &serde_json::to_vec(&changed_open)?, 0)
++            .is_err()
++    );
++    f.seed
++        .seed
++        .interrupted_turns
++        .push(WorkflowHistoryInterruption {
++            turn_id: Uuid::from_u128(3),
++            after_message_id: f.seed.seed.conversation.messages[0].id,
++        });
++    assert!(f.prove(&valid, &f.open, 0).is_err());
++    f.seed.seed.interrupted_turns.clear();
++
++    let mut foreign = serde_json::to_value(&f.terminal)?;
++    foreign["binding"]["attribution"] = serde_json::to_value(ExecutionAttribution::for_turn(
++        ExecutionId::from_uuid(f.owner.execution_id),
++        f.seed.binding.session_id,
++        Uuid::from_u128(6),
++        Uuid::from_u128(191),
++    ))?;
++    assert!(f.prove(&canonical_payload(&foreign)?, &f.open, 0).is_err());
++
++    let unchanged = f.seed.seed.conversation.messages[0].clone();
++    let forged = message(
++        51,
++        MessageRole::User,
++        "different text under existing identity",
++    );
++    let mut changed_part = f.input.clone();
++    changed_part.parts[0].part_id = Uuid::from_u128(999);
++    let mut nil = f.input.clone();
++    nil.id = Uuid::nil();
++    for rows in [
++        vec![],
++        vec![unchanged, f.input.clone()],
++        vec![forged, f.input.clone()],
++        vec![f.input.clone(), f.input.clone()],
++        vec![nil, f.input.clone()],
++        vec![changed_part],
++    ] {
++        let HistoryV2::Replace { messages, .. } = &mut f.terminal.history;
++        *messages = rows;
++        assert!(
++            f.prove(&canonical_payload(&f.terminal)?, &f.open, 0)
++                .is_err()
++        );
++    }
++    Ok(())
++}
