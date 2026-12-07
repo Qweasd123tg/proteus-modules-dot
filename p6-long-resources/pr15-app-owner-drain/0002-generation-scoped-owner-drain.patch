@@ -1,0 +1,608 @@
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -380,6 +380,7 @@
+     }
+ 
+     pub(crate) async fn delete_closed_session(&self) -> Result<bool> {
++        self.collaboration_owner.ensure_closed()?;
+         // A settings write owns session metadata and any last-used rollback
+         // until it publishes. Retire storage only after that owner settles.
+         let _settings = self.settings_transition.lock().await;
+@@ -906,6 +907,8 @@
+             builder = builder.with_module_catalog(module_catalog);
+         }
+         let runtime = Arc::new(builder.build_async().await?);
++        let collaboration_owner = runtime.register_app_collaboration_owner()?;
++        assert!(runtime_events.1.set(collaboration_owner.clone()).is_ok());
+         let fresh_http_session = selection_is_new && defer_fresh_session;
+         if fresh_http_session && let Some(store) = runtime.session_store() {
+             store.defer_new_session_metadata().await;
+@@ -957,6 +960,7 @@
+         let handle = AppServerHandle {
+             inner: Arc::new(AppServerState {
+                 runtime,
++                collaboration_owner,
+                 storage,
+                 // The assembly can share this immutable profile until a settings overlay is applied.
+                 config: RwLock::new(config),
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -68,7 +68,12 @@
+ 
+     pub async fn shutdown(&self) {
+         self.profile_stop.cancel();
++        let owner_close = self.collaboration_owner.begin_close();
+         self.close_runs().await;
++        let settled = match owner_close {
++            Ok(()) => self.collaboration_owner.settle().await,
++            Err(error) => Err(error),
++        };
+         approvals::deny_pending_approvals(
+             self.pending_approvals.clone(),
+             &self.events,
+@@ -76,6 +81,13 @@
+         )
+         .await;
+         resolve_pending_user_inputs_empty(self.pending_user_inputs.clone(), &self.events).await;
+-        let _ = self.events.send_required(AppServerEvent::Shutdown).await;
++        match settled {
++            Ok(()) => {
++                let _ = self.events.send_required(AppServerEvent::Shutdown).await;
++            }
++            Err(error) => {
++                eprintln!("warning: app-server collaboration owner did not settle: {error:#}")
++            }
++        }
+     }
+ }
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -353,7 +353,10 @@
+ /// Bound after runtime assembly, before start_session/admission. No intermediate
+ /// broadcast queue can lose deltas from the authoritative in-memory view.
+ #[derive(Default)]
+-pub(in crate::app_server) struct RuntimeEventSink(pub OnceLock<AppEventPublisher>);
++pub(in crate::app_server) struct RuntimeEventSink(
++    pub OnceLock<AppEventPublisher>,
++    pub OnceLock<Arc<crate::core::AppCollaborationOwner>>,
++);
+ 
+ #[async_trait::async_trait]
+ impl EventSink for RuntimeEventSink {
+--- a/crates/proteus-core/src/app_server/handle.rs
++++ b/crates/proteus-core/src/app_server/handle.rs
+@@ -18,6 +18,7 @@
+ #[doc(hidden)]
+ pub struct AppServerState {
+     pub(super) runtime: Arc<AgentRuntime>,
++    pub(super) collaboration_owner: Arc<crate::core::AppCollaborationOwner>,
+     pub(super) storage: Option<crate::core::StorageService>,
+     pub(super) config: RwLock<Arc<AppConfig>>,
+     pub(super) config_path: Option<PathBuf>,
+--- a/crates/proteus-core/src/core/agent_control/collaboration/control.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+@@ -1,10 +1,13 @@
+ use std::{
+-    collections::{BTreeMap, HashMap, VecDeque},
+-    sync::{Arc, Mutex, MutexGuard, OnceLock},
++    collections::{BTreeMap, HashMap, HashSet, VecDeque},
++    sync::{
++        Arc, Mutex, MutexGuard, OnceLock, Weak,
++        atomic::{AtomicBool, Ordering},
++    },
+ };
+ 
+ use super::super::{history::HistoryRetention, retain_summary};
+-use anyhow::{Result, anyhow, bail};
++use anyhow::{Result, anyhow, bail, ensure};
+ use serde_json::Value;
+ use tokio::sync::Notify;
+ 
+@@ -32,6 +35,28 @@
+ struct ControlState {
+     sessions: HashMap<SessionId, SessionState>,
+     next_seq: u64,
++    app_owners: HashMap<AppOwnerKey, Weak<AppOwnerState>>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct AppOwnerKey {
++    session: SessionId,
++    thread: ThreadId,
++}
++
++#[derive(Default)]
++struct AppOwnerState {
++    closed: AtomicBool,
++    changed: Notify,
++}
++
++/// Private AppServer incarnation (not a durable session or an epoch).
++/// The runtime event sink pins this registration while an old callback can
++/// still start or publish work, even after other server handles go away.
++pub(crate) struct AppCollaborationOwner {
++    control: CollaborationControl,
++    key: AppOwnerKey,
++    state: Arc<AppOwnerState>,
+ }
+ 
+ struct SessionState {
+@@ -47,6 +72,7 @@
+     role: String,
+     handle: Option<AgentControlHandle>,
+     owner: Option<Arc<dyn AgentControlToolHost>>,
++    app_owner: Option<AppOwnerKey>,
+     interrupt_requested: bool,
+     generation: u64,
+     reserved_generation: Option<u64>,
+@@ -116,14 +142,26 @@
+         CONTROL.get_or_init(Self::default).clone()
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn reserve(
+         &self,
+         session_id: SessionId,
+         task_name: &str,
+         role: &str,
+     ) -> Result<AgentReservation> {
++        self.reserve_for_turn(session_id, None, task_name, role)
++    }
++
++    pub(super) fn reserve_for_turn(
++        &self,
++        session_id: SessionId,
++        thread_id: Option<ThreadId>,
++        task_name: &str,
++        role: &str,
++    ) -> Result<AgentReservation> {
+         let path = AgentAddress::child(task_name)?.to_string();
+         let mut state = self.lock()?;
++        let app_owner = state.admit_app_owner(session_id, thread_id)?;
+         state.ensure_session(session_id)?;
+         let seq = state.next_seq;
+         state.next_seq = state.next_seq.wrapping_add(1);
+@@ -144,6 +182,7 @@
+                 role: role.to_owned(),
+                 handle: None,
+                 owner: None,
++                app_owner,
+                 interrupt_requested: false,
+                 generation: 1,
+                 reserved_generation: None,
+@@ -186,10 +225,13 @@
+     }
+ 
+     pub(super) fn release_reservation(&self, session_id: SessionId, path: &str) {
+-        if let Ok(mut state) = self.lock()
+-            && let Some(session) = state.sessions.get_mut(&session_id)
+-        {
+-            session.agents.remove(path);
++        if let Ok(mut state) = self.lock() {
++            let owner = state
++                .sessions
++                .get_mut(&session_id)
++                .and_then(|session| session.agents.remove(path))
++                .and_then(|record| record.app_owner);
++            state.owner_changed(owner);
+         }
+     }
+ 
+@@ -215,7 +257,10 @@
+         }
+         record.handle = Some(handle);
+         record.owner = Some(owner);
+-        Ok(record.interrupt_requested)
++        let app_owner = record.app_owner;
++        let interrupt_requested = record.interrupt_requested;
++        state.owner_changed(app_owner);
++        Ok(interrupt_requested)
+     }
+ 
+     pub(super) fn complete(
+@@ -259,6 +304,7 @@
+             // and is needed only while the child is addressable.
+             record.owner = None;
+             record.handle = None;
++            let app_owner = record.app_owner.take();
+             record.interrupt_requested = false;
+             let mut snapshot = view(path, record);
+             snapshot.summary = summary;
+@@ -268,7 +314,9 @@
+                 history: record.history.clone(),
+             };
+             session.completions.push_back(completion);
+-            session.notify.clone()
++            let notify = session.notify.clone();
++            state.owner_changed(app_owner);
++            notify
+         };
+         notify.notify_waiters();
+     }
+@@ -348,13 +396,24 @@
+         })
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn begin_followup(
+         &self,
+         session_id: SessionId,
+         target: &str,
+     ) -> Result<FollowupRequest> {
++        self.begin_followup_for_turn(session_id, None, target)
++    }
++
++    pub(super) fn begin_followup_for_turn(
++        &self,
++        session_id: SessionId,
++        thread_id: Option<ThreadId>,
++        target: &str,
++    ) -> Result<FollowupRequest> {
+         let path = normalize_target(target)?;
+         let mut state = self.lock()?;
++        let app_owner = state.admit_app_owner(session_id, thread_id)?;
+         let session = state
+             .sessions
+             .get_mut(&session_id)
+@@ -401,6 +460,7 @@
+         };
+         let generation = record.generation.wrapping_add(1);
+         record.reserved_generation = Some(generation);
++        record.app_owner = app_owner;
+         Ok(FollowupRequest::Idle(IdleFollowup {
+             path,
+             task_name: record.task_name.clone(),
+@@ -436,6 +496,8 @@
+         record.owner = Some(owner);
+         record.outcome = None;
+         record.interrupt_requested = false;
++        let app_owner = record.app_owner;
++        state.owner_changed(app_owner);
+         Ok(interrupt_requested)
+     }
+ 
+@@ -449,6 +511,8 @@
+         {
+             record.reserved_generation = None;
+             record.interrupt_requested = false;
++            let app_owner = record.app_owner.take();
++            state.owner_changed(app_owner);
+         }
+     }
+ 
+@@ -483,7 +547,131 @@
+     }
+ }
+ 
++impl AppCollaborationOwner {
++    pub(crate) fn register(session: SessionId, thread: ThreadId) -> Result<Arc<Self>> {
++        let control = CollaborationControl::shared();
++        let key = AppOwnerKey { session, thread };
++        let owner = Arc::new(AppOwnerState::default());
++        {
++            let mut state = control.lock()?;
++            // Retired AppServer lifetimes need no closed-ID tombstones.
++            state.app_owners.retain(|_, owner| owner.strong_count() > 0);
++            ensure!(
++                !state.app_owners.contains_key(&key),
++                "duplicate AppServer owner"
++            );
++            state.app_owners.insert(key, Arc::downgrade(&owner));
++        }
++        Ok(Arc::new(Self {
++            control,
++            key,
++            state: owner,
++        }))
++    }
++
++    pub(crate) fn begin_close(&self) -> Result<()> {
++        let mut state = self.control.lock()?;
++        // This flag and the reserve lookup are serialized by the same lock.
++        self.state.closed.store(true, Ordering::Relaxed);
++        if let Some(session) = state.sessions.get_mut(&self.key.session) {
++            for record in session
++                .agents
++                .values_mut()
++                .filter(|r| r.app_owner == Some(self.key))
++            {
++                // A previously reserved launch may still attach its real handle.
++                // The attach path starts the monitor and then cancels it.
++                record.interrupt_requested = true;
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) async fn settle(&self) -> Result<()> {
++        let mut requested = HashSet::new();
++        loop {
++            let changed = self.state.changed.notified();
++            tokio::pin!(changed);
++            changed.as_mut().enable();
++            let targets = {
++                let state = self.control.lock()?;
++                ensure!(
++                    self.state.closed.load(Ordering::Relaxed),
++                    "collaboration AppServer owner admission is still open"
++                );
++                let mut active = state.owned_records(self.key).peekable();
++                if active.peek().is_none() {
++                    return Ok(());
++                }
++                active
++                    .filter_map(|record| record.owner.clone().zip(record.handle.clone()))
++                    .filter(|(_, handle)| requested.insert(handle.spawn_id.clone()))
++                    .collect::<Vec<_>>()
++            };
++            // The host's cancel signals the actual child and closes its mailbox.
++            // Do not call wait_agent: the already attached monitor consumes
++            // the outcome and clears exact ownership after terminal publication.
++            futures_util::future::join_all(targets.into_iter().map(|(owner, handle)| async move {
++                if let Err(error) = owner.cancel_agent(&handle).await {
++                    // A natural finish may have consumed the exact handle
++                    // between the snapshot and this request. Observe the
++                    // monitor, never retarget or invent a terminal outcome.
++                    eprintln!("warning: collaboration cancel request did not apply: {error:#}");
++                }
++            }))
++            .await;
++            changed.await;
++        }
++    }
++
++    pub(crate) fn ensure_closed(&self) -> Result<()> {
++        let state = self.control.lock()?;
++        ensure!(
++            self.state.closed.load(Ordering::Relaxed)
++                && state.owned_records(self.key).next().is_none(),
++            "collaboration AppServer owner has not settled"
++        );
++        Ok(())
++    }
++}
++
+ impl ControlState {
++    fn admit_app_owner(
++        &self,
++        session: SessionId,
++        thread: Option<ThreadId>,
++    ) -> Result<Option<AppOwnerKey>> {
++        let Some(thread) = thread else {
++            return Ok(None);
++        };
++        let key = AppOwnerKey { session, thread };
++        let Some(owner) = self.app_owners.get(&key).and_then(Weak::upgrade) else {
++            return Ok(None);
++        };
++        ensure!(
++            !owner.closed.load(Ordering::Relaxed),
++            "collaboration AppServer owner is shutting down"
++        );
++        Ok(Some(key))
++    }
++
++    fn owned_records(&self, key: AppOwnerKey) -> impl Iterator<Item = &AgentRecord> {
++        self.sessions
++            .get(&key.session)
++            .into_iter()
++            .flat_map(|session| session.agents.values())
++            .filter(move |record| record.app_owner == Some(key))
++    }
++
++    fn owner_changed(&self, owner: Option<AppOwnerKey>) {
++        if let Some(owner) = owner
++            .and_then(|key| self.app_owners.get(&key))
++            .and_then(Weak::upgrade)
++        {
++            owner.changed.notify_waiters();
++        }
++    }
++
+     fn ensure_session(&mut self, session_id: SessionId) -> Result<()> {
+         if self.sessions.contains_key(&session_id) {
+             return Ok(());
+--- a/crates/proteus-core/src/core/agent_control/collaboration/message.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/message.rs
+@@ -11,7 +11,7 @@
+ 
+ use super::{
+     control::{CollaborationControl, FollowupRequest, RunningAgent},
+-    host, json_result, required_string, session_id, spawn_monitor,
++    host, json_result, owning_thread, required_string, session_id, spawn_monitor,
+     spec::{followup_spec, send_message_spec},
+     tool_error,
+ };
+@@ -87,7 +87,11 @@
+             Ok(message) => message,
+             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
+         };
+-        let followup = match self.control.begin_followup(session_id, target) {
++        let followup = match self.control.begin_followup_for_turn(
++            session_id,
++            owning_thread(&ctx, session_id),
++            target,
++        ) {
+             Ok(followup) => followup,
+             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
+         };
+--- a/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
+@@ -22,9 +22,10 @@
+         AgentLifecycleStatus, AgentListSnapshot, AgentProfile, AgentSpawnReceipt,
+         AgentWaitSnapshot, Tool, ToolContext, ToolRegistry, ToolSource,
+     },
+-    domain::{SessionId, ToolCall, ToolResult, ToolSpec},
++    domain::{SessionId, ThreadId, ToolCall, ToolResult, ToolSpec},
+ };
+ 
++pub(crate) use control::AppCollaborationOwner;
+ use control::CollaborationControl;
+ use message::{FollowupTaskTool, SendMessageTool};
+ use spec::{interrupt_spec, list_spec, spawn_spec, wait_spec};
+@@ -151,7 +152,12 @@
+             Ok(options) => options,
+             Err(error) => return Ok(tool_error(call, "spawn_agent", error)),
+         };
+-        let reservation = match self.control.reserve(session_id, task_name, agent_type) {
++        let reservation = match self.control.reserve_for_turn(
++            session_id,
++            owning_thread(&ctx, session_id),
++            task_name,
++            agent_type,
++        ) {
+             Ok(reservation) => reservation,
+             Err(error) => return Ok(tool_error(call, "spawn_agent", error.to_string())),
+         };
+@@ -389,6 +395,14 @@
+         .ok_or_else(|| anyhow!("collaboration tool requires a session-bound runtime host"))
+ }
+ 
++fn owning_thread(ctx: &ToolContext, session_id: SessionId) -> Option<ThreadId> {
++    ctx.attribution
++        .agent
++        .as_ref()
++        .filter(|turn| turn.session_id == session_id)
++        .map(|turn| turn.thread_id)
++}
++
+ fn required_string<'a>(call: &'a ToolCall, name: &str) -> Result<&'a str> {
+     call.args
+         .get(name)
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+@@ -759,3 +759,96 @@
+     );
+     host.finished.cancel();
+ }
++
++#[tokio::test]
++async fn closing_one_app_owner_settles_a_late_attach_without_canceling_the_other() {
++    use std::time::Duration;
++
++    let control = CollaborationControl::shared();
++    let session = new_session_id();
++    let old_thread = new_thread_id();
++    let current_thread = new_thread_id();
++    let old = AppCollaborationOwner::register(session, old_thread).unwrap();
++    let current = AppCollaborationOwner::register(session, current_thread).unwrap();
++    let old_host = Arc::new(TestHost::new(session));
++    let current_host = Arc::new(TestHost::new(session));
++    let mut old_ctx = context(old_host.clone());
++    let mut current_ctx = context(current_host.clone());
++    old_ctx.attribution = ExecutionAttribution::for_turn(
++        new_execution_id(),
++        session,
++        old_thread,
++        crate::domain::new_turn_id(),
++    );
++    current_ctx.attribution = ExecutionAttribution::for_turn(
++        new_execution_id(),
++        session,
++        current_thread,
++        crate::domain::new_turn_id(),
++    );
++    let entered = Arc::new(tokio::sync::Notify::new());
++    let release = Arc::new(tokio::sync::Notify::new());
++    *old_host.spawn_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
++
++    let spawn = Arc::new(SpawnAgentTool::new(vec![role()], 10_000, control.clone()));
++    let start = |name: &str| {
++        call(
++            "spawn_agent",
++            json!({
++                "task_name":name, "message":"synthetic inspection", "agent_type":"explore"
++            }),
++        )
++    };
++    let old_tool = spawn.clone();
++    let old_call = start("old");
++    let late_ctx = old_ctx.clone();
++    let old_launch = tokio::spawn(async move { old_tool.invoke(&old_call, old_ctx).await });
++    let within = Duration::from_secs(2);
++    tokio::time::timeout(within, entered.notified())
++        .await
++        .unwrap();
++    old.begin_close().unwrap();
++
++    let settled = old.settle();
++    tokio::pin!(settled);
++    assert!(
++        futures_util::poll!(settled.as_mut()).is_pending(),
++        "an admitted launch still needs its monitor or guard"
++    );
++    let mut late = spawn.invoke(&start("late"), late_ctx).await.unwrap();
++    assert!(!late.ok);
++    assert!(late.error.take().unwrap().contains("shutting down"));
++    assert_eq!(old_host.requests.lock().unwrap().len(), 1);
++    assert!(
++        spawn
++            .invoke(&start("current"), current_ctx)
++            .await
++            .unwrap()
++            .ok
++    );
++
++    release.notify_one();
++    assert!(
++        tokio::time::timeout(within, old_launch)
++            .await
++            .unwrap()
++            .unwrap()
++            .unwrap()
++            .ok
++    );
++    tokio::time::timeout(within, settled)
++        .await
++        .unwrap()
++        .unwrap();
++    old.ensure_closed().unwrap();
++    assert!(old_host.cancelled.is_cancelled());
++    assert!(control.running_agent(session, "old").is_err());
++    assert!(control.running_agent(session, "current").is_ok());
++    assert!(!current_host.cancelled.is_cancelled());
++
++    current.begin_close().unwrap();
++    tokio::time::timeout(within, current.settle())
++        .await
++        .unwrap()
++        .unwrap();
++}
+--- a/crates/proteus-core/src/core/agent_control/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/mod.rs
+@@ -26,6 +26,7 @@
+ };
+ 
+ use super::{AgentControlConfig, AgentControlSurface};
++pub(crate) use collaboration::AppCollaborationOwner;
+ use history::HistoryNotifier;
+ use process::ProcessAgentControl;
+ pub(crate) use process::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -36,7 +36,9 @@
+ pub(crate) mod workflow_host;
+ 
+ pub use agent_control::AgentControlRuntime;
+-pub(crate) use agent_control::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
++pub(crate) use agent_control::{
++    AppCollaborationOwner, PROCESS_PEER_EVENTS_ENV, process_peer_observes,
++};
+ pub use approval::HeadlessApprovalTransport;
+ pub use assembly::{
+     ASSEMBLY_PLAN_SCHEMA_VERSION, AssemblyCheck, AssemblyCheckSeverity, AssemblyComponentPlan,
+--- a/crates/proteus-core/src/core/runtime.rs
++++ b/crates/proteus-core/src/core/runtime.rs
+@@ -472,6 +472,12 @@
+         self.session.session_id
+     }
+ 
++    pub(crate) fn register_app_collaboration_owner(
++        &self,
++    ) -> Result<Arc<super::AppCollaborationOwner>> {
++        super::AppCollaborationOwner::register(self.session.session_id, self.session.thread_id)
++    }
++
+     pub async fn usage_snapshot(&self) -> Result<Option<crate::domain::SessionUsageSnapshot>> {
+         match &self.session.session_store {
+             Some(store) => store.usage_snapshot().await.map(Some),

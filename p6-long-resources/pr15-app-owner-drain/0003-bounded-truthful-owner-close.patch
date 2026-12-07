@@ -1,0 +1,254 @@
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -366,7 +366,7 @@
+                 .await??;
+             // Inline: cancellation before settlement must not detach shutdown or
+             // remove storage underneath admitted runtime work.
+-            self.shutdown().await;
++            self.shutdown_checked().await?;
+             return self.delete_closed_session().await;
+         }
+         // A path alone never authorizes taking another local runtime's lease.
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -67,13 +67,24 @@
+     }
+ 
+     pub async fn shutdown(&self) {
++        if let Err(error) = self.shutdown_checked().await {
++            eprintln!("warning: app-server shutdown not confirmed: {error:#}");
++        }
++    }
++
++    pub(super) async fn shutdown_checked(&self) -> Result<()> {
++        self.settle_shutdown().await?;
++        self.events.send_required(AppServerEvent::Shutdown).await
++    }
++
++    /// Rotation settles the real owner without publishing its terminal
++    /// event to the transport that will carry a different session.
++    pub(super) async fn settle_shutdown(&self) -> Result<()> {
+         self.profile_stop.cancel();
+         let owner_close = self.collaboration_owner.begin_close();
+         self.close_runs().await;
+-        let settled = match owner_close {
+-            Ok(()) => self.collaboration_owner.settle().await,
+-            Err(error) => Err(error),
+-        };
++        // Preserve the original root-run drain order. A detached peer may
++        // still be waiting on the AppServer's approval or input forwarding.
+         approvals::deny_pending_approvals(
+             self.pending_approvals.clone(),
+             &self.events,
+@@ -81,13 +92,7 @@
+         )
+         .await;
+         resolve_pending_user_inputs_empty(self.pending_user_inputs.clone(), &self.events).await;
+-        match settled {
+-            Ok(()) => {
+-                let _ = self.events.send_required(AppServerEvent::Shutdown).await;
+-            }
+-            Err(error) => {
+-                eprintln!("warning: app-server collaboration owner did not settle: {error:#}")
+-            }
+-        }
++        owner_close?;
++        self.collaboration_owner.settle().await
+     }
+ }
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -230,7 +230,7 @@
+             // Keep the owner's lease throughout terminal settlement. Removing a
+             // cache entry is not ownership release: other handles remain valid
+             // references to the generation that owned deletion will retire.
+-            server.shutdown().await;
++            server.shutdown_checked().await?;
+             state.remove_session_server(&session_dir).await;
+             server.delete_closed_session().await?
+         } else {
+--- a/crates/proteus-core/src/app_server/stdio.rs
++++ b/crates/proteus-core/src/app_server/stdio.rs
+@@ -95,7 +95,7 @@
+ 
+     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+     let mut line = String::new();
+-    let mut shutdown_requested = false;
++    let mut shutdown_result = None;
+     // Command/tool preparation happens before RunRegistry admission. Count the
+     // entire request so rotation cannot retire its runtime midway.
+     let mut commands = tokio::task::JoinSet::new();
+@@ -143,11 +143,14 @@
+                     send_stdio_response(&output_tx, id, Err(error)).await;
+                     continue;
+                 }
++                if let Err(error) = server.settle_shutdown().await {
++                    send_stdio_response(&output_tx, id, Err(error)).await;
++                    continue;
++                }
+                 // Do not publish the retired runtime's Shutdown to the next
+                 // logical task. Release it before launching replacement modules.
+                 session::stop_bridge(bridge).await;
+                 server.events.detach_process_peer();
+-                server.shutdown().await;
+                 drop(server);
+                 let replacement = async {
+                     let next = match parent_session_id {
+@@ -403,26 +406,34 @@
+                 send_stdio_response(&output_tx, id, result).await;
+             }
+             StdioRequest::Shutdown { .. } => {
+-                shutdown_requested = true;
+-                server.shutdown().await;
+-                send_stdio_response(&output_tx, id, Ok(None)).await;
++                let result = server.shutdown_checked().await;
++                let response = result
++                    .as_ref()
++                    .map(|_| None)
++                    .map_err(|error| anyhow::anyhow!("{error:#}"));
++                send_stdio_response(&output_tx, id, response).await;
++                shutdown_result = Some(result);
+                 break;
+             }
+         }
+     }
+ 
+-    if !shutdown_requested {
+-        server.shutdown().await;
+-    }
++    let shutdown_result = match shutdown_result {
++        Some(result) => result,
++        None => server.shutdown_checked().await,
++    };
+     // Keep EOF semantics: service requests admitted before disconnect finish
+-    // normally; session-owned commands and tools already settled in shutdown.
++    // normally. A failed shutdown has no Shutdown event to close the bridge.
+     while commands.join_next().await.is_some() {}
+-    if let Some(bridge) = bridge {
++    if shutdown_result.is_err() {
++        session::stop_bridge(bridge).await;
++        server.events.detach_process_peer();
++    } else if let Some(bridge) = bridge {
+         let _ = bridge.await;
+     }
+     drop(output_tx);
+     writer.await??;
+-    Ok(())
++    shutdown_result
+ }
+ 
+ fn parse_stdio_line(line: &str) -> Option<serde_json::Result<StdioRequest>> {
+--- a/crates/proteus-core/src/core/agent_control/collaboration/control.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+@@ -4,10 +4,11 @@
+         Arc, Mutex, MutexGuard, OnceLock, Weak,
+         atomic::{AtomicBool, Ordering},
+     },
++    time::Duration,
+ };
+ 
+ use super::super::{history::HistoryRetention, retain_summary};
+-use anyhow::{Result, anyhow, bail, ensure};
++use anyhow::{Context as _, Result, anyhow, bail, ensure};
+ use serde_json::Value;
+ use tokio::sync::Notify;
+ 
+@@ -26,6 +27,11 @@
+ const MAX_RETAINED_SUMMARY_BYTES: usize = 16_000;
+ const MAX_RETAINED_ERROR_BYTES: usize = 4_000;
+ 
++// This limits only how long the AppServer waits for collaboration settlement,
++// not the configurable process-peer cancellation grace (five seconds by
++// default). In particular, expiry does not prove that the child stopped.
++const APP_COLLABORATION_SETTLE_DEADLINE: Duration = Duration::from_secs(10);
++
+ #[derive(Clone, Default)]
+ pub(super) struct CollaborationControl {
+     inner: Arc<Mutex<ControlState>>,
+@@ -47,6 +53,7 @@
+ #[derive(Default)]
+ struct AppOwnerState {
+     closed: AtomicBool,
++    settled: AtomicBool,
+     changed: Notify,
+ }
+ 
+@@ -588,6 +595,25 @@
+     }
+ 
+     pub(crate) async fn settle(&self) -> Result<()> {
++        self.settle_within(APP_COLLABORATION_SETTLE_DEADLINE).await
++    }
++
++    pub(super) async fn settle_within(&self, deadline: Duration) -> Result<()> {
++        tokio::time::timeout(deadline, self.wait_for_monitor())
++            .await
++            .with_context(|| {
++                format!(
++                    "collaboration owner settlement not confirmed within {} ms",
++                    deadline.as_millis()
++                )
++            })??;
++        // A timeout must not authorize later deletion merely because the
++        // last child settled after this call stopped observing it.
++        self.state.settled.store(true, Ordering::Release);
++        Ok(())
++    }
++
++    async fn wait_for_monitor(&self) -> Result<()> {
+         let mut requested = HashSet::new();
+         loop {
+             let changed = self.state.changed.notified();
+@@ -627,9 +653,9 @@
+     pub(crate) fn ensure_closed(&self) -> Result<()> {
+         let state = self.control.lock()?;
+         ensure!(
+-            self.state.closed.load(Ordering::Relaxed)
++            self.state.settled.load(Ordering::Acquire)
+                 && state.owned_records(self.key).next().is_none(),
+-            "collaboration AppServer owner has not settled"
++            "collaboration AppServer owner settlement has not been confirmed"
+         );
+         Ok(())
+     }
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+@@ -852,3 +852,38 @@
+         .unwrap()
+         .unwrap();
+ }
++
++#[tokio::test]
++async fn owner_deadline_reports_unconfirmed_settlement_without_a_terminal_or_delete_guard() {
++    use std::time::Duration;
++
++    let control = CollaborationControl::shared();
++    let session = new_session_id();
++    let thread = new_thread_id();
++    let owner = AppCollaborationOwner::register(session, thread).unwrap();
++    let reservation = control
++        .reserve_for_turn(session, Some(thread), "pending", "explore")
++        .unwrap();
++    owner.begin_close().unwrap();
++
++    let error = owner
++        .settle_within(Duration::ZERO)
++        .await
++        .expect_err("the still-owned launch has not reached its monitor");
++    assert!(error.to_string().contains("settlement not confirmed"));
++    assert!(owner.ensure_closed().is_err());
++    assert_eq!(
++        control.list(session, Some("pending")).unwrap()[0].status,
++        AgentLifecycleStatus::Starting,
++    );
++    assert!(control.drain_completions(session).unwrap().is_empty());
++
++    control.release_reservation(session, &reservation.path);
++    assert!(
++        owner.ensure_closed().is_err(),
++        "late release is not a prior settlement receipt"
++    );
++    owner.settle().await.unwrap();
++    owner.ensure_closed().unwrap();
++    assert!(control.drain_completions(session).unwrap().is_empty());
++}

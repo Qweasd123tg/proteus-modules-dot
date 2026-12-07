@@ -1,0 +1,210 @@
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+@@ -6,6 +6,8 @@
+ use super::control::{FollowupRequest, MAX_OUTSTANDING_COMPLETIONS};
+ use super::spec::{followup_spec, send_message_spec};
+ use super::*;
++#[cfg(unix)]
++mod owner_shutdown;
+ mod wait;
+ use crate::{
+     contracts::{
+--- /dev/null
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests/owner_shutdown.rs
+@@ -0,0 +1,196 @@
++//! App owner shutdown witness using the real collaboration monitor and Core peer.
++use std::{
++    path::{Path, PathBuf},
++    sync::Arc,
++    time::Duration,
++};
++
++use anyhow::{Result, ensure};
++use async_trait::async_trait;
++use serde_json::json;
++
++use super::CollaborationControl;
++use crate::{
++    app_server::{AgentAppServer, AppServerEvent},
++    contracts::{AgentLifecycleStatus, Workflow, WorkflowInvocationContext, WorkflowOutput},
++    core::{AppConfig, ToolOrchestrator},
++    domain::{AgentOutput, AgentTask, Event, ToolCall, new_call_id},
++    model_standard::{
++        CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, ModelCapabilities,
++    },
++};
++
++const CHILD: &str = "owner_close_witness";
++const CONFIGURED_PEER_DEADLINE_MS: u64 = 30_000;
++const WAIT: Duration = Duration::from_secs(6);
++
++struct SpawnOnePeer;
++
++#[async_trait]
++impl Workflow for SpawnOnePeer {
++    async fn run(
++        &self,
++        task: AgentTask,
++        _history: Vec<CanonicalMessage>,
++        ctx: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        let ctx = ctx.into_agent()?;
++        let result = ToolOrchestrator::default()
++            .execute(&ctx, &task, ToolCall::new(new_call_id(), "spawn_agent", json!({
++                "task_name": CHILD, "agent_type": "helper", "message": "local fixture probe",
++            })))
++            .await?;
++        ensure!(result.ok, "the ordinary spawn tool failed: {result:?}");
++        let message = CanonicalMessage::text(MessageRole::Assistant, "parent completed");
++        Ok(WorkflowOutput::new(
++            AgentOutput::text("parent completed"),
++            vec![message],
++        ))
++    }
++}
++
++fn write_peer_config(root: &Path, marker: &Path) -> PathBuf {
++    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++    let model = manifest
++        .join("tests/fixtures/process_model.py")
++        .canonicalize()
++        .unwrap();
++    let workflow = manifest
++        .join("../../examples/modules/agent-worker/agent.py")
++        .canonicalize()
++        .unwrap();
++    let mut config = crate::test_model::config();
++    config.modules.workflow = Some("python_agent_loop".into());
++    config.tools.enabled.clear();
++    config.components.insert(
++        "test-model".into(),
++        serde_json::from_value(json!({
++            "command":"python3", "args":["-B", model], "exports":{"model":{"fake":{}}},
++        }))
++        .unwrap(),
++    );
++    config.components.insert(
++        "owner-fixture-workflow".into(),
++        serde_json::from_value(json!({
++            "command":"python3", "args":["-B", workflow],
++            "exports":{"workflow":{"python_agent_loop":{}}},
++        }))
++        .unwrap(),
++    );
++    let terminal = CanonicalModelResponse::new(
++        CanonicalMessage::text(MessageRole::Assistant, "fixture terminal"),
++        vec![],
++        FinishReason::Stop,
++    );
++    config.module_config.entry("model".into()).or_default().insert("fake".into(), json!({
++        "descriptor":{"adapter_id":"fake","hosted_tools":[],
++                      "capabilities":ModelCapabilities::basic_text_and_tools().with_streaming(true)},
++        "marker":marker, "mode":"wait", "events":[],
++        "terminal":{"kind":"response","response":terminal},
++    }));
++    let path = root.join("peer.json");
++    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
++    path
++}
++
++#[tokio::test]
++async fn actual_owner_shutdown_settles_peer_after_parent_turn() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let marker = root.path().join("peer-model-marker");
++    let peer = write_peer_config(root.path(), &marker);
++    let binary = std::env::var_os("PROTEUS_TEST_BINARY")
++        .or_else(|| option_env!("CARGO_BIN_EXE_proteus").map(Into::into))
++        .map(PathBuf::from)
++        .expect("bind a prebuilt Proteus CLI with PROTEUS_TEST_BINARY")
++        .canonicalize()
++        .unwrap();
++    let mut config: AppConfig = crate::test_model::config();
++    crate::test_support::select_test_modules(&mut config, "owner_shutdown_witness");
++    // The collaboration facade is registered after ordinary tool resolution.
++    config.tools.enabled.clear();
++    config.behavior_tools = Some(vec!["spawn_agent".into()]);
++    config.agent_control = serde_json::from_value(json!({
++        "binary":binary,"surface":"collaboration","max_parallel":1,"max_idle_processes":0,
++        "roles":[{"name":"helper","description":"local fixture peer","config":peer,
++                  "parallel_safe":true,"max_processes":1,"timeout_ms":CONFIGURED_PEER_DEADLINE_MS}],
++    }))
++    .unwrap();
++    let path = root.path().join("parent.json");
++    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
++    let mut catalog = crate::test_support::module_catalog_for(&config);
++    catalog.register_test_workflow("owner_shutdown_witness", Arc::new(SpawnOnePeer));
++    let server = AgentAppServer::launch_with_module_catalog(
++        config,
++        cwd.path().to_owned(),
++        Some(&path),
++        catalog,
++    )
++    .await
++    .unwrap();
++
++    let view = server.subscribe();
++    let output = tokio::time::timeout(WAIT, server.send_user_message("start local probe".into()))
++        .await
++        .expect("parent turn did not terminate")
++        .unwrap();
++    assert_eq!(output.text, "parent completed");
++    tokio::time::timeout(WAIT, async {
++        while std::fs::read_to_string(&marker).as_deref().ok() != Some("started") {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .expect("the real peer did not reach its in-flight model request");
++    drop(view);
++
++    let control = CollaborationControl::shared();
++    let session_id = server.session_id();
++    let child_id = control
++        .running_agent(session_id, CHILD)
++        .unwrap()
++        .handle
++        .child_thread_id;
++    let mut observer = server.subscribe();
++    let stopped = tokio::time::timeout(WAIT, server.shutdown()).await;
++    // Capture all owner-shutdown evidence before any test cleanup would cancel
++    // the peer. A real cancellation is not inferred from a bool or a dropped view.
++    let marker_at_close = std::fs::read_to_string(&marker).unwrap_or_default();
++    let owner_still_has_child = control.running_agent(session_id, CHILD).is_ok();
++    let mut cancellation_event = false;
++    while let Ok(event) = observer.try_recv() {
++        if let AppServerEvent::Runtime { envelope } = event
++            && envelope.session_id == session_id
++            && matches!(envelope.event, Event::SubagentFinished { child_thread_id, status, .. }
++                if child_thread_id == child_id && status == "cancelled")
++        {
++            cancellation_event = true;
++        }
++    }
++    if let Ok(child) = control.running_agent(session_id, CHILD) {
++        // Red cleanup uses the actual peer control capability, but never
++        // contributes to the captured shutdown observation above.
++        child.owner.cancel_agent(&child.handle).await.unwrap();
++        tokio::time::timeout(WAIT, async {
++            while control.running_agent(session_id, CHILD).is_ok() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("failed to clean up the red-path peer");
++    }
++
++    stopped.expect("owner shutdown did not settle within its deadline");
++    assert_eq!(
++        marker_at_close, "canceled",
++        "Core owner closed before cancel reached the live peer"
++    );
++    assert!(
++        cancellation_event,
++        "the exact child never reached a cancelled terminal before shutdown returned"
++    );
++    assert!(
++        !owner_still_has_child,
++        "the collaboration monitor did not settle the attached handle"
++    );
++}
