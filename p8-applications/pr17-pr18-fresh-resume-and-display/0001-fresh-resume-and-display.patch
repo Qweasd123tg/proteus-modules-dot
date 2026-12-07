@@ -1,0 +1,619 @@
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index 2c1ef958421a2e01dbd34fdc8f23ea8107c763a6..ba001f0fe99c9176b29809581f57aab703126348 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -2,7 +2,7 @@ use super::*;
+ 
+ #[cfg(unix)]
+ #[tokio::test]
+-async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
++async fn streamed_resume_cold_history_respects_tail_capability() {
+     assert_streamed_resume_history(false).await;
+ }
+ 
+@@ -14,9 +14,23 @@ async fn streamed_resume_replaces_stale_cache_before_showing_history() {
+ 
+ #[cfg(unix)]
+ async fn assert_streamed_resume_history(stale_cache: bool) {
+-    use proteus_contracts::app_protocol::http::ResumeUpdate;
++    use proteus_contracts::app_protocol::http::{ResumeUpdate, SessionOpened};
+ 
+     let (state, server, root) = test_state().await;
++    let display_tail = state.storage_service().unwrap().supports_display_tail();
++    let expected: &[&str] = if stale_cache {
++        &["old cached history", "cold streamed history"]
++    } else {
++        &["cold streamed history"]
++    };
++    let assert_rows = |rows: &[crate::app_server::AppTranscriptMessage]| {
++        assert!(rows.iter().all(|row| row.role == "user"));
++        assert!(
++            rows.iter()
++                .map(|row| row.text.as_str())
++                .eq(expected.iter().copied())
++        );
++    };
+     let store = crate::core::SessionStore::new(
+         server.storage.clone().unwrap(),
+         root.path(),
+@@ -74,35 +88,197 @@ async fn assert_streamed_resume_history(stale_cache: bool) {
+         .await
+         .unwrap()
+         .into_body();
++    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
++    let first: ResumeUpdate = serde_json::from_slice(&first).unwrap();
++    let (page, done) = if display_tail {
++        // A cacheless or stale display tail has no authoritative cursor. It
++        // reaches the session subscription, not a revision-bound HTTP page.
++        (None, first)
++    } else {
++        let ResumeUpdate::History { session_dir, page } = first else {
++            panic!("expected a validated history page, got {first:?}");
++        };
++        assert_eq!(session_dir, store.session_dir());
++        assert_rows(&page.messages);
++        assert_eq!((page.start, page.total), (0, expected.len()));
++        assert!(state.server_for_session_dir(&session_dir).await.is_none());
++        let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
++        (Some(page), serde_json::from_slice(&done).unwrap())
++    };
++    let ResumeUpdate::Finished {
++        response:
++            StdioOutput::Response {
++                ok: true,
++                id: Some(id),
++                output: Some(opened),
++                error: None,
++            },
++    } = done
++    else {
++        panic!("expected successful resume acknowledgement, got {done:?}");
++    };
++    assert_eq!(id, "streamed-open");
++    let opened: SessionOpened = serde_json::from_value(opened).unwrap();
++    assert_eq!(opened.session_dir, store.session_dir());
++    assert!(body.frame().await.is_none());
++    let live = state
++        .server_for_session_dir(store.session_dir())
++        .await
++        .unwrap();
++    let mut events = live.subscribe_session();
++    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
++        loop {
++            if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap() {
++                assert_eq!(snapshot.session_id, store.session_id());
++                assert_rows(&snapshot.transcript);
++                if snapshot.history.is_some() {
++                    break snapshot;
++                }
++                assert!(
++                    display_tail,
++                    "legacy worker must open with a validated cursor"
++                );
++            }
++        }
++    })
++    .await
++    .expect("the live session must publish a validated history snapshot");
++    let cursor = snapshot.history.unwrap();
++    assert_eq!(cursor.before, 0);
++    if let Some(page) = page {
++        assert_eq!(cursor.revision, page.revision);
++        assert_eq!(
++            serde_json::to_vec(&snapshot.transcript).unwrap(),
++            serde_json::to_vec(&page.messages).unwrap(),
++        );
++    }
++    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
++    shutdown_test_servers(&state).await;
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn streamed_resume_preview_does_not_admit_a_session_when_launch_fails() {
++    use proteus_contracts::app_protocol::http::{ResumeUpdate, SessionOpened};
++    use tokio::sync::broadcast::error::TryRecvError;
++
++    let (state, server, root) = test_state().await;
++    let store = crate::core::SessionStore::new(
++        server.storage.clone().unwrap(),
++        root.path(),
++        root.path(),
++        crate::domain::new_session_id(),
++    )
++    .unwrap();
++    store
++        .append_history(
++            crate::domain::new_thread_id(),
++            None,
++            &[crate::model_standard::CanonicalMessage::text(
++                crate::model_standard::MessageRole::User,
++                "persisted resume boundary",
++            )],
++        )
++        .await
++        .unwrap();
++    let journal = std::fs::read(store.journal_path()).unwrap();
++    // The real SSE path subscribes to this same typed activity feed.
++    let mut updates = state.subscribe_activity();
++    // Seed a source-checked page without admitting the session. A backend
++    // that supports display tails may otherwise serve a cursor-free preview.
++    let response = route_request(
++        state.clone(),
++        authed_get_request(&format!(
++            "/history/page?session_dir={}",
++            store.session_dir().display()
++        )),
++    )
++    .await
++    .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(store.saved_display_page().unwrap().total, 1);
++    assert!(
++        state
++            .server_for_session_dir(store.session_dir())
++            .await
++            .is_none()
++    );
++
++    // The profile parses, and storage is unchanged, but runtime assembly
++    // fails on the new context selection *after* producing a history preview.
++    let config_path = state.launch.config_path.as_ref().unwrap();
++    let baseline = state.launch.config.as_ref();
++    let mut broken = baseline.clone();
++    broken.modules.context = Some("missing-resume-boundary".into());
++    std::fs::write(config_path, toml::to_string_pretty(&broken).unwrap()).unwrap();
++
++    let request = |uri| {
++        authed_json_request(
++            uri,
++            json!({"id": "resume-boundary", "session_dir": store.session_dir()}),
++        )
++    };
++    let mut body = route_request(state.clone(), request("/resume/stream"))
++        .await
++        .unwrap()
++        .into_body();
+     let history = body.frame().await.unwrap().unwrap().into_data().unwrap();
+     let ResumeUpdate::History { session_dir, page } = serde_json::from_slice(&history).unwrap()
+     else {
+-        panic!("expected an initial history page");
++        panic!("expected a preview before the launch failure");
+     };
+     assert_eq!(session_dir, store.session_dir());
+-    assert_eq!(page.messages.last().unwrap().text, "cold streamed history");
+-    assert_eq!((page.start, page.total), (0, 1 + usize::from(stale_cache)));
++    assert_eq!(page.messages[0].text, "persisted resume boundary");
+     assert!(state.server_for_session_dir(&session_dir).await.is_none());
++
+     let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
+-    assert!(
+-        matches!(serde_json::from_slice::<ResumeUpdate>(&done).unwrap(),
++    assert!(matches!(
++        serde_json::from_slice::<ResumeUpdate>(&done).unwrap(),
+         ResumeUpdate::Finished {
+-            response: StdioOutput::Response { ok: true, id: Some(id), .. }
+-        } if id == "streamed-open")
+-    );
++            response: StdioOutput::Response { ok: false, error: Some(error), .. }
++        } if error.contains("context/missing-resume-boundary")
++    ));
+     assert!(body.frame().await.is_none());
+-    let live = state.server_for_session_dir(&session_dir).await.unwrap();
+-    let mut events = live.subscribe_session();
+-    let snapshot = loop {
+-        if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap() {
+-            break snapshot;
++    assert!(state.server_for_session_dir(&session_dir).await.is_none());
++
++    assert!(matches!(updates.try_recv(), Err(TryRecvError::Empty)));
++
++    // After repairing the profile, opening the same durable session admits it.
++    // The next request returns that same handle rather than admitting it again.
++    std::fs::write(config_path, toml::to_string_pretty(baseline).unwrap()).unwrap();
++    let mut admitted = None;
++    for _ in 0..2 {
++        let response = route_request(state.clone(), request("/resume"))
++            .await
++            .unwrap();
++        let output = response_output(response).await;
++        let StdioOutput::Response {
++            ok: true,
++            output: Some(opened),
++            ..
++        } = output
++        else {
++            panic!("unexpected resume response: {output:?}");
++        };
++        let opened: SessionOpened = serde_json::from_value(opened).unwrap();
++        assert_eq!(opened.session_dir, session_dir);
++        let handle = state.server_for_session_dir(&session_dir).await.unwrap();
++        assert_eq!(handle.session_id(), store.session_id());
++        if let Some(first) = &admitted {
++            assert!(Arc::ptr_eq(first, &handle.inner));
++        } else {
++            let update = updates.try_recv().expect("cold registration activity");
++            assert!(matches!(
++                &*update,
++                AppServerEvent::SessionActivityUpdated { session_dir, activity }
++                    if session_dir == &opened.session_dir && activity == &opened.activity
++            ));
++            admitted = Some(handle.inner.clone());
+         }
+-    };
+-    assert_eq!(
+-        serde_json::to_vec(&snapshot.transcript).unwrap(),
+-        serde_json::to_vec(&page.messages).unwrap(),
+-    );
+-    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
++        // The live reopening neither registers again nor republishes activity.
++        assert!(matches!(updates.try_recv(), Err(TryRecvError::Empty)));
++    }
++    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+     shutdown_test_servers(&state).await;
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 5ed05f78ace8fc93f6ec0de66970ea5e6a6d6f27..52bdee93d2acd8ad994eaf298cc5e0050a1304bd 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -236,12 +236,12 @@ pub(super) fn refresh_in_background(
+         return;
+     };
+     tokio::spawn(async move {
+-        let result: anyhow::Result<()> = async {
++        let projection: anyhow::Result<Option<CompletedTranscript>> = async {
+             let Some(store) = server.runtime.session_store().cloned() else {
+-                return Ok(());
++                return Ok(None);
+             };
+             let Some(read) = server.runtime.refresh_cached_resume(cached_source).await? else {
+-                return Ok(());
++                return Ok(None);
+             };
+             let transcript = tokio::task::spawn_blocking(move || {
+                 let view = store.project_validated_view(read, cfg!(unix), |source| {
+@@ -254,10 +254,21 @@ pub(super) fn refresh_in_background(
+                 })
+             })
+             .await??;
+-            server.events.refresh_history(&baseline, transcript)?;
+-            Ok(())
++            Ok(Some(transcript))
+         }
+         .await;
++
++        // Shutdown and idle rotation close admission under this mutex.
++        // Serialize publication with that edge, without holding it during reads.
++        let runs = server.runs.lock().await;
++        if runs.is_closed() {
++            ready.send_replace(Some(Err("session is shutting down".into())));
++            return;
++        }
++        let result = projection.and_then(|transcript| match transcript {
++            Some(transcript) => server.events.refresh_history(&baseline, transcript),
++            None => Ok(()),
++        });
+         ready.send_replace(Some(
+             result
+                 .as_ref()
+diff --git a/crates/proteus-core/src/app_server/runs.rs b/crates/proteus-core/src/app_server/runs.rs
+index f954fc4bc108e47f4c8a1e02def3864dbc205b35..7b1bff63b673df43dd7ebbd2b89069a8db8f5859 100644
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -65,6 +65,10 @@ impl RunRegistry {
+             .filter(|run| run.info.status != AppRunStatus::Canceled)
+     }
+ 
++    pub(super) fn is_closed(&self) -> bool {
++        self.closed
++    }
++
+     fn is_idle(&self) -> bool {
+         !self.closed && self.active.is_none() && self.cleanup.is_none() && self.operations.is_empty()
+     }
+@@ -427,14 +431,16 @@ impl AppServerHandle {
+             } else {
+                 Ok(())
+             };
+-            let result = if canceled_was_published {
+-                if let Err(error) = snapshot {
++            // Display failure must not replace the outcome of the turn.
++            if let Err(error) = snapshot {
++                if canceled_was_published {
+                     eprintln!("warning: stopped turn snapshot could not be published: {error:#}");
++                } else {
++                    let _ = server.events.send(AppServerEvent::Error {
++                        message: format!("Не удалось показать историю после хода. {error:#}"),
++                    });
+                 }
+-                result
+-            } else {
+-                snapshot.and(result)
+-            };
++            }
+             settled_tx.send_replace(true);
+             if let Some(reply) = result.transpose() {
+                 let _ = tx.send(reply);
+diff --git a/crates/proteus-core/src/app_server/runs/tests.rs b/crates/proteus-core/src/app_server/runs/tests.rs
+index a5ab2032f1abe72ee99ac1065e3f8f07e5a6f45e..c998826019b69ed803caef6259c32b592985e60d 100644
+--- a/crates/proteus-core/src/app_server/runs/tests.rs
++++ b/crates/proteus-core/src/app_server/runs/tests.rs
+@@ -278,3 +278,150 @@ async fn worker_reclamation_ignores_a_deadline_from_an_earlier_idle_period() {
+     );
+     server.shutdown().await;
+ }
++
++#[tokio::test]
++async fn acknowledged_turn_result_survives_presentation_failure() {
++    use crate::{
++        contracts::{
++            SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
++        },
++        core::{JournalEntry, SessionStore, StorageService},
++    };
++    use std::sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    };
++
++    struct ProjectionFault {
++        backing: StorageService,
++        armed: AtomicBool,
++        failures: AtomicUsize,
++    }
++
++    #[async_trait::async_trait]
++    impl SessionStorage for ProjectionFault {
++        fn supports_display_projection(&self) -> bool {
++            self.backing.supports_display_projection()
++        }
++
++        fn supports_display_tail(&self) -> bool {
++            self.backing.supports_display_tail()
++        }
++
++        async fn execute(&self, request: Request) -> Result<Response> {
++            let response = self.backing.execute(request).await?;
++            if matches!(
++                &response,
++                Response::Committed { ack } if matches!(
++                    &ack.record.entry,
++                    JournalEntry::TurnSettled(settled)
++                        if settled.status == TurnSettlementStatus::Success
++                )
++            ) {
++                self.armed.store(true, Ordering::SeqCst);
++            }
++            Ok(response)
++        }
++
++        fn execute_blocking(&self, request: Request) -> Result<Response> {
++            if self.armed.load(Ordering::SeqCst) {
++                match request {
++                    Request::ReadCache { .. } => return Ok(Response::Metadata { document: None }),
++                    Request::OpenDisplaySnapshot { .. } | Request::OpenSnapshot { .. } => {
++                        self.failures.fetch_add(1, Ordering::SeqCst);
++                        anyhow::bail!("synthetic post-commit projection read failure");
++                    }
++                    _ => {}
++                }
++            }
++            self.backing.execute_blocking(request)
++        }
++    }
++
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let backing = crate::test_support::storage(cwd.path());
++    let fault = Arc::new(ProjectionFault {
++        backing: backing.clone(),
++        armed: AtomicBool::new(false),
++        failures: AtomicUsize::new(0),
++    });
++    let config_path = root.path().join("config.toml");
++    let server = crate::app_server::AgentAppServer::launch_http_draft(
++        finalization_config().into(),
++        cwd.path().into(),
++        Some(&config_path),
++        Some(fault.clone()),
++    )
++    .await
++    .unwrap();
++    let mut events = server.subscribe();
++    let SendDispatch::Started(reply) = bounded(server.dispatch_user_message(
++        Some("projection-fault".into()),
++        "complete normally",
++        Default::default(),
++        CancellationToken::new(),
++    ))
++    .await
++    .unwrap() else {
++        panic!("idle session must admit the turn");
++    };
++    let reply = bounded(reply).await.unwrap();
++    assert!(
++        fault.armed.load(Ordering::SeqCst),
++        "settlement must be acknowledged"
++    );
++    assert!(
++        fault.failures.load(Ordering::SeqCst) > 0,
++        "projection fault must be exercised"
++    );
++
++    let store = SessionStore::open(backing, server.session_dir_path().unwrap()).unwrap();
++    let expected = AgentOutput::text("completed");
++    let records = store.load_records().unwrap();
++    let settlements: Vec<_> = records
++        .iter()
++        .filter_map(|record| match &record.entry {
++            JournalEntry::TurnSettled(settled) => Some(settled),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(settlements.len(), 1);
++    assert_eq!(settlements[0].status, TurnSettlementStatus::Success);
++    assert_eq!(settlements[0].output.as_ref(), Some(&expected));
++    assert_eq!(
++        server.runs.lock().await.last.as_ref().unwrap().status,
++        AppRunStatus::Success
++    );
++    assert!(
++        server
++            .transcript()
++            .await
++            .unwrap_err()
++            .to_string()
++            .contains("synthetic post-commit projection read failure")
++    );
++
++    assert_eq!(
++        reply.expect("presentation cannot replace the acknowledged outcome"),
++        expected
++    );
++    let mut output_count = 0;
++    let mut reported_projection = false;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            AppServerEvent::TurnOutput { output } => {
++                assert_eq!(*output, expected);
++                output_count += 1;
++            }
++            AppServerEvent::Error { message } => {
++                reported_projection |=
++                    message.contains("synthetic post-commit projection read failure");
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(output_count, 1);
++    assert!(reported_projection);
++    server.shutdown().await;
++}
+diff --git a/crates/proteus-core/src/app_server/tests/startup.rs b/crates/proteus-core/src/app_server/tests/startup.rs
+index 18728bd0d5402873dad62f4323b449c2ada68085..7dea2fb3f7a0fc9ef66fcbbfd329f7c7752c5865 100644
+--- a/crates/proteus-core/src/app_server/tests/startup.rs
++++ b/crates/proteus-core/src/app_server/tests/startup.rs
+@@ -332,8 +332,13 @@ async fn launch_or_resume_latest_uses_last_non_empty_workspace_session() {
+     handle.shutdown().await;
+ }
+ 
+-#[tokio::test]
+-async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
++async fn resumed_preview_with_blocked_history() -> (
++    AppServerHandle,
++    tempfile::TempDir,
++    tempfile::TempDir,
++    std::sync::mpsc::Sender<()>,
++    tokio::sync::oneshot::Receiver<()>,
++) {
+     use crate::contracts::{
+         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+     };
+@@ -343,6 +348,7 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     struct BlockingProjection {
+         storage: crate::core::StorageService,
+         gate: Mutex<mpsc::Receiver<()>>,
++        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+     }
+     #[async_trait::async_trait]
+     impl SessionStorage for BlockingProjection {
+@@ -381,6 +387,9 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+                     }],
+                 }),
+                 Request::OpenDisplaySnapshot { .. } => {
++                    if let Some(entered) = self.entered.lock().unwrap().take() {
++                        let _ = entered.send(());
++                    }
+                     self.gate
+                         .lock()
+                         .unwrap()
+@@ -397,9 +406,11 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     let config = root.path().join("config.toml");
+     let store = saved_startup_store(root.path(), workspace.path(), "verified").await;
+     let (release, gate) = mpsc::channel();
++    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+     let service = Arc::new(BlockingProjection {
+         storage: store.storage_service(),
+         gate: Mutex::new(gate),
++        entered: Mutex::new(Some(entered_tx)),
+     });
+     let handle = tokio::time::timeout(
+         Duration::from_secs(5),
+@@ -416,6 +427,13 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     .await
+     .expect("opening the chat must not wait for strict history")
+     .unwrap();
++    (handle, root, workspace, release, entered)
++}
++
++#[tokio::test]
++async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
++    let (handle, _root, _workspace, release, _entered) =
++        resumed_preview_with_blocked_history().await;
+     let history = handle.events.completed_history().unwrap();
+     assert!(history.provisional);
+     assert!(history.cursor.is_none());
+@@ -431,6 +449,62 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+     handle.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn shutdown_fences_deferred_display_history_publication() {
++    let (handle, _root, _workspace, release, entered) =
++        resumed_preview_with_blocked_history().await;
++    tokio::time::timeout(Duration::from_secs(2), entered)
++        .await
++        .expect("deferred read must be in flight")
++        .unwrap();
++    let baseline = handle.events.completed_history().unwrap();
++    assert!(baseline.provisional);
++    let mut ready = handle.display_refresh.clone().unwrap();
++
++    // The existing blocking storage gate remains closed until after shutdown.
++    // Shutting down must not wait for the background storage read.
++    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
++        .await
++        .expect("shutdown must not drain deferred projection");
++    release.send(()).unwrap();
++
++    let status = tokio::time::timeout(Duration::from_secs(2), ready.wait_for(Option::is_some))
++        .await
++        .expect("closed projection must settle")
++        .unwrap();
++    let error = status.as_ref().unwrap().as_ref().unwrap_err();
++    assert_eq!(error.as_ref(), "session is shutting down");
++    let after = handle.events.completed_history().unwrap();
++    assert!(Arc::ptr_eq(&baseline, &after));
++}
++
++#[tokio::test]
++async fn idle_session_rotation_fences_deferred_display_history_publication() {
++    let (handle, _root, _workspace, release, entered) =
++        resumed_preview_with_blocked_history().await;
++    tokio::time::timeout(Duration::from_secs(2), entered)
++        .await
++        .expect("deferred read must be in flight")
++        .unwrap();
++    let baseline = handle.events.completed_history().unwrap();
++    let mut ready = handle.display_refresh.clone().unwrap();
++
++    handle.close_idle_runs().await.unwrap();
++    release.send(()).unwrap();
++    let status = tokio::time::timeout(Duration::from_secs(2), ready.wait_for(Option::is_some))
++        .await
++        .expect("closed projection must settle")
++        .unwrap();
++    let error = status.as_ref().unwrap().as_ref().unwrap_err();
++    assert_eq!(error.as_ref(), "session is shutting down");
++    assert!(Arc::ptr_eq(
++        &baseline,
++        &handle.events.completed_history().unwrap()
++    ));
++    drop(status);
++    handle.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn launch_or_resume_latest_starts_fresh_when_all_persisted_sessions_are_unusable() {
+     let cwd = tempfile::tempdir().unwrap();
