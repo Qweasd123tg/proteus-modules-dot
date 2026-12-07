@@ -1,0 +1,66 @@
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+# Replaced with fixed local constants by the test driver, not request inputs.
+ROLE = "__ROLE__"
+ROOT = Path("__FIXTURE_ROOT__")
+sys.path.insert(0, str(ROOT))
+from component_runtime import PROTOCOL_VERSION, ProtocolError, run_component
+
+SLOT = "tool" if ROLE in ("A", "B", "mismatch") else ROLE
+ID, VERSION, COMPOSITION = {
+    "tool": ("example.live_probe", "v7", "ordered_many"),
+    "workflow": ("live_fixture", "v23", "select_one"),
+    "policy": ("live_read_only", "v2", "select_one"),
+}[SLOT]
+TOOL = "p19_live_probe"
+
+def initialize(params):
+    (export,) = params["exports"]
+    assert (export["slot"], export["module_id"], export["contract_version"], export["composition"]) == (SLOT, ID, VERSION, COMPOSITION)
+    reply_version = "v6" if ROLE == "mismatch" else VERSION
+    if ROLE == "mismatch":
+        (ROOT / "mismatch-initialized").write_text(reply_version)
+    return {"protocol_version": PROTOCOL_VERSION, "component_id": params["component_id"],
+            "exports": [{"slot": SLOT, "module_id": ID, "contract_version": reply_version,
+                         "composition": COMPOSITION, "module_features": [], "config_schema": None}]}
+
+def invoke(context, method, params):
+    if SLOT == "policy":
+        assert method in ("evaluate", "evaluate_visibility")
+        requested = params.get("call") or params.get("tool_spec")
+        return {"result": "Allow" if requested["name"] == TOOL else {"Deny":{"reason":"only the fixed test probe is admitted"}}}
+    if SLOT == "tool":
+        if ROLE == "mismatch":
+            (ROOT / "mismatch-dispatched").write_text(method)
+            raise ProtocolError("incompatible candidate must not receive a post-initialize request")
+        if method == "list":
+            return {"result":[{"spec": {
+                "name":TOOL, "description":"Fixed synthetic read-only probe",
+                "input_schema":{"type":"object","properties":{},"additionalProperties":False},
+                "surface":{"kind":"function","strict":False,"output_schema":None},
+                "safety":"ReadOnly","supports_parallel_tool_calls":True,"timeout_ms":20000,
+                "metadata":{"fixture":True}}, "model_visible":True,"user_command":None}]}
+        assert method == "invoke" and params["call"]["name"] == TOOL and params["call"]["args"] == {}
+        pid = os.getpid()
+        answer = {"version": ROLE, "pid": pid}
+        return {"result":{"call_id":params["call"]["id"],"ok":True,
+                          "output":json.dumps(answer),"content":[],"error":None,"metadata":None}}
+    assert method == "run" and params["task"]["text"] == "fixed P19 probe"
+    task = params["task"]
+    call = {"id":str(uuid.uuid4()),"name":TOOL,"surface":"function","raw_arguments":None,"args":{}}
+    result, = context.host_call("host.tools.execute_batch", {"task":task,"calls":[call]})
+    assert result["ok"], result
+    text = "P19 "+result["output"]
+    output = {"text":text,"metadata":None}
+    context.host_call("host.events.emit", {"event":{"TurnFinished":{"output":output}}})
+    message = {"id":str(uuid.uuid4()),"role":"Assistant","phase":None,
+               "parts":[{"part_id":str(uuid.uuid4()),"provenance":"model","scope":"conversation",
+                         "payload":{"Text":{"text":text}}}],"name":None,"tool_call_id":None,"metadata":None}
+    return {"status":"success","result":{"output":output,"new_messages":[message],
+                                         "history_replacement":None,"compactions":[]}}
+
+run_component(initialize, invoke)
