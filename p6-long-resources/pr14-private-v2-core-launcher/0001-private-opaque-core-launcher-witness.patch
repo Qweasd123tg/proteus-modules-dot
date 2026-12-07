@@ -1,0 +1,467 @@
+diff --git a/crates/proteus-core/Cargo.toml b/crates/proteus-core/Cargo.toml
+index bef9db34d687d31f28e9e589a7257774a672efda..8ddf412baedb7c58be79961bdc496d427f596416 100644
+--- a/crates/proteus-core/Cargo.toml
++++ b/crates/proteus-core/Cargo.toml
+@@ -15,6 +15,8 @@ required-features = ["local-aggregate-lab"]
+ [features]
+ # Matched private worker only; not part of the default slot authority table.
+ private-conversation = ["proteus-module-protocol/private-conversation"]
++# Historical Core-to-SDK process witness only; no product route.
++private-opaque-record-store-witness = ["proteus-contracts/private-opaque-record-store"]
+ local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab", "tokio/signal"]
+ # Native gate only: build with two approved, separately supplied aggregate workers.
+ local-aggregate-lab-pinned-fixtures = ["local-aggregate-lab"]
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index d26972bf6ec3d68be1dc8f94f0f6b6688468176d..d27cb9be0265def95c58d7f69c72cfaab4a9fcd3 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -32,6 +32,28 @@ pub(super) mod private_conversation_fixture;
+ #[cfg(test)]
+ mod record_store_integration;
+ 
++#[cfg(all(test, unix, feature = "private-opaque-record-store-witness"))]
++mod opaque_record_store_witness;
++
++#[cfg(any(test, feature = "local-aggregate-lab"))]
++#[derive(Clone, Copy)]
++enum RecordStoreControl {
++    V1(proteus_contracts::record_store::RecordStoreFormat),
++    #[cfg(all(test, unix, feature = "private-opaque-record-store-witness"))]
++    OpaqueSqliteV2,
++}
++
++#[cfg(any(test, feature = "local-aggregate-lab"))]
++impl RecordStoreControl {
++    fn worker_control(self) -> &'static str {
++        match self {
++            Self::V1(format) => format.worker_control(),
++            #[cfg(all(test, unix, feature = "private-opaque-record-store-witness"))]
++            Self::OpaqueSqliteV2 => proteus_contracts::record_store::opaque::WORKER_CONTROL,
++        }
++    }
++}
++
+ /// Host-owned launch description for one persistent process component.
+ ///
+ /// Export identities are nested as `exports.<slot>.<module_id>` so config
+@@ -278,7 +300,7 @@ pub(crate) struct ProcessComponentLauncher {
+     binding: ProcessComponentBinding,
+     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
+     #[cfg(any(test, feature = "local-aggregate-lab"))]
+-    record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
++    record_store_control: Option<RecordStoreControl>,
+     #[cfg(all(test, unix, feature = "private-conversation"))]
+     private_conversation_fixture: bool,
+ }
+@@ -391,8 +413,8 @@ impl ProcessComponentLauncher {
+     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
+         let process = self.config.process_spec(workspace)?;
+         #[cfg(any(test, feature = "local-aggregate-lab"))]
+-        let process = if let Some(format) = self.record_store_control {
+-            process.env(INTERNAL_WORKER_ENV, format.worker_control())
++        let process = if let Some(control) = self.record_store_control {
++            process.env(INTERNAL_WORKER_ENV, control.worker_control())
+         } else {
+             process
+         };
+diff --git a/crates/proteus-core/src/process_adapters/config/opaque_record_store_witness.rs b/crates/proteus-core/src/process_adapters/config/opaque_record_store_witness.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab113c45b25de3a7b935d77010378e5e8c288c03
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/opaque_record_store_witness.rs
+@@ -0,0 +1,224 @@
++//! Closed private lab client proof using the real Core process launcher.
++//! No product caller, installer, descriptor source, or callback is added.
++use super::record_store_client::connect_private_store;
++use super::{RecordStoreClient, RecordStoreControl};
++use crate::process_adapters::ProcessExportClient;
++use anyhow::{Context, Result, ensure};
++use base64::{Engine, engine::general_purpose::STANDARD};
++use proteus_contracts::{
++    domain::ExecutionId,
++    record_store::{
++        ACCEPTED, APPEND_ACCEPTED, LogId, MODULE_ID, RecordStoreFormat, RecordStoreInit,
++        RecordStoreMode,
++        execution_log::{ExecutionLogBinding, ExpectedRowIdentity},
++        opaque as wire,
++    },
++};
++use std::{
++    fs,
++    os::unix::fs::{PermissionsExt, symlink},
++    path::{Path, PathBuf},
++};
++use uuid::Uuid;
++
++#[derive(Clone, Copy)]
++struct Owner {
++    scope: Uuid,
++    binding: ExecutionLogBinding,
++}
++
++impl Owner {
++    fn open(
++        self,
++        worker: &Path,
++        root: &Path,
++        mode: RecordStoreMode,
++    ) -> Result<(ProcessExportClient, wire::Init)> {
++        let init = wire::Init {
++            format: wire::Format::SqliteV2,
++            scope: self.scope,
++            binding: self.binding,
++            mode,
++        };
++        init.validate()?;
++        let client = connect_private_store(
++            worker,
++            root,
++            MODULE_ID,
++            &init,
++            Some(RecordStoreControl::OpaqueSqliteV2),
++        )?;
++        Ok((client, init))
++    }
++
++    fn writer(self, worker: &Path, root: &Path) -> Result<Writer> {
++        let (client, admission) = self.open(worker, root, RecordStoreMode::CreateNew)?;
++        Ok(Writer { client, admission })
++    }
++
++    fn status(self, worker: &Path, root: &Path) -> Result<Status> {
++        let (client, admission) = self.open(worker, root, RecordStoreMode::OpenExisting)?;
++        Ok(Status { client, admission })
++    }
++}
++
++struct Writer {
++    client: ProcessExportClient,
++    admission: wire::Init,
++}
++
++impl Writer {
++    /// Consumed on success or error. Read back through a new, read-only broker;
++    /// this path cannot transparently reconnect and issue a second append.
++    async fn accept(self, body: &[u8]) -> Result<wire::Receipt> {
++        ensure!(
++            (1..=wire::MAX_BODY_BYTES).contains(&body.len()),
++            "opaque result outside laboratory body bounds"
++        );
++        let append = wire::Append {
++            expected_sequence: 1,
++            operation_id: self.admission.binding.completion.operation_id,
++            body_base64: STANDARD.encode(body),
++        };
++        let receipt: wire::Receipt = self.client.invoke(APPEND_ACCEPTED, &append).await?;
++        receipt.verify_commit(&self.admission, &append)?;
++        Ok(receipt)
++    }
++}
++
++struct Status {
++    client: ProcessExportClient,
++    admission: wire::Init,
++}
++
++impl Status {
++    async fn accepted(&self, max_bytes: u32) -> Result<Option<Vec<u8>>> {
++        let read = wire::Read {
++            operation_id: self.admission.binding.completion.operation_id,
++            max_bytes,
++        };
++        read.validate(&self.admission)?;
++        let outcome: wire::Outcome = self.client.invoke(ACCEPTED, &read).await?;
++        outcome.verified_body(&self.admission, read)
++    }
++}
++
++fn owner() -> Owner {
++    let id = Uuid::from_u128;
++    Owner {
++        scope: id(1),
++        binding: ExecutionLogBinding {
++            log_id: LogId::from_uuid(id(2)),
++            execution_id: ExecutionId::from_uuid(id(3)),
++            generation: id(4),
++            admission: ExpectedRowIdentity {
++                record_id: id(5),
++                operation_id: id(6),
++            },
++            completion: ExpectedRowIdentity {
++                record_id: id(7),
++                operation_id: id(8),
++            },
++        },
++    }
++}
++
++fn private_root() -> Result<tempfile::TempDir> {
++    let root = tempfile::tempdir()?;
++    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
++    Ok(root)
++}
++
++fn approved_worker() -> Result<PathBuf> {
++    let worker = PathBuf::from(
++        std::env::var_os("PROTEUS_TEST_OPAQUE_STORE_WORKER")
++            .context("supply the exact native Modules opaque/v2 worker")?,
++    );
++    ensure!(worker.is_absolute(), "worker pin must be absolute");
++    Ok(worker.canonicalize()?)
++}
++
++#[tokio::test]
++#[ignore = "requires exact native Modules opaque/v2 worker"]
++async fn core_launcher_reads_verified_opaque_body_and_preserves_v1_namespace() -> Result<()> {
++    let worker = approved_worker()?;
++    let root = private_root()?;
++    let owner = owner();
++    assert!(owner.status(&worker, root.path()).is_err());
++    assert!(fs::read_dir(root.path())?.next().is_none());
++    let writer = owner.writer(&worker, root.path())?;
++    assert_eq!(owner.status(&worker, root.path())?.accepted(2).await?, None);
++    let exact = [0, 255];
++    let receipt = writer.accept(&exact).await?;
++    assert_eq!(receipt.operation_id, owner.binding.completion.operation_id);
++    assert_eq!(receipt.sequence, 2);
++
++    let reader = owner.status(&worker, root.path())?;
++    assert!(reader.accepted(1).await.is_err());
++    assert_eq!(reader.accepted(2).await?, Some(exact.to_vec()));
++    assert!(owner.writer(&worker, root.path()).is_err());
++    let foreign = Owner {
++        scope: Uuid::from_u128(9),
++        ..owner
++    };
++    assert!(foreign.status(&worker, root.path()).is_err());
++    assert!(
++        RecordStoreClient::connect(
++            &worker,
++            root.path(),
++            RecordStoreInit {
++                format: RecordStoreFormat::SqliteAggregateV1,
++                mode: RecordStoreMode::OpenExisting,
++                scope: owner.scope,
++                log_id: owner.binding.log_id,
++                incarnation: owner.binding.generation,
++            },
++            true,
++        )
++        .is_err()
++    );
++    Ok(())
++}
++
++#[tokio::test]
++#[ignore = "requires exact native Modules opaque/v2 worker and Python transport fixture"]
++async fn core_launcher_recovers_read_only_after_real_opaque_ack_is_lost() -> Result<()> {
++    let worker = approved_worker()?;
++    let python =
++        std::env::var("PROTEUS_TEST_OPAQUE_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
++    ensure!(
++        Path::new(&python).is_absolute() && !python.chars().any(char::is_whitespace),
++        "Python interpreter must be an absolute path without whitespace"
++    );
++    let relay_dir = private_root()?;
++    let relay = relay_dir.path().join("drop-ack");
++    let done = relay_dir.path().join("writer.exited");
++    symlink(&worker, relay_dir.path().join("worker"))?;
++    fs::write(
++        &relay,
++        format!(
++            "#!{python}\n{}",
++            include_str!("../../../tests/fixtures/opaque_store_drop_ack.py")
++        ),
++    )?;
++    fs::set_permissions(&relay, fs::Permissions::from_mode(0o700))?;
++
++    let root = private_root()?;
++    let owner = owner();
++    let writer = owner.writer(&relay, root.path())?;
++    let exact = [0, 255, 1, 17];
++    assert!(
++        writer.accept(&exact).await.is_err(),
++        "Core unexpectedly got ACK"
++    );
++    // Relay recorded the matching real success only AFTER the writer was reaped.
++    // No checksum or bytes from that success are passed to the new reader.
++    assert_eq!(
++        fs::read_to_string(done)?,
++        "committed ACK discarded; writer reaped\n"
++    );
++    let reader = owner.status(&worker, root.path())?;
++    assert_eq!(reader.accepted(4).await?, Some(exact.to_vec()));
++    assert!(owner.writer(&worker, root.path()).is_err());
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/process_adapters/config/record_store_client.rs b/crates/proteus-core/src/process_adapters/config/record_store_client.rs
+index 355dbc811c11cec6162e19be61b794a05456e43c..32674352e0832083dfad1d827c7a97ae7f0754f4 100644
+--- a/crates/proteus-core/src/process_adapters/config/record_store_client.rs
++++ b/crates/proteus-core/src/process_adapters/config/record_store_client.rs
+@@ -48,47 +48,14 @@ impl RecordStoreClient {
+         private_control: bool,
+         execution: Option<ExecutionLogBinding>,
+     ) -> Result<Self> {
+-        anyhow::ensure!(
+-            worker.is_absolute() && root.is_absolute(),
+-            "worker and root paths must be absolute"
+-        );
+-        let worker = worker.canonicalize()?;
+-        let root = root.canonicalize()?;
+-        let root_meta = root.metadata()?;
+-        anyhow::ensure!(root_meta.is_dir(), "record store needs an approved root");
+-        #[cfg(unix)]
+-        {
+-            use std::os::unix::fs::PermissionsExt;
+-            anyhow::ensure!(
+-                root_meta.permissions().mode() & 0o077 == 0,
+-                "record store root must be private"
+-            );
+-        }
+-
+-        // The explicit private owner selects the approved worker and root. Neither
+-        // an AppConfig nor an inference caller can fill these arguments.
+-        let module_id = format.module_id();
+-        let config: ProcessComponentConfig = serde_json::from_value(json!({
+-            "command": worker,
+-            "exports": { (SLOT): { (module_id): {} } }
+-        }))?;
+-        config.validate_for("private-test-store", "private record store")?;
+-        let export = ProcessExportBinding::new(
+-            SLOT,
+-            module_id,
+-            CONTRACT_VERSION,
+-            serde_json::to_value(init)?,
++        let client = connect_private_store(
++            worker,
++            root,
++            format.module_id(),
++            init,
++            private_control.then_some(RecordStoreControl::V1(format)),
+         )?;
+-        let binding = ProcessComponentBinding::new("private-test-store", [export], &[AUTHORITY])?;
+-        let mut launcher = ProcessComponentLauncher::new(config, binding)?;
+-        Arc::get_mut(&mut launcher)
+-            .expect("new launcher")
+-            .record_store_control = private_control.then_some(format);
+-        let config = launcher.export(SLOT, module_id)?;
+-        Ok(Self {
+-            client: ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 3000)?,
+-            execution,
+-        })
++        Ok(Self { client, execution })
+     }
+ 
+     pub(crate) async fn append_accepted(
+@@ -182,3 +149,50 @@ impl RecordStoreClient {
+         Ok(outcome)
+     }
+ }
++
++// The two closed wire shapes share trusted launch plumbing, not a client or parser.
++pub(super) fn connect_private_store(
++    worker: &Path,
++    root: &Path,
++    module_id: &str,
++    init: &impl serde::Serialize,
++    control: Option<RecordStoreControl>,
++) -> Result<ProcessExportClient> {
++    anyhow::ensure!(
++        worker.is_absolute() && root.is_absolute(),
++        "worker and root paths must be absolute"
++    );
++    let worker = worker.canonicalize()?;
++    let root = root.canonicalize()?;
++    let root_meta = root.metadata()?;
++    anyhow::ensure!(root_meta.is_dir(), "record store needs an approved root");
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        anyhow::ensure!(
++            root_meta.permissions().mode() & 0o077 == 0,
++            "record store root must be private"
++        );
++    }
++
++    // The explicit private owner selects the approved worker and root. Neither
++    // an AppConfig nor an inference caller can fill these arguments.
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": worker,
++        "exports": { (SLOT): { (module_id): {} } }
++    }))?;
++    config.validate_for("private-test-store", "private record store")?;
++    let export = ProcessExportBinding::new(
++        SLOT,
++        module_id,
++        CONTRACT_VERSION,
++        serde_json::to_value(init)?,
++    )?;
++    let binding = ProcessComponentBinding::new("private-test-store", [export], &[AUTHORITY])?;
++    let mut launcher = ProcessComponentLauncher::new(config, binding)?;
++    Arc::get_mut(&mut launcher)
++        .expect("new launcher")
++        .record_store_control = control;
++    let config = launcher.export(SLOT, module_id)?;
++    ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 3000)
++}
+diff --git a/crates/proteus-core/src/process_adapters/config/record_store_integration.rs b/crates/proteus-core/src/process_adapters/config/record_store_integration.rs
+index 4560ef741f2c4efb3230163675e66a9a6d2fa4cb..4b1dcc48154ab2270a96f8cf74a1283a3a3d2add 100644
+--- a/crates/proteus-core/src/process_adapters/config/record_store_integration.rs
++++ b/crates/proteus-core/src/process_adapters/config/record_store_integration.rs
+@@ -24,7 +24,11 @@ fn normal_catalog_and_environment_cannot_admit_private_store() {
+             .expect("private slot admitted");
+         assert!(error.to_string().contains("unsupported component slot"));
+     }
++    #[cfg(all(unix, feature = "private-opaque-record-store-witness"))]
++    let opaque_control = proteus_contracts::record_store::opaque::WORKER_CONTROL;
+     for config in [
++        #[cfg(all(unix, feature = "private-opaque-record-store-witness"))]
++        json!({"command":"unused","exports":{"tool":{"probe":{}}},"env":{ (INTERNAL_WORKER_ENV):opaque_control}}),
+         json!({"command":"unused","exports":{"tool":{"probe":{}}},"env":{ (INTERNAL_WORKER_ENV):"1"}}),
+         json!({"command":"unused","exports":{"tool":{"probe":{}}},"env":{ (INTERNAL_WORKER_ENV):"jsonl-v1"}}),
+         json!({"command":"unused","exports":{"tool":{"probe":{}}},"env_allowlist":[INTERNAL_WORKER_ENV]}),
+diff --git a/crates/proteus-core/tests/fixtures/opaque_store_drop_ack.py b/crates/proteus-core/tests/fixtures/opaque_store_drop_ack.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..aefd30635cc71afd0e06a8392c518edb6f1420d5
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/opaque_store_drop_ack.py
+@@ -0,0 +1,39 @@
++"""Test-only stdio relay: direct real worker, no invented frames or callbacks."""
++import json
++from pathlib import Path
++import subprocess
++import sys
++
++fixture = Path(__file__).resolve().parent
++
++with subprocess.Popen(
++    [fixture / "worker"],
++    stdin=subprocess.PIPE,
++    stdout=subprocess.PIPE,
++) as writer:
++    try:
++        for frame in sys.stdin.buffer:
++            request = json.loads(frame)
++            writer.stdin.write(frame)
++            writer.stdin.flush()
++            if "id" not in request:
++                continue
++            response = writer.stdout.readline()
++            reply = json.loads(response)
++            assert reply.get("id") == request["id"] and "method" not in reply
++            if request["method"] == "append_accepted":
++                assert reply["result"]["sequence"] == 2
++                assert reply["result"]["operation_id"] == request["params"]["params"]["operation_id"]
++                # Do not relay the genuine success. At this point storage committed;
++                # EOF to Core comes only after the actual child has stopped.
++                writer.stdin.close()
++                assert writer.wait(timeout=2) == 0
++                with (fixture / "writer.exited").open("x") as marker:
++                    marker.write("committed ACK discarded; writer reaped\n")
++                break
++            sys.stdout.buffer.write(response)
++            sys.stdout.buffer.flush()
++    finally:
++        if writer.poll() is None:
++            writer.kill()
++            writer.wait()
