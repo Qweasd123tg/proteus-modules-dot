@@ -1,0 +1,531 @@
+diff --git a/crates/proteus-contracts/Cargo.toml b/crates/proteus-contracts/Cargo.toml
+index 731f058..478f265 100644
+--- a/crates/proteus-contracts/Cargo.toml
++++ b/crates/proteus-contracts/Cargo.toml
+@@ -5,6 +5,7 @@ edition = "2024"
+ 
+ [features]
+ local-aggregate-lab = []
++private-opaque-record-store = []
+ 
+ [dependencies]
+ proteus-content-types = { path = "../proteus-content-types" }
+diff --git a/crates/proteus-contracts/src/record_store.rs b/crates/proteus-contracts/src/record_store.rs
+index 90eeb14..e1b8ab5 100644
+--- a/crates/proteus-contracts/src/record_store.rs
++++ b/crates/proteus-contracts/src/record_store.rs
+@@ -3,6 +3,9 @@
+ pub mod conversation;
+ #[doc(hidden)]
+ pub mod execution_log;
++#[cfg(feature = "private-opaque-record-store")]
++#[doc(hidden)]
++pub mod opaque;
+ use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+ 
+diff --git a/crates/proteus-contracts/src/record_store/opaque.rs b/crates/proteus-contracts/src/record_store/opaque.rs
+new file mode 100644
+index 0000000..9d82fe6
+--- /dev/null
++++ b/crates/proteus-contracts/src/record_store/opaque.rs
+@@ -0,0 +1,336 @@
++//! Closed opt-in wire for the historical private SQLite opaque-result worker.
++//! These shapes validate data, not authority. Only the admitted launcher selects
++//! the installed root and private worker; no path crosses this wire.
++use anyhow::{Result, ensure};
++use base64::{Engine, engine::general_purpose::STANDARD};
++use ring::digest::{SHA256, digest};
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++use super::{RecordId, RecordStoreMode, execution_log::ExecutionLogBinding};
++
++pub const WORKER_CONTROL: &str = "sqlite-opaque-result-v2";
++pub const MAX_BODY_BYTES: usize = 64 * 1024;
++const COMPLETION_SEQUENCE: u64 = 2;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
++pub enum Format {
++    #[serde(rename = "sqlite-opaque-result/v2")]
++    SqliteV2,
++}
++
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Init {
++    pub format: Format,
++    pub scope: Uuid,
++    pub binding: ExecutionLogBinding,
++    pub mode: RecordStoreMode,
++}
++
++impl Init {
++    pub fn validate(&self) -> Result<()> {
++        let b = self.binding;
++        let ids = [
++            self.scope,
++            b.log_id.into_uuid(),
++            b.execution_id.into_uuid(),
++            b.generation,
++            b.admission.record_id,
++            b.admission.operation_id,
++            b.completion.record_id,
++            b.completion.operation_id,
++        ];
++        ensure!(
++            ids.iter().all(|id| !id.is_nil())
++                && b.admission.record_id != b.completion.record_id
++                && b.admission.operation_id != b.completion.operation_id,
++            "invalid opaque-result owner binding"
++        );
++        Ok(())
++    }
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Append {
++    pub expected_sequence: u64,
++    pub operation_id: RecordId,
++    pub body_base64: String,
++}
++
++impl Append {
++    pub fn verified_body(&self, installed: &Init) -> Result<Vec<u8>> {
++        ensure!(
++            installed.mode == RecordStoreMode::CreateNew
++                && self.expected_sequence == COMPLETION_SEQUENCE - 1
++                && self.operation_id == installed.binding.completion.operation_id,
++            "invalid opaque-result write admission or completion precondition"
++        );
++        decode_body(&self.body_base64, MAX_BODY_BYTES)
++    }
++}
++
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Read {
++    pub operation_id: RecordId,
++    pub max_bytes: u32,
++}
++
++impl Read {
++    pub fn validate(&self, installed: &Init) -> Result<()> {
++        ensure!(
++            self.operation_id == installed.binding.completion.operation_id
++                && self.max_bytes as usize <= MAX_BODY_BYTES,
++            "invalid opaque-result read operation or ceiling"
++        );
++        Ok(())
++    }
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct ArtifactRef {
++    pub bytes: u32,
++    pub sha256: String,
++}
++
++impl ArtifactRef {
++    pub fn validate(&self) -> Result<()> {
++        ensure!(
++            (1..=MAX_BODY_BYTES).contains(&(self.bytes as usize)),
++            "opaque-result byte length outside limit"
++        );
++        ensure!(
++            self.sha256.len() == 64
++                && self
++                    .sha256
++                    .bytes()
++                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
++            "noncanonical opaque-result digest"
++        );
++        Ok(())
++    }
++
++    fn verifies(&self, body: &[u8]) -> Result<()> {
++        self.validate()?;
++        let hex = digest(&SHA256, body)
++            .as_ref()
++            .iter()
++            .map(|byte| format!("{byte:02x}"))
++            .collect::<String>();
++        ensure!(
++            body.len() == self.bytes as usize && hex == self.sha256,
++            "opaque-result body differs from receipt"
++        );
++        Ok(())
++    }
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Receipt {
++    pub operation_id: RecordId,
++    pub sequence: u64,
++    pub reference: ArtifactRef,
++}
++
++impl Receipt {
++    pub fn new(operation_id: RecordId, reference: ArtifactRef) -> Self {
++        Self {
++            operation_id,
++            sequence: COMPLETION_SEQUENCE,
++            reference,
++        }
++    }
++
++    pub fn verify_commit(&self, installed: &Init, append: &Append) -> Result<()> {
++        let body = append.verified_body(installed)?;
++        self.validate(append.operation_id)?;
++        self.reference.verifies(&body)
++    }
++
++    fn validate(&self, expected: RecordId) -> Result<()> {
++        ensure!(
++            self.sequence == COMPLETION_SEQUENCE && self.operation_id == expected,
++            "inconsistent opaque-result receipt"
++        );
++        self.reference.validate()
++    }
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Outcome {
++    Unconfirmed {},
++    VerifiedAccepted {
++        receipt: Receipt,
++        body_base64: String,
++    },
++}
++
++impl Outcome {
++    pub fn accepted(request: Read, receipt: Receipt, verified_body: Vec<u8>) -> Result<Self> {
++        receipt.validate(request.operation_id)?;
++        ensure!(
++            verified_body.len() <= request.max_bytes as usize,
++            "opaque result exceeds read ceiling"
++        );
++        receipt.reference.verifies(&verified_body)?;
++        Ok(Self::VerifiedAccepted {
++            receipt,
++            body_base64: STANDARD.encode(verified_body),
++        })
++    }
++
++    pub fn verified_body(&self, installed: &Init, read: Read) -> Result<Option<Vec<u8>>> {
++        read.validate(installed)?;
++        match self {
++            Self::Unconfirmed {} => Ok(None),
++            Self::VerifiedAccepted {
++                receipt,
++                body_base64,
++            } => {
++                receipt.validate(read.operation_id)?;
++                ensure!(
++                    receipt.reference.bytes <= read.max_bytes,
++                    "opaque result exceeds read ceiling"
++                );
++                let body = decode_body(body_base64, receipt.reference.bytes as usize)?;
++                receipt.reference.verifies(&body)?;
++                Ok(Some(body))
++            }
++        }
++    }
++}
++
++fn decode_body(encoded: &str, limit: usize) -> Result<Vec<u8>> {
++    let limit = limit.min(MAX_BODY_BYTES);
++    let wire = encoded.as_bytes();
++    let padding = wire
++        .iter()
++        .rev()
++        .take_while(|&&b| b == b'=')
++        .take(3)
++        .count();
++    ensure!(
++        (4..=limit.div_ceil(3) * 4).contains(&wire.len())
++            && wire.len() % 4 == 0
++            && padding <= 2
++            && (1..=limit).contains(&(wire.len() / 4 * 3 - padding)),
++        "opaque result base64 outside limit or malformed"
++    );
++    // Standard padded alphabet, no whitespace or alias for a final partial octet.
++    let body = STANDARD.decode(wire)?;
++    ensure!(
++        STANDARD.encode(&body) == encoded,
++        "noncanonical opaque-result base64"
++    );
++    Ok(body)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        domain::ExecutionId,
++        record_store::{LogId, RecordStoreFormat, execution_log::ExpectedRowIdentity},
++    };
++    use serde_json::{json, to_value};
++
++    #[test]
++    fn opaque_wire_is_closed_bounded_and_not_a_v1_layout() {
++        use Format::SqliteV2;
++        let old = RecordStoreFormat::SqliteExecutionLogV1;
++        assert_eq!(to_value(old).unwrap(), "sqlite-execution-log/v1");
++        assert!(serde_json::from_value::<RecordStoreFormat>(to_value(SqliteV2).unwrap()).is_err());
++        assert!(serde_json::from_value::<Format>(to_value(old).unwrap()).is_err());
++        for alias in ["", "YQ", "YQ= ", "YR==", "YQ==\n"] {
++            assert!(decode_body(alias, MAX_BODY_BYTES).is_err());
++        }
++        assert_eq!(
++            decode_body("YQ==", MAX_BODY_BYTES).unwrap().as_slice(),
++            b"a"
++        );
++        assert_eq!(
++            decode_body(&STANDARD.encode(vec![0; MAX_BODY_BYTES]), MAX_BODY_BYTES)
++                .unwrap()
++                .len(),
++            MAX_BODY_BYTES
++        );
++        assert!(
++            decode_body(
++                &STANDARD.encode(vec![0; MAX_BODY_BYTES + 1]),
++                MAX_BODY_BYTES
++            )
++            .is_err()
++        );
++
++        assert!(decode_body("YWI=", 1).is_err());
++        let id = Uuid::from_u128;
++        let binding = ExecutionLogBinding {
++            log_id: LogId::from_uuid(id(2)),
++            execution_id: ExecutionId::from_uuid(id(3)),
++            generation: id(4),
++            admission: ExpectedRowIdentity {
++                record_id: id(5),
++                operation_id: id(6),
++            },
++            completion: ExpectedRowIdentity {
++                record_id: id(7),
++                operation_id: id(8),
++            },
++        };
++        let init = Init {
++            format: SqliteV2,
++            scope: id(1),
++            binding,
++            mode: RecordStoreMode::CreateNew,
++        };
++        init.validate().unwrap();
++        let mut caller_path = to_value(init).unwrap();
++        caller_path["root"] = json!("/foreign");
++        assert!(serde_json::from_value::<Init>(caller_path).is_err());
++        let operation_id = binding.completion.operation_id;
++        let append = Append {
++            expected_sequence: 1,
++            operation_id,
++            body_base64: "YQ==".into(),
++        };
++        let reader = Init {
++            mode: RecordStoreMode::OpenExisting,
++            ..init
++        };
++        assert!(append.verified_body(&reader).is_err());
++
++        let reference = ArtifactRef {
++            bytes: 1,
++            sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb".into(),
++        };
++        // Known SHA-256("a"), verify a truthful privately issued receipt.
++        let receipt = Receipt::new(operation_id, reference);
++        receipt.verify_commit(&init, &append).unwrap();
++        let read = Read {
++            operation_id,
++            max_bytes: 1,
++        };
++        let outcome = Outcome::accepted(read, receipt.clone(), vec![b'a']).unwrap();
++        assert_eq!(
++            outcome.verified_body(&reader, read).unwrap(),
++            Some(vec![b'a'])
++        );
++        assert!(
++            outcome
++                .verified_body(
++                    &reader,
++                    Read {
++                        max_bytes: 0,
++                        ..read
++                    }
++                )
++                .is_err()
++        );
++        assert!(Outcome::accepted(read, receipt, vec![b'b']).is_err());
++    }
++}
+diff --git a/crates/proteus-module-sdk/Cargo.toml b/crates/proteus-module-sdk/Cargo.toml
+index 1733ccb..c8143cc 100644
+--- a/crates/proteus-module-sdk/Cargo.toml
++++ b/crates/proteus-module-sdk/Cargo.toml
+@@ -10,6 +10,7 @@ default = ["host"]
+ local-aggregate-lab = ["proteus-contracts/local-aggregate-lab"]
+ host = ["proteus-module-protocol/host"]
+ private-conversation = ["proteus-module-protocol/private-conversation"]
++private-opaque-record-store = ["proteus-contracts/private-opaque-record-store"]
+ conformance-cli = ["host", "dep:clap", "dep:proteus-process-host", "dep:tokio"]
+ 
+ [[bin]]
+diff --git a/crates/proteus-module-sdk/src/lib.rs b/crates/proteus-module-sdk/src/lib.rs
+index 61801ee..97c4ddd 100644
+--- a/crates/proteus-module-sdk/src/lib.rs
++++ b/crates/proteus-module-sdk/src/lib.rs
+@@ -20,6 +20,9 @@ pub use proteus_module_protocol as protocol;
+ #[cfg(feature = "local-aggregate-lab")]
+ #[doc(hidden)]
+ pub use runtime::run_local_aggregate;
++#[cfg(feature = "private-opaque-record-store")]
++#[doc(hidden)]
++pub use runtime::run_sqlite_opaque_record_store;
+ pub use runtime::{run, run_unary_family, serve, serve_with_transport};
+ #[doc(hidden)]
+ pub use runtime::{
+diff --git a/crates/proteus-module-sdk/src/runtime.rs b/crates/proteus-module-sdk/src/runtime.rs
+index d8d4b40..c11d7e8 100644
+--- a/crates/proteus-module-sdk/src/runtime.rs
++++ b/crates/proteus-module-sdk/src/runtime.rs
+@@ -38,6 +38,8 @@ const MAX_ACTIVE_INVOCATIONS: usize = 32;
+ enum WorkerContract {
+     Standard,
+     RecordStore(record_store::RecordStoreFormat),
++    #[cfg(feature = "private-opaque-record-store")]
++    OpaqueSqlite,
+     Unary(&'static ProcessContractAuthority),
+     #[cfg(feature = "local-aggregate-lab")]
+     LocalAggregate,
+@@ -53,6 +55,10 @@ impl WorkerContract {
+                 Some(&record_store::AUTHORITY)
+             }
+             Self::RecordStore(_) => None,
++            #[cfg(feature = "private-opaque-record-store")]
++            Self::OpaqueSqlite => (slot == record_store::SLOT
++                && version == record_store::CONTRACT_VERSION)
++                .then_some(&record_store::AUTHORITY),
+             Self::Unary(authority) => (slot == authority.slot
+                 && version == authority.contract_version)
+                 .then_some(authority),
+@@ -226,6 +232,26 @@ fn run_fixed_record_store(
+     )
+ }
+ 
++/// Separate private launch mode; never selected by SDK run or a v1 worker.
++#[cfg(feature = "private-opaque-record-store")]
++#[doc(hidden)]
++pub fn run_sqlite_opaque_record_store(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    anyhow::ensure!(
++        std::env::var_os(record_store::INTERNAL_WORKER_ENV).as_deref()
++            == Some(std::ffi::OsStr::new(record_store::opaque::WORKER_CONTROL)),
++        "opaque-result worker requires its exact private launch mode"
++    );
++    serve_worker(
++        std::io::BufReader::new(std::io::stdin()),
++        std::io::stdout(),
++        ComponentTransportConfig::from_environment()?,
++        WorkerContract::OpaqueSqlite,
++        factory,
++    )
++}
++
+ #[cfg(feature = "local-aggregate-lab")]
+ #[doc(hidden)]
+ pub fn run_local_aggregate(
+@@ -665,6 +691,18 @@ fn validate_initialize(
+             "record store worker requires one exact callback-free export"
+         );
+     }
++    #[cfg(feature = "private-opaque-record-store")]
++    if contract == WorkerContract::OpaqueSqlite {
++        let [export] = &binding.exports[..] else {
++            bail!("opaque-result worker requires one private export");
++        };
++        anyhow::ensure!(
++            export.module_id == record_store::MODULE_ID && export.host_features.is_empty(),
++            "opaque-result worker requires an exact callback-free SQLite export"
++        );
++        let config = record_store::opaque::Init::deserialize(&export.module_config)?;
++        config.validate()?;
++    }
+     #[cfg(feature = "local-aggregate-lab")]
+     if contract == WorkerContract::LocalAggregate {
+         use proteus_contracts::aggregate_lab::{FEATURE, MODULE_ID};
+@@ -863,3 +901,66 @@ mod fixed_record_store_tests {
+         }
+     }
+ }
++
++#[cfg(all(test, feature = "private-opaque-record-store"))]
++#[test]
++fn opaque_sqlite_init_is_separate_from_v1_and_standard_workers() {
++    use record_store::{RecordStoreFormat, opaque};
++    use serde_json::json;
++    let uuid = |n: u32| format!("00000000-0000-0000-0000-{n:012}");
++    let config = json!({
++        "format": opaque::Format::SqliteV2,
++        "scope": uuid(1),
++        "mode": "open_existing",
++        "binding": {
++            "log_id": uuid(2),
++            "execution_id": uuid(3),
++            "generation": uuid(4),
++            "admission": {"record_id": uuid(5), "operation_id": uuid(6)},
++            "completion": {"record_id": uuid(7), "operation_id": uuid(8)}
++        }
++    });
++    let export = ProcessComponentExportInitialize::new(
++        record_store::SLOT,
++        record_store::MODULE_ID,
++        record_store::CONTRACT_VERSION,
++        record_store::AUTHORITY.composition,
++        config,
++        Vec::<String>::new(),
++    );
++    let bind = |value| ProcessComponentInitialize::new("opaque-fixture", [value]);
++    assert!(validate_initialize(&bind(export.clone()), WorkerContract::OpaqueSqlite).is_ok());
++    assert!(validate_initialize(&bind(export.clone()), WorkerContract::Standard).is_err());
++    for format in [
++        RecordStoreFormat::SqliteAggregateV1,
++        RecordStoreFormat::SqliteExecutionLogV1,
++        RecordStoreFormat::JsonlAggregateV1,
++        RecordStoreFormat::JsonlExecutionLogV1,
++    ] {
++        assert!(
++            validate_initialize(&bind(export.clone()), WorkerContract::RecordStore(format))
++                .is_err()
++        );
++        let mut legacy_config = export.clone();
++        legacy_config.module_config = json!({"format": format});
++        assert!(validate_initialize(&bind(legacy_config), WorkerContract::OpaqueSqlite).is_err());
++    }
++    let mut overprivileged = export.clone();
++    overprivileged.host_features = vec!["extra".into()];
++    assert!(validate_initialize(&bind(overprivileged), WorkerContract::OpaqueSqlite).is_err());
++    assert!(
++        validate_initialize(
++            &ProcessComponentInitialize::new("opaque-fixture", [export.clone(), export]),
++            WorkerContract::OpaqueSqlite,
++        )
++        .is_err()
++    );
++    let authority = WorkerContract::OpaqueSqlite
++        .authority(record_store::SLOT, record_store::CONTRACT_VERSION)
++        .unwrap();
++    assert_eq!(
++        authority.module_methods,
++        &[record_store::APPEND_ACCEPTED, record_store::ACCEPTED]
++    );
++    assert!(authority.host_methods.is_empty() && authority.host_features.is_empty());
++}
