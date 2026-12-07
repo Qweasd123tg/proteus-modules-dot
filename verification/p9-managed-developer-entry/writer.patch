@@ -1,0 +1,503 @@
+diff --git a/src/catalog/install.rs b/src/catalog/install.rs
+index 7280032..76377b5 100755
+--- a/src/catalog/install.rs
++++ b/src/catalog/install.rs
+@@ -7,6 +7,8 @@ pub use plugin::{ZipImport, import_zip};
+ 
+ use std::path::Path;
+ 
++#[cfg(test)]
++use anyhow::Context as _;
+ use anyhow::{Result, ensure};
+ use proteus_contracts::domain::ConfiguredMcpServerConfig;
+ 
+@@ -14,7 +16,11 @@ use super::{
+     Installed, Locations, Source, Target, key,
+     schema::{self, Catalog, Entry, Kind},
+ };
+-use crate::{packages::Contents, settings::Draft};
++use crate::{
++    declarative::package::{UiDestination, publish_ui},
++    packages::Contents,
++    settings::Draft,
++};
+ 
+ pub fn receipt<'a>(
+     installed: &'a [Installed],
+@@ -56,6 +62,146 @@ pub fn prepare(
+     previous: Option<&Installed>,
+     profile: &Path,
+     taken_extensions: &[String],
++) -> Result<Installed> {
++    prepare_with_ui(
++        locations,
++        source,
++        catalog,
++        entry,
++        previous,
++        profile,
++        taken_extensions,
++        |root, id, files, replace| {
++            publish_ui(files, id, UiDestination::Legacy { root, replace }).map(drop)
++        },
++    )
++}
++
++#[cfg(test)]
++pub(crate) struct ManagedReceipt {
++    /// Existing serialized record stays logical; this additional binding is
++    /// deliberately in-memory for the opt-in experiment.
++    pub(crate) receipt: Installed,
++    generation: std::path::PathBuf,
++}
++
++#[cfg(test)]
++impl ManagedReceipt {
++    /// Explicit adoption of an already selected local generation in this
++    /// experiment. Never silently rebind an existing receipt to a new one.
++    pub(crate) fn adopt_selected(
++        receipt: Installed,
++        change: &crate::declarative::managed_ui_writer::Change<'_>,
++    ) -> Result<Self> {
++        Self::check_slot(&receipt, change)?;
++        let generation = change
++            .selected_physical()
++            .ok_or_else(|| anyhow::anyhow!("no generation selected"))?;
++        Ok(Self {
++            receipt,
++            generation,
++        })
++    }
++
++    fn check_slot(
++        receipt: &Installed,
++        change: &crate::declarative::managed_ui_writer::Change<'_>,
++    ) -> Result<()> {
++        ensure!(
++            receipt.kind == Kind::ClientExtension
++                && receipt.profile.is_none()
++                && receipt.entry == change.id()
++                && matches!(&receipt.target, Target::Folder { path } if path == &change.logical()),
++            "catalog receipt does not own this extension slot"
++        );
++        Ok(())
++    }
++
++    fn check_selection(
++        &self,
++        change: &crate::declarative::managed_ui_writer::Change<'_>,
++    ) -> Result<()> {
++        Self::check_slot(&self.receipt, change)?;
++        ensure!(
++            change.selected_physical().as_deref() == Some(self.generation.as_path()),
++            "catalog receipt belongs to another generation"
++        );
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn prepare_managed(
++    locations: &Locations,
++    source: &Source,
++    catalog: &Catalog,
++    entry: &Entry,
++    previous: Option<&ManagedReceipt>,
++    profile: &Path,
++    taken_extensions: &[String],
++    change: &crate::declarative::managed_ui_writer::Change<'_>,
++) -> Result<ManagedReceipt> {
++    ensure!(
++        entry.kind == Kind::ClientExtension
++            && entry.id == change.id()
++            && change.root() == locations.extensions,
++        "managed writer does not own this extension root"
++    );
++    if let Some(old) = previous {
++        ensure!(
++            old.receipt.source == *source,
++            "catalog source differs from the receipt"
++        );
++        old.check_selection(change)?;
++    }
++    let mut generation = None;
++    let receipt = prepare_with_ui(
++        locations,
++        source,
++        catalog,
++        entry,
++        previous.map(|previous| &previous.receipt),
++        profile,
++        taken_extensions,
++        |_, id, files, replace| {
++            ensure!(
++                replace == change.replaces(),
++                "catalog receipt and snapshot disagree"
++            );
++            generation = Some(publish_ui(files, id, UiDestination::Managed(change))?);
++            Ok(())
++        },
++    )?;
++    let generation = generation.context("no UI generation published")?;
++    Ok(ManagedReceipt {
++        receipt,
++        generation,
++    })
++}
++
++#[cfg(test)]
++pub(crate) fn remove_managed(
++    locations: &Locations,
++    installed: &ManagedReceipt,
++    change: &crate::declarative::managed_ui_writer::Change<'_>,
++) -> Result<()> {
++    ensure!(
++        change.root() == locations.extensions,
++        "managed writer does not own this extension root"
++    );
++    installed.check_selection(change)?;
++    crate::declarative::package::remove_managed(change)
++}
++
++fn prepare_with_ui(
++    locations: &Locations,
++    source: &Source,
++    catalog: &Catalog,
++    entry: &Entry,
++    previous: Option<&Installed>,
++    profile: &Path,
++    taken_extensions: &[String],
++    publish_extension: impl FnOnce(&Path, &str, &Contents, bool) -> Result<()>,
+ ) -> Result<Installed> {
+     let entry = if entry.source.is_some() {
+         catalog
+@@ -144,9 +290,7 @@ pub fn prepare(
+             // An existing immutable plugin version may only be reused by its receipt.
+             if !(entry.kind == Kind::AgentPlugin && managed && path.exists()) {
+                 if entry.kind == Kind::ClientExtension {
+-                    files.install_checked(root, &id, managed, |dir| {
+-                        crate::declarative::manifest::load(dir).map(|_| ())
+-                    })?;
++                    publish_extension(root, &id, &files, managed)?;
+                 } else {
+                     files.install(root, &id, managed)?;
+                 }
+diff --git a/src/declarative/managed_ui_writer.rs b/src/declarative/managed_ui_writer.rs
+new file mode 100644
+index 0000000..e056f72
+--- /dev/null
++++ b/src/declarative/managed_ui_writer.rs
+@@ -0,0 +1,167 @@
++//! Opt-in writer for an isolated, newly allocated test root. No migration,
++//! default activation or reclamation. Every mutation checks its captured selection.
++use std::{
++    fs,
++    io::ErrorKind,
++    os::unix::fs::{OpenOptionsExt, symlink},
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context as _, Result, ensure};
++
++use crate::packages::Contents;
++
++use super::manifest::{MANAGED_GENERATION_PREFIX, generation_target, valid_id};
++
++pub(crate) struct Writer {
++    root: PathBuf,
++}
++
++impl Writer {
++    /// Allocate a fresh owned child, never open or adopt an existing profile.
++    pub(crate) fn new_isolated(parent: &Path) -> Result<Self> {
++        let root = parent
++            .canonicalize()?
++            .join(format!("proteus-managed-ui-{}", uuid::Uuid::new_v4()));
++        fs::create_dir(&root)?;
++        Ok(Self { root })
++    }
++
++    pub(crate) fn root(&self) -> &Path {
++        &self.root
++    }
++
++    pub(crate) fn capture(&self, id: &str) -> Result<Change<'_>> {
++        ensure!(valid_id(id), "invalid extension id");
++        Ok(Change {
++            writer: self,
++            id: id.to_owned(),
++            expected: self.active(id)?,
++        })
++    }
++
++    fn active(&self, id: &str) -> Result<Option<PathBuf>> {
++        match fs::read_link(self.root.join(id)) {
++            Ok(target) => {
++                let parent = generation_target(&target, id).context("invalid managed pointer")?;
++                ensure!(
++                    self.root
++                        .join(&parent)
++                        .symlink_metadata()?
++                        .file_type()
++                        .is_dir()
++                        && self
++                            .root
++                            .join(&target)
++                            .symlink_metadata()?
++                            .file_type()
++                            .is_dir(),
++                    "invalid managed generation"
++                );
++                Ok(Some(target))
++            }
++            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
++            Err(error) => Err(error.into()), // never adopt real settings/legacy dirs
++        }
++    }
++
++    fn lock(&self) -> Result<fs::File> {
++        let guard = fs::OpenOptions::new()
++            .create(true)
++            .truncate(false)
++            .read(true)
++            .write(true)
++            .open(self.root.join(".proteus-ui-generation.lock"))?;
++        guard.lock()?;
++        Ok(guard)
++    }
++}
++
++pub(crate) struct Change<'a> {
++    writer: &'a Writer,
++    id: String,
++    expected: Option<PathBuf>,
++}
++
++impl Change<'_> {
++    pub(crate) fn root(&self) -> &Path {
++        self.writer.root()
++    }
++    pub(crate) fn id(&self) -> &str {
++        &self.id
++    }
++    pub(crate) fn logical(&self) -> PathBuf {
++        self.root().join(self.id())
++    }
++    pub(crate) fn replaces(&self) -> bool {
++        self.expected.is_some()
++    }
++    pub(crate) fn selected_physical(&self) -> Option<PathBuf> {
++        self.expected
++            .as_ref()
++            .map(|relative| self.root().join(relative))
++    }
++
++    fn assert_current(&self) -> Result<()> {
++        ensure!(
++            self.writer.active(self.id())? == self.expected,
++            "stale extension selection"
++        );
++        Ok(())
++    }
++
++    pub(super) fn publish(
++        &self,
++        id: &str,
++        files: &Contents,
++        validate: impl FnOnce(&Path) -> Result<()>,
++    ) -> Result<PathBuf> {
++        ensure!(
++            id == self.id(),
++            "extension id differs from the captured slot"
++        );
++        let version = format!("{MANAGED_GENERATION_PREFIX}{}", uuid::Uuid::new_v4());
++        let parent = self.root().join(&version);
++        let relative = Path::new(&version).join(id);
++        fs::create_dir(&parent)?;
++        let publication = (|| {
++            files.install_checked(&parent, id, false, validate)?;
++            // Sibling of the validated package, never taken from its archive.
++            // A launcher may hold this generation's inode through worker exit.
++            fs::OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .mode(0o600)
++                .open(parent.join(".lease"))?;
++            let _guard = self.writer.lock()?;
++            self.assert_current()?;
++            let logical = self.logical();
++            if self.replaces() {
++                let staged = self
++                    .root()
++                    .join(format!(".proteus-ui-switch-{}", uuid::Uuid::new_v4()));
++                symlink(&relative, &staged)?;
++                if let Err(error) = fs::rename(&staged, &logical) {
++                    let _ = fs::remove_file(&staged);
++                    return Err(error.into());
++                }
++            } else {
++                symlink(&relative, &logical)?;
++            }
++            Ok(self.root().join(&relative))
++        })();
++        if publication.is_err() {
++            // Only the never-published attempt may be reclaimed here.
++            let _ = fs::remove_dir_all(&parent);
++        }
++        publication
++    }
++
++    pub(crate) fn withdraw(&self) -> Result<()> {
++        ensure!(self.replaces(), "no selected version to remove");
++        let _guard = self.writer.lock()?;
++        self.assert_current()?;
++        fs::remove_file(self.logical())?;
++        Ok(())
++    }
++}
+diff --git a/src/declarative/manifest.rs b/src/declarative/manifest.rs
+index e8ed6ca..9bfc6a0 100755
+--- a/src/declarative/manifest.rs
++++ b/src/declarative/manifest.rs
+@@ -12,7 +12,7 @@ use super::badge_place::BadgePlace;
+ 
+ pub const MANIFEST: &str = "extension.json";
+ const TAGS: &str = "org.proteus/tags";
+-const MANAGED_GENERATION_PREFIX: &str = ".proteus-ui-generation-";
++pub(super) const MANAGED_GENERATION_PREFIX: &str = ".proteus-ui-generation-";
+ 
+ #[derive(Clone, Debug, Deserialize, PartialEq)]
+ #[serde(deny_unknown_fields)]
+@@ -404,7 +404,7 @@ fn discover_with<T>(
+     (installed, problems, user.then_some(claimed))
+ }
+ 
+-fn generation_target(target: &Path, id: &str) -> Option<PathBuf> {
++pub(super) fn generation_target(target: &Path, id: &str) -> Option<PathBuf> {
+     if !valid_id(id) {
+         return None;
+     }
+@@ -717,7 +717,7 @@ pub fn valid_language(language: &str) -> bool {
+         })
+ }
+ 
+-fn valid_id(id: &str) -> bool {
++pub(super) fn valid_id(id: &str) -> bool {
+     !id.is_empty()
+         && id.len() <= 48
+         && id
+diff --git a/src/declarative/mod.rs b/src/declarative/mod.rs
+index f1f4ba3..9619942 100755
+--- a/src/declarative/mod.rs
++++ b/src/declarative/mod.rs
+@@ -21,3 +21,7 @@ pub mod session;
+ pub mod svg;
+ pub mod tree;
+ pub mod widget;
++
++// Only the native experimental harness may create a managed UI root.
++#[cfg(test)]
++pub(crate) mod managed_ui_writer;
+diff --git a/src/declarative/package.rs b/src/declarative/package.rs
+index bd83db4..b09236d 100755
+--- a/src/declarative/package.rs
++++ b/src/declarative/package.rs
+@@ -25,27 +25,86 @@ fn install_bytes(root: &Path, bytes: &[u8], taken: &[&str]) -> Result<Manifest>
+ }
+ 
+ fn install_contents(root: &Path, files: Contents, taken: &[&str]) -> Result<Manifest> {
++    install_with(files, taken, |id, files| {
++        let existing = root.join(id);
++        let replace = existing.exists();
++        if replace {
++            let previous = parse(&std::fs::read_to_string(existing.join(MANIFEST))?)?;
++            ensure!(
++                previous.id == id,
++                "Существующая папка не принадлежит этому расширению"
++            );
++        }
++        publish_ui(files, id, UiDestination::Legacy { root, replace }).map(drop)
++    })
++}
++
++fn install_with(
++    files: Contents,
++    taken: &[&str],
++    publish: impl FnOnce(&str, &Contents) -> Result<()>,
++) -> Result<Manifest> {
+     let manifest = parse(files.text(MANIFEST)?)?;
+     ensure!(
+         !taken.contains(&manifest.id.as_str()),
+         "Расширение `{}` уже установлено или его имя занято",
+         manifest.id
+     );
+-    let existing = root.join(&manifest.id);
+-    let replace = existing.exists();
+-    if replace {
+-        let previous = parse(&std::fs::read_to_string(existing.join(MANIFEST))?)?;
+-        ensure!(
+-            previous.id == manifest.id,
+-            "Существующая папка не принадлежит этому расширению"
+-        );
+-    }
+-    files.install_checked(root, &manifest.id, replace, |dir| {
+-        super::manifest::load(dir).map(|_| ())
+-    })?;
++    publish(&manifest.id, &files)?;
+     Ok(manifest)
+ }
+ 
++pub(crate) enum UiDestination<'a> {
++    Legacy {
++        root: &'a Path,
++        replace: bool,
++    },
++    #[cfg(test)]
++    Managed(&'a super::managed_ui_writer::Change<'a>),
++}
++
++/// Both archive and catalog publishing use the same manifest and path rules.
++/// Returns the physical package written; a catalog receipt remains logical.
++pub(crate) fn publish_ui(
++    files: &Contents,
++    id: &str,
++    destination: UiDestination<'_>,
++) -> Result<std::path::PathBuf> {
++    let validate = |dir: &Path| super::manifest::load(dir).map(drop);
++    match destination {
++        UiDestination::Legacy { root, replace } => {
++            files.install_checked(root, id, replace, validate)
++        }
++        #[cfg(test)]
++        UiDestination::Managed(change) => change.publish(id, files, validate),
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn install_managed_archive(
++    change: &super::managed_ui_writer::Change<'_>,
++    archive: &Path,
++    taken: &[&str],
++) -> Result<Manifest> {
++    install_managed_contents(change, Contents::zip(archive)?, taken)
++}
++
++#[cfg(test)]
++pub(crate) fn install_managed_contents(
++    change: &super::managed_ui_writer::Change<'_>,
++    files: Contents,
++    taken: &[&str],
++) -> Result<Manifest> {
++    install_with(files, taken, |id, files| {
++        publish_ui(files, id, UiDestination::Managed(change)).map(drop)
++    })
++}
++
++#[cfg(test)]
++pub(crate) fn remove_managed(change: &super::managed_ui_writer::Change<'_>) -> Result<()> {
++    change.withdraw()
++}
++
+ /// Deletes the folder of an installed extension.
+ pub fn remove(root: &Path, id: &str) -> Result<()> {
+     remove_with(root, id, || ())
