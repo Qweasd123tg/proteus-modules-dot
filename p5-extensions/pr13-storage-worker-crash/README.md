@@ -1,0 +1,7 @@
+# P5 / PR13: durable metadata receipts across a real worker restart
+
+Test-only change to Modules `components/session-storage-module/tests/process.rs`, exact source blob `941fd02debcd9c016c85e14dbb1b02b03eb8c956` → `bbf788c6575f21f3b54ebbd02a68f89d29e9abd6`. Patch SHA-256 `b55d91de993128ad7abde106970378f51ecc046fe5cf71e2bce65767b26e4ed6`. Checked format and forward/reverse application.
+
+For each stock SessionStorage/v2 export (JSONL, SQLite), the test writes A, reads only the first byte of the worker reply, kills and waits for that process, then uses a new one. With a fresh lease it writes B and retries the exact A operation; A's historical receipt comes back but current metadata stays B. Stale lease and altered precondition reject, and history revision is unchanged. Both exports share the same metadata sidecar; this is not two different durability mechanisms. Not a power-failure test or a claim that Core persists the metadata retry intent.
+
+Native Rust test file: 4/4, including the new two-backend test. Compiled directly with Rust 1.95.0 using pinned cached normal dependency rlibs. Real worker binary from ordinary storage-only tree `514a470985cd13473e3a8b7d5d915c087f1f8f01` using Core dependency tree `9989b11fda8fa8e14eb35fa0f5c88756af50f479`. Worker SHA-256 `9009daf701a26b1268f14de3fafc283725f29fb02129bb9e2aefce78a97b6199`. Package test equivalent: `cargo test --locked -p proteus-session-storage-module --test process` on the coherent Modules workspace.
