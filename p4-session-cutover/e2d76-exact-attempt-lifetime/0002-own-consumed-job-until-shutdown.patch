@@ -1,0 +1,142 @@
+diff --git a/crates/proteus-core/src/app_server/http/mixed_write_job.rs b/crates/proteus-core/src/app_server/http/mixed_write_job.rs
+new file mode 100644
+index 0000000..c61f434
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/mixed_write_job.rs
+@@ -0,0 +1,136 @@
++//! Lifetime of one already-consumed mixed-listener write attempt.
++//! This type owns work, not an admission or permission. Only use it after
++//! validating the exact target, payload and the independent one-shot arm.
++use std::future::Future;
++
++use anyhow::{Context as _, Result, ensure};
++use serde_json::Value;
++use tokio::{
++    sync::{Mutex, oneshot},
++    task::JoinHandle,
++};
++
++#[derive(Default)]
++pub(super) struct MixedWriteJob {
++    state: Mutex<State>,
++}
++
++#[derive(Default)]
++struct State {
++    closed: bool,
++    join_failed: bool,
++    task: Option<JoinHandle<()>>,
++}
++
++impl MixedWriteJob {
++    /// Register under the listener before waiting for the HTTP reply. Once
++    /// registered, dropping its receiver does not cancel the attempt. The
++    /// future must settle its worker and return only then, including errors.
++    pub(super) async fn start(
++        &self,
++        work: impl Future<Output = Result<Value>> + Send + 'static,
++    ) -> Result<oneshot::Receiver<Result<Value>>> {
++        let mut state = self.state.lock().await;
++        ensure!(
++            !state.closed && state.task.is_none(),
++            "selected write job unavailable"
++        );
++        let (out, pending) = oneshot::channel();
++        state.task = Some(tokio::spawn(async move {
++            let result = work.await;
++            // HTTP disconnect is not a failure of an already committed write.
++            let _ = out.send(result);
++        }));
++        Ok(pending)
++    }
++
++    /// The owner must await this before releasing the listener or its paired
++    /// installation. Closing admission and taking ownership are serialized.
++    /// If a shutdown waiter disappears, the join handle remains in State so
++    /// another waiter can still observe completion.
++    pub(super) async fn close_and_join(&self) -> Result<()> {
++        let mut state = self.state.lock().await;
++        state.closed = true;
++        if let Some(task) = state.task.as_mut() {
++            let finished = task.await;
++            state.task = None;
++            state.join_failed = finished.is_err();
++            finished.context("selected write job stopped unexpectedly")?;
++        }
++        ensure!(
++            !state.join_failed,
++            "selected write job stopped unexpectedly"
++        );
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    };
++    use tokio::time::{Duration, timeout};
++
++    #[tokio::test]
++    async fn disconnected_waiter_does_not_restart_or_cancel_write() {
++        let owner = MixedWriteJob::default();
++        let writes = Arc::new(AtomicUsize::new(0));
++        let expected = writes.clone();
++        let (release, wait) = oneshot::channel();
++        let pending = owner
++            .start(async move {
++                wait.await?;
++                expected.fetch_add(1, Ordering::SeqCst);
++                Ok(Value::Null)
++            })
++            .await
++            .unwrap();
++        drop(pending);
++        assert!(owner.start(async { Ok(Value::Null) }).await.is_err());
++        release.send(()).unwrap();
++        owner.close_and_join().await.unwrap();
++        assert_eq!(writes.load(Ordering::SeqCst), 1);
++        assert!(owner.start(async { Ok(Value::Null) }).await.is_err());
++    }
++
++    #[tokio::test]
++    async fn cancelled_shutdown_waiter_leaves_join_owned() {
++        let owner = MixedWriteJob::default();
++        let (started, running) = oneshot::channel();
++        let (release, wait) = oneshot::channel();
++        let pending = owner
++            .start(async move {
++                started.send(()).unwrap();
++                wait.await?;
++                Ok(Value::Bool(true))
++            })
++            .await
++            .unwrap();
++        running.await.unwrap();
++        assert!(
++            timeout(Duration::from_millis(5), owner.close_and_join())
++                .await
++                .is_err()
++        );
++        assert!(owner.start(async { Ok(Value::Null) }).await.is_err());
++        release.send(()).unwrap();
++        owner.close_and_join().await.unwrap();
++        assert_eq!(pending.await.unwrap().unwrap(), Value::Bool(true));
++    }
++
++    #[tokio::test]
++    async fn panic_closes_reply_and_is_not_a_successful_join() {
++        let owner = MixedWriteJob::default();
++        let pending = owner
++            .start(async { panic!("synthetic write lost its result") })
++            .await
++            .unwrap();
++        assert!(pending.await.is_err());
++        assert!(owner.close_and_join().await.is_err());
++        assert!(owner.close_and_join().await.is_err());
++        assert!(owner.start(async { Ok(Value::Null) }).await.is_err());
++    }
++}
