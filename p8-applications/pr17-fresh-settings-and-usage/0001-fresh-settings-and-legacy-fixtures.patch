@@ -1,0 +1,304 @@
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index 0b294274c1c470023e2ce123026114a91bbf8bd3..e52907d877489a72749782efedf79cad402705aa 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -912,7 +912,9 @@ impl AgentAppServer {
+         }
+         let runtime = Arc::new(builder.build_async().await?);
+         let fresh_http_session = selection_is_new && defer_fresh_session;
+-        if fresh_http_session && let Some(store) = runtime.session_store() {
++        // Fresh stores only have a locator until the first writer. Buffer their
++        // settings before restore regardless of how the transport projects startup.
++        if selection_is_new && let Some(store) = runtime.session_store() {
+             store.defer_new_session_metadata().await;
+         }
+         #[cfg(feature = "memory-diagnostics")]
+diff --git a/crates/proteus-core/src/app_server/http/tests/commands.rs b/crates/proteus-core/src/app_server/http/tests/commands.rs
+index b3d75c90cd0d613d0ce559277f0d30f8011fddb2..aab6f0f2abeaf62f756c8b0c258671094f6ee990 100644
+--- a/crates/proteus-core/src/app_server/http/tests/commands.rs
++++ b/crates/proteus-core/src/app_server/http/tests/commands.rs
+@@ -501,6 +501,7 @@ async fn route_pending_returns_current_pending_requests_with_auth_and_cors() {
+ async fn dedicated_setters_match_addressed_request_responses() {
+     let (state, server, _workspace) = test_state().await;
+     let session_dir = server.session_dir_path().unwrap();
++    assert!(!session_dir.exists());
+     let addressed_request = session_uri("/request", &server);
+     for (route, field, command, value, accepted) in [
+         ("/mode", "mode", "set_permission_mode", json!("plan"), true),
+@@ -552,7 +553,11 @@ async fn dedicated_setters_match_addressed_request_responses() {
+         assert_eq!(alias, response_bytes(canonical).await, "{route}");
+         let output: Value = serde_json::from_slice(&alias).unwrap();
+         assert_eq!(output["id"], "parity-fixture");
+-        assert_eq!(output["ok"], accepted);
++        assert_eq!(output["ok"], accepted, "{route} ({command}): {output}");
++        assert!(
++            !session_dir.exists(),
++            "{route} must not materialize the draft"
++        );
+         if accepted {
+             let payload = &output["output"];
+             assert_eq!(payload.get(field), Some(&value), "{command}");
+diff --git a/crates/proteus-core/src/app_server/session_selection/tests.rs b/crates/proteus-core/src/app_server/session_selection/tests.rs
+index 5b4873d79109fcc806d598e8f2565fab57737c5e..af2c35e83aa3ba15617c1e7ccbbb03746e73e176 100644
+--- a/crates/proteus-core/src/app_server/session_selection/tests.rs
++++ b/crates/proteus-core/src/app_server/session_selection/tests.rs
+@@ -77,41 +77,192 @@ async fn resume(root: &Path, cwd: &Path, dir: PathBuf) -> super::super::AppServe
+     .unwrap()
+ }
+ 
++async fn seed_saved_history(handle: &super::super::AppServerHandle) {
++    handle
++        .runtime
++        .session_store()
++        .unwrap()
++        .append_history(
++            crate::domain::new_thread_id(),
++            None,
++            &[crate::model_standard::CanonicalMessage::text(
++                crate::model_standard::MessageRole::User,
++                "already saved fixture",
++            )],
++        )
++        .await
++        .unwrap();
++}
++
+ #[tokio::test]
+-async fn unsent_model_and_reasoning_survive_handle_recreation_without_journal_writes() {
++async fn explicit_resume_keeps_an_existing_metadata_only_session_readable() {
++    use crate::contracts::{SessionStorageRequest as Request, SessionStorageResponse as Response};
++
+     let root = tempfile::tempdir().unwrap();
+     let cwd = tempfile::tempdir().unwrap();
+-    let first = launch(root.path(), cwd.path()).await;
++    let path = root.path().join("config.toml");
++    let config = crate::test_model::config();
++    let storage = crate::core::configured_session_storage(&config, cwd.path()).unwrap();
++    let session_id = crate::domain::new_session_id();
++    let Response::Session { descriptor } = storage
++        .execute(Request::Create {
++            config_root: root.path().canonicalize().unwrap(),
++            workspace_path: cwd.path().canonicalize().unwrap(),
++            session_id,
++            parent_session_id: None,
++        })
++        .await
++        .unwrap()
++    else {
++        panic!("expected a session locator");
++    };
++    let dir = descriptor.local_path.clone().unwrap();
++    let journal = descriptor.record_location.clone().unwrap();
++    let Response::Writer { lease, .. } = storage
++        .execute(Request::AcquireWriter {
++            session: descriptor.session,
++        })
++        .await
++        .unwrap()
++    else {
++        panic!("expected an admitted writer");
++    };
++    let selection = Selection {
++        version: 1,
++        binding: binding(&config, &path).unwrap().unwrap(),
++        model: ModelRef::new("fake", "saved-legacy-choice"),
++        reasoning: ReasoningConfig::new(Some("high".into()), false),
++    };
++    assert!(matches!(
++        storage
++            .execute(Request::CompareExchangeMetadata {
++                lease: lease.clone(),
++                operation_id: uuid::Uuid::new_v4(),
++                key: FILE.into(),
++                expected_etag: None,
++                value: Some(serde_json::to_value(&selection).unwrap()),
++            })
++            .await
++            .unwrap(),
++        Response::Metadata { document: Some(_) }
++    ));
++    storage
++        .execute(Request::ReleaseWriter { lease })
++        .await
++        .unwrap();
++    assert!(dir.is_dir() && !journal.exists());
++    drop(storage);
++
++    let restored = resume(root.path(), cwd.path(), dir).await;
++    assert_eq!(restored.session_id(), session_id);
++    assert_eq!(restored.runtime.model_ref().await, Some(selection.model));
++    assert_eq!(restored.runtime.reasoning().await, selection.reasoning);
++    assert!(restored.runtime.history().await.unwrap().is_empty());
++    assert!(!journal.exists());
++    restored.shutdown().await;
++}
++
++#[tokio::test]
++async fn fresh_headless_settings_promote_on_first_message_without_saving_empty_chat() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let path = root.path().join("config.toml");
++    let mut config = crate::test_model::config();
++    config.modules.workflow = Some("coding.single_loop".into());
++    config.modules.context = Some("simple".into());
++    config.modules.policy = Some("allow_all".into());
++    config.agent_control.surface = crate::core::AgentControlSurface::None;
++    config.tools.enabled.clear();
++    config.components.insert(
++        "reference-workflow".into(),
++        serde_json::from_value(serde_json::json!({
++            "command": crate::test_model::reference_module(),
++            "exports": {
++                "workflow": {"coding.single_loop": {}},
++                "context": {"simple": {}},
++                "policy": {"allow_all": {}}
++            }
++        }))
++        .unwrap(),
++    );
++    let first = AgentAppServer::launch(config.clone(), cwd.path().into(), Some(&path))
++        .await
++        .unwrap();
++    let abandoned = first.session_dir_path().unwrap();
++    assert!(!abandoned.exists());
+     first.set_model_name("remember-this".into()).await.unwrap();
+     first
+         .set_reasoning_effort(Some("high".into()))
+         .await
+         .unwrap();
+     let reasoning = first.runtime.reasoning().await;
+-    let dir = first.session_dir_path().unwrap();
+     assert!(
+-        !first
+-            .runtime
++        !abandoned.exists(),
++        "settings alone must not materialize a chat"
++    );
++    first.shutdown().await;
++    drop(first);
++
++    // Profile last-use can be restored, but the unsent chat has no saved identity.
++    assert!(
++        AgentAppServer::launch_resumed(
++            config.clone(),
++            cwd.path().into(),
++            Some(&path),
++            abandoned.clone(),
++        )
++        .await
++        .is_err()
++    );
++    let next = AgentAppServer::launch(config.clone(), cwd.path().into(), Some(&path))
++        .await
++        .unwrap();
++    let dir = next.session_dir_path().unwrap();
++    assert_ne!(dir, abandoned);
++    assert_eq!(
++        next.runtime.model_ref().await.unwrap().model,
++        "remember-this"
++    );
++    assert_eq!(next.runtime.reasoning().await, reasoning);
++
++    next.set_model_name("first-message-model".into())
++        .await
++        .unwrap();
++    next.set_reasoning_enabled(false).await.unwrap();
++    next.set_permission_mode(crate::domain::PermissionMode::Plan)
++        .await
++        .unwrap();
++    assert!(!dir.exists(), "changing settings keeps the session a draft");
++    let output = next
++        .send_user_message("first saved message".into())
++        .await
++        .unwrap();
++    assert!(output.text.contains("Fake final answer."), "{output:?}");
++    assert!(
++        next.runtime
+             .session_store()
+             .unwrap()
+             .journal_path()
+-            .exists()
++            .is_file()
+     );
+-    first.shutdown().await;
+-    drop(first);
+-    let restored = resume(root.path(), cwd.path(), dir).await;
++    assert!(!abandoned.exists());
++    next.shutdown().await;
++    drop(next);
++
++    let restored = AgentAppServer::launch_resumed(config, cwd.path().into(), Some(&path), dir)
++        .await
++        .unwrap();
+     assert_eq!(
+         restored.runtime.model_ref().await.unwrap().model,
+-        "remember-this"
++        "first-message-model"
++    );
++    assert!(!restored.runtime.reasoning().await.is_enabled());
++    assert_eq!(
++        restored.permission_mode().await,
++        crate::domain::PermissionMode::Plan
+     );
+-    assert_eq!(restored.runtime.reasoning().await, reasoning);
+-    restored.set_reasoning_enabled(false).await.unwrap();
+-    let dir = restored.session_dir_path().unwrap();
++    assert_eq!(restored.runtime.history().await.unwrap().len(), 2);
+     restored.shutdown().await;
+-    drop(restored);
+-    let disabled = resume(root.path(), cwd.path(), dir).await;
+-    assert!(!disabled.runtime.reasoning().await.is_enabled());
+-    disabled.shutdown().await;
+ }
+ 
+ #[tokio::test]
+@@ -277,6 +428,8 @@ async fn existing_chats_are_independent_and_only_new_chat_inherits_last_choice()
+     );
+     let second_dir = second.session_dir_path().unwrap();
+     second.set_model_name("second-model".into()).await.unwrap();
++    seed_saved_history(&first).await;
++    seed_saved_history(&second).await;
+     first.shutdown().await;
+     second.shutdown().await;
+     drop(first);
+@@ -306,15 +459,7 @@ async fn existing_chat_without_sidecar_uses_profile_baseline_not_global_last() {
+     let root = tempfile::tempdir().unwrap();
+     let cwd = tempfile::tempdir().unwrap();
+     let old = launch(root.path(), cwd.path()).await;
+-    old.runtime
+-        .session_store()
+-        .unwrap()
+-        .write_metadata(
+-            "test-materialized.json",
+-            serde_json::json!({"materialized": true}),
+-        )
+-        .await
+-        .unwrap();
++    seed_saved_history(&old).await;
+     let old_dir = old.session_dir_path().unwrap();
+     old.shutdown().await;
+     drop(old);
+@@ -367,6 +512,7 @@ async fn selection_metadata_never_hides_corrupt_canonical_history() {
+     let cwd = tempfile::tempdir().unwrap();
+     let handle = launch(root.path(), cwd.path()).await;
+     handle.set_model_name("saved".into()).await.unwrap();
++    seed_saved_history(&handle).await;
+     let dir = handle.session_dir_path().unwrap();
+     let journal = handle.runtime.session_store().unwrap().journal_path();
+     handle.shutdown().await;
+@@ -443,6 +589,7 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
+             .set_reasoning_effort(Some("high".into()))
+             .await
+             .unwrap();
++        seed_saved_history(&server).await;
+         let ui_model = server.runtime.model_ref().await;
+         let ui_reasoning = server.runtime.reasoning().await;
+         let directory = server.session_dir_path().unwrap();
+@@ -712,6 +859,7 @@ async fn concurrent_delete_waits_for_metadata_write_and_never_resurrects_session
+     let cwd = tempfile::tempdir().unwrap();
+     let handle = launch(root.path(), cwd.path()).await;
+     handle.set_model_name("initial".into()).await.unwrap();
++    seed_saved_history(&handle).await;
+     let directory = handle.session_dir_path().unwrap();
+     let (entered, release) = pause_next(directory.join(FILE));
+     let selecting_handle = handle.clone();
