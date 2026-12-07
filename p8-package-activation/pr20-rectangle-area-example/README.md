@@ -97,3 +97,8 @@ Core после установки, UI-рендерер и обновление/
 Пример запуска: `python3 -B registration_check.py --package geometry-package
 --core CORE_CLI --core-source CORE_SOURCE --reference REFERENCE_MODULE
 --storage STORAGE_MODULE`.
+
+Дополнительный [нативный прогон](invocation-proof/README.md): обычный `/send`
+через Core делает один реальный вызов установленного пакета после явного
+включения инструмента. До включения модель не видит его в списке. Это
+не проверка графического установщика, обновления или удаления пакета.
