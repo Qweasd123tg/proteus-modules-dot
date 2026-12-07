@@ -133,6 +133,17 @@ fn main()->Result<()>{
     fs::create_dir(user.join(&fake2))?;
     symlink(b.physical(),user.join(&fake2).join("demo"))?;
     symlink(format!("{fake2}/demo"),&logical)?; broken(&bundled,&user,&logical)?; fs::remove_file(&logical)?;
+    // The reader can identify the managed pointer by known id even without the
+    // permission to enumerate the user's directory (executed as an ordinary uid).
+    use std::os::unix::fs::PermissionsExt;
+    symlink(".proteus-ui-generation-invalid/demo",&logical)?;
+    let saved = fs::metadata(&user)?.permissions();
+    fs::set_permissions(&user,fs::Permissions::from_mode(0o300))?;
+    let no_list = fs::read_dir(&user).is_err();
+    let denied=if no_list { broken(&bundled,&user,&logical) } else { Ok(()) };
+    fs::set_permissions(&user,saved)?;
+    fs::remove_file(&logical)?;
+    denied?;
     // Genuine legacy folders and links remain logical; bad user manifest still shadows bundled.
     let _=fixture(&logical,"legacy direct")?;
     only(&bundled,&user,&logical,&logical,"legacy direct")?;
@@ -150,6 +161,6 @@ fn main()->Result<()>{
         "runtime_A_after_publish_B":"A/A","late_A_after_publish_B":"A/A","runtime_B_after_withdrawal":"B/B",
         "inventory_logical_path":true,"folder_user_logical_path":true,"withdrawal_reveals_bundled":true,
         "malformed_pointer_cases_rejected":bad.len()+2,"malformed_shadows_bundled":true,
-        "legacy_direct_symlink_dangling_file_and_bad_manifest":5,"modified_desktop_writer":false,"gpui":false}));
+        "non_listable_searchable_managed_shadow_test_ran":no_list,"legacy_direct_symlink_dangling_file_and_bad_manifest":5,"modified_desktop_writer":false,"gpui":false}));
     Ok(())
 }

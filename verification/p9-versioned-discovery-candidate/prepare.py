@@ -37,7 +37,7 @@ add('declarative/badge_place.rs',span('declarative/badge_place.rs',1,49))
 add('declarative/protocol.rs',span('declarative/protocol.rs',16,66))
 
 
-PATCHED_HASHES = {'src/declarative/manifest.rs': '916697b49190525c8dd3a8423c20dbcc0db8b4a15b6f3b8ba119c583c37a3c1a', 'src/ui/extensions/mod.rs': '1c0b8208fa5f9f9964a35db4b4e09277ef4d9327df80d1dbad4a3f4accf9bba1', 'src/ui/extensions/declarative/mod.rs': '2b9173fbce3b0d3f6df95c8525cff093cc94fae9285a3e9c3109224d6a328064'}
+PATCHED_HASHES = {'src/declarative/manifest.rs': '908e162e5ac43dcdb2d3221f7888b9788b2b90a19b2ac78ffde4723cf3482549', 'src/ui/extensions/mod.rs': '1c0b8208fa5f9f9964a35db4b4e09277ef4d9327df80d1dbad4a3f4accf9bba1', 'src/ui/extensions/declarative/mod.rs': '2b9173fbce3b0d3f6df95c8525cff093cc94fae9285a3e9c3109224d6a328064'}
 
 here = Path(__file__).resolve().parent
 with tempfile.TemporaryDirectory(dir=target.parent) as draft:
