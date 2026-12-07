@@ -1,0 +1,172 @@
+--- a/crates/proteus-core/tests/hook_runtime.rs
++++ b/crates/proteus-core/tests/hook_runtime.rs
+@@ -411,5 +411,169 @@
+     }
+ }
+ 
++#[tokio::test]
++async fn opt_in_external_suffix_compaction_checkpoints_before_normal_sampling() {
++    use proteus_contracts::{
++        contracts::{HookResponse, HookStepOutcome, ModelCallOrigin},
++        model_standard::MessageRole,
++        storage::journal::HistoryMutationKind,
++    };
++
++    for enabled in [false, true] {
++        let workspace = tempfile::tempdir().unwrap();
++        let mut config = config().await;
++        config.modules.hooks = vec!["python_suffix".into()];
++        config.components.insert(
++            "p5-suffix-compactor".into(),
++            serde_json::from_value(json!({
++                "command": "python3",
++                "args": ["-B", workspace_file("examples/modules/context-preparation-process/prepare.py")],
++                "exports": {"hook": {"python_suffix": {}}}
++            }))
++            .unwrap(),
++        );
++        config
++            .module_config
++            .entry("hook".into())
++            .or_default()
++            .insert(
++                "python_suffix".into(),
++                json!({"trigger_messages": 3, "retain_user_turns": 1}),
++            );
++        config.modules.hook_events = serde_json::from_value(json!({
++            "python_suffix": if enabled { vec!["before_context"] } else { vec![] },
++        }))
++        .unwrap();
++
++        let runtime = AgentRuntime::builder(config, workspace.path().into())
++            .with_config_path(Some(&workspace.path().join("config.toml")))
++            .build_async()
++            .await
++            .unwrap();
++        let first = runtime.run("P5 earliest prompt".into()).await;
++        let second = runtime.run("P5 retained prompt".into()).await;
++        assert!(first.is_ok() && second.is_ok(), "{first:?} / {second:?}");
++        let seeded = runtime.history().await.unwrap();
++        assert_eq!(seeded.len(), 4, "two simple turns: {seeded:?}");
++        assert_eq!(seeded[0].display_text(), "P5 earliest prompt");
++        assert_eq!(seeded[2].display_text(), "P5 retained prompt");
++        assert_eq!(seeded[1].role, MessageRole::Assistant);
++        assert_eq!(seeded[3].role, MessageRole::Assistant);
++        let journal_path = runtime.session_dir().unwrap().join(JOURNAL_FILE);
++        let prefix = std::fs::read(&journal_path).unwrap();
++
++        let last = runtime.run("P5 current prompt".into()).await;
++        assert!(last.is_ok(), "{last:?}");
++        assert!(std::fs::read(&journal_path).unwrap().starts_with(&prefix));
++
++        let history = runtime.history().await.unwrap();
++        let kept = if enabled { &seeded[2..] } else { &seeded[..] };
++        assert_eq!(history.len(), kept.len() + 2);
++        assert_eq!(&history[..kept.len()], kept);
++        let current = &history[kept.len()];
++        assert_eq!(current.role, MessageRole::User);
++        assert_eq!(current.display_text(), "P5 current prompt");
++
++        let journal = records(&runtime);
++        let third_turn = journal
++            .iter()
++            .rev()
++            .find(|record| matches!(record.entry, JournalEntry::TurnOpened(_)))
++            .unwrap()
++            .turn_id
++            .unwrap();
++        let mut third_records = journal
++            .iter()
++            .filter(|record| record.turn_id == Some(third_turn));
++        let (model_record, model) = third_records
++            .find_map(|record| match &record.entry {
++                JournalEntry::ModelRequestRecorded(model)
++                    if model.origin == ModelCallOrigin::Direct =>
++                {
++                    Some((record, model))
++                }
++                _ => None,
++            })
++            .expect("normal coding workflow samples the fake model");
++        let contains = |id| {
++            model
++                .request
++                .messages
++                .iter()
++                .any(|message| message.id == id)
++        };
++        assert!(kept.iter().all(|message| contains(message.id)));
++        assert!(contains(current.id));
++        assert_eq!(contains(seeded[0].id), !enabled);
++        assert_eq!(contains(seeded[1].id), !enabled);
++        assert!(!journal.iter().any(|record| matches!(&record.entry,
++            JournalEntry::ModelRequestRecorded(model) if model.origin == ModelCallOrigin::Auxiliary)));
++
++        let third_records = journal
++            .iter()
++            .filter(|record| record.turn_id == Some(third_turn));
++        let mut decisions = third_records
++            .clone()
++            .filter_map(|record| match &record.entry {
++                JournalEntry::HookInvoked(trace) => trace
++                    .steps
++                    .iter()
++                    .any(|step| step.module_id == "python_suffix")
++                    .then_some((record, trace)),
++                _ => None,
++            });
++        let mut checkpoints = third_records.filter_map(|record| match &record.entry {
++            JournalEntry::HistoryMutated(history)
++                if history.mutation == HistoryMutationKind::Checkpoint
++                    && history
++                        .compaction
++                        .as_ref()
++                        .is_some_and(|report| report.changed) =>
++            {
++                Some((record, history))
++            }
++            _ => None,
++        });
++        if enabled {
++            let (observed, trace) = decisions.next().expect("external preparation");
++            let HookEvent::BeforeContext {
++                input,
++                target: Some(_),
++                ..
++            } = &trace.input.event
++            else {
++                panic!("expected root pre-turn preparation with a checkpoint target");
++            };
++            assert_eq!(input.reason.as_deref(), Some("codex_pre_turn"));
++            assert_eq!(input.messages, seeded);
++            let [step] = trace.steps.as_slice() else {
++                panic!("expected only the configured external compactor");
++            };
++            assert!(matches!(&step.outcome, HookStepOutcome::Accepted {
++                response: HookResponse::ContextPreparation { output }
++            } if output.changed && output.messages == kept));
++            assert!(
++                matches!(&trace.output, Some(HookEvent::BeforeContext { output, .. })
++                if output.changed && output.messages == kept)
++            );
++
++            let (committed, checkpoint) = checkpoints.next().expect("actual storage checkpoint");
++            let report = checkpoint.compaction.as_ref().unwrap();
++            assert_eq!(
++                report.summary_source.as_deref(),
++                Some("deterministic_suffix")
++            );
++            assert_eq!((report.input_messages, report.output_messages), (4, 2));
++            assert_eq!(checkpoint.messages.as_slice(), &history[..kept.len() + 1]);
++            assert!(observed.session_seq < committed.session_seq);
++            assert!(committed.session_seq < model_record.session_seq);
++        }
++        assert!(decisions.next().is_none());
++        assert!(checkpoints.next().is_none());
++        assert_committed_turn(runtime, &journal, &[&first, &second, &last]).await;
++        assert!(std::fs::read(&journal_path).unwrap().starts_with(&prefix));
++    }
++}
++
+ #[path = "support/model.rs"]
+ mod session_storage_fixture;
