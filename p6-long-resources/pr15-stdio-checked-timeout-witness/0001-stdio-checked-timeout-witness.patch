@@ -1,0 +1,206 @@
+--- a/crates/proteus-core/src/app_server/stdio.rs
++++ b/crates/proteus-core/src/app_server/stdio.rs
+@@ -4,16 +4,18 @@
+ use serde::{Serialize, Serializer};
+ use serde_json::Value;
+ use tokio::{
+-    io::{AsyncBufReadExt, AsyncWriteExt},
++    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt},
+     sync::mpsc,
+ };
+ 
+-use crate::{contracts::CancellationToken, core::AppConfig};
++use crate::{contracts::CancellationToken, core::AppConfig, domain::SessionId};
+ 
+-use super::{AppServerEvent, StdioOutput, StdioRequest, WireEvent};
++use super::{AppServerEvent, AppServerHandle, StdioOutput, StdioRequest, WireEvent};
+ use super::{queued_messages::queued_response, runs::SendDispatch};
+ 
+ mod session;
++#[cfg(test)]
++mod tests;
+ 
+ const STDIO_RETAINED_LINE_LIMIT: usize = 4 * 1024;
+ 
+@@ -39,16 +41,16 @@
+     config_path: Option<PathBuf>,
+     resume_session_dir: Option<PathBuf>,
+     fresh_session: bool,
+-    parent_session_id: Option<crate::domain::SessionId>,
++    parent_session_id: Option<SessionId>,
+ ) -> Result<()> {
+     let config = Arc::new(config);
+     let original_cwd = cwd.clone();
+-    let (output_tx, mut output_rx) = mpsc::channel::<WriterOutput>(256);
+-    let peer_output = (parent_session_id.is_some()
++    let (output_tx, output_rx) = mpsc::channel(256);
++    let peer_events = parent_session_id.is_some()
+         && std::env::var_os(crate::core::PROCESS_PEER_EVENTS_ENV).as_deref()
+-            == Some(std::ffi::OsStr::new("1")))
+-    .then_some(&output_tx);
+-    let mut server = if let Some(parent_session_id) = parent_session_id {
++            == Some(std::ffi::OsStr::new("1"));
++    let peer_output = peer_events.then_some(&output_tx);
++    let server = if let Some(parent_session_id) = parent_session_id {
+         anyhow::ensure!(
+             fresh_session && resume_session_dir.is_none(),
+             "parent session requires a fresh stdio session"
+@@ -71,10 +73,46 @@
+         )
+         .await?
+     };
++    serve_stdio_connection(
++        server,
++        StdioSessionRoute {
++            original_cwd,
++            config_path,
++            parent_session_id,
++            peer_events,
++        },
++        (output_tx, output_rx),
++        tokio::io::stdin(),
++        tokio::io::stdout(),
++    )
++    .await
++}
++
++struct StdioSessionRoute {
++    original_cwd: PathBuf,
++    config_path: Option<PathBuf>,
++    parent_session_id: Option<SessionId>,
++    peer_events: bool,
++}
++
++async fn serve_stdio_connection(
++    mut server: AppServerHandle,
++    route: StdioSessionRoute,
++    (output_tx, mut output_rx): (mpsc::Sender<WriterOutput>, mpsc::Receiver<WriterOutput>),
++    stdin: impl AsyncRead + Unpin,
++    stdout: impl AsyncWrite + Unpin + Send + 'static,
++) -> Result<()> {
++    let StdioSessionRoute {
++        original_cwd,
++        config_path,
++        parent_session_id,
++        peer_events,
++    } = route;
++    let peer_output = peer_events.then_some(&output_tx);
+     let (mut bridge, _) = session::start_bridge(&server, &output_tx).await?;
+ 
+     let writer = tokio::spawn(async move {
+-        let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
++        let mut stdout = tokio::io::BufWriter::new(stdout);
+         let mut line = Vec::new();
+         while let Some(output) = output_rx.recv().await {
+             line.reserve(128);
+@@ -93,7 +131,7 @@
+         Ok::<(), anyhow::Error>(())
+     });
+ 
+-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
++    let mut stdin = tokio::io::BufReader::new(stdin);
+     let mut line = String::new();
+     let mut shutdown_result = None;
+     // Command/tool preparation happens before RunRegistry admission. Count the
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/stdio/tests.rs
+@@ -0,0 +1,99 @@
++use std::time::Duration;
++
++use super::*;
++use crate::{app_server::AgentAppServer, domain::Event};
++
++#[tokio::test]
++async fn checked_shutdown_timeout_returns_one_error_and_drains_stdio_to_eof() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = root.path().to_path_buf();
++    let config_path = root.path().join("stdio-owner.toml");
++    let server =
++        AgentAppServer::launch(crate::test_model::config(), cwd.clone(), Some(&config_path))
++            .await
++            .unwrap();
++    let session_id = server.session_id();
++    // Hold the production pre-attach reservation and its real release guard.
++    // Only this owner fixture's deadline is shortened; no result is injected.
++    let reserved = server
++        .collaboration_owner
++        .hold_launch_for_shutdown_test(Duration::ZERO)
++        .unwrap();
++
++    let (client, transport) = tokio::io::duplex(128);
++    let (client_read, mut client_write) = tokio::io::split(client);
++    let (server_read, server_write) = tokio::io::split(transport);
++    let run = tokio::spawn(serve_stdio_connection(
++        server.clone(),
++        StdioSessionRoute {
++            original_cwd: cwd,
++            config_path: Some(config_path),
++            parent_session_id: None,
++            peer_events: false,
++        },
++        mpsc::channel(256),
++        server_read,
++        server_write,
++    ));
++
++    let within = Duration::from_secs(5);
++    let mut lines = tokio::io::BufReader::new(client_read).lines();
++    let first = tokio::time::timeout(within, lines.next_line())
++        .await
++        .expect("stdio startup event timed out")
++        .unwrap()
++        .expect("stdio exited before startup");
++    assert!(matches!(
++        serde_json::from_str::<StdioOutput>(&first).unwrap(),
++        StdioOutput::Event { event }
++            if matches!(event.as_ref(), AppServerEvent::Runtime { envelope }
++                if envelope.session_id == session_id
++                    && matches!(&envelope.event, Event::SessionStarted { .. }))
++    ));
++
++    const REQUEST_ID: &str = "close_held_owner";
++    let request = StdioRequest::Shutdown {
++        id: Some(REQUEST_ID.into()),
++    };
++    let mut frame = serde_json::to_vec(&request).unwrap();
++    frame.push(b'\n');
++    client_write.write_all(&frame).await.unwrap();
++    client_write.flush().await.unwrap();
++
++    let error = tokio::time::timeout(within, async {
++        let mut responses = 0;
++        // The request side remains open. EOF must come from the real server
++        // stopping its bridge and draining its writer, not client disconnect.
++        while let Some(line) = lines.next_line().await.unwrap() {
++            match serde_json::from_str::<StdioOutput>(&line).unwrap() {
++                StdioOutput::Response {
++                    id,
++                    ok,
++                    output,
++                    error,
++                } => {
++                    assert_eq!(id.as_deref(), Some(REQUEST_ID));
++                    assert!(!ok);
++                    assert!(output.is_none());
++                    assert!(error.unwrap().contains("settlement not confirmed"));
++                    responses += 1;
++                }
++                StdioOutput::Event { event } => {
++                    assert!(!matches!(*event, AppServerEvent::Shutdown));
++                }
++            }
++        }
++        assert_eq!(responses, 1);
++        run.await
++            .unwrap()
++            .expect_err("server cannot exit successfully")
++    })
++    .await
++    .expect("failed checked close did not drain its output and exit");
++    assert!(error.to_string().contains("settlement not confirmed"));
++    assert!(server.collaboration_owner.ensure_closed().is_err());
++    drop(client_write);
++
++    drop(reserved);
++    server.shutdown_checked().await.unwrap();
++}
