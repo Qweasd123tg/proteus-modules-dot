@@ -1,0 +1,274 @@
+diff --git a/crates/proteus-core/src/app_server/control_plane.rs b/crates/proteus-core/src/app_server/control_plane.rs
+index 3002933..c640a85 100644
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -67,8 +67,16 @@ impl AppServerHandle {
+     }
+ 
+     pub async fn shutdown(&self) {
++        self.begin_shutdown().await;
++        self.finish_shutdown().await;
++    }
++
++    pub(super) async fn begin_shutdown(&self) {
+         self.profile_stop.cancel();
+         self.close_runs().await;
++    }
++
++    pub(super) async fn finish_shutdown(&self) {
+         approvals::deny_pending_approvals(
+             self.pending_approvals.clone(),
+             &self.events,
+diff --git a/crates/proteus-core/src/app_server/http/commands.rs b/crates/proteus-core/src/app_server/http/commands.rs
+index 862d23e..a5d1c0e 100644
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -18,9 +18,9 @@ pub(super) async fn execute_app_request(
+     query: Option<&str>,
+ ) -> StdioOutput {
+     if matches!(request, StdioRequest::Shutdown { .. }) {
+-        shutdown_all_servers(state).await;
++        let result = shutdown_all_servers(state).await;
+         let _ = state.shutdown.send(());
+-        return command_response(request.id(), Ok(None));
++        return command_response(request.id(), result.map(|()| None));
+     }
+     match super::sessions::server_for_query(state, query).await {
+         Ok(server) => execute_session_request(state, &server, request).await,
+@@ -251,11 +251,22 @@ pub(super) async fn execute_set_session_setting(
+     command_response(command.id, result)
+ }
+ 
+-pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
+-    for server in state.all_servers().await {
+-        server.shutdown().await;
++async fn shutdown_all_servers(state: &HttpAppState) -> Result<()> {
++    // Process-owner command, not client/SSE disconnect, profile rotation or deletion.
++    let servers = state.all_servers().await;
++    for server in &servers {
++        server.begin_shutdown().await;
++    }
++    let ids = servers
++        .iter()
++        .map(AppServerHandle::session_id)
++        .collect::<Vec<_>>();
++    let settled = crate::core::quiesce_collaboration_sessions(&ids).await;
++    for server in servers {
++        server.finish_shutdown().await;
+         state.emit_session_activity_for_server(&server).await;
+     }
++    settled
+ }
+ 
+ async fn execute_cancel(
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/control.rs b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+index 8826d2c..61f8893 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/control.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+@@ -123,7 +123,91 @@ pub(super) fn expired_history_error(path: &str, reason: HistoryExpiry) -> anyhow
+ 
+ static SHARED_CONTROL: OnceLock<CollaborationControl> = OnceLock::new();
+ 
++/// Quiesce only the explicit HTTP owner's already registered sessions. This
++/// does not initialize a controller, drain the one-shot result queue, or imply
++/// that any particular terminal outcome or durable event was written.
++pub(crate) async fn quiesce_collaboration_sessions(sessions: &[SessionId]) -> Result<()> {
++    let Some(control) = SHARED_CONTROL.get() else {
++        return Ok(());
++    };
++    const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
++    let drains = sessions.iter().map(|id| control.quiesce_session(*id));
++    let results = tokio::time::timeout(GRACE, futures_util::future::join_all(drains))
++        .await
++        .map_err(|_| {
++            anyhow!("shutdown: collaboration helper settlement not confirmed within 5s")
++        })?;
++    results.into_iter().collect()
++}
++
+ impl CollaborationControl {
++    pub(super) async fn quiesce_session(&self, id: SessionId) -> Result<()> {
++        // Keep the original host/handle, never resolve a cancellation by a
++        // logical path after dropping the lock. The existing monitor alone
++        // consumes wait_agent; outcome records are read without taking them.
++        let (notify, active, starting) = {
++            let mut state = self.lock()?;
++            let Some(session) = state.sessions.get_mut(&id) else {
++                return Ok(());
++            };
++            let mut active = Vec::new();
++            let mut starting = false;
++            for (path, record) in &mut session.agents {
++                if record.outcome.is_some() && record.reserved_generation.is_none() {
++                    continue;
++                }
++                record.interrupt_requested = true;
++                if let Some((host, handle)) = record.owner.clone().zip(record.handle.clone()) {
++                    active.push((path.clone(), record.seq, record.generation, host, handle));
++                } else {
++                    // Attach already forwards the interruption to the original
++                    // host. This snapshot did not see its handle or monitor.
++                    starting = true;
++                }
++            }
++            (session.notify.clone(), active, starting)
++        };
++        let observed = active.iter().map(|(path, seq, generation, host, handle)| {
++            let notify = &notify;
++            async move {
++                // A completed service can reject cancellation before its monitor
++                // records the result; the bounded observation below is authoritative.
++                let _ = host.cancel_agent(handle).await;
++                loop {
++                    let wake = notify.notified();
++                    tokio::pin!(wake);
++                    wake.as_mut().enable();
++                    {
++                        let state = self.lock()?;
++                        let record = state
++                            .sessions
++                            .get(&id)
++                            .filter(|s| Arc::ptr_eq(&s.notify, notify))
++                            .and_then(|s| s.agents.get(path))
++                            .filter(|r| r.seq == *seq && r.generation == *generation)
++                            .ok_or_else(|| {
++                                anyhow!(
++                                    "shutdown: lost observed collaboration generation at {path}"
++                                )
++                            })?;
++                        if record.outcome.is_some() {
++                            return Ok::<(), anyhow::Error>(());
++                        }
++                    }
++                    wake.await;
++                }
++            }
++        });
++        let results = futures_util::future::join_all(observed).await;
++        for result in results {
++            result?;
++        }
++        if starting {
++            bail!("shutdown: a starting collaboration helper had no attached handle to confirm");
++        }
++        Ok(())
++    }
++
+     pub(super) fn shared() -> Self {
+         SHARED_CONTROL.get_or_init(Self::default).clone()
+     }
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/mod.rs b/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
+index f790829..f49fbd5 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/mod.rs
+@@ -26,6 +26,7 @@ use crate::{
+ };
+ 
+ use control::CollaborationControl;
++pub(crate) use control::quiesce_collaboration_sessions;
+ 
+ pub(super) fn retire_deleted_session(session_id: SessionId) {
+     CollaborationControl::retire_deleted(session_id);
+diff --git a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+index 02f26e4..bf0b59c 100644
+--- a/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/tests.rs
+@@ -725,3 +725,72 @@ async fn dropped_spawn_clears_the_facade_starting_record() {
+     );
+     host.finished.cancel();
+ }
++
++#[tokio::test]
++async fn owner_shutdown_stops_only_its_attached_generation_without_taking_the_result() {
++    let control = CollaborationControl::default();
++    let first = Arc::new(TestHost::new(new_session_id()));
++    let other = Arc::new(TestHost::new(new_session_id()));
++    let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
++    let input = call(
++        "spawn_agent",
++        json!({"task_name":"peer","message":"hold","agent_type":"explore"}),
++    );
++    for host in [&first, &other] {
++        assert!(
++            spawn
++                .invoke(&input, context(host.clone()))
++                .await
++                .unwrap()
++                .ok
++        );
++    }
++    tokio::time::timeout(
++        Duration::from_secs(1),
++        control.quiesce_session(first.session_id),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    assert!(first.cancelled.is_cancelled());
++    assert!(!other.cancelled.is_cancelled());
++    assert!(
++        control
++            .drain_completions(other.session_id)
++            .unwrap()
++            .is_empty()
++    );
++    // Repeating quiescence on a settled generation must not consume the queue.
++    control.quiesce_session(first.session_id).await.unwrap();
++    let rows = control.drain_completions(first.session_id).unwrap();
++    assert_eq!(rows.len(), 1);
++    assert_eq!(rows[0].status, AgentLifecycleStatus::Cancelled);
++    other.finished.cancel();
++}
++
++#[tokio::test]
++async fn owner_shutdown_does_not_report_unattached_reservation_as_settled() {
++    let control = CollaborationControl::default();
++    let host = Arc::new(TestHost::new(new_session_id()));
++    let reservation = control.reserve(host.session_id, "peer", "explore").unwrap();
++    assert!(control.quiesce_session(host.session_id).await.is_err());
++    let handle = AgentControlHandle::new(new_call_id(), "explore", new_thread_id());
++    assert!(
++        control
++            .attach(
++                host.session_id,
++                &reservation.path,
++                reservation.generation,
++                handle,
++                host.clone()
++            )
++            .unwrap(),
++        "late attach must observe the existing interruption"
++    );
++    assert!(
++        control
++            .drain_completions(host.session_id)
++            .unwrap()
++            .is_empty()
++    );
++}
+diff --git a/crates/proteus-core/src/core/agent_control/mod.rs b/crates/proteus-core/src/core/agent_control/mod.rs
+index 0e2b4be..80e6db0 100644
+--- a/crates/proteus-core/src/core/agent_control/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/mod.rs
+@@ -104,6 +104,8 @@ impl AgentControlRuntime {
+ }
+ 
+ /// Called by the application only for the exact owner of an acknowledged delete.
++pub(crate) use collaboration::quiesce_collaboration_sessions;
++
+ pub(crate) fn retire_deleted_collaboration_session(session_id: crate::domain::SessionId) {
+     collaboration::retire_deleted_session(session_id);
+ }
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index bbadcd0..85c8e64 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -38,7 +38,7 @@ pub(crate) mod workflow_host;
+ pub use agent_control::AgentControlRuntime;
+ pub(crate) use agent_control::{
+     PROCESS_PEER_EVENTS_ENV, TASK_TOOL, calls_are_parallel_eligible, process_peer_observes,
+-    retire_deleted_collaboration_session,
++    quiesce_collaboration_sessions, retire_deleted_collaboration_session,
+ };
+ pub use approval::HeadlessApprovalTransport;
+ pub use assembly::{
