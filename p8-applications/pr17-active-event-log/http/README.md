@@ -26,4 +26,4 @@ python3 -IB check.py --expect baseline \
   --scratch /path/to/new-directory
 ```
 
-[Данные одного из двух совпавших прогонов](result.json). Для проверки исправления замените `--expect baseline` на `--expect fixed --candidate-sha256 <SHA-256 независимо проверенного бинарника>` и передайте CLI и build receipt для точного дерева `df224f14a01ac24aaa480e3d6ebd897963753366`. В receipt ожидаются `tree`, `elf_sha256` и `core_commit` (upstream-основа, не строка `--version`). Новый oracle требует сохранения ID старого хода и до, и после первого хода новой сессии. Полный нативный запуск исправленного CLI здесь ещё не выполнялся.
+[Данные одного из двух совпавших прогонов](result.json). Для проверки исправления замените `--expect baseline` на `--expect fixed --candidate-sha256 <SHA-256 независимо проверенного бинарника>` и передайте CLI и build receipt для точного дерева `df224f14a01ac24aaa480e3d6ebd897963753366`. В receipt ожидаются `tree`, `elf_sha256` и `core_commit` (upstream-основа, не строка `--version`). Новый oracle требует сохранения ID старого хода и до, и после первого хода новой сессии. Исправленный CLI затем прошёл [два нативных HTTP-прогона](../native/).
