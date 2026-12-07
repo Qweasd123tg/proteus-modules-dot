@@ -1,0 +1,433 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index ae44a4b378bda01330d3d7b080128cbda8c03401..e1d510a8555b82b6f362241ceb8b8d169353f059 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -1,12 +1,8 @@
+ //! A workflow-scoped pump keeps model IO moving while the worker handles an
+ //! item (including an approval or a tool invocation). Only completed items cross
+ //! the workflow boundary; token presentation remains owned by BoundModel.
+-use anyhow::{Result, anyhow, ensure};
++use anyhow::{Result, anyhow};
+ use futures_util::StreamExt;
+-use tokio::{
+-    sync::{Mutex, mpsc},
+-    task::JoinHandle,
+-};
+ 
+ use crate::{
+     contracts::{
+@@ -16,125 +12,98 @@ use crate::{
+     model_standard::{CanonicalModelRequest, ModelFailure, ModelStreamEvent},
+ };
+ 
++mod stream_owner;
++
++use stream_owner::{StreamOwner, StreamOwnerError};
++
+ #[derive(Default)]
+ pub(super) struct ModelStreams {
+-    active: Mutex<Option<ActiveStream>>,
+-    closing: crate::contracts::CancellationToken,
++    owner: StreamOwner<WorkflowModelStreamItem>,
+ }
+ 
+-struct ActiveStream {
+-    id: uuid::Uuid,
+-    items: mpsc::Receiver<WorkflowModelStreamItem>,
+-    task: JoinHandle<()>,
++fn model_item_is_terminal(item: &WorkflowModelStreamItem) -> bool {
++    !matches!(item, WorkflowModelStreamItem::MessageCompleted { .. })
+ }
+ 
+-impl Drop for ActiveStream {
+-    fn drop(&mut self) {
+-        self.task.abort();
+-    }
++fn model_stream_error(error: StreamOwnerError) -> anyhow::Error {
++    let message = match error {
++        StreamOwnerError::OperationPending => "model stream operation already pending",
++        StreamOwnerError::AlreadyActive => "workflow already has an active model stream",
++        StreamOwnerError::Closed => "workflow model streams are closed",
++        StreamOwnerError::Inactive => "no active model stream",
++        StreamOwnerError::ForeignCursor => "unknown model stream cursor",
++        StreamOwnerError::Stopped => "model stream pump stopped without an outcome",
++    };
++    anyhow!(message)
+ }
+ 
+ impl ModelStreams {
+     pub(super) async fn is_active(&self) -> bool {
+-        self.active
+-            .try_lock()
+-            .map_or(true, |active| active.is_some())
++        self.owner.is_active()
+     }
++
+     pub(super) async fn start(
+         &self,
+         ctx: &ExecutionContext,
+         request: CanonicalModelRequest,
+     ) -> Result<WorkflowModelStreamCursor> {
+-        let mut active = self
+-            .active
+-            .try_lock()
+-            .map_err(|_| anyhow!("model stream operation already pending"))?;
+-        ensure!(
+-            active.is_none(),
+-            "workflow already has an active model stream"
+-        );
+-        ensure!(
+-            !self.closing.is_cancelled(),
+-            "workflow model streams are closed"
+-        );
+-        let id = uuid::Uuid::new_v4();
+         // Completed items only. Bounded backpressure does not depend on tokens
+         // and preserves the provider's ordering without an unbounded queue.
+-        let (sender, items) = mpsc::channel(64);
+-        // A missing model remains an asynchronous terminal item. The pump
+-        // never uses the tools, hooks, approvals or other execution services.
+-        let model = ctx.require_model().cloned();
+-        let task = tokio::spawn(with_model_call_origin(
+-            ModelCallOrigin::Direct,
+-            async move {
+-                let result = async {
+-                    let mut stream = model?.stream(request).await?;
+-                    while let Some(event) = stream.next().await {
+-                        let item = match event? {
+-                            ModelStreamEvent::MessageCompleted { message } => {
+-                                WorkflowModelStreamItem::MessageCompleted { message }
+-                            }
+-                            ModelStreamEvent::Response { response } => {
+-                                WorkflowModelStreamItem::Response { response }
++        let stream_id = self
++            .owner
++            .start(64, |sender| {
++                // A missing model remains an asynchronous terminal item. The pump
++                // never uses the tools, hooks, approvals or other execution services.
++                let model = ctx.require_model().cloned();
++                with_model_call_origin(ModelCallOrigin::Direct, async move {
++                    let result = async {
++                        let mut stream = model?.stream(request).await?;
++                        while let Some(event) = stream.next().await {
++                            let item = match event? {
++                                ModelStreamEvent::MessageCompleted { message } => {
++                                    WorkflowModelStreamItem::MessageCompleted { message }
++                                }
++                                ModelStreamEvent::Response { response } => {
++                                    WorkflowModelStreamItem::Response { response }
++                                }
++                                ModelStreamEvent::Error { failure } => {
++                                    WorkflowModelStreamItem::Error { failure }
++                                }
++                                _ => continue,
++                            };
++                            let terminal = model_item_is_terminal(&item);
++                            if sender.send(item).await.is_err() || terminal {
++                                return Ok(());
+                             }
+-                            ModelStreamEvent::Error { failure } => {
+-                                WorkflowModelStreamItem::Error { failure }
+-                            }
+-                            _ => continue,
+-                        };
+-                        let terminal =
+-                            !matches!(&item, WorkflowModelStreamItem::MessageCompleted { .. });
+-                        if sender.send(item).await.is_err() || terminal {
+-                            return Ok(());
+                         }
++                        Err(anyhow!("model stream ended without a terminal outcome"))
++                    }
++                    .await;
++                    if let Err(error) = result {
++                        let _ = sender
++                            .send(WorkflowModelStreamItem::Error {
++                                failure: ModelFailure::from_error(&error),
++                            })
++                            .await;
+                     }
+-                    Err(anyhow!("model stream ended without a terminal outcome"))
+-                }
+-                .await;
+-                if let Err(error) = result {
+-                    let _ = sender
+-                        .send(WorkflowModelStreamItem::Error {
+-                            failure: ModelFailure::from_error(&error),
+-                        })
+-                        .await;
+-                }
+-            },
+-        ));
+-        *active = Some(ActiveStream { id, items, task });
+-        Ok(WorkflowModelStreamCursor { stream_id: id })
++                })
++            })
++            .map_err(model_stream_error)?;
++        Ok(WorkflowModelStreamCursor { stream_id })
+     }
+ 
+     pub(super) async fn next(
+         &self,
+         cursor: WorkflowModelStreamCursor,
+     ) -> Result<WorkflowModelStreamItem> {
+-        let mut active = self
+-            .active
+-            .try_lock()
+-            .map_err(|_| anyhow!("model stream operation already pending"))?;
+-        let stream = active
+-            .as_mut()
+-            .ok_or_else(|| anyhow!("no active model stream"))?;
+-        ensure!(stream.id == cursor.stream_id, "unknown model stream cursor");
+-        let item = tokio::select! {
+-            biased;
+-            _ = self.closing.cancelled() => return Err(anyhow!("workflow model streams are closed")),
+-            item = stream.items.recv() => item.ok_or_else(|| anyhow!("model stream pump stopped without an outcome"))?,
+-        };
+-        if !matches!(item, WorkflowModelStreamItem::MessageCompleted { .. }) {
+-            active.take();
+-        }
+-        Ok(item)
++        self.owner
++            .next(cursor.stream_id, model_item_is_terminal)
++            .await
++            .map_err(model_stream_error)
+     }
+ 
+     pub(super) async fn close(&self) -> bool {
+-        self.closing.cancel();
+-        let Some(mut stream) = self.active.lock().await.take() else {
+-            return false;
+-        };
+-        stream.task.abort();
+-        let _ = (&mut stream.task).await;
+-        true
++        self.owner.close().await
+     }
+ }
+ 
+@@ -221,15 +190,15 @@ mod tests {
+     #[tokio::test]
+     async fn cursor_validation_and_cleanup_do_not_leave_a_pending_next() {
+         let streams = ModelStreams::default();
+-        let cursor = WorkflowModelStreamCursor {
+-            stream_id: uuid::Uuid::new_v4(),
+-        };
+-        let (sender, items) = mpsc::channel(1);
+-        *streams.active.lock().await = Some(ActiveStream {
+-            id: cursor.stream_id,
+-            items,
+-            task: tokio::spawn(std::future::pending()),
+-        });
++        let mut retained_sender = None;
++        let stream_id = streams
++            .owner
++            .start(1, |sender| {
++                retained_sender = Some(sender);
++                std::future::pending()
++            })
++            .unwrap();
++        let cursor = WorkflowModelStreamCursor { stream_id };
+         let foreign = WorkflowModelStreamCursor {
+             stream_id: uuid::Uuid::new_v4(),
+         };
+@@ -264,7 +233,7 @@ mod tests {
+         .unwrap();
+         assert!(pending.is_err());
+         assert!(closed);
+-        assert!(sender.is_closed());
++        assert!(retained_sender.unwrap().is_closed());
+         assert!(streams.next(cursor).await.is_err());
+         assert!(!streams.close().await);
+         assert!(!streams.is_active().await);
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/stream_owner.rs b/crates/proteus-core/src/core/workflow_host/model_stream/stream_owner.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73889fae06939c4d0e36af9f025b34c0d9130a23
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/stream_owner.rs
+@@ -0,0 +1,187 @@
++//! Owns one cursor and its producer. Adapters choose item and terminal semantics.
++use std::future::Future;
++use tokio::{
++    sync::{Mutex, mpsc},
++    task::JoinHandle,
++};
++use uuid::Uuid;
++
++use crate::contracts::CancellationToken;
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum StreamOwnerError {
++    OperationPending,
++    AlreadyActive,
++    Closed,
++    Inactive,
++    ForeignCursor,
++    Stopped,
++}
++
++pub(super) struct StreamOwner<T> {
++    active: Mutex<Option<ActiveStream<T>>>,
++    closing: CancellationToken,
++}
++
++struct ActiveStream<T> {
++    id: Uuid,
++    items: mpsc::Receiver<T>,
++    task: JoinHandle<()>,
++}
++
++impl<T> Drop for ActiveStream<T> {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++impl<T> Default for StreamOwner<T> {
++    fn default() -> Self {
++        Self {
++            active: Mutex::new(None),
++            closing: CancellationToken::new(),
++        }
++    }
++}
++
++impl<T> StreamOwner<T> {
++    pub(super) fn is_active(&self) -> bool {
++        self.active
++            .try_lock()
++            .map_or(true, |active| active.is_some())
++    }
++
++    pub(super) fn start<F>(
++        &self,
++        capacity: usize,
++        producer: impl FnOnce(mpsc::Sender<T>) -> F,
++    ) -> Result<Uuid, StreamOwnerError>
++    where
++        F: Future<Output = ()> + Send + 'static,
++    {
++        let mut active = self
++            .active
++            .try_lock()
++            .map_err(|_| StreamOwnerError::OperationPending)?;
++        if active.is_some() {
++            return Err(StreamOwnerError::AlreadyActive);
++        }
++        if self.closing.is_cancelled() {
++            return Err(StreamOwnerError::Closed);
++        }
++        let id = Uuid::new_v4();
++        let (sender, items) = mpsc::channel(capacity);
++        let task = tokio::spawn(producer(sender));
++        *active = Some(ActiveStream { id, items, task });
++        Ok(id)
++    }
++
++    pub(super) async fn next(
++        &self,
++        id: Uuid,
++        is_terminal: impl FnOnce(&T) -> bool,
++    ) -> Result<T, StreamOwnerError> {
++        let mut active = self
++            .active
++            .try_lock()
++            .map_err(|_| StreamOwnerError::OperationPending)?;
++        let stream = active.as_mut().ok_or(StreamOwnerError::Inactive)?;
++        if stream.id != id {
++            return Err(StreamOwnerError::ForeignCursor);
++        }
++        let item = tokio::select! {
++            biased;
++            _ = self.closing.cancelled() => return Err(StreamOwnerError::Closed),
++            item = stream.items.recv() => item.ok_or(StreamOwnerError::Stopped)?,
++        };
++        if is_terminal(&item) {
++            active.take();
++        }
++        Ok(item)
++    }
++
++    pub(super) async fn close(&self) -> bool {
++        self.closing.cancel();
++        let Some(mut stream) = self.active.lock().await.take() else {
++            return false;
++        };
++        stream.task.abort();
++        let _ = (&mut stream.task).await;
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++    use tokio::sync::oneshot;
++
++    #[derive(Debug, PartialEq, Eq)]
++    enum Measurement {
++        Millivolts(u16),
++        Done,
++    }
++
++    fn is_terminal(item: &Measurement) -> bool {
++        matches!(item, Measurement::Done)
++    }
++
++    #[tokio::test]
++    async fn measurement_terminal_retires_cursor_and_close_stops_full_queue_producer() {
++        tokio::time::timeout(Duration::from_secs(2), async {
++            let owner = StreamOwner::<Measurement>::default();
++            let id = owner
++                .start(1, |sender| async move {
++                    sender.send(Measurement::Millivolts(1200)).await.unwrap();
++                    sender.send(Measurement::Done).await.unwrap();
++                })
++                .unwrap();
++            assert_eq!(
++                owner.next(id, is_terminal).await.unwrap(),
++                Measurement::Millivolts(1200)
++            );
++            assert_eq!(
++                owner.next(id, is_terminal).await.unwrap(),
++                Measurement::Done
++            );
++            assert_eq!(
++                owner.next(id, is_terminal).await,
++                Err(StreamOwnerError::Inactive)
++            );
++
++            let (blocked, saw_block) = oneshot::channel();
++            let mut retained_sender = None;
++            let new_id = owner
++                .start(1, |sender| {
++                    retained_sender = Some(sender.clone());
++                    async move {
++                        sender.send(Measurement::Millivolts(1600)).await.unwrap();
++                        let mut send = Box::pin(sender.send(Measurement::Millivolts(1700)));
++                        assert!(futures_util::poll!(&mut send).is_pending());
++                        blocked.send(()).unwrap();
++                        send.await.unwrap();
++                    }
++                })
++                .unwrap();
++            assert_ne!(new_id, id);
++            assert_eq!(
++                owner.next(id, is_terminal).await,
++                Err(StreamOwnerError::ForeignCursor)
++            );
++            saw_block.await.unwrap();
++            assert!(owner.close().await);
++            assert!(retained_sender.unwrap().is_closed());
++            assert!(!owner.is_active());
++            assert!(!owner.close().await);
++            assert_eq!(
++                owner.start(1, |_| -> std::future::Pending<()> {
++                    panic!("closed owner must not spawn")
++                }),
++                Err(StreamOwnerError::Closed)
++            );
++        })
++        .await
++        .unwrap();
++    }
++}
