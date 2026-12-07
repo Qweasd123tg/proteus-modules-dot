@@ -1,0 +1,221 @@
+diff --git a/crates/proteus-core/src/app_server/startup/build_pinned_pilot.rs b/crates/proteus-core/src/app_server/startup/build_pinned_pilot.rs
+index 5dc49bd55fa0511eed11114cb45599460ac753fe..b05d607bee3df651616175468b5babd1d04698d0 100644
+--- a/crates/proteus-core/src/app_server/startup/build_pinned_pilot.rs
++++ b/crates/proteus-core/src/app_server/startup/build_pinned_pilot.rs
+@@ -1,22 +1,28 @@
+-//! One build-pinned nonshipping cold-start demonstration.
++//! Build-pinned nonshipping cold-start demonstration, for one saved fixture.
+ use super::{
+     AdmittedSavedOwner, ExactSavedHttpRead, launch_exact_saved_writer, preflight_exact_saved_http,
+ };
+ use crate::{
+     app_server::http::{HttpServerConfig, serve_exact_saved_writer},
+-    contracts::CancellationToken,
++    contracts::{CancellationToken, storage_value_etag},
+     core::{AppConfig, MatchedSavedWriterSeed, PreparedSavedConversationWriter},
+     process_adapters::{BoundProcessGeneration, ProcessComponentConfig},
+ };
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::record_store::{
+     INTERNAL_WORKER_ENV,
+-    owner_resolution::{Init, ReadSeed},
++    owner_resolution::{
++        Init, MAX_SEED_REPLY_BYTES, ReadSeed, Sha256, VerifiedAnchoredFirst,
++        VerifiedConfirmedProgress, VerifiedSeed,
++    },
+ };
++use proteus_process_host::ProcessSpec;
+ use std::{
+     path::{Path, PathBuf},
++    process::Stdio,
+     time::Duration,
+ };
++use tokio::io::AsyncReadExt;
+ use uuid::Uuid;
+ 
+ #[derive(serde::Deserialize)]
+@@ -30,6 +36,128 @@ struct Pilot {
+     stock_component: ProcessComponentConfig,
+ }
+ 
++const OBSERVER_MODE: &str = "package-selected-sqlite-pilot-inspect-v1";
++const WRITER_MODE: &str = "package-selected-sqlite-pilot-v1";
++const EXPECTED_HEAD: &str = "PROTEUS_INTERNAL_PILOT_EXPECTED_HEAD_SHA256";
++const HEAD_DOMAIN: &str = "proteus-package-selected-sqlite-pilot-head/v1";
++const ONE_SHOT_LIMIT: usize = MAX_SEED_REPLY_BYTES + 128;
++const DEADLINE: Duration = Duration::from_secs(8);
++
++#[derive(Clone, Copy, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum Phase {
++    Genesis,
++    Anchored,
++    Progress,
++}
++
++impl Phase {
++    fn label(self) -> &'static str {
++        match self {
++            Self::Genesis => "genesis",
++            Self::Anchored => "anchored",
++            Self::Progress => "progress",
++        }
++    }
++
++    fn decode(
++        self,
++        seed: serde_json::Value,
++        init: &Init,
++        request: &ReadSeed,
++    ) -> Result<(MatchedSavedWriterSeed, Sha256, Option<Sha256>)> {
++        match self {
++            Self::Genesis => {
++                let proof = VerifiedSeed::decode_for(seed, init, request)?;
++                let selection = proof.owner_selection_sha256.clone();
++                Ok((MatchedSavedWriterSeed::Genesis(proof), selection, None))
++            }
++            Self::Anchored => {
++                let proof = VerifiedAnchoredFirst::decode_for(seed, init, request)?;
++                let selection = proof.owner_selection_sha256.clone();
++                Ok((MatchedSavedWriterSeed::First(proof), selection, None))
++            }
++            Self::Progress => {
++                let proof = VerifiedConfirmedProgress::decode_for(seed, init, request)?;
++                let selection = proof.owner_selection_sha256.clone();
++                let prefix = proof.confirmed_prefix_sha256.clone();
++                Ok((
++                    MatchedSavedWriterSeed::Progress(proof),
++                    selection,
++                    Some(prefix),
++                ))
++            }
++        }
++    }
++}
++
++#[derive(serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Observation {
++    phase: Phase,
++    head_sha256: Sha256,
++    seed: serde_json::Value,
++}
++
++/// Fixed, no-request observer of the build-pinned fixture. This is NOT a
++/// generic launcher. Do not silently strip launch confinement or arguments;
++/// the synthetic pilot only admits its fixed direct executable. The observer
++/// must successfully exit and supply exactly one bounded response before any
++/// writer is started. A normal RPC frame receiver could race one-shot exit.
++async fn observe_once(spec: ProcessSpec) -> Result<Observation> {
++    ensure!(
++        spec.sandbox.is_none() && spec.args.is_empty(),
++        "pilot observer requires the pinned direct executable"
++    );
++    spec.validate_launch()?;
++    let mut process = tokio::process::Command::new(&spec.command);
++    process
++        .env_clear()
++        .envs(spec.resolved_environment()?)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .kill_on_drop(true);
++    if let Some(cwd) = &spec.cwd {
++        process.current_dir(cwd);
++    }
++    let mut child = process.spawn().context("launch exact pilot observer")?;
++    let stdout = child.stdout.take().context("missing exact pilot stdout")?;
++    let read = tokio::time::timeout(DEADLINE, async {
++        let mut bytes = Vec::new();
++        stdout
++            .take((ONE_SHOT_LIMIT + 1) as u64)
++            .read_to_end(&mut bytes)
++            .await?;
++        ensure!(
++            bytes.len() <= ONE_SHOT_LIMIT,
++            "pilot observation exceeds byte limit"
++        );
++        ensure!(
++            child.wait().await?.success(),
++            "exact pilot observation failed"
++        );
++        let line = bytes
++            .strip_suffix(b"\n")
++            .context("pilot observation is not framed")?;
++        ensure!(
++            !line.is_empty() && !line.contains(&b'\n') && !line.contains(&b'\r'),
++            "expected one pilot observation"
++        );
++        Ok::<_, anyhow::Error>(serde_json::from_slice(line)?)
++    })
++    .await;
++    match read {
++        Ok(Ok(observation)) => Ok(observation),
++        failed => {
++            // Drop-on-cancellation covers interruption; errors/timeouts also
++            // explicitly reap the observer instead of starting another phase.
++            let _ = child.kill().await;
++            failed.context("pilot observation deadline expired")?
++        }
++    }
++}
++
+ pub(in crate::app_server) async fn serve_build_pinned_pilot_genesis(
+     config: AppConfig,
+     cwd: PathBuf,
+@@ -83,30 +211,40 @@ pub(in crate::app_server) async fn serve_build_pinned_pilot_genesis(
+     let stop = CancellationToken::new();
+     serve_exact_saved_writer(
+         async {
+-            let ExactSavedHttpRead {
+-                selected, request, ..
+-            } = preflight_exact_saved_http(&config, &cwd, &cp, &saved, expected_id, &owner)?;
++            let ExactSavedHttpRead { request, .. } =
++                preflight_exact_saved_http(&config, &cwd, &cp, &saved, expected_id, &owner)?;
+             ensure!(
+                 request == p.target,
+                 "observed target differs from pilot manifest"
+             );
++            let spec = owner.component.process_spec(&cwd)?;
++            let Observation {
++                phase,
++                head_sha256,
++                seed,
++            } = observe_once(spec.clone().env(INTERNAL_WORKER_ENV, OBSERVER_MODE)).await?;
++            let (proof, selection, prefix) = phase.decode(seed, &owner.init, &request)?;
++            let prepared = PreparedSavedConversationWriter::verify(&owner.init, &request, proof)?;
++            let checked = storage_value_etag(&serde_json::to_value((
++                HEAD_DOMAIN,
++                phase.label(),
++                prepared.launch(),
++                &selection,
++                &prefix,
++            ))?)?;
++            ensure!(
++                checked == head_sha256.as_str(),
++                "pilot observation head digest differs from exact typed selection"
++            );
+             let writer = tokio::task::block_in_place(|| -> Result<_> {
+-                let proof =
+-                    selected.read_matched_stock_seed(&owner.component, &owner.init, &request)?;
+-                let prepared = PreparedSavedConversationWriter::verify(
+-                    &owner.init,
+-                    &request,
+-                    MatchedSavedWriterSeed::Genesis(proof),
+-                )?;
+-                let spec = owner
+-                    .component
+-                    .process_spec(&cwd)?
+-                    .env(INTERNAL_WORKER_ENV, "package-selected-sqlite-pilot-v1");
++                let spec = spec
++                    .env(INTERNAL_WORKER_ENV, WRITER_MODE)
++                    .env(EXPECTED_HEAD, checked);
+                 let (generation, _) = BoundProcessGeneration::start_fixed_selected(
+                     spec,
+                     prepared.launch(),
+                     Default::default(),
+-                    Duration::from_secs(8),
++                    DEADLINE,
+                 )?;
+                 prepared.admit(generation)
+             })?;
