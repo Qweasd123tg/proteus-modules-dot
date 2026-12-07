@@ -10,7 +10,7 @@ Included tests (not run by patch author):
 - owner_shutdown_stops_only_its_attached_generation_without_taking_the_result
 - owner_shutdown_does_not_report_unattached_reservation_as_settled
 
-Native before/after remains a separate gate: use the exact existing two-owner p6-long-resources/pr15-owner-shutdown fixture and a newly linked, checksum-pinned candidate ELF, observing A's cooperative marker, parent cancelled terminal, physical exit of both A descendants before cleanup, B alive with same running generation and later normal completion. Include HTTP disconnect control and normal interrupt. Do not reuse an older ELF as the candidate.
+To reproduce the native before/after gate, use the exact existing two-owner p6-long-resources/pr15-owner-shutdown fixture and a newly linked, checksum-pinned candidate ELF, observing A's cooperative marker, parent cancelled terminal, physical exit of both A descendants before cleanup, B alive with same running generation and later normal completion. Include HTTP disconnect control and normal interrupt. Do not reuse an older ELF as the candidate.
 
 `python3 -B verify_native.py --baseline-fixture PATH_TO_PR15_OWNER_SHUTDOWN --build-receipt EXACT_BUILD_JSON --cli CANDIDATE_ELF --reference REFERENCE --storage STORAGE --core-source CORE_SOURCE --scratch EMPTY_SCRATCH` reuses the checksum-pinned two-owner test, with additional required assertions for the worker's cooperative marker, cancelled status exactly once and the original child thread identity. Requires a real candidate receipt (`tree`, `elf_sha256`); refuses the known older executable before running it.
 
@@ -25,7 +25,7 @@ They compile the candidate controller body, not the HTTP application;
 their host callbacks are synthetic. A separate
 [real HTTP acceptance harness](../pr15-owner-shutdown-oracle) has a strict
 red stopped-owner result and a green ordinary interrupt on the old ELF.
-It has not run on a linked candidate Core. Do not switch defaults.
+The exact linked candidate subsequently passed owning shutdown and same-Core reconnect in the [native integration suite](../pr15-shutdown-native-integration). Concurrent new registration during shutdown and durable recovery remain open. Do not switch defaults.
 
 ```sh
 sha256sum -c SHA256SUMS
