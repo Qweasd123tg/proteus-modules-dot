@@ -1,0 +1,588 @@
+--- a/storage/session-storage/src/service/handoff/cutover.rs
++++ b/storage/session-storage/src/service/handoff/cutover.rs
+@@ -1,6 +1,9 @@
+ //! Offline-only publication for an exact, independently admitted stock slot.
+ //! No dispatcher can build these inputs from an ordinary storage request.
+-use super::{BackendKind, StorageService, locator, workspace_dir};
++use super::{
++    BackendKind, FencedLegacySource, SessionLocator, StorageService, locator, workspace_dir,
++};
++mod enrollment;
+ #[cfg(test)]
+ mod fixture_custody;
+ #[cfg(test)]
+@@ -124,30 +127,33 @@
+         "staged donor does not match the exact selected session or generation"
+     );
+     let target = ReadSeed::new(saved_basename.as_str(), expected_id)?;
+-    let kind = match init.backend {
++    let slot = checked_cutover_slot(init, &target)?;
++    check_snapshot_slot(init, &target, &slot, &staged.session)?;
++    let storage = StorageService::new(selected_backend(init));
++    let donor = storage.fence_legacy_source(released_generation, staged)?;
++    let physical = crate::identity::selected_identity(&slot, &init.workspace)?;
++    ensure!(
++        donor.session_dir().as_os_str() == slot.as_os_str() && physical.session_id == expected_id,
++        "fenced donor differs from the exact saved target"
++    );
++    publish_fenced(init, target, donor, prepared_receipt_sha256, stage_owner)
++}
++
++fn selected_backend(init: &Init) -> BackendKind {
++    match init.backend {
+         Backend::Jsonl => BackendKind::Jsonl,
+         Backend::Sqlite => BackendKind::Sqlite,
+-    };
+-
++    }
++}
++
++fn checked_cutover_slot(init: &Init, target: &ReadSeed) -> Result<std::path::PathBuf> {
++    init.validate()?;
++    target.validate()?;
+     checked_dir(&init.config_root, false)?;
+     checked_dir(&init.workspace, false)?;
+     let sessions = init.config_root.join("sessions");
+     let workspace_dir = sessions.join(workspace_dir::encode_workspace_path(&init.workspace)?);
+-    let slot = workspace_dir.join(saved_basename.as_str());
+-
+-    // Decode the locator as data first: locator::parse will touch paths.
+-    // Only the reconstructed, independently selected slot may reach a fence.
+-    ensure!(
+-        staged.session.key.len() <= 64 * 1024,
+-        "staged storage locator exceeds maximum"
+-    );
+-    let key: locator::Key =
+-        serde_json::from_str(&staged.session.key).context("invalid staged storage locator")?;
+-    ensure!(
+-        key.path.as_os_str() == slot.as_os_str()
+-            && key.workspace.as_os_str() == init.workspace.as_os_str(),
+-        "staged locator is outside the exact selected stock slot"
+-    );
++    let slot = workspace_dir.join(target.saved_basename.as_str());
+ 
+     for dir in [&sessions, &workspace_dir, &slot] {
+         checked_dir(dir, false)?;
+@@ -176,13 +182,40 @@
+         );
+     }
+ 
+-    let storage = StorageService::new(kind);
+-    let donor = storage.fence_legacy_source(released_generation, staged)?;
+-    let physical = crate::identity::selected_identity(&slot, &init.workspace)?;
+-    ensure!(
+-        donor.session_dir().as_os_str() == slot.as_os_str() && physical.session_id == expected_id,
+-        "fenced donor differs from the exact saved target"
+-    );
++    Ok(slot)
++}
++
++fn check_snapshot_slot(
++    init: &Init,
++    target: &ReadSeed,
++    slot: &Path,
++    session: &SessionLocator,
++) -> Result<()> {
++    // Decode the locator as data first: locator::parse will touch paths.
++    // Only the reconstructed, independently selected slot may reach a fence.
++    ensure!(
++        session.key.len() <= 64 * 1024,
++        "staged storage locator exceeds maximum"
++    );
++    let key: locator::Key =
++        serde_json::from_str(&session.key).context("invalid staged storage locator")?;
++    ensure!(
++        session.session_id == target.expected_session_id
++            && key.path.as_os_str() == slot.as_os_str()
++            && key.workspace.as_os_str() == init.workspace.as_os_str(),
++        "staged locator is outside the exact selected stock slot"
++    );
++
++    Ok(())
++}
++
++fn publish_fenced(
++    init: &Init,
++    target: ReadSeed,
++    donor: FencedLegacySource,
++    prepared_receipt_sha256: &Sha256,
++    stage_owner: impl FnOnce(&ReadSeed, &CommittedOwner) -> Result<()>,
++) -> Result<PublishedSelection> {
+     let prepared =
+         donor.verify_prepared_handoff(&init.prepared_root, prepared_receipt_sha256.as_str())?;
+     reply_budget::check(&donor.resume, prepared.revision())?;
+--- a/storage/session-storage/src/service/handoff/cutover/publication_record.rs
++++ b/storage/session-storage/src/service/handoff/cutover/publication_record.rs
+@@ -84,7 +84,7 @@
+     Ok(record.owner)
+ }
+ 
+-fn record_path(root: &Path, pins: &Init, target: &ReadSeed) -> Result<PathBuf> {
++pub(super) fn record_path(root: &Path, pins: &Init, target: &ReadSeed) -> Result<PathBuf> {
+     pins.validate()?;
+     target.validate()?;
+     checked_dir(root, true)?;
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -22,6 +22,8 @@
+ pub(super) use committed::{
+     ProgressLineage, exact_progress_record, prepare_bound_next, promote_bound_pending,
+ };
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++pub(super) use committed::{SelectedOwnerPhase, selected_owner_phase};
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+--- a/storage/session-storage/src/service/control/committed.rs
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -189,6 +189,24 @@
+     };
+     check_source(dir, &control, &anchor.owner)?;
+     Ok((control.incarnation, anchor))
++}
++
++/// Classification under the caller's selected stock lease, not authority.
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(in crate::service) enum SelectedOwnerPhase {
++    Ordinary,
++    Genesis,
++    Progress,
++}
++
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++pub(in crate::service) fn selected_owner_phase(dir: &Path) -> Result<SelectedOwnerPhase> {
++    Ok(match read_exact_control(dir)?.ownership {
++        None => SelectedOwnerPhase::Ordinary,
++        Some(Ownership::Committed(_)) => SelectedOwnerPhase::Genesis,
++        Some(Ownership::Anchored(_) | Ownership::Progress(_)) => SelectedOwnerPhase::Progress,
++    })
+ }
+ 
+ #[cfg(unix)]
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment.rs
+@@ -0,0 +1,204 @@
++//! Private pilot composition. Installation policy must already have selected
++//! one exact stock chat; ordinary requests cannot reach this seam.
++use super::{
++    Init, PublishedSelection, ReadSeed, Sha256, StorageService, check_snapshot_slot,
++    checked_cutover_slot, publication_record, publish_fenced, selected_backend,
++    selected_write::dispatch::SelectedConversationWriter,
++};
++use crate::service::{
++    SessionWriteOwnership, StorageWriterLease,
++    control::{SelectedOwnerPhase, selected_owner_phase},
++};
++use anyhow::{Context, Result, bail, ensure};
++use proteus_contracts::{
++    contracts::session_storage::{StorageResumeState, StorageSnapshot},
++    record_store::owner_resolution::VerifiedSeed,
++};
++use std::{
++    fs,
++    path::{Path, PathBuf},
++};
++use uuid::Uuid;
++
++/// Bound only by an internal installation authority. Not Serializable,
++/// not a wire endpoint, and deliberately not re-exported by session-storage.
++/// The current installer does not yet construct this capability.
++#[must_use]
++pub(crate) struct SelectedEnrollment {
++    pins: Init,
++    target: ReadSeed,
++    custody_root: PathBuf,
++}
++
++/// Proof that this service captured and released the exact live ordinary
++/// writer. Another process may have acquired it in the meantime; enrollment
++/// must check the persisted generation, revision and bytes under a new fence.
++#[must_use]
++pub(crate) struct ReleasedOrdinaryOwner {
++    selection: SelectedEnrollment,
++    snapshot: StorageSnapshot,
++    generation: Uuid,
++}
++
++pub(crate) enum ReopenedSelection {
++    Genesis(SelectedConversationWriter, VerifiedSeed),
++    Continued(SelectedConversationWriter, StorageResumeState),
++}
++
++impl SelectedEnrollment {
++    /// Called by the trusted package seam, not by any RPC or a parser for the
++    /// custody record. Filesystem checks do not protect against the same UID.
++    pub(crate) fn from_installation(
++        pins: Init,
++        target: ReadSeed,
++        custody_root: PathBuf,
++    ) -> Result<Self> {
++        publication_record::record_path(&custody_root, &pins, &target)?;
++        Ok(Self {
++            pins,
++            target,
++            custody_root,
++        })
++    }
++
++    /// Use the real ordinary writer, not caller-authored snapshot or release
++    /// data. Another live handle prevents release before capturing a snapshot.
++    pub(crate) fn release_ordinary(
++        self,
++        service: &StorageService,
++        lease: StorageWriterLease,
++    ) -> Result<ReleasedOrdinaryOwner> {
++        let slot = checked_cutover_slot(&self.pins, &self.target)?;
++        check_snapshot_slot(&self.pins, &self.target, &slot, &lease.session)?;
++        self.require_unused_preparation()?;
++        ensure!(
++            matches!(
++                (service.kind, self.pins.backend),
++                (crate::BackendKind::Sqlite, super::Backend::Sqlite)
++                    | (crate::BackendKind::Jsonl, super::Backend::Jsonl)
++            ),
++            "foreign ordinary backend"
++        );
++        let mut state = service.lock_state()?;
++        ensure!(
++            state.writer(&lease)?.tokens.len() == 1,
++            "the selected ordinary writer still has another handle"
++        );
++        // This is the stock OpenSnapshot implementation, but the handle
++        // need not be registered or sent out: only its validated pin survives.
++        let snapshot = state
++            .prepare_snapshot(lease.session.clone())?
++            .identity
++            .clone();
++        let generation = lease.generation;
++        let writer = state
++            .writers
++            .remove(&lease.session)
++            .context("ordinary writer disappeared")?;
++        state.close_writer(&lease.session, writer);
++        Ok(ReleasedOrdinaryOwner {
++            selection: self,
++            snapshot,
++            generation,
++        })
++    }
++
++    /// Inspect the exact physical phase. Missing custody is not evidence
++    /// of ordinary ownership, and a leftover staged record does not enroll.
++    pub(crate) fn reopen(&self) -> Result<ReopenedSelection> {
++        let slot = checked_cutover_slot(&self.pins, &self.target)?;
++        let guard = SessionWriteOwnership::acquire_slot(&slot)?;
++        self.verify_slot(&slot)?;
++        let phase = selected_owner_phase(&slot)?;
++        drop(guard);
++        // Each path revalidates the chosen physical phase and matches custody
++        // under its own fences; a race advancing it is an error, not a fallback.
++        match phase {
++            SelectedOwnerPhase::Ordinary => bail!("selected chat is not physically published"),
++            SelectedOwnerPhase::Genesis => {
++                let (writer, proof) = PublishedSelection::reopen_first_conversation(
++                    &self.custody_root,
++                    &self.pins,
++                    &self.target,
++                )?;
++                Ok(ReopenedSelection::Genesis(writer, proof))
++            }
++            SelectedOwnerPhase::Progress => {
++                let (writer, state) = PublishedSelection::reopen_current_conversation(
++                    &self.custody_root,
++                    &self.pins,
++                    &self.target,
++                )?;
++                Ok(ReopenedSelection::Continued(writer, state))
++            }
++        }
++    }
++
++    fn verify_slot(&self, slot: &Path) -> Result<()> {
++        let physical = crate::identity::selected_identity(slot, &self.pins.workspace)?;
++        ensure!(
++            physical.session_id == self.target.expected_session_id,
++            "foreign stock session"
++        );
++        Ok(())
++    }
++
++    fn require_unused_preparation(&self) -> Result<()> {
++        let record = publication_record::record_path(&self.custody_root, &self.pins, &self.target)?;
++        ensure!(
++            matches!(fs::symlink_metadata(record), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
++            "custody already exists or cannot be inspected"
++        );
++        ensure!(
++            fs::read_dir(&self.pins.prepared_root)?
++                .next()
++                .transpose()?
++                .is_none(),
++            "preparation is not empty; inspect the incomplete enrollment"
++        );
++        Ok(())
++    }
++}
++
++impl ReleasedOrdinaryOwner {
++    /// Consumes the release and existing installation scope together. There
++    /// is no retry on an indeterminate publication; cold inspect instead.
++    pub(crate) fn publish(self) -> Result<(SelectedConversationWriter, VerifiedSeed)> {
++        let Self {
++            selection,
++            snapshot,
++            generation,
++        } = self;
++        let slot = checked_cutover_slot(&selection.pins, &selection.target)?;
++        check_snapshot_slot(&selection.pins, &selection.target, &slot, &snapshot.session)?;
++        let storage = StorageService::new(selected_backend(&selection.pins));
++        let donor = storage.fence_legacy_source_for_audit(generation, &snapshot)?;
++        ensure!(
++            donor.session_dir() == slot,
++            "ordinary donor escaped installation scope"
++        );
++        selection.verify_slot(&slot)?;
++        selection.require_unused_preparation()?;
++        ensure!(
++            !donor.resume.conversation.messages.is_empty()
++                && donor.resume.interrupted_turns.is_empty(),
++            "enrollment requires nonempty settled history"
++        );
++        let stage = &selection.pins.prepared_root;
++        let bundle = donor.stage_session_bundle(stage)?;
++        let receipt = Sha256::new(bundle.save_prepared_receipt(&donor, stage)?)?;
++        let published = publish_fenced(
++            &selection.pins,
++            selection.target,
++            donor,
++            &receipt,
++            |target, owner| {
++                publication_record::stage(&selection.custody_root, &selection.pins, target, owner)
++            },
++        )?;
++        published.into_first_conversation()
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment/tests.rs
+@@ -0,0 +1,216 @@
++use super::*;
++use crate::tests::{Fixture, backends, text};
++use proteus_contracts::{
++    contracts::session_storage::{SessionStorageRequest as Req, SessionStorageResponse as Res},
++    domain::PermissionMode,
++    record_store::{
++        conversation::ExpectedHead,
++        owner_resolution::{Backend, Profile},
++    },
++};
++use std::os::unix::fs::PermissionsExt;
++
++fn private_dir() -> tempfile::TempDir {
++    tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()
++        .unwrap()
++}
++
++struct Package {
++    prepared: tempfile::TempDir,
++    receiver: tempfile::TempDir,
++    custody: tempfile::TempDir,
++    pins: Init,
++    target: ReadSeed,
++}
++
++impl Package {
++    fn provision(donor: &Fixture, kind: crate::BackendKind) -> Result<Self> {
++        let config_root = donor.root.path().canonicalize()?;
++        let path = config_root.join("pinned.json");
++        let bytes = b"synthetic installed profile";
++        fs::write(&path, bytes)?;
++        let prepared = private_dir();
++        let receiver = private_dir();
++        let custody = private_dir();
++        let pins = Init {
++            backend: match kind {
++                crate::BackendKind::Jsonl => Backend::Jsonl,
++                crate::BackendKind::Sqlite => Backend::Sqlite,
++            },
++            config_root,
++            workspace: donor.workspace.path().canonicalize()?,
++            prepared_root: prepared.path().canonicalize()?,
++            receiver_root: receiver.path().canonicalize()?,
++            profile: Profile {
++                path,
++                file_sha256: Sha256::of_bytes(bytes),
++                effective_sha256: Sha256::of_bytes(
++                    b"independent package configuration fingerprint",
++                ),
++                role_path: vec![],
++                permission: PermissionMode::Normal,
++            },
++        };
++        let slot = donor.descriptor.local_path.as_ref().unwrap();
++        let target = ReadSeed::new(
++            slot.file_name().unwrap().to_str().unwrap(),
++            donor.descriptor.session.session_id,
++        )?;
++        Ok(Self {
++            prepared,
++            receiver,
++            custody,
++            pins,
++            target,
++        })
++    }
++
++    fn admit(&self) -> Result<SelectedEnrollment> {
++        SelectedEnrollment::from_installation(
++            self.pins.clone(),
++            self.target.clone(),
++            self.custody.path().canonicalize()?,
++        )
++    }
++}
++
++#[test]
++fn enroll_exact_last_ordinary_writer_and_reopen_installed_genesis() -> Result<()> {
++    for kind in backends() {
++        let mut donor = Fixture::new(kind);
++        let messages = vec![
++            text("installed stock first"),
++            text("installed stock second"),
++        ];
++        donor.append(messages.clone());
++        let package = Package::provision(&donor, kind)?;
++        let Res::Writer { lease: other, .. } = donor.service.execute(Req::AcquireWriter {
++            session: donor.descriptor.session.clone(),
++        })?
++        else {
++            anyhow::bail!("missing second stock lease")
++        };
++        ensure!(
++            package
++                .admit()?
++                .release_ordinary(&donor.service, donor.lease.clone())
++                .is_err()
++        );
++        ensure!(matches!(
++            donor.service.execute(Req::Resume {
++                lease: donor.lease.clone()
++            })?,
++            Res::Resumed { .. }
++        ));
++        ensure!(donor.service.execute(Req::ReleaseWriter { lease: other })? == Res::Done);
++        let released = package
++            .admit()?
++            .release_ordinary(&donor.service, donor.lease.clone())?;
++        ensure!(
++            donor
++                .service
++                .execute(Req::Resume {
++                    lease: donor.lease.clone()
++                })
++                .is_err()
++        );
++        ensure!(
++            package.admit()?.reopen().is_err(),
++            "ordinary storage is not a selected writer"
++        );
++        let (writer, first) = released.publish()?;
++        let launch = writer.launch().clone();
++        ensure!(matches!(launch.expected_head, ExpectedHead::SealedBase {}));
++        ensure!(first.seed.conversation.messages == messages);
++        drop(writer);
++        let ReopenedSelection::Genesis(writer, fresh) = package.admit()?.reopen()? else {
++            anyhow::bail!(
++                "fresh crate-local installation scope did not reopen the published genesis"
++            )
++        };
++        ensure!(
++            &launch == writer.launch()
++                && serde_json::to_value(&fresh)? == serde_json::to_value(&first)?
++        );
++        let record = publication_record::record_path(
++            package.custody.path(),
++            &package.pins,
++            &package.target,
++        )?;
++        let backup = package.custody.path().join("isolated-test-missing-entry");
++        fs::rename(record, backup)?;
++        ensure!(
++            package.admit()?.reopen().is_err(),
++            "published stock without custody must not become ordinary"
++        );
++        ensure!(package.prepared.path().exists() && package.receiver.path().exists());
++        ensure!(
++            donor
++                .service
++                .execute(Req::AcquireWriter {
++                    session: donor.descriptor.session.clone()
++                })
++                .is_err()
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn enrollment_refuses_changed_released_stock_and_incomplete_preparation() -> Result<()> {
++    for kind in backends() {
++        let mut donor = Fixture::new(kind);
++        donor.append(vec![text("original stock")]);
++        let package = Package::provision(&donor, kind)?;
++        let released = package
++            .admit()?
++            .release_ordinary(&donor.service, donor.lease.clone())?;
++        let Res::Writer { lease, .. } = donor.service.execute(Req::AcquireWriter {
++            session: donor.descriptor.session.clone(),
++        })?
++        else {
++            anyhow::bail!("released stock unavailable")
++        };
++        donor.lease = lease;
++        donor.append(vec![text("newer stock")]);
++        ensure!(
++            donor.service.execute(Req::ReleaseWriter {
++                lease: donor.lease.clone()
++            })? == Res::Done
++        );
++        ensure!(released.publish().is_err());
++        ensure!(
++            package.admit()?.reopen().is_err(),
++            "ordinary storage is not a selected writer"
++        );
++        ensure!(
++            fs::read_dir(package.prepared.path())?.next().is_none(),
++            "a newer source must be refused before staging"
++        );
++        fs::write(
++            package.prepared.path().join("interrupted-stage"),
++            b"synthetic leftover",
++        )?;
++        let Res::Writer { lease, .. } = donor.service.execute(Req::AcquireWriter {
++            session: donor.descriptor.session.clone(),
++        })?
++        else {
++            anyhow::bail!("stock unavailable after rejected publication")
++        };
++        ensure!(
++            package
++                .admit()?
++                .release_ordinary(&donor.service, lease.clone())
++                .is_err(),
++            "incomplete stage must not release a live writer"
++        );
++        ensure!(donor.service.execute(Req::ReleaseWriter { lease })? == Res::Done);
++        ensure!(
++            package.admit()?.reopen().is_err(),
++            "incomplete stage is not published"
++        );
++    }
++    Ok(())
++}
