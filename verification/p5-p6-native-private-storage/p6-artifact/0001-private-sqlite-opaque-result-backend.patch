@@ -1,0 +1,460 @@
+diff --git a/components/session-storage-module/src/record_store/slot.rs b/components/session-storage-module/src/record_store/slot.rs
+index 9ef7492..394482f 100644
+--- a/components/session-storage-module/src/record_store/slot.rs
++++ b/components/session-storage-module/src/record_store/slot.rs
+@@ -16,7 +16,11 @@ pub(super) struct LogSlot {
+ 
+ impl LogSlot {
+     pub(super) fn new(root: &Path, scope: Uuid, log_id: Uuid) -> Self {
+-        let namespace = root.join("record-store-v1");
++        Self::in_namespace(root, scope, log_id, "record-store-v1")
++    }
++
++    pub(super) fn in_namespace(root: &Path, scope: Uuid, log_id: Uuid, name: &'static str) -> Self {
++        let namespace = root.join(name);
+         let owner = namespace.join(scope.to_string());
+         let slot = owner.join(log_id.to_string());
+         Self {
+diff --git a/components/session-storage-module/src/record_store/sqlite.rs b/components/session-storage-module/src/record_store/sqlite.rs
+index dafc186..505eaf2 100644
+--- a/components/session-storage-module/src/record_store/sqlite.rs
++++ b/components/session-storage-module/src/record_store/sqlite.rs
+@@ -28,6 +28,8 @@ const DATABASE: &str = "records.sqlite";
+ const FORMAT: &str = "sqlite-aggregate/v1";
+ const EXECUTION_FORMAT: &str = "sqlite-execution-log/v1";
+ type AggregateRow = ExecutionRow<AggregateExecutionFact>;
++#[cfg(all(test, feature = "private-conversation", unix))]
++mod opaque;
+ /// This type is compiled only into the private build. The root belongs to the
+ /// launcher, never the RPC request. Its filesystem guarantees (no guest can
+ /// mutate it) are part of admission, not inferred from a receipt.
+@@ -36,6 +38,7 @@ pub(super) struct RecordStore {
+     scope: Uuid,
+     log_id: Uuid,
+     incarnation: Uuid,
++    format: &'static str,
+     execution: Option<ExecutionLogBinding>,
+ }
+ 
+@@ -68,6 +71,11 @@ impl RecordStore {
+             scope: init.scope,
+             log_id,
+             incarnation: init.incarnation,
++            format: if execution.is_some() {
++                EXECUTION_FORMAT
++            } else {
++                FORMAT
++            },
+             execution,
+         };
+         match init.mode {
+@@ -116,10 +124,31 @@ impl RecordStore {
+     }
+ 
+     fn format_tag(&self) -> &'static str {
+-        if self.execution.is_some() { EXECUTION_FORMAT } else { FORMAT }
++        self.format
+     }
+ 
+     fn create(&self, admission: Option<AggregateRow>) -> Result<()> {
++        self.create_with_admission(|txn| {
++            if let Some(binding) = self.execution {
++                let row = admission.ok_or_else(|| anyhow::anyhow!("execution admission missing"))?;
++                let bytes = row.encode()?;
++                let mut fold = ExecutionLogFold::new(binding)?;
++                fold.push(1, binding.admission.operation_id, row)?;
++                ensure!(
++                    matches!(fold.finish(1)?, ExecutionProjection::Admitted),
++                    "invalid first execution fact"
++                );
++                // Identity and its first committed fact are visible together, or neither is.
++                Self::append_row(txn, 0, 1, binding.admission.operation_id, &bytes)?;
++            }
++            Ok(())
++        })
++    }
++
++    fn create_with_admission(
++        &self,
++        write_admission: impl FnOnce(&Transaction<'_>) -> Result<()>,
++    ) -> Result<()> {
+         self.slot.check_parents(true)?;
+         let owner = self.slot.owner();
+         let slot = self.slot.path();
+@@ -160,15 +189,7 @@ impl RecordStore {
+                 self.incarnation.to_string()
+             ],
+         )?;
+-        if let Some(binding) = self.execution {
+-            let row = admission.ok_or_else(|| anyhow::anyhow!("execution admission missing"))?;
+-            let bytes = row.encode()?;
+-            let mut fold = ExecutionLogFold::new(binding)?;
+-            fold.push(1, binding.admission.operation_id, row)?;
+-            ensure!(matches!(fold.finish(1)?, ExecutionProjection::Admitted), "invalid first execution fact");
+-            // Identity and its first committed fact are visible together, or neither is.
+-            Self::append_row(&txn, 0, 1, binding.admission.operation_id, &bytes)?;
+-        }
++        write_admission(&txn)?;
+         txn.commit()?;
+         sync_directory(slot)
+     }
+diff --git a/components/session-storage-module/src/record_store/sqlite/opaque.rs b/components/session-storage-module/src/record_store/sqlite/opaque.rs
+new file mode 100644
+index 0000000..4f23a59
+--- /dev/null
++++ b/components/session-storage-module/src/record_store/sqlite/opaque.rs
+@@ -0,0 +1,354 @@
++//! Private SQLite backend slice, deliberately not installed as an SDK export.
++//! The existing test target runs this actual adapter under a fixture host root.
++use super::*;
++use ::record_store::object_io::sha256_hex;
++use anyhow::Context;
++use std::{
++    fs::File,
++    io::{Read, Write},
++    os::unix::fs::MetadataExt,
++};
++
++const NAMESPACE: &str = "record-store-opaque-v2";
++const STORAGE_FORMAT: &str = "sqlite-opaque-result/v2";
++const OPEN_MAGIC: &[u8; 8] = b"P6OPAD2\0";
++const ACCEPT_MAGIC: &[u8; 8] = b"P6OPQ1\0\0"; // existing 180-byte reference witness
++const MAX_BODY: usize = 64 * 1024;
++const ATTRIBUTION: usize = 8 + 8 * 16 + 8;
++const REFERENCE: usize = ATTRIBUTION + 4 + 32;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct AcceptedReference {
++    bytes: u32,
++    sha256: [u8; 32],
++}
++
++struct OpaqueSqlite {
++    // Keep the shared storage mechanics inaccessible through the aggregate/v1 export.
++    store: RecordStore,
++    binding: ExecutionLogBinding,
++    write_admitted: bool,
++}
++
++impl OpaqueSqlite {
++    /// Only the already admitted host can supply these identities and the root.
++    /// No path or authority is taken from the callback/worker result.
++    fn bind(
++        root: &Path,
++        scope: Uuid,
++        binding: ExecutionLogBinding,
++        mode: RecordStoreMode,
++    ) -> Result<Self> {
++        LogSlot::check_root(root)?;
++        let this = Self {
++            store: RecordStore {
++                slot: LogSlot::in_namespace(root, scope, binding.log_id.into_uuid(), NAMESPACE),
++                scope,
++                log_id: binding.log_id.into_uuid(),
++                incarnation: binding.generation,
++                format: STORAGE_FORMAT,
++                execution: None, // the new typed prefix is interpreted only below
++            },
++            binding,
++            write_admitted: mode == RecordStoreMode::CreateNew,
++        };
++        let initial = this.attribution(OPEN_MAGIC, 1)?;
++        match mode {
++            RecordStoreMode::CreateNew => this.store.create_with_admission(|txn| {
++                RecordStore::append_row(txn, 0, 1, binding.admission.operation_id, &initial)
++            })?,
++            RecordStoreMode::OpenExisting => {
++                let reader = encoded_rows::open_pinned(&this.store.existing_path()?)?;
++                this.scan(&reader, None)?;
++            }
++        }
++        Ok(this)
++    }
++
++    fn attribution(&self, magic: &[u8; 8], sequence: u64) -> Result<[u8; ATTRIBUTION]> {
++        let binding = self.binding;
++        let ids = [
++            self.store.scope,
++            binding.log_id.into_uuid(),
++            binding.execution_id.into_uuid(),
++            binding.generation,
++            binding.admission.record_id,
++            binding.admission.operation_id,
++            binding.completion.record_id,
++            binding.completion.operation_id,
++        ];
++        ensure!(
++            ids.iter().all(|id| !id.is_nil())
++                && binding.admission.record_id != binding.completion.record_id
++                && binding.admission.operation_id != binding.completion.operation_id,
++            "invalid opaque execution binding"
++        );
++        let mut frame = [0; ATTRIBUTION];
++        frame[..8].copy_from_slice(magic);
++        for (field, id) in frame[8..ATTRIBUTION - 8].chunks_exact_mut(16).zip(ids) {
++            field.copy_from_slice(id.as_bytes());
++        }
++        frame[ATTRIBUTION - 8..].copy_from_slice(&sequence.to_le_bytes());
++        Ok(frame)
++    }
++
++    fn encode(&self, reference: AcceptedReference) -> Result<[u8; REFERENCE]> {
++        let mut frame = [0; REFERENCE];
++        frame[..ATTRIBUTION].copy_from_slice(&self.attribution(ACCEPT_MAGIC, 2)?);
++        frame[ATTRIBUTION..ATTRIBUTION + 4].copy_from_slice(&reference.bytes.to_le_bytes());
++        frame[ATTRIBUTION + 4..].copy_from_slice(&reference.sha256);
++        Ok(frame)
++    }
++
++    fn decode(&self, frame: &[u8]) -> Result<AcceptedReference> {
++        let frame: &[u8; REFERENCE] = frame.try_into().context("invalid opaque reference width")?;
++        ensure!(
++            &frame[..ATTRIBUTION] == self.attribution(ACCEPT_MAGIC, 2)?.as_slice(),
++            "invalid opaque reference attribution"
++        );
++        let bytes = u32::from_le_bytes(frame[ATTRIBUTION..ATTRIBUTION + 4].try_into()?);
++        ensure!(
++            (1..=MAX_BODY).contains(&(bytes as usize)),
++            "opaque reference size out of range"
++        );
++        Ok(AcceptedReference {
++            bytes,
++            sha256: frame[ATTRIBUTION + 4..].try_into()?,
++        })
++    }
++
++    fn scan(&self, db: &Connection, retry: Option<&[u8]>) -> Result<Option<AcceptedReference>> {
++        let mut accepted = None;
++        let head = self
++            .store
++            .visit_prefix(db, 2, |sequence, operation, payload| {
++                match sequence {
++                    1 => ensure!(
++                        operation == self.binding.admission.operation_id
++                            && payload == self.attribution(OPEN_MAGIC, 1)?.as_slice(),
++                        "invalid opaque admission fact"
++                    ),
++                    2 => {
++                        ensure!(
++                            operation == self.binding.completion.operation_id,
++                            "invalid opaque completion operation"
++                        );
++                        ensure!(
++                            retry.is_none_or(|candidate| candidate == payload),
++                            "opaque completion retry differs from committed fact"
++                        );
++                        accepted = Some(self.decode(payload)?);
++                    }
++                    _ => anyhow::bail!("invalid opaque execution sequence"),
++                }
++                Ok(())
++            })?;
++        ensure!(head >= 1, "missing opaque admission fact");
++        Ok(accepted)
++    }
++
++    fn append(
++        &self,
++        expected_sequence: u64,
++        operation: Uuid,
++        body: &[u8],
++    ) -> Result<AcceptedReference> {
++        ensure!(self.write_admitted, "opened opaque log is read-only");
++        ensure!(
++            expected_sequence == 1 && operation == self.binding.completion.operation_id,
++            "invalid opaque completion precondition"
++        );
++        let expected = measure(body)?;
++        let candidate = self.encode(expected)?;
++        let (_ownership, mut db) = self.store.writer()?;
++        let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        if let Some(committed) = self.scan(&txn, Some(&candidate))? {
++            self.read_body(committed, MAX_BODY)?;
++            return Ok(committed);
++        }
++        self.stage(body, expected)?;
++        RecordStore::append_row(&txn, 1, 2, operation, &candidate)?;
++        txn.commit()?;
++        Ok(expected)
++    }
++
++    fn read(
++        &self,
++        operation: Uuid,
++        maximum: usize,
++    ) -> Result<Option<(AcceptedReference, Vec<u8>)>> {
++        ensure!(
++            operation == self.binding.completion.operation_id,
++            "unknown opaque completion operation"
++        );
++        let reader = encoded_rows::open_pinned(&self.store.existing_path()?)?;
++        self.scan(&reader, None)?
++            .map(|accepted| Ok((accepted, self.read_body(accepted, maximum)?)))
++            .transpose()
++    }
++
++    fn object_path(&self) -> PathBuf {
++        // Same admitted owner, next to the strict DB slot. Body bytes are never
++        // interpreted as an authority record or looked up by ambient path/hash.
++        self.store
++            .slot
++            .owner()
++            .join(format!("{}.opaque-result", self.store.log_id))
++    }
++
++    fn stage(&self, body: &[u8], expected: AcceptedReference) -> Result<()> {
++        let path = self.object_path();
++        match fs::symlink_metadata(&path) {
++            Ok(_) => {
++                // A prior attempt may have stopped between no-clobber publication and fsync.
++                // Sync the same validated descriptor, not a second open of the path.
++                self.checked_body(expected, MAX_BODY, true)?;
++            }
++            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
++                let owner = self.store.slot.owner();
++                let mut temporary = tempfile::NamedTempFile::new_in(owner)?;
++                temporary.write_all(body)?;
++                temporary.as_file().sync_all()?;
++                temporary.persist_noclobber(path)?;
++            }
++            Err(err) => return Err(err.into()),
++        }
++        sync_directory(self.store.slot.owner())
++    }
++
++    fn read_body(&self, accepted: AcceptedReference, maximum: usize) -> Result<Vec<u8>> {
++        self.checked_body(accepted, maximum, false)
++    }
++
++    fn checked_body(
++        &self,
++        accepted: AcceptedReference,
++        maximum: usize,
++        sync: bool,
++    ) -> Result<Vec<u8>> {
++        ensure!(
++            accepted.bytes as usize <= maximum.min(MAX_BODY),
++            "opaque body above read ceiling"
++        );
++        let path = self.object_path();
++        // The admitted private directory has no guest writers, as for the v1 DB.
++        let expected_file = fs::symlink_metadata(&path)?;
++        ensure!(
++            expected_file.is_file() && expected_file.nlink() == 1,
++            "invalid opaque body file"
++        );
++        let mut file = File::open(path)?;
++        let metadata = file.metadata()?;
++        ensure!(
++            metadata.is_file()
++                && metadata.nlink() == 1
++                && metadata.ino() == expected_file.ino()
++                && metadata.dev() == expected_file.dev()
++                && metadata.len() == u64::from(accepted.bytes),
++            "opaque body identity or size differs"
++        );
++        let mut body = Vec::with_capacity(accepted.bytes as usize);
++        Read::by_ref(&mut file)
++            .take(u64::from(accepted.bytes) + 1)
++            .read_to_end(&mut body)?;
++        ensure!(
++            measure(&body)? == accepted,
++            "opaque body differs from accepted reference"
++        );
++        if sync {
++            file.sync_all()?;
++        }
++        Ok(body)
++    }
++}
++
++fn measure(bytes: &[u8]) -> Result<AcceptedReference> {
++    ensure!(
++        (1..=MAX_BODY).contains(&bytes.len()),
++        "opaque body size out of range"
++    );
++    let hex = sha256_hex(bytes);
++    let mut sha256 = [0; 32];
++    for (i, value) in sha256.iter_mut().enumerate() {
++        *value = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
++    }
++    Ok(AcceptedReference {
++        bytes: u32::try_from(bytes.len())?,
++        sha256,
++    })
++}
++
++#[test]
++fn private_sqlite_opaque_acceptance_binds_real_prefix_and_preserves_v1() {
++    use proteus_contracts::{
++        domain::ExecutionId,
++        record_store::{LogId, execution_log::ExpectedRowIdentity},
++    };
++    use std::os::unix::fs::PermissionsExt;
++
++    let root = tempfile::tempdir().unwrap();
++    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
++    let root_path = root.path().canonicalize().unwrap();
++    let id = Uuid::from_u128;
++    let scope = id(1);
++    let binding = ExecutionLogBinding {
++        log_id: LogId::from_uuid(id(2)),
++        execution_id: ExecutionId::from_uuid(id(3)),
++        generation: id(4),
++        admission: ExpectedRowIdentity {
++            record_id: id(5),
++            operation_id: id(6),
++        },
++        completion: ExpectedRowIdentity {
++            record_id: id(7),
++            operation_id: id(8),
++        },
++    };
++    let ordinary = RecordStore::bind(
++        &root_path,
++        RecordStoreInit {
++            scope,
++            log_id: binding.log_id,
++            incarnation: binding.generation,
++            format: RecordStoreFormat::SqliteAggregateV1,
++            mode: RecordStoreMode::CreateNew,
++        },
++    )
++    .unwrap();
++    let writer =
++        OpaqueSqlite::bind(&root_path, scope, binding, RecordStoreMode::CreateNew).unwrap();
++    let op = binding.completion.operation_id;
++    let body = b"\x00opaque\xff synthesized\r\n";
++    writer.stage(body, measure(body).unwrap()).unwrap();
++    assert_eq!(writer.read(op, MAX_BODY).unwrap(), None);
++    let accepted = writer.append(1, op, body).unwrap();
++    assert_eq!(writer.append(1, op, body).unwrap(), accepted);
++    assert!(writer.append(1, op, b"changed").is_err());
++    assert!(
++        writer
++            .append(1, binding.admission.operation_id, body)
++            .is_err()
++    );
++    drop(writer);
++    let reader =
++        OpaqueSqlite::bind(&root_path, scope, binding, RecordStoreMode::OpenExisting).unwrap();
++    assert_eq!(
++        reader.read(op, body.len()).unwrap(),
++        Some((accepted, body.to_vec()))
++    );
++    assert!(reader.read(op, body.len() - 1).is_err());
++    assert!(reader.append(1, op, body).is_err());
++    let wrong = ExecutionLogBinding {
++        generation: id(9),
++        ..binding
++    };
++    assert!(OpaqueSqlite::bind(&root_path, scope, wrong, RecordStoreMode::OpenExisting).is_err());
++    assert_eq!(
++        ordinary
++            .check_identity(&encoded_rows::open_pinned(&ordinary.existing_path().unwrap()).unwrap())
++            .unwrap(),
++        0
++    );
++    fs::write(reader.object_path(), [0; 22]).unwrap();
++    assert!(reader.read(op, MAX_BODY).is_err());
++}
