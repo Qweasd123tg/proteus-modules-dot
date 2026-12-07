@@ -1,0 +1,202 @@
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index f0c1fe5bbc8626074165fda240a7f231f0c53dd9..8a0baa882c4850d23a69432908c155299b35f452 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
+ use serde_json::json;
+ use tokio::{net::TcpListener, sync::broadcast};
+ 
+-use crate::core::AppConfig;
++use crate::{core::AppConfig, domain::SessionId};
+ 
+ #[cfg(test)]
+ use super::AgentAppServer;
+@@ -74,6 +74,19 @@ type HttpResponse = Response<HttpBody>;
+ // 5 MiB of image bytes expand to ~6.7 MiB in Base64, plus text and metadata.
+ const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+ 
++// A saved UUID constrains ordinary storage selection; it is not a migrated
++// owner selection or evidence of authority to perform a mutation.
++pub(super) enum OrdinaryHttpStart {
++    Select {
++        resume: Option<PathBuf>,
++        fresh: bool,
++    },
++    ExactSaved {
++        path: PathBuf,
++        id: SessionId,
++    },
++}
++
+ /// A host selects the startup lane before any legacy storage lookup. The
+ /// public CLI can construct only the ordinary intent; no locator, environment
+ /// variable or HTTP field can supply a verified selection.
+@@ -82,8 +95,7 @@ pub(super) enum HttpLaunch {
+         config: AppConfig,
+         cwd: PathBuf,
+         config_path: Option<PathBuf>,
+-        resume_session_dir: Option<PathBuf>,
+-        fresh_session: bool,
++        start: OrdinaryHttpStart,
+     },
+     #[cfg(feature = "private-conversation")]
+     Selected {
+@@ -125,8 +137,35 @@ pub async fn run_http_app_server(
+             config,
+             cwd,
+             config_path,
+-            resume_session_dir,
+-            fresh_session,
++            start: OrdinaryHttpStart::Select {
++                resume: resume_session_dir,
++                fresh: fresh_session,
++            },
++        },
++        http_config,
++    )
++    .await
++}
++
++/// Restore only this exact ordinary saved session. A stale identity is an
++/// error, never a request to open the latest session or to create another.
++pub async fn run_http_app_server_exact(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: Option<PathBuf>,
++    resume_session_dir: PathBuf,
++    expected_session_id: SessionId,
++    http_config: HttpServerConfig,
++) -> Result<()> {
++    run_http_launch(
++        HttpLaunch::Ordinary {
++            config,
++            cwd,
++            config_path,
++            start: OrdinaryHttpStart::ExactSaved {
++                path: resume_session_dir,
++                id: expected_session_id,
++            },
+         },
+         http_config,
+     )
+@@ -138,14 +177,13 @@ pub(super) async fn run_http_launch(
+     http_config: HttpServerConfig,
+ ) -> Result<()> {
+     http_config.validate()?;
+-    let (config, cwd, config_path, resume_session_dir, fresh_session) = match launch {
++    let (config, cwd, config_path, start) = match launch {
+         HttpLaunch::Ordinary {
+             config,
+             cwd,
+             config_path,
+-            resume_session_dir,
+-            fresh_session,
+-        } => (config, cwd, config_path, resume_session_dir, fresh_session),
++            start,
++        } => (config, cwd, config_path, start),
+         #[cfg(feature = "private-conversation")]
+         HttpLaunch::Selected { plan, owner_stop } => {
+             validate_selected_binding(&http_config)?;
+@@ -204,7 +242,7 @@ pub(super) async fn run_http_launch(
+         }
+     };
+     anyhow::ensure!(
+-        config_path.is_some() || resume_session_dir.is_some(),
++        config_path.is_some() || !matches!(&start, OrdinaryHttpStart::Select { resume: None, .. }),
+         "HTTP app-server requires a config path for session storage"
+     );
+     anyhow::ensure!(
+@@ -213,22 +251,29 @@ pub(super) async fn run_http_launch(
+     );
+     let (shutdown, mut shutdown_rx) = broadcast::channel(1);
+     let security = HttpSecurity::from_config(&http_config);
+-    let preferred = if http_config.ready_stdout {
+-        std::env::var_os("PROTEUS_HTTP_PREFERRED_SESSION").map(PathBuf::from)
+-    } else {
+-        None
+-    };
+     #[cfg(feature = "memory-diagnostics")]
+     crate::memory_diagnostics::point("startup.http.launch.begin", &[]);
+-    let (server, default_workspace) = super::startup::launch_http_selected(
+-        config,
+-        cwd,
+-        config_path.as_deref(),
+-        resume_session_dir,
+-        fresh_session,
+-        preferred,
+-    )
+-    .await?;
++    let (server, default_workspace) = match start {
++        OrdinaryHttpStart::Select { resume, fresh } => {
++            let preferred = if http_config.ready_stdout {
++                std::env::var_os("PROTEUS_HTTP_PREFERRED_SESSION").map(PathBuf::from)
++            } else {
++                None
++            };
++            super::startup::launch_http_selected(
++                config,
++                cwd,
++                config_path.as_deref(),
++                resume,
++                fresh,
++                preferred,
++            )
++            .await?
++        }
++        OrdinaryHttpStart::ExactSaved { path, id } => {
++            super::startup::launch_http_exact(config, cwd, config_path.as_deref(), path, id).await?
++        }
++    };
+     anyhow::ensure!(
+         server.session_dir_path().is_some(),
+         "HTTP app-server could not create a persistent session with the configured storage module"
+diff --git a/crates/proteus-core/src/app_server/startup.rs b/crates/proteus-core/src/app_server/startup.rs
+index 655edbad92935119e55ea1bf025a4bc54eb7d9c3..76c53a24bf3dcc2420bb911a82c04aaaced7686b 100644
+--- a/crates/proteus-core/src/app_server/startup.rs
++++ b/crates/proteus-core/src/app_server/startup.rs
+@@ -76,6 +76,45 @@ fn http_start_target(
+     }
+ }
+ 
++/// Assert the saved identity before constructing any runtime or selecting a
++/// fallback. The descriptor checked by from_selected_dir stays attached to
++/// the resumed handle; the supervisor keeps its original default workspace.
++pub(super) async fn launch_http_exact(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: Option<&Path>,
++    path: PathBuf,
++    id: crate::domain::SessionId,
++) -> Result<(AppServerHandle, PathBuf)> {
++    anyhow::ensure!(
++        !id.is_nil(),
++        "exact HTTP resume requires a non-nil session ID"
++    );
++    anyhow::ensure!(
++        path.is_absolute()
++            && !path
++                .components()
++                .any(|c| matches!(c, std::path::Component::ParentDir))
++            && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str(),
++        "exact HTTP resume requires an absolute session directory without aliases"
++    );
++    let config = Arc::new(config);
++    let storage = super::selected_storage(config.clone(), &cwd)
++        .await?
++        .ok_or_else(|| anyhow::anyhow!("no session storage module is selected"))?;
++    let server = AgentAppServer::launch_resumed_with_preview(
++        config,
++        cwd.clone(),
++        config_path,
++        path,
++        storage,
++        Some(id),
++        None,
++    )
++    .await?;
++    Ok((server, cwd))
++}
++
+ /// Select an initial HTTP handle without coupling the supervisor's default
+ /// workspace to a best-effort saved chat. Explicit CLI choices stay strict.
+ pub(super) async fn launch_http_selected(

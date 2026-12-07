@@ -1,0 +1,344 @@
+diff --git a/crates/proteus-core/src/core/module_catalog/family_witness.rs b/crates/proteus-core/src/core/module_catalog/family_witness.rs
+index ec53d85..c0b9b2f 100644
+--- a/crates/proteus-core/src/core/module_catalog/family_witness.rs
++++ b/crates/proteus-core/src/core/module_catalog/family_witness.rs
+@@ -1006,3 +1006,84 @@ async fn pending_reply_survives_a_watched_profile_swap() -> Result<()> {
+     server.shutdown().await;
+     result.context("timed out waiting for the pending-response handoff")?
+ }
++
++#[tokio::test]
++#[ignore = "requires an explicitly staged and build-pinned standalone Rust fixture"]
++async fn typed_worker_generation_rejects_stale_calls_without_reconnecting() -> Result<()> {
++    use proteus_module_protocol::v3::{ComponentBrokerError, ComponentBrokerErrorKind};
++
++    let workspace = tempfile::tempdir()?;
++    let worker = stage_pinned_worker(workspace.path())?;
++    let marker = workspace.path().join("started");
++    let path = workspace.path().join("span.config.json");
++    let mut profile = fixture_profile(&worker, &marker)?;
++    profile["module_config"] = json!({(SLOT): {(MODULE_ID): {}}});
++    profile["components"][COMPONENT]["release_when_idle"] = json!(true);
++    fs::write(&path, serde_json::to_vec(&profile)?)?;
++    let (config, catalog) = ModuleCatalog::load_with_unary_families(
++        Some(&path),
++        &mut crate::core::ConfigInputs::default(),
++        TRUSTED,
++    )
++    .await?;
++    let runtime = crate::core::AgentRuntimeBuilder::new(config, workspace.path().into())
++        .with_config_path(Some(&path))
++        .with_module_catalog(catalog)
++        .build_async()
++        .await?;
++    assert!(!marker.exists(), "configuration must not start the worker");
++    let snapshot = runtime.snapshot().await;
++    let scope = ExecutionScope::fresh(CancellationToken::new());
++    let start_scope = scope.clone();
++    let start_snapshot = snapshot.clone();
++    let (client, first) = tokio::task::spawn_blocking(move || {
++        let client = start_snapshot.registry.bind_unary_family::<SpanFamily>(
++            COMPONENT,
++            MODULE_ID,
++            TIMEOUT_MS,
++            &start_scope,
++        )?;
++        let pinned = client.start_generation(&start_scope)?;
++        Ok::<_, anyhow::Error>((client, pinned))
++    })
++    .await??;
++    let request = || SpanRequest {
++        values: vec![2, -3, 2],
++    };
++    let expected = SpanResponse {
++        min: -3,
++        max: 2,
++        count: 3,
++    };
++    assert_eq!(first.call(request(), &scope).await?, expected);
++    assert_eq!(fs::read(&marker)?, b"started\n");
++
++    assert_eq!(snapshot.registry.release_idle_component_workers().await?, 1);
++    let assert_stale = |error: anyhow::Error| {
++        let error = error
++            .downcast_ref::<ComponentBrokerError>()
++            .expect("stale generation must not become a worker result");
++        assert_eq!(error.kind, ComponentBrokerErrorKind::RuntimeUnavailable);
++        assert_eq!(
++            error.message,
++            "terminal worker generation is no longer available"
++        );
++    };
++    assert_stale(first.call(request(), &scope).await.unwrap_err());
++    assert_eq!(fs::read(&marker)?, b"started\n");
++
++    let canceled = ExecutionScope::fresh(CancellationToken::new());
++    canceled.cancellation.cancel();
++    assert!(first.call(request(), &canceled).await.is_err());
++    assert!(client.start_generation(&canceled).is_err());
++    assert_eq!(fs::read(&marker)?, b"started\n");
++
++    let reopen_scope = scope.clone();
++    let second =
++        tokio::task::spawn_blocking(move || client.start_generation(&reopen_scope)).await??;
++    assert_eq!(second.call(request(), &scope).await?, expected);
++    assert_stale(first.call(request(), &scope).await.unwrap_err());
++    assert_eq!(fs::read(&marker)?, b"started\nstarted\n");
++    assert_eq!(second.call(request(), &scope).await?, expected);
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/core/registry/unary_families.rs b/crates/proteus-core/src/core/registry/unary_families.rs
+index abc4710..7f631a0 100644
+--- a/crates/proteus-core/src/core/registry/unary_families.rs
++++ b/crates/proteus-core/src/core/registry/unary_families.rs
+@@ -5,7 +5,7 @@ use proteus_contracts::standard_process_authority::current_process_contract_auth
+ use proteus_kernel::ExecutionScope;
+ use proteus_module_protocol::{UnaryProcessFamily, v3::NoAsyncHostRequests};
+ 
+-use crate::process_adapters::ProcessExportClient;
++use crate::process_adapters::{BoundProcessGeneration, ProcessExportClient};
+ 
+ use super::RuntimeRegistry;
+ 
+@@ -15,6 +15,13 @@ pub(crate) struct UnaryProcessClient<F> {
+     family: PhantomData<fn() -> F>,
+ }
+ 
++/// A nominal typed client on one actual worker incarnation, not a profile
++/// epoch. No method selection, reconnect, or retry is offered by this handle.
++pub(crate) struct GenerationBoundUnaryClient<F> {
++    worker: BoundProcessGeneration,
++    family: PhantomData<fn() -> F>,
++}
++
+ impl RuntimeRegistry {
+     /// Match the full admitted descriptor before connecting. Trusted Rust
+     /// chooses `F`; neither a profile nor a worker chooses its DTOs.
+@@ -75,6 +82,18 @@ impl RuntimeRegistry {
+ }
+ 
+ impl<F: UnaryProcessFamily> UnaryProcessClient<F> {
++    /// Explicit start/pin at the owning boundary, never inside a call.
++    /// The existing configured/bound export remains the only authority.
++    pub(crate) fn start_generation(
++        &self,
++        scope: &ExecutionScope,
++    ) -> Result<GenerationBoundUnaryClient<F>> {
++        Ok(GenerationBoundUnaryClient {
++            worker: self.client.start_worker_generation(&scope.cancellation)?,
++            family: PhantomData,
++        })
++    }
++
+     /// Borrow the caller's cancellation for this call, never for the shared broker.
+     /// If canceled during a cold synchronous handshake, do not dispatch afterward.
+     pub(crate) async fn call(
+@@ -92,3 +111,15 @@ impl<F: UnaryProcessFamily> UnaryProcessClient<F> {
+             .await
+     }
+ }
++
++impl<F: UnaryProcessFamily> GenerationBoundUnaryClient<F> {
++    pub(crate) async fn call(
++        &self,
++        request: F::Request,
++        scope: &ExecutionScope,
++    ) -> Result<F::Response> {
++        self.worker
++            .invoke(F::CONTRACT.method(), request, &scope.cancellation)
++            .await
++    }
++}
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index 055fa09..368d88c 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -1,6 +1,6 @@
+ use std::{path::Path, sync::Arc, time::Duration};
+ 
+-use anyhow::{Context, Result, bail};
++use anyhow::{Context, Result, bail, ensure};
+ use proteus_module_protocol::v3::{
+     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerError,
+     InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
+@@ -19,6 +19,11 @@ mod cancellation;
+ 
+ use cancellation::CancellationSource;
+ 
++enum CallTarget {
++    Ordinary(Arc<dyn AsyncHostRequestDispatcher>),
++    WorkerGeneration(u64),
++}
++
+ /// Typed view of one export on a shared multiplexed process component broker.
+ #[derive(Clone)]
+ pub struct ProcessExportClient {
+@@ -29,6 +34,39 @@ pub struct ProcessExportClient {
+     broker: Arc<ComponentBroker>,
+ }
+ 
++/// Internal authority for one broker/export's worker incarnation. No raw
++/// numeric stamp is accepted by callers, or transferable to another broker.
++pub(crate) struct BoundProcessGeneration {
++    client: ProcessExportClient,
++    generation: u64,
++}
++
++impl BoundProcessGeneration {
++    pub(crate) async fn invoke<P, R>(
++        &self,
++        method: &str,
++        params: P,
++        cancellation: &CancellationToken,
++    ) -> Result<R>
++    where
++        P: Serialize,
++        R: DeserializeOwned,
++    {
++        ensure!(
++            current_parent(&self.client.broker).is_none(),
++            "generation-bound calls are not nested callbacks",
++        );
++        self.client
++            .invoke_with_cancellation_source(
++                method,
++                params,
++                CallTarget::WorkerGeneration(self.generation),
++                CancellationSource::<fn() -> bool>::Token(cancellation),
++            )
++            .await
++    }
++}
++
+ impl ProcessExportClient {
+     pub fn connect(
+         slot: &str,
+@@ -111,7 +149,7 @@ impl ProcessExportClient {
+         self.invoke_with_cancellation_source(
+             method,
+             params,
+-            dispatcher,
++            CallTarget::Ordinary(dispatcher),
+             CancellationSource::Check {
+                 check: is_cancelled,
+                 poll: None,
+@@ -136,17 +174,55 @@ impl ProcessExportClient {
+         self.invoke_with_cancellation_source(
+             method,
+             params,
+-            dispatcher,
++            CallTarget::Ordinary(dispatcher),
+             CancellationSource::<fn() -> bool>::Token(cancellation),
+         )
+         .await
+     }
+ 
++    /// Explicit owner action, before an effect is admitted. May start an
++    /// idle worker, never invokes an export, and is not called from invocation.
++    /// Like the cold handshake, caller runs this on a blocking thread.
++    pub(crate) fn start_worker_generation(
++        &self,
++        cancellation: &CancellationToken,
++    ) -> Result<BoundProcessGeneration> {
++        ensure!(
++            !cancellation.is_cancelled(),
++            "canceled before explicit worker start"
++        );
++        ensure!(
++            current_parent(&self.broker).is_none(),
++            "nested callbacks cannot start an explicitly bound worker",
++        );
++        let before = self.broker.snapshot()?;
++        ensure!(
++            before.generation > 0 && before.generation < u64::MAX,
++            "invalid worker generation",
++        );
++        if before.pid.is_none() {
++            self.broker.ensure_initialized()?;
++            let after = self.broker.snapshot()?;
++            ensure!(
++                after.generation == before.generation && after.pid.is_some(),
++                "worker changed during explicit generation start",
++            );
++        }
++        ensure!(
++            !cancellation.is_cancelled(),
++            "canceled during explicit worker start"
++        );
++        Ok(BoundProcessGeneration {
++            client: self.clone(),
++            generation: before.generation,
++        })
++    }
++
+     async fn invoke_with_cancellation_source<P, R, F>(
+         &self,
+         method: &str,
+         params: P,
+-        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++        target: CallTarget,
+         mut cancellation: CancellationSource<'_, F>,
+     ) -> Result<R>
+     where
+@@ -159,8 +235,24 @@ impl ProcessExportClient {
+         }
+         let value = self.encode(method, &params)?;
+         drop(params);
++        let retire_on_bad_response = matches!(&target, CallTarget::Ordinary(_));
+         let mut handle = {
+-            let start = self.start(method, value, dispatcher);
++            let start = async {
++                match target {
++                    CallTarget::Ordinary(dispatcher) => self.start(method, value, dispatcher).await,
++                    CallTarget::WorkerGeneration(generation) => {
++                        self.broker
++                            .start_invocation_for_generation(
++                                generation,
++                                &self.target,
++                                method,
++                                value,
++                                self.timeout,
++                            )
++                            .await
++                    }
++                }
++            };
+             tokio::pin!(start);
+             cancellation.begin_wait();
+             // Dropping pending admission closes its terminal receiver, including
+@@ -194,7 +286,7 @@ impl ProcessExportClient {
+             }
+         }
+         .with_context(|| self.invocation_context(method))?;
+-        self.decode(method, terminal)
++        self.decode_response(method, terminal, retire_on_bad_response)
+     }
+ 
+     /// Used while a catalog is being built, before runtime traffic can start.
+@@ -316,12 +408,25 @@ impl ProcessExportClient {
+         &self,
+         method: &str,
+         terminal: InvocationTerminal,
++    ) -> Result<R> {
++        self.decode_response(method, terminal, true)
++    }
++
++    fn decode_response<R: DeserializeOwned>(
++        &self,
++        method: &str,
++        terminal: InvocationTerminal,
++        retire_on_bad_response: bool,
+     ) -> Result<R> {
+         let value = terminal_value(terminal, &self.module_id, method)?;
+         match serde_json::from_value(value) {
+             Ok(response) => Ok(response),
+             Err(error) => {
+-                let _ = self.broker.reset();
++                // The generation-bound call cannot reset its successor if
++                // decoding finishes after another owner explicitly reopens.
++                if retire_on_bad_response {
++                    let _ = self.broker.reset();
++                }
+                 Err(error).with_context(|| {
+                     format!(
+                         "process component {:?} export {:?}: {method} returned an invalid response",

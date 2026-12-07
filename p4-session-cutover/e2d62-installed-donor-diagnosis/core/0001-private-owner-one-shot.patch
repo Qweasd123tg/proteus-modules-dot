@@ -1,0 +1,291 @@
+diff --git a/crates/proteus-process-host/Cargo.toml b/crates/proteus-process-host/Cargo.toml
+index d2587a591cd821ce70307deba843af3f55310afb..4ee20175589cf2e92bfe0e07b041c8325c70dfc9 100644
+--- a/crates/proteus-process-host/Cargo.toml
++++ b/crates/proteus-process-host/Cargo.toml
+@@ -3,6 +3,9 @@ name = "proteus-process-host"
+ version = "0.1.0-alpha.2"
+ edition = "2024"
+ 
++[features]
++private-owner-one-shot = []
++
+ [dependencies]
+ anyhow = "1"
+ serde_json = "1"
+diff --git a/crates/proteus-process-host/src/lib.rs b/crates/proteus-process-host/src/lib.rs
+index 566992ef6ebdedf11bfff30d43f158669279b4bc..890ce6829012ecc182692d2c03e50959a8809d7c 100644
+--- a/crates/proteus-process-host/src/lib.rs
++++ b/crates/proteus-process-host/src/lib.rs
+@@ -30,6 +30,9 @@ pub use receive::{
+ pub use sandbox::ProcessSandbox;
+ pub use session::ProcessSession;
+ pub use spec::{DEFAULT_ENV_ALLOWLIST, ProcessSpec};
++#[cfg(all(target_os = "linux", feature = "private-owner-one-shot"))]
++#[doc(hidden)]
++pub use transport::exchange_owner_one_shot;
+ pub use transport::{ProcessFrameReader, ProcessTransport, ProcessTransportLimits};
+ pub use wake::ProcessWake;
+ pub use writer::{
+diff --git a/crates/proteus-process-host/src/owner_one_shot.rs b/crates/proteus-process-host/src/owner_one_shot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99d42375b72b68e4f08d8aff7a4b6d46be921a15
+--- /dev/null
++++ b/crates/proteus-process-host/src/owner_one_shot.rs
+@@ -0,0 +1,240 @@
++//! Opt-in bootstrap exchange for an already selected installed owner worker.
++use std::{
++    io::{BufRead, Write},
++    time::{Duration, Instant},
++};
++
++use anyhow::{Context, Result, ensure};
++use serde_json::Value;
++
++use super::{ProcessTransport, ProcessTransportLimits};
++use crate::{Framing, NewlineJsonFraming, ProcessSpec, ProcessWake, ReceiveLimits};
++
++const MAX_REQUEST_BYTES: usize = 32 * 1024;
++const MAX_REPLY_BYTES: usize = 256;
++
++#[derive(Clone, Copy)]
++struct OneShotFraming {
++    replies: &'static [&'static [u8]],
++    reply_limit: usize,
++}
++
++impl OneShotFraming {
++    fn new(replies: &'static [&'static [u8]]) -> Result<Self> {
++        let mut reply_limit = 0;
++        for reply in replies {
++            let body = reply
++                .strip_suffix(b"\n")
++                .context("expected owner reply is missing its delimiter")?;
++            ensure!(
++                !body.is_empty()
++                    && reply.len() <= MAX_REPLY_BYTES
++                    && !body.iter().any(|&b| matches!(b, b'\r' | b'\n')),
++                "invalid expected owner reply"
++            );
++            reply_limit = reply_limit.max(reply.len());
++        }
++        ensure!(reply_limit > 0, "missing expected owner replies");
++        Ok(Self {
++            replies,
++            reply_limit,
++        })
++    }
++}
++
++impl Framing for OneShotFraming {
++    fn write_frame<W: Write>(&self, writer: &mut W, request: &Value) -> Result<()> {
++        // The transport limits compact JSON bytes. Account for the one LF in
++        // its configured write cap before entering this framing function.
++        NewlineJsonFraming::new(MAX_REQUEST_BYTES).write_frame(writer, request)
++    }
++
++    fn read_frame<R: BufRead>(&self, reader: &mut R) -> Result<Value> {
++        let mut raw = [0u8; MAX_REPLY_BYTES];
++        let mut len = 0;
++        loop {
++            let chunk = reader.fill_buf()?;
++            if chunk.is_empty() {
++                break; // Status is not available before actual stdout EOF.
++            }
++            let count = chunk.len();
++            ensure!(
++                count <= self.reply_limit - len,
++                "owner reply exceeds its bound"
++            );
++            raw[len..len + count].copy_from_slice(chunk);
++            len += count;
++            reader.consume(count);
++        }
++        let reply = &raw[..len];
++        ensure!(self.replies.contains(&reply), "unexpected owner reply");
++        // Decode only an exact caller-owned literal, not arbitrary child data.
++        serde_json::from_slice(&reply[..len - 1]).context("invalid expected owner reply JSON")
++    }
++}
++
++/// Exchange a single bounded request with one installed owner worker. The
++/// supplied spec must already be resolved and authorized by the caller. We
++/// retain its existing environment, working directory and sandbox and never
++/// retry with different launch rules. The child must read one request line,
++/// reply once, close stdout and exit without waiting for an input EOF.
++///
++/// Expected statuses are an internal, closed set of byte strings including
++/// their LF delimiters. A successful exchange is a transport result, not
++/// authorization to act on an installation or a session.
++#[doc(hidden)]
++pub fn exchange_owner_one_shot(
++    spec: &ProcessSpec,
++    request: Value,
++    expected_replies: &'static [&'static [u8]],
++    timeout: Duration,
++) -> Result<Value> {
++    let framing = OneShotFraming::new(expected_replies)?;
++    let limits = ProcessTransportLimits::new(ReceiveLimits::new(1, MAX_REPLY_BYTES), 1)
++        .with_write_byte_limits(
++            MAX_REQUEST_BYTES - 1,
++            MAX_REQUEST_BYTES - 1,
++            MAX_REQUEST_BYTES - 1,
++        );
++    let start = Instant::now();
++    let remaining = || {
++        timeout
++            .checked_sub(start.elapsed())
++            .filter(|time| !time.is_zero())
++            .context("owner exchange deadline expired")
++    };
++    remaining()?;
++    let mut transport = ProcessTransport::spawn_with_owner_socket_stdin(
++        spec,
++        framing,
++        limits,
++        ProcessWake::default(),
++    )?;
++    let dispatch = transport.frame_writer().queue_frame(request)?;
++    // Normal streaming receive deliberately prefers a stopped generation when
++    // no frame is already queued. Exit can win that race here because our
++    // one-shot parser waits for stdout EOF *before* queueing its first frame.
++    let frame = transport
++        .reader
++        .frames
++        .recv_timeout(remaining()?)
++        .context("owner stdout did not yield one complete bounded reply")?;
++    let exit = transport
++        .lifecycle()
++        .wait_for_exit(remaining()?)?
++        .context("owner worker did not exit before deadline")?;
++    ensure!(exit.success(), "owner worker did not exit successfully");
++    remaining()?;
++    transport.terminate()?;
++    // After entry has exited, joining the transport writer resolves every
++    // dispatch (including cancellation). Check the already-settled flag
++    // rather than racing the writer's completion with the lifecycle signal.
++    ensure!(dispatch.is_written(), "owner request was not written");
++    remaining()?;
++    Ok(frame.into_value())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use std::io::{BufReader, Cursor};
++
++    const STATUSES: &[&[u8]] = &[
++        b"{\"status\":\"ordinary\"}\n",
++        b"{\"status\":\"published\"}\n",
++    ];
++
++    #[test]
++    fn only_exact_single_delimited_status_before_eof_is_valid() {
++        let framing = OneShotFraming::new(STATUSES).unwrap();
++        for &(wire, expected) in &[(STATUSES[0], "ordinary"), (STATUSES[1], "published")] {
++            let mut split = BufReader::with_capacity(1, Cursor::new(wire));
++            assert_eq!(
++                framing.read_frame(&mut split).unwrap(),
++                json!({"status":expected})
++            );
++            assert!(framing.read_frame(&mut split).is_err());
++        }
++        for wire in [
++            b"".as_slice(),
++            b"{\"status\":\"ordinary\"}",
++            b"{\"status\":\"ordinary\"}\r\n",
++            b"{\"status\":\"ordinary\"}\n ",
++            b" {\"status\":\"ordinary\"}\n",
++            b"{\"status\":\"ordinary\"}\n\n",
++            b"{\"status\":\"ordinary\"}\n{}\n",
++            b"{\"status\":\"invalid\"}\n",
++            b"{\"status\":\"ordinary\",\"extra\":true}\n",
++            &[b'x'; MAX_REPLY_BYTES + 1],
++        ] {
++            let mut split = BufReader::with_capacity(1, Cursor::new(wire));
++            assert!(framing.read_frame(&mut split).is_err());
++        }
++    }
++
++    // These are disposable direct child fixtures; they test the actual owner
++    // socket/stdout/lifecycle path, not the configured bubblewrap positive.
++    fn run(tail: &str, limit: Duration) -> Result<Value> {
++        let spec = shell_fixture(tail);
++        exchange_owner_one_shot(&spec, json!({"inspect":"test"}), STATUSES, limit)
++    }
++
++    fn shell_fixture(tail: &str) -> ProcessSpec {
++        let expect_request =
++            r#"IFS= read -r frame && [ "$frame" = '{"inspect":"test"}' ] || exit 17;"#;
++        ProcessSpec::new("/bin/sh")
++            .arg("-c")
++            .arg(format!("{expect_request} {tail}"))
++    }
++
++    #[test]
++    fn immediate_child_exit_does_not_overtake_the_final_status() {
++        for _ in 0..32 {
++            let value = run(
++                r#"printf '%s\n' '{"status":"ordinary"}'"#,
++                Duration::from_secs(5),
++            )
++            .unwrap();
++            assert_eq!(value, json!({"status":"ordinary"}));
++        }
++    }
++
++    #[test]
++    fn child_nonzero_missing_delimiter_and_extra_output_are_refused() {
++        for tail in [
++            r#"printf '%s\n' '{"status":"ordinary"}'; exit 23"#,
++            r#"printf '%s' '{"status":"ordinary"}'"#,
++            r#"printf '%s\n%s' '{"status":"ordinary"}' x"#,
++        ] {
++            assert!(run(tail, Duration::from_secs(5)).is_err(), "{tail}");
++        }
++    }
++
++    #[test]
++    fn configured_launch_failure_does_not_retry_directly() {
++        let spec = shell_fixture(r#"printf '%s\n' '{"status":"ordinary"}'"#);
++        let request = json!({"inspect":"test"});
++        let limit = Duration::from_secs(5);
++        assert!(exchange_owner_one_shot(&spec, request.clone(), STATUSES, limit).is_ok());
++
++        let restricted = spec.sandbox(crate::ProcessSandbox {
++            // A child of a regular device file cannot be an existing grant.
++            read_only: vec!["/dev/null/not-a-directory".into()],
++            ..Default::default()
++        });
++        assert!(exchange_owner_one_shot(&restricted, request, STATUSES, limit).is_err());
++    }
++
++    #[test]
++    fn no_success_until_stdout_closes_and_child_exits() {
++        for tail in [
++            r#"printf '%s\n' '{"status":"ordinary"}'; while :; do sleep 1; done"#,
++            r#"printf '%s\n' '{"status":"ordinary"}'; exec 1>&-; while :; do sleep 1; done"#,
++        ] {
++            let start = Instant::now();
++            assert!(run(tail, Duration::from_millis(150)).is_err(), "{tail}");
++            assert!(start.elapsed() < Duration::from_secs(5));
++        }
++    }
++}
+diff --git a/crates/proteus-process-host/src/transport.rs b/crates/proteus-process-host/src/transport.rs
+index c6b3f218d42b6406a7dc4c71b612ba2dcc8e2b98..3f2aaa3e92500dcab33a61bda3f77a3c4a2a69bb 100644
+--- a/crates/proteus-process-host/src/transport.rs
++++ b/crates/proteus-process-host/src/transport.rs
+@@ -27,6 +27,12 @@ use crate::{
+     writer::{WriterLimits, spawn_writer},
+ };
+ 
++#[cfg(all(target_os = "linux", feature = "private-owner-one-shot"))]
++#[path = "owner_one_shot.rs"]
++mod owner_one_shot;
++#[cfg(all(target_os = "linux", feature = "private-owner-one-shot"))]
++pub use owner_one_shot::exchange_owner_one_shot;
++
+ /// Bounds owned by the protocol-neutral process transport.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct ProcessTransportLimits {

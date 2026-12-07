@@ -1,0 +1,949 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index 7e0b844..9688f08 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -127,6 +127,40 @@ pub struct TurnReceipt {
+     pub record_sha256: String,
+ }
+ 
++/// Borrowed only during the fresh first-terminal callback. The actual
++/// receiver binding and the caller's already-held stock guard cannot be
++/// supplied separately to a recipient, nor can this token be retained.
++/// Its expectation is not evidence of commit, execution, or read authority.
++pub struct PrecommitTerminal<'a> {
++    stock_guard: &'a SlotWriterLease,
++    binding: &'a ConversationBinding,
++    owner: AttemptOwner,
++    receipt: &'a TurnReceipt,
++    literal_body_sha256: String,
++}
++
++impl PrecommitTerminal<'_> {
++    pub fn stock_guard(&self) -> &SlotWriterLease {
++        self.stock_guard
++    }
++
++    pub fn binding(&self) -> &ConversationBinding {
++        self.binding
++    }
++
++    pub fn owner(&self) -> AttemptOwner {
++        self.owner
++    }
++
++    pub fn receipt(&self) -> &TurnReceipt {
++        self.receipt
++    }
++
++    pub fn literal_body_sha256(&self) -> &str {
++        &self.literal_body_sha256
++    }
++}
++
+ pub struct SqliteConversationWriter {
+     // Close the connection before releasing the stable logical-slot lease.
+     db: Connection,
+@@ -255,6 +289,7 @@ fn commit_terminal(
+     tx: &Transaction<'_>,
+     binding: &ConversationBinding,
+     request: TurnAppend<'_>,
++    retain_fresh: Option<impl FnOnce(&ConversationBinding, &TurnReceipt, &[u8]) -> Result<()>>,
+ ) -> Result<TurnReceipt> {
+     validate_append(&request)?;
+     let head = read_head(tx, binding)?;
+@@ -263,6 +298,10 @@ fn commit_terminal(
+         let mut stmt = tx.prepare("SELECT sequence,payload FROM journal WHERE record_id=?1")?;
+         let mut rows = stmt.query([&key])?;
+         if let Some(row) = rows.next()? {
++            ensure!(
++                retain_fresh.is_none(),
++                "terminal expectation requires a fresh first append"
++            );
+             let sequence = u64::try_from(row.get::<_, i64>(0)?)
+                 .context("negative Conversation row sequence")?;
+             let (old, body) = decode(
+@@ -295,6 +334,21 @@ fn commit_terminal(
+         request.history_revision,
+         request.body,
+     );
++    let receipt = TurnReceipt {
++        operation_id: request.operation_id,
++        generation: binding.generation,
++        previous: head,
++        current: Boundary {
++            sequence,
++            history_revision: request.history_revision,
++        },
++        record_sha256: digest_hex(hash),
++    };
++    if let Some(retain) = retain_fresh {
++        // No row/head mutations have run. This same receipt and row digest
++        // will be used by the existing in-transaction write and later ACK.
++        retain(binding, &receipt, request.body)?;
++    }
+     let mut bytes = Vec::with_capacity(HEADER + request.body.len());
+     bytes.extend_from_slice(&head.history_revision.to_be_bytes());
+     bytes.extend_from_slice(&request.history_revision.to_be_bytes());
+@@ -314,16 +368,7 @@ fn commit_terminal(
+         )? == 1,
+         "Conversation head changed during commit"
+     );
+-    Ok(TurnReceipt {
+-        operation_id: request.operation_id,
+-        generation: binding.generation,
+-        previous: head,
+-        current: Boundary {
+-            sequence,
+-            history_revision: request.history_revision,
+-        },
+-        record_sha256: digest_hex(hash),
+-    })
++    Ok(receipt)
+ }
+ 
+ /// A read-only cold status. Missing/foreign/invalid/truncated stores fail;
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index 58382c6..040bcde 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -16,6 +16,8 @@ pub(super) const FACT_SCHEMA: &str = "CREATE TABLE conversation_fact (
+ )";
+ const MAX_FACTS: u64 = 4_096;
+ const MAX_FACT_BYTES: u64 = 16 << 20;
++// Scope of the selected V1 Finish, not the general on-disk body budget.
++const MAX_FIRST_TERMINAL_BYTES: usize = 1 << 20;
+ const OPEN_COLUMNS: &str =
+     "previous_seq,opened_id,execution_id,terminal_id,previous_rev,payload,fact_count,fact_bytes";
+ 
+@@ -263,6 +265,68 @@ impl SqliteConversationWriter {
+         owner: AttemptOwner,
+         expected_fact_count: u64,
+         request: TurnAppend<'_>,
++    ) -> Result<TurnReceipt> {
++        self.finish_checked(
++            owner,
++            expected_fact_count,
++            request,
++            None::<fn(&ConversationBinding, &TurnReceipt, &[u8]) -> Result<()>>,
++        )
++    }
++
++    /// Retain one exact first-append expectation before journal/head writes.
++    ///
++    /// A trusted local caller already selected and locked the exact stock
++    /// donor before opening this receiving writer. It supplies the admitted
++    /// literal V1 Finish, not a request-derived owner or a reconstructed body.
++    /// RecordStore checks the physical boundary, leaving V1 semantics to that
++    /// typed caller. No lock or pathname is selected here.
++    ///
++    /// The synchronous retention callback uses only the already-held stock
++    /// guard and pinned custodian. It must not reacquire either lock, query
++    /// this carrier, or launch external work. An error aborts the terminal
++    /// transaction, and a retained expectation never proves a commit.
++    pub fn finish_first_append_with_expectation(
++        &mut self,
++        stock_guard: &SlotWriterLease,
++        owner: AttemptOwner,
++        expected_fact_count: u64,
++        request: TurnAppend<'_>,
++        retain: impl FnOnce(&PrecommitTerminal<'_>) -> Result<()>,
++    ) -> Result<TurnReceipt> {
++        ensure!(
++            request.expected.sequence == 0
++                && request.expected.history_revision == self.binding.base_history_revision
++                && self.binding.base_history_revision.checked_add(1)
++                    == Some(request.history_revision)
++                && !request.body.is_empty()
++                && request.body.len() <= MAX_FIRST_TERMINAL_BYTES,
++            "terminal expectation needs the bounded first append to the sealed base"
++        );
++        self.finish_checked(
++            owner,
++            expected_fact_count,
++            request,
++            Some(
++                |binding: &ConversationBinding, receipt: &TurnReceipt, body: &[u8]| {
++                    retain(&PrecommitTerminal {
++                        stock_guard,
++                        binding,
++                        owner,
++                        receipt,
++                        literal_body_sha256: crate::object_io::sha256_hex(body),
++                    })
++                },
++            ),
++        )
++    }
++
++    fn finish_checked(
++        &mut self,
++        owner: AttemptOwner,
++        expected_fact_count: u64,
++        request: TurnAppend<'_>,
++        retain_fresh: Option<impl FnOnce(&ConversationBinding, &TurnReceipt, &[u8]) -> Result<()>>,
+     ) -> Result<TurnReceipt> {
+         validate_owner(owner)?;
+         ensure!(
+@@ -279,7 +343,7 @@ impl SqliteConversationWriter {
+             "stale Conversation terminal owner or fact boundary"
+         );
+         verify_facts(&tx, &self.binding, &open, fact_bytes, |_| Ok(()))?;
+-        let receipt = commit_terminal(&tx, &self.binding, request)?;
++        let receipt = commit_terminal(&tx, &self.binding, request, retain_fresh)?;
+         tx.commit()?;
+         Ok(receipt)
+     }
+diff --git a/storage/record-store/src/sqlite_conversation/tests.rs b/storage/record-store/src/sqlite_conversation/tests.rs
+index e71d308..8246638 100644
+--- a/storage/record-store/src/sqlite_conversation/tests.rs
++++ b/storage/record-store/src/sqlite_conversation/tests.rs
+@@ -628,3 +628,87 @@ fn exact_read_returns_literal_current_terminal_without_a_writer() {
+         original
+     );
+ }
++
++#[test]
++fn fresh_first_expectation_matches_the_terminal_without_promoting_exact_retry() -> Result<()> {
++    let stock = private_root();
++    let stock_guard = SlotWriterLease::acquire_slot(&stock.path().join("stock"))?;
++    let receiver = private_root();
++    let binding = binding();
++    let who = owner();
++    let previous = boundary(0, binding.base_history_revision);
++    let first_history_revision = previous.history_revision + 1;
++    let literal = br#"{"body":"accepted exact test bytes"}"#;
++    let mut writer = SqliteConversationWriter::create(receiver.path(), &binding)?;
++    let open = admit(&mut writer, who, previous);
++
++    fn not_called(_: &PrecommitTerminal<'_>) -> Result<()> {
++        panic!("only a fresh verified first append may retain an expectation");
++    }
++    assert!(
++        writer
++            .finish_first_append_with_expectation(
++                &stock_guard,
++                who,
++                0,
++                request(who, previous, previous.history_revision, literal),
++                not_called,
++            )
++            .is_err()
++    );
++
++    let mut captured = None;
++    let committed = writer.finish_first_append_with_expectation(
++        &stock_guard,
++        who,
++        0,
++        request(who, previous, first_history_revision, literal),
++        |pin| {
++            assert!(std::ptr::eq(pin.stock_guard(), &stock_guard));
++            assert_eq!(pin.binding(), &binding);
++            captured = Some((
++                pin.owner(),
++                pin.receipt().clone(),
++                pin.literal_body_sha256().to_owned(),
++            ));
++            Ok(())
++        },
++    )?;
++    assert_eq!(
++        captured,
++        Some((
++            who,
++            committed.clone(),
++            crate::object_io::sha256_hex(literal)
++        ))
++    );
++    assert_eq!(committed.current, boundary(1, first_history_revision));
++    assert!(
++        writer
++            .finish_first_append_with_expectation(
++                &stock_guard,
++                who,
++                0,
++                request(who, previous, first_history_revision, literal),
++                not_called,
++            )
++            .is_err()
++    );
++    assert_eq!(
++        writer.finish_attempt(
++            who,
++            0,
++            request(who, previous, first_history_revision, literal)
++        )?,
++        committed
++    );
++    assert_eq!(
++        writer.owned_terminal_status(who)?,
++        OwnedTerminalStatus::Committed {
++            open,
++            receipt: committed,
++            body: literal.to_vec()
++        }
++    );
++    Ok(())
++}
+diff --git a/storage/session-storage/src/service/control.rs b/storage/session-storage/src/service/control.rs
+index b80fb6e..ed58ae4 100644
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -7,8 +7,14 @@ mod committed;
+ pub(super) use committed::LegacyOwnershipTransferred;
+ #[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
+ pub(super) use committed::commit_owner;
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++#[allow(unused_imports)] // Reserved for the separately admitted continuation.
++pub(super) use committed::prepare_bound_first_terminal;
+ #[cfg(all(test, unix))]
+ pub(super) use committed::read_committed;
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
++#[allow(unused_imports)] // Reserved for the separately bound continuation.
++pub(super) use committed::{AnchoredOwner, exact_anchored_record};
+ #[cfg(unix)]
+ pub(super) use committed::{CommittedOwner, exact_record};
+ 
+diff --git a/storage/session-storage/src/service/control/committed.rs b/storage/session-storage/src/service/control/committed.rs
+index 59cc1b1..a7dd45f 100644
+--- a/storage/session-storage/src/service/control/committed.rs
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -1,7 +1,7 @@
+ //! The stock reader recognizes a retired donor but cannot select the new owner.
+ //! Only the private fenced handoff (or its test fixture) can publish this record.
+ use super::*;
+-use proteus_contracts::domain::PermissionMode;
++use proteus_contracts::{domain::PermissionMode, record_store::conversation::TerminalReceipt};
+ use serde::Deserializer;
+ 
+ #[derive(Debug)]
+@@ -19,6 +19,8 @@ impl std::error::Error for LegacyOwnershipTransferred {}
+ pub(super) enum Ownership {
+     #[serde(rename = "conversation_committed_v1")]
+     Committed(CommittedOwner),
++    #[serde(rename = "conversation_committed_v2")]
++    Anchored(AnchoredOwner),
+ }
+ 
+ // Only a genuinely absent field denotes the ordinary owner. Explicit null,
+@@ -53,23 +55,132 @@ pub(in crate::service) struct CommittedOwner {
+     pub workspace: PathBuf,
+ }
+ 
++/// A durable expectation, not evidence that Finish succeeded. The V1
++/// owner is immutable and must still match the admitted installation.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
++pub(in crate::service) struct AnchoredOwner {
++    pub owner: CommittedOwner,
++    pub expected_first_terminal: TerminalReceipt,
++}
++
++impl AnchoredOwner {
++    fn new(owner: CommittedOwner, expected_first_terminal: TerminalReceipt) -> Result<Self> {
++        expected_first_terminal.validate()?;
++        let base = owner.receiver_base_revision;
++        ensure!(
++            base == owner.donor_revision.history_revision
++                && expected_first_terminal.predecessor
++                    == (StorageRevision {
++                        session_seq: 0,
++                        history_revision: base
++                    })
++                && expected_first_terminal.current.session_seq == 1
++                && base.checked_add(1) == Some(expected_first_terminal.current.history_revision),
++            "anchor must pin the first append to the committed base"
++        );
++        let effective = owner
++            .effective_profile_sha256
++            .as_deref()
++            .context("anchor requires the original effective profile fingerprint")?;
++        ensure!(
++            [
++                owner.donor.session_id,
++                owner.donor_generation,
++                owner.receiver_scope,
++                owner.receiver_log,
++                owner.receiver_generation
++            ]
++            .iter()
++            .all(|id| !id.is_nil())
++                && owner.receiver_generation != owner.donor_generation
++                && [
++                    owner.receipt_sha256.as_str(),
++                    owner.donor_content_sha256.as_str(),
++                    owner.ordered_audit_sha256.as_str(),
++                    owner.receiver_base_sha256.as_str(),
++                    owner.profile_sha256.as_str(),
++                    effective
++                ]
++                .into_iter()
++                .all(|pin| {
++                    pin.len() == 64
++                        && pin
++                            .bytes()
++                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++                })
++                && owner.role_path.iter().all(|role| !role.is_empty()),
++            "anchor requires the complete immutable V1 owner pins"
++        );
++        Ok(Self {
++            owner,
++            expected_first_terminal,
++        })
++    }
++}
++
++impl<'de> Deserialize<'de> for AnchoredOwner {
++    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
++        #[derive(Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Fields {
++            owner: CommittedOwner,
++            expected_first_terminal: TerminalReceipt,
++        }
++        let fields = Fields::deserialize(d)?;
++        Self::new(fields.owner, fields.expected_first_terminal).map_err(serde::de::Error::custom)
++    }
++}
++
+ // No selection from the record alone. The caller has to match these pins to
+ // independent evidence, and must never adopt the paths as trusted inputs.
+ #[cfg(all(test, unix))]
+ pub(in crate::service) fn read_committed(dir: &Path) -> Result<Option<CommittedOwner>> {
+     let control = read_physical(dir)?;
+-    let Some(Ownership::Committed(owner)) = &control.ownership else {
+-        return Ok(None);
+-    };
+-    check_source(dir, &control, owner)?;
+-    Ok(control.ownership.map(|Ownership::Committed(owner)| owner))
++    v1_owner(dir, control).map(|(_, owner)| owner)
+ }
+ 
+-// Caller holds the normal physical slot lock. No create-on-read defaults.
++// Caller holds the normal physical slot lock. No create-on-read defaults and
++// no V2 projection here: older genesis/advanced readers only speak V1.
+ #[cfg(unix)]
+ pub(in crate::service) fn exact_record(
+     dir: &Path,
+ ) -> Result<(Option<Uuid>, Option<CommittedOwner>)> {
++    v1_owner(dir, read_exact_control(dir)?)
++}
++
++#[cfg(unix)]
++fn v1_owner(dir: &Path, mut control: Control) -> Result<(Option<Uuid>, Option<CommittedOwner>)> {
++    let owner = match control.ownership.take() {
++        Some(Ownership::Committed(owner)) => {
++            check_source(dir, &control, &owner)?;
++            Some(owner)
++        }
++        Some(Ownership::Anchored(_)) => {
++            anyhow::bail!("anchored Conversation owner requires explicit V2 admission");
++        }
++        // Only absence, never a future or newer variant, means ordinary legacy.
++        None => None,
++    };
++    Ok((control.incarnation, owner))
++}
++
++// A matching V2 record describes an expected terminal. The explicitly
++// admitted caller must validate all external pins and the physical terminal.
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
++#[allow(dead_code)] // The bound continuation caller is a separate slice.
++pub(in crate::service) fn exact_anchored_record(
++    dir: &Path,
++) -> Result<(Option<Uuid>, AnchoredOwner)> {
++    let mut control = read_exact_control(dir)?;
++    let Some(Ownership::Anchored(anchor)) = control.ownership.take() else {
++        anyhow::bail!("no explicit V2 Conversation anchor for the selected stock slot");
++    };
++    check_source(dir, &control, &anchor.owner)?;
++    Ok((control.incarnation, anchor))
++}
++
++#[cfg(unix)]
++fn read_exact_control(dir: &Path) -> Result<Control> {
+     use std::os::unix::fs::MetadataExt;
+     let ledger = std::fs::symlink_metadata(path(dir)?)?;
+     ensure!(
+@@ -81,13 +192,7 @@ pub(in crate::service) fn exact_record(
+         !control.generation.is_nil() && !control.deleted && control.deletes.is_empty(),
+         "stock control is not the selected live incarnation"
+     );
+-    if let Some(Ownership::Committed(owner)) = &control.ownership {
+-        check_source(dir, &control, owner)?;
+-    }
+-    Ok((
+-        control.incarnation,
+-        control.ownership.map(|Ownership::Committed(owner)| owner),
+-    ))
++    Ok(control)
+ }
+ 
+ #[cfg(unix)]
+@@ -119,8 +224,93 @@ pub(in crate::service) fn commit_owner(
+         "donor ownership is already committed"
+     );
+     control.ownership = Some(Ownership::Committed(owner.clone()));
++    publish_ownership(dir, &control)
++}
++
++/// Record the exact pre-Finish expectation for this same stock/receiver pair.
++/// Both guards must already be held in stock-then-receiver order. The active
++/// RecordStore callback retains the receiving lease and transaction. A
++/// successful call is not a confirmed Finish; inspect the actual terminal
++/// later before projecting anything.
++#[cfg(all(unix, feature = "private-owner-resolution"))]
++#[allow(dead_code)] // The admitted first continuation is a separate caller.
++pub(in crate::service) fn prepare_bound_first_terminal(
++    stock: &handoff::owner_resolution::FencedCommittedStock,
++    precommit: &record_store::sqlite_conversation::PrecommitTerminal<'_>,
++) -> Result<()> {
++    use proteus_contracts::{
++        domain::ExecutionId,
++        record_store::conversation::{AttemptOwner, Sha256},
++    };
++    use record_store::sqlite_conversation::Boundary;
++
++    ensure!(
++        std::ptr::eq(precommit.stock_guard(), stock.lease()),
++        "pre-Finish expectation does not hold the selected stock fence"
++    );
++    let expected = stock.expected_v1();
++    let binding = precommit.binding();
++    let owner = precommit.owner();
++    let physical = precommit.receipt();
++    ensure!(
++        binding.scope == expected.receiver_scope
++            && binding.log_id == expected.receiver_log
++            && binding.session_id == expected.donor.session_id
++            && binding.generation == expected.receiver_generation
++            && binding.base_history_revision == expected.receiver_base_revision
++            && binding.base_seal_sha256 == expected.receiver_base_sha256
++            && physical.generation == binding.generation
++            && physical.operation_id == owner.terminal_operation_id,
++        "pre-Finish expectation does not name this immutable V1 receiver"
++    );
++    let map_boundary = |boundary: Boundary| StorageRevision {
++        session_seq: boundary.sequence,
++        history_revision: boundary.history_revision,
++    };
++    let terminal = TerminalReceipt {
++        owner: AttemptOwner {
++            opened_id: owner.opened_id,
++            execution_id: ExecutionId::from_uuid(owner.execution_id),
++            terminal_operation_id: owner.terminal_operation_id,
++        },
++        predecessor: map_boundary(physical.previous),
++        current: map_boundary(physical.current),
++        record_sha256: Sha256::new(physical.record_sha256.clone())?,
++        body_sha256: Sha256::new(precommit.literal_body_sha256().to_owned())?,
++    };
++    // This private CAS still checks the full original V1 owner under the
++    // retained stock fence and validates that this is exactly its first append.
++    prepare_first_terminal(stock.slot(), expected, &terminal)
++}
++
++// Caller must retain both fences, stock then exact receiver. No daemon or
++// profile opts into this primitive, and the future bound holder must supply
++// the exact receipt derived by the same receiver's pre-Finish verification.
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
++#[allow(dead_code)] // No caller may prepare an anchor by pathname alone.
++fn prepare_first_terminal(
++    dir: &Path,
++    expected_v1: &CommittedOwner,
++    terminal: &TerminalReceipt,
++) -> Result<()> {
++    let mut control = read_exact_control(dir)?;
++    let Some(Ownership::Committed(current)) = &control.ownership else {
++        anyhow::bail!("first terminal anchor requires an unanchored V1 owner");
++    };
++    check_source(dir, &control, current)?;
++    ensure!(
++        current == expected_v1,
++        "stock owner changed before first terminal anchor"
++    );
++    let anchor = AnchoredOwner::new(expected_v1.clone(), terminal.clone())?;
++    control.ownership = Some(Ownership::Anchored(anchor));
++    publish_ownership(dir, &control)
++}
++
++#[cfg(all(unix, any(test, feature = "private-owner-resolution")))]
++fn publish_ownership(dir: &Path, control: &Control) -> Result<()> {
+     let path = path(dir)?;
+-    let bytes = encode(&control)?;
++    let bytes = encode(control)?;
+     if let Err(write_error) = crate::io::atomic_write(&path, &bytes) {
+         // rename may already have succeeded. The old lock is still held:
+         // only the exact complete bytes and a successful directory sync
+@@ -135,3 +325,153 @@ pub(in crate::service) fn commit_owner(
+     }
+     Ok(())
+ }
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use crate::tests::{Fixture, text};
++    use proteus_contracts::{
++        contracts::session_storage::{SessionStorageRequest as Req, SessionStorageResponse as Res},
++        domain::new_execution_id,
++        record_store::conversation::{AttemptOwner, Sha256},
++    };
++    use record_store::sqlite_conversation::{ConversationBinding, SqliteConversationWriter};
++    use std::{fs, os::unix::fs::PermissionsExt};
++
++    #[test]
++    fn first_terminal_anchor_is_a_one_way_exact_v1_compare_and_set() {
++        let mut donor = Fixture::new(BackendKind::Jsonl);
++        donor.append(vec![text("synthetic legacy history")]);
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: donor.descriptor.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("missing synthetic snapshot");
++        };
++        donor
++            .service
++            .execute(Req::ReleaseSnapshot {
++                snapshot: snapshot.clone(),
++            })
++            .unwrap();
++        let generation = donor.lease.generation;
++        donor
++            .service
++            .execute(Req::ReleaseWriter { lease: donor.lease })
++            .unwrap();
++        drop(donor.service);
++        let source = StorageService::new(BackendKind::Jsonl)
++            .fence_legacy_source(generation, &snapshot)
++            .unwrap();
++        let slot = source.session_dir();
++        let receiver = tempfile::Builder::new()
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir()
++            .unwrap();
++        let binding = ConversationBinding {
++            scope: Uuid::new_v4(),
++            log_id: Uuid::new_v4(),
++            generation: Uuid::new_v4(),
++            session_id: snapshot.session.session_id,
++            base_history_revision: snapshot.revision.history_revision,
++            base_seal_sha256: "a".repeat(64),
++        };
++        // Hold the real receiver's lease after the stock fence. This test
++        // exercises only the ledger primitive: no terminal has finished.
++        let _receiver = SqliteConversationWriter::create(receiver.path(), &binding).unwrap();
++        let v1 = CommittedOwner {
++            receipt_sha256: "b".repeat(64),
++            donor: snapshot.session.clone(),
++            donor_generation: generation,
++            donor_revision: snapshot.revision,
++            donor_content_sha256: snapshot.content_sha256,
++            ordered_audit_sha256: "c".repeat(64),
++            receiver_root: receiver.path().to_owned(),
++            receiver_scope: binding.scope,
++            receiver_log: binding.log_id,
++            receiver_generation: binding.generation,
++            receiver_base_revision: binding.base_history_revision,
++            receiver_base_sha256: binding.base_seal_sha256,
++            profile_path: donor.root.path().join("synthetic-profile.json"),
++            profile_sha256: "d".repeat(64),
++            effective_profile_sha256: Some("e".repeat(64)),
++            role_path: vec![],
++            permission: PermissionMode::Normal,
++            workspace: donor.descriptor.workspace_path,
++        };
++        let terminal = TerminalReceipt {
++            owner: AttemptOwner {
++                opened_id: Uuid::new_v4(),
++                execution_id: new_execution_id(),
++                terminal_operation_id: Uuid::new_v4(),
++            },
++            predecessor: StorageRevision {
++                session_seq: 0,
++                history_revision: v1.receiver_base_revision,
++            },
++            current: StorageRevision {
++                session_seq: 1,
++                history_revision: v1.receiver_base_revision + 1,
++            },
++            record_sha256: Sha256::of_bytes(b"expected synthetic physical record"),
++            body_sha256: Sha256::of_bytes(b"expected synthetic literal body"),
++        };
++
++        assert!(prepare_first_terminal(slot, &v1, &terminal).is_err());
++        commit_owner(&source, &v1).unwrap();
++        let ledger = path(slot).unwrap();
++        let before_bytes = fs::read(&ledger).unwrap();
++        let (incarnation, selected) = exact_record(slot).unwrap();
++        assert_eq!(selected.as_ref(), Some(&v1));
++        assert!(exact_anchored_record(slot).is_err());
++
++        let mut wrong_v1 = v1.clone();
++        wrong_v1.profile_sha256 = "f".repeat(64);
++        assert!(prepare_first_terminal(slot, &wrong_v1, &terminal).is_err());
++        let mut wrong_terminal = terminal.clone();
++        wrong_terminal.predecessor.session_seq = 1;
++        wrong_terminal.current.session_seq = 2;
++        assert!(prepare_first_terminal(slot, &v1, &wrong_terminal).is_err());
++        assert_eq!(fs::read(&ledger).unwrap(), before_bytes);
++
++        prepare_first_terminal(slot, &v1, &terminal).unwrap();
++        let after_bytes = fs::read(&ledger).unwrap();
++        let expected = AnchoredOwner {
++            owner: v1.clone(),
++            expected_first_terminal: terminal.clone(),
++        };
++        assert_eq!(
++            exact_anchored_record(slot).unwrap(),
++            (incarnation, expected)
++        );
++        assert!(exact_record(slot).is_err());
++        assert!(read_committed(slot).is_err());
++        let ordinary = load_existing(slot).err().unwrap();
++        assert!(ordinary.is::<LegacyOwnershipTransferred>(), "{ordinary:#}");
++        assert!(
++            save(slot, &read_physical(slot).unwrap())
++                .unwrap_err()
++                .is::<LegacyOwnershipTransferred>()
++        );
++        assert!(prepare_first_terminal(slot, &v1, &terminal).is_err());
++        assert_eq!(fs::read(&ledger).unwrap(), after_bytes);
++
++        let mut before: serde_json::Value = serde_json::from_slice(&before_bytes).unwrap();
++        let mut after: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
++        let old_tag = before.as_object_mut().unwrap().remove("ownership").unwrap();
++        let new_tag = after.as_object_mut().unwrap().remove("ownership").unwrap();
++        assert_eq!(old_tag["kind"], "conversation_committed_v1");
++        assert_eq!(new_tag["kind"], "conversation_committed_v2");
++        assert_eq!(before, after); // No generation, incarnation or deletion fields changed.
++        after["ownership"] = new_tag;
++        let mut malformed = after.clone();
++        malformed["ownership"]["expected_first_terminal"]["current"]["history_revision"] =
++            (v1.receiver_base_revision + 2).into();
++        assert!(serde_json::from_value::<Control>(malformed).is_err());
++        after["ownership"]["ignored"] = true.into();
++        assert!(serde_json::from_value::<Control>(after).is_err());
++    }
++}
+diff --git a/storage/session-storage/src/service/handoff/owner_resolution.rs b/storage/session-storage/src/service/handoff/owner_resolution.rs
+index 72b60f0..8272044 100644
+--- a/storage/session-storage/src/service/handoff/owner_resolution.rs
++++ b/storage/session-storage/src/service/handoff/owner_resolution.rs
+@@ -50,12 +50,38 @@ fn regular(path: &Path) -> Result<()> {
+     Ok(())
+ }
+ 
++type VerifiedPreparedSeed = (StorageResumeState, String);
++
++/// Structurally matched V1 owner under the original stock-slot fence. Nothing
++/// outside this module can manufacture or release this proof. A host still
++/// needs separate authorization to acquire the receiver or publish any change.
++#[must_use = "the exact stock owner is protected only while this guard is live"]
++pub(in crate::service) struct FencedCommittedStock {
++    slot: PathBuf,
++    expected_v1: control::CommittedOwner,
++    _stock_lock: SessionWriteOwnership,
++}
++
++impl FencedCommittedStock {
++    pub(in crate::service) fn slot(&self) -> &Path {
++        &self.slot
++    }
++
++    pub(in crate::service) fn expected_v1(&self) -> &control::CommittedOwner {
++        &self.expected_v1
++    }
++
++    pub(in crate::service) fn lease(&self) -> &SessionWriteOwnership {
++        &self._stock_lock
++    }
++}
++
+ /// A point-in-time result, never a lease. Only the bounded read variant
+ /// requests state; observations retain neither the projection nor audit.
+ struct CommittedView {
+     binding: ConversationBinding,
+     cutoff: StorageRevision,
+-    seed: Option<(StorageResumeState, String)>,
++    seed: Option<VerifiedPreparedSeed>,
+     observed_terminal: Option<OwnedTerminalStatus>,
+ }
+ 
+@@ -98,10 +124,9 @@ impl StorageService {
+         })
+     }
+ 
+-    // None denotes only an exact, unmarked stock session. Each read shape
+-    // shares the same two asset seals, profile, physical slot and genesis
+-    // check. Only its retained projection and returned value differ.
+-    fn resolve_selected_owner(
++    // None denotes only an exact, unmarked stock session. Do not open a
++    // receiver here, or use an ordinary load that rejects committed owners.
++    fn fence_selected_owner(
+         &self,
+         config_root: &Path,
+         workspace: &Path,
+@@ -110,8 +135,7 @@ impl StorageService {
+         prepared_root: &Path,
+         receiver_root: &Path,
+         seed_budget: Option<usize>,
+-        expected_terminal: Option<&TerminalReceipt>,
+-    ) -> Result<Option<CommittedView>> {
++    ) -> Result<Option<(FencedCommittedStock, Option<VerifiedPreparedSeed>)>> {
+         canonical_dir(config_root)?;
+         canonical_dir(workspace)?;
+         let dirname;
+@@ -135,7 +159,7 @@ impl StorageService {
+             .join(basename);
+         canonical_dir(&slot)?;
+         regular(&record_store::ownership_path(&slot)?)?;
+-        let _stock_lock = SessionWriteOwnership::acquire_slot(&slot)?;
++        let stock_lock = SessionWriteOwnership::acquire_slot(&slot)?;
+         // Recheck the physical directory under the fence before reading it.
+         canonical_dir(&slot)?;
+         regular(&slot.join("session.json"))?;
+@@ -234,13 +258,48 @@ impl StorageService {
+             owner.receiver_base_revision == owner.donor_revision.history_revision,
+             "receiver revision differs from donor"
+         );
++        Ok(Some((
++            FencedCommittedStock {
++                slot,
++                expected_v1: owner,
++                _stock_lock: stock_lock,
++            },
++            seed,
++        )))
++    }
++
++    // These reads hold the stock fence across the receiver check, and no
++    // guard escapes in the returned snapshot.
++    fn resolve_selected_owner(
++        &self,
++        config_root: &Path,
++        workspace: &Path,
++        selection: Selection<'_>,
++        profile: &OwnerProfile<'_>,
++        prepared_root: &Path,
++        receiver_root: &Path,
++        seed_budget: Option<usize>,
++        expected_terminal: Option<&TerminalReceipt>,
++    ) -> Result<Option<CommittedView>> {
++        let Some((stock, seed)) = self.fence_selected_owner(
++            config_root,
++            workspace,
++            selection,
++            profile,
++            prepared_root,
++            receiver_root,
++            seed_budget,
++        )? else {
++            return Ok(None);
++        };
++        let owner = stock.expected_v1();
+         let binding = ConversationBinding {
+             scope: owner.receiver_scope,
+             log_id: owner.receiver_log,
+             generation: owner.receiver_generation,
+-            session_id: session.session_id,
++            session_id: owner.donor.session_id,
+             base_history_revision: owner.receiver_base_revision,
+-            base_seal_sha256: owner.receiver_base_sha256,
++            base_seal_sha256: owner.receiver_base_sha256.clone(),
+         };
+         let observed_terminal = if let Some(expected) = expected_terminal {
+             expected.validate()?;
+@@ -302,18 +361,61 @@ pub struct BoundOwnerObserver {
+ #[cfg(feature = "private-owner-resolution")]
+ use proteus_contracts::record_store::owner_resolution as wire;
+ 
++#[cfg(feature = "private-owner-resolution")]
++fn selected_backend(pins: &wire::Init) -> BackendKind {
++    match pins.backend {
++        wire::Backend::Jsonl => BackendKind::Jsonl,
++        wire::Backend::Sqlite => BackendKind::Sqlite,
++    }
++}
++
++#[cfg(feature = "private-owner-resolution")]
++impl<'a> From<&'a wire::Profile> for OwnerProfile<'a> {
++    fn from(profile: &'a wire::Profile) -> Self {
++        Self {
++            path: &profile.path,
++            file_sha256: profile.file_sha256.as_str(),
++            effective_sha256: profile.effective_sha256.as_str(),
++            role_path: &profile.role_path,
++            permission: profile.permission,
++        }
++    }
++}
++
++/// Keep a physically checked committed stock slot fenced for a separately
++/// admitted offline continuation. The two typed coordinates only identify the
++/// installation and target: this does not open a receiver or admit writes.
++#[cfg(feature = "private-owner-resolution")]
++pub(in crate::service::handoff) fn fence_exact_committed_stock(
++    pins: &wire::Init,
++    request: &wire::ReadSeed,
++) -> Result<FencedCommittedStock> {
++    pins.validate()?;
++    request.validate()?;
++    let storage = StorageService::new(selected_backend(pins));
++    let (stock, _) = storage
++        .fence_selected_owner(
++            &pins.config_root,
++            &pins.workspace,
++            Selection::SavedSlot {
++                basename: request.saved_basename.as_str(),
++                expected: Some(request.expected_session_id),
++            },
++            &OwnerProfile::from(&pins.profile),
++            &pins.prepared_root,
++            &pins.receiver_root,
++            None,
++        )?
++        .context("exact stock fence requires a committed V1 owner")?;
++    Ok(stock)
++}
++
+ #[cfg(feature = "private-owner-resolution")]
+ impl BoundOwnerObserver {
+     pub fn bind(pins: wire::Init) -> Result<Self> {
+         pins.validate()?;
+-        let kind = match pins.backend {
+-            wire::Backend::Jsonl => BackendKind::Jsonl,
+-            wire::Backend::Sqlite => BackendKind::Sqlite,
+-        };
+-        Ok(Self {
+-            pins,
+-            service: StorageService::new(kind),
+-        })
++        let service = StorageService::new(selected_backend(&pins));
++        Ok(Self { pins, service })
+     }
+ 
+     pub fn observe(&self, request: wire::Request) -> Result<wire::Response> {
+@@ -345,18 +447,11 @@ impl BoundOwnerObserver {
+         expected_terminal: Option<&TerminalReceipt>,
+     ) -> Result<Option<CommittedView>> {
+         let pins = &self.pins;
+-        let profile = &pins.profile;
+         self.service.resolve_selected_owner(
+             &pins.config_root,
+             &pins.workspace,
+             selection,
+-            &OwnerProfile {
+-                path: &profile.path,
+-                file_sha256: profile.file_sha256.as_str(),
+-                effective_sha256: profile.effective_sha256.as_str(),
+-                role_path: &profile.role_path,
+-                permission: profile.permission,
+-            },
++            &OwnerProfile::from(&pins.profile),
+             &pins.prepared_root,
+             &pins.receiver_root,
+             seed_budget,

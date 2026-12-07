@@ -1,0 +1,214 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed.rs b/storage/session-storage/src/service/handoff/cutover/installed.rs
+index 2efe1c8e5df829b68cd4c16bfd2c1af97f8d4246..4b3168025827ac2b26b6a3bcc97dc0bacdf687a9 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed.rs
+@@ -17,8 +17,7 @@ use std::{
+ };
+ 
+ #[cfg(all(target_os = "linux", feature = "private-installed-worker"))]
+-#[allow(dead_code)] // No package entry point calls the diagnostic yet.
+-mod observation;
++pub(super) mod observation;
+ 
+ pub(in crate::service::handoff) struct InstalledSelection {
+     root: PathBuf,
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed_worker.rs b/storage/session-storage/src/service/handoff/cutover/installed_worker.rs
+index 4ece0dfe4383b03de5d88ed202963885f05d397f..29682313092aa3eefe0bc75bff3a24c0180461ec 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed_worker.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed_worker.rs
+@@ -1,8 +1,9 @@
+ //! Linux package-private bootstrap. The existing SDK admission is unchanged.
+ //! This trusts the installing user and the immutability of a published release.
+ use super::{
+-    AdmittedConversation, Init, ReadSeed, Sha256, enrollment::SelectedEnrollment,
+-    installed::selection_leaf,
++    AdmittedConversation, Init, ReadSeed, Sha256,
++    enrollment::SelectedEnrollment,
++    installed::{InstalledSelection, observation::InstalledStockStatus, selection_leaf},
+ };
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::record_store::owner_resolution::{Backend, Profile};
+@@ -33,9 +34,41 @@ struct Expectation {
+     head_sha256: Sha256,
+ }
+ 
++// The diagnosis has no writer digest, SDK frame or caller-supplied installation
++// root. Its closed shape is deliberately disjoint from writer admission.
++#[derive(serde::Deserialize)]
++#[serde(tag = "diagnose", deny_unknown_fields)]
++enum Diagnosis {
++    #[serde(rename = "installed-worker-v1")]
++    V1 { pins: Init, target: ReadSeed },
++}
++
++enum Bootstrap {
++    Probe,
++    Diagnose(Diagnosis),
++    Select(Expectation),
++}
++
++fn write_reply(bytes: &[u8]) -> Result<()> {
++    let mut output = io::stdout().lock();
++    output.write_all(bytes)?;
++    output.flush()?;
++    Ok(())
++}
++
++fn diagnostic_reply(status: InstalledStockStatus) -> &'static [u8] {
++    match status {
++        InstalledStockStatus::Ordinary => b"{\"status\":\"ordinary\"}\n",
++        InstalledStockStatus::PublishedDonorReceiverUnchecked => {
++            b"{\"status\":\"published-donor-receiver-unchecked\"}\n"
++        }
++    }
++}
++
+ /// The package entry point cannot be given a root, a fake peer, a ready
+ /// writer or a raw Launch. The selector itself carries no authorization.
+-/// `None` acknowledges compatibility only; no session was inspected or opened.
++/// `None` terminates after a compatibility or donor-diagnosis reply; neither
++/// opens a writer or dispatches SDK requests.
+ #[doc(hidden)]
+ pub fn open_installed_package_worker() -> Result<Option<AdmittedConversation>> {
+     let (core, root) = installed_pair()?;
+@@ -46,21 +79,26 @@ pub fn open_installed_package_worker() -> Result<Option<AdmittedConversation>> {
+     // fetched SDK Initialize bytes there for the unchanged SDK dispatcher.
+     let expectation = read_expectation(input.lock())?;
+     peer.check_image(&core)?;
+-    let Some(Expectation {
++    let Expectation {
+         config_root,
+         workspace,
+         backend,
+         profile,
+         target,
+         head_sha256,
+-    }) = expectation
+-    else {
+-        // Answer only after the second exact-peer check. This branch must
+-        // return before deriving a selection leaf or invoking the SDK.
+-        let mut output = io::stdout().lock();
+-        output.write_all(PROBE_ACK)?;
+-        output.flush()?;
+-        return Ok(None);
++    } = match expectation {
++        Bootstrap::Select(selected) => selected,
++        Bootstrap::Probe => {
++            write_reply(PROBE_ACK)?;
++            return Ok(None);
++        }
++        Bootstrap::Diagnose(Diagnosis::V1 { pins, target }) => {
++            let selection = InstalledSelection::from_installation(root, pins, target)?;
++            let status = selection.observe_stock()?;
++            peer.check_image(&core)?;
++            write_reply(diagnostic_reply(status))?;
++            return Ok(None);
++        }
+     };
+     target.validate()?;
+     let leaf = selection_leaf(
+@@ -88,13 +126,18 @@ mod fixture;
+ #[cfg(feature = "private-installed-fixture")]
+ pub use fixture::run_installed_synthetic_fixture;
+ 
+-fn read_expectation(input: impl BufRead) -> Result<Option<Expectation>> {
++fn read_expectation(input: impl BufRead) -> Result<Bootstrap> {
+     let frame = read_bootstrap_frame(input)?;
+     if frame == PROBE {
+-        return Ok(None);
++        return Ok(Bootstrap::Probe);
++    }
++    let json = &frame[..frame.len() - 1];
++    // Keep the normal selected-writer path a direct, single-pass typed decode.
++    if let Ok(request) = serde_json::from_slice::<Expectation>(json) {
++        return Ok(Bootstrap::Select(request));
+     }
+-    serde_json::from_slice(&frame[..frame.len() - 1])
+-        .map(Some)
++    serde_json::from_slice(json)
++        .map(Bootstrap::Diagnose)
+         .context("invalid installed worker bootstrap")
+ }
+ 
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed_worker/tests.rs b/storage/session-storage/src/service/handoff/cutover/installed_worker/tests.rs
+index e1d62be078e186f8707276b3903b8dcc9dbf9813..150c5f713cf005fe86233a1aa5938f5a5ae2a6f7 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed_worker/tests.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed_worker/tests.rs
+@@ -30,7 +30,9 @@ fn installed_bootstrap_is_bounded_and_preserves_sdk_frame() -> Result<()> {
+     let init = b"{\"method\":\"initialize\"}\n";
+     bytes.extend_from_slice(init);
+     let mut input = Cursor::new(&bytes);
+-    let expected = read_expectation(&mut input)?.context("expected selected writer prelude")?;
++    let Bootstrap::Select(expected) = read_expectation(&mut input)? else {
++        anyhow::bail!("expected selected writer prelude");
++    };
+     ensure!(expected.target.saved_basename.as_str() == "0123456789");
+     ensure!(input.fill_buf()? == init);
+ 
+@@ -56,7 +58,7 @@ fn installed_probe_requires_the_exact_single_frame() -> Result<()> {
+     let init = b"{\"method\":\"initialize\"}\n";
+     probe_then_init.extend_from_slice(init);
+     let mut input = Cursor::new(probe_then_init);
+-    ensure!(read_expectation(&mut input)?.is_none());
++    ensure!(matches!(read_expectation(&mut input)?, Bootstrap::Probe));
+     // This branch cannot consume an SDK frame or fall through to admission.
+     ensure!(input.fill_buf()? == init);
+ 
+@@ -93,3 +95,57 @@ fn installed_peer_requires_a_socket_and_exact_mapped_image() -> Result<()> {
+     drop(creator);
+     Ok(())
+ }
++
++#[test]
++fn installed_diagnosis_is_closed_and_returns_only_donor_status() -> Result<()> {
++    let mut pins = fixture();
++    let fields = pins.as_object_mut().unwrap();
++    let target = fields.remove("target").unwrap();
++    fields.remove("head_sha256");
++    pins["prepared_root"] = "/synthetic/a/prepared".into();
++    pins["receiver_root"] = "/synthetic/a/receiver".into();
++    let diagnosis = serde_json::json!({
++        "diagnose": "installed-worker-v1", "target": target, "pins": pins
++    });
++    let bytes = format!("{diagnosis}\n");
++    let Bootstrap::Diagnose(Diagnosis::V1 { pins, target }) =
++        read_expectation(Cursor::new(&bytes))?
++    else {
++        anyhow::bail!("diagnosis did not take its own non-SDK branch");
++    };
++    pins.validate()?;
++    target.validate()?;
++    for mutation in [
++        ("head_sha256", serde_json::json!("3".repeat(64))),
++        ("install_root", serde_json::json!("/elsewhere")),
++        ("probe", serde_json::json!("installed-worker-v1")),
++        ("diagnose", serde_json::json!("installed-worker-v2")),
++    ] {
++        let mut invalid = diagnosis.clone();
++        invalid[mutation.0] = mutation.1;
++        ensure!(read_expectation(Cursor::new(format!("{invalid}\n"))).is_err());
++    }
++    for field in ["diagnose", "pins", "target"] {
++        let mut missing = diagnosis.clone();
++        missing.as_object_mut().unwrap().remove(field);
++        ensure!(read_expectation(Cursor::new(format!("{missing}\n"))).is_err());
++        let duplicate = format!(
++            "{{\"{field}\":{},{}",
++            diagnosis[field],
++            bytes.strip_prefix('{').unwrap()
++        );
++        ensure!(read_expectation(Cursor::new(duplicate)).is_err());
++    }
++    let mut unknown = diagnosis.clone();
++    unknown["pins"]["custody"] = "wrong".into();
++    ensure!(read_expectation(Cursor::new(format!("{unknown}\n"))).is_err());
++    let mut unknown = diagnosis;
++    unknown["target"]["history"] = serde_json::json!([]);
++    ensure!(read_expectation(Cursor::new(format!("{unknown}\n"))).is_err());
++    ensure!(diagnostic_reply(InstalledStockStatus::Ordinary) == b"{\"status\":\"ordinary\"}\n");
++    ensure!(
++        diagnostic_reply(InstalledStockStatus::PublishedDonorReceiverUnchecked)
++            == b"{\"status\":\"published-donor-receiver-unchecked\"}\n"
++    );
++    Ok(())
++}

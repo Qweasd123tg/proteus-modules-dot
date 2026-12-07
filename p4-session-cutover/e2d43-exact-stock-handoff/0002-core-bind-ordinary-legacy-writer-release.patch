@@ -1,0 +1,261 @@
+diff --git a/crates/proteus-core/src/app_server/control_plane.rs b/crates/proteus-core/src/app_server/control_plane.rs
+index d1327ae..43173a1 100644
+--- a/crates/proteus-core/src/app_server/control_plane.rs
++++ b/crates/proteus-core/src/app_server/control_plane.rs
+@@ -7,6 +7,55 @@ use super::{
+ use crate::contracts::{ApprovalCacheScope, ApprovalResponse, UserInputResponse};
+ use anyhow::Result;
+ 
++#[cfg(any(test, feature = "private-conversation"))]
++use crate::contracts::StorageSnapshot;
++#[cfg(any(test, feature = "private-conversation"))]
++use std::{
++    path::{Path, PathBuf},
++    sync::{Arc, Weak},
++};
++
++/// Local evidence that this particular app-server owner stopped admitting
++/// turns and released its writer. This is neither installation admission
++/// nor a claim that the physical slot is still available.
++#[cfg(any(test, feature = "private-conversation"))]
++#[allow(dead_code, reason = "ordinary launch does not select migration yet")]
++pub(crate) struct DrainedLegacySource {
++    owner: Weak<super::AppServerState>,
++    saved: PathBuf,
++    snapshot: StorageSnapshot,
++    generation: uuid::Uuid,
++}
++
++#[cfg(any(test, feature = "private-conversation"))]
++#[allow(dead_code, reason = "ordinary launch does not select migration yet")]
++impl DrainedLegacySource {
++    pub(crate) fn into_fence_inputs(
++        self,
++        original: &AppServerHandle,
++        saved: &Path,
++        expected_id: uuid::Uuid,
++    ) -> Result<(StorageSnapshot, uuid::Uuid)> {
++        self.check_target(original, saved, expected_id)?;
++        Ok((self.snapshot, self.generation))
++    }
++
++    pub(super) fn check_target(
++        &self,
++        original: &AppServerHandle,
++        saved: &Path,
++        expected_id: uuid::Uuid,
++    ) -> Result<()> {
++        anyhow::ensure!(
++            self.owner.ptr_eq(&Arc::downgrade(&original.inner))
++                && self.saved.as_os_str() == saved.as_os_str()
++                && self.snapshot.session.session_id == expected_id,
++            "drained legacy source does not match the original owner and target"
++        );
++        Ok(())
++    }
++}
++
+ impl AppServerHandle {
+     pub async fn pending_requests(&self) -> AppPendingRequests {
+         self.events.pending_snapshot()
+@@ -73,14 +122,23 @@ impl AppServerHandle {
+     #[allow(dead_code, reason = "stock launch does not select migration yet")]
+     pub(crate) async fn drain_legacy_source_until(
+         &self,
++        saved: &Path,
++        expected_id: uuid::Uuid,
+         deadline: tokio::time::Instant,
+-    ) -> Result<uuid::Uuid> {
++    ) -> Result<DrainedLegacySource> {
+         use anyhow::Context as _;
+ 
+         let store = self
+             .runtime
+             .session_store()
+             .ok_or_else(|| anyhow::anyhow!("legacy source has no session storage"))?;
++        anyhow::ensure!(
++            !expected_id.is_nil()
++                && self.session_id() == expected_id
++                && store.session_id() == expected_id
++                && store.session_dir().as_os_str() == saved.as_os_str(),
++            "active legacy owner is not the exact selected source"
++        );
+         anyhow::ensure!(
+             tokio::time::Instant::now() < deadline,
+             "legacy handoff deadline expired"
+@@ -92,7 +150,13 @@ impl AppServerHandle {
+         let _settings = tokio::time::timeout_at(deadline, self.settings_transition.lock())
+             .await
+             .context("legacy settings did not settle before handoff deadline")?;
+-        store.retire_writer_for_handoff_until(deadline).await
++        let (snapshot, generation) = store.retire_writer_for_handoff_until(deadline).await?;
++        Ok(DrainedLegacySource {
++            owner: Arc::downgrade(&self.inner),
++            saved: saved.to_owned(),
++            snapshot,
++            generation,
++        })
+     }
+ 
+     pub async fn shutdown(&self) {
+diff --git a/crates/proteus-core/src/app_server/ownership_tests.rs b/crates/proteus-core/src/app_server/ownership_tests.rs
+index 000f5e3..04400c8 100644
+--- a/crates/proteus-core/src/app_server/ownership_tests.rs
++++ b/crates/proteus-core/src/app_server/ownership_tests.rs
+@@ -70,12 +70,67 @@ async fn legacy_owner_drains_and_releases_committed_source() {
+         .append_history(thread, None, std::slice::from_ref(&message))
+         .await
+         .expect("committed source");
+-    let before = store.journal_snapshot().expect("source snapshot");
+     let directory = store.session_dir().to_owned();
+-    server
+-        .drain_legacy_source_until(tokio::time::Instant::now() + Duration::from_secs(10))
++    let uuid = server.session_id();
++    let other_slot = directory.with_file_name("0000000000");
++    let deadline = || tokio::time::Instant::now() + Duration::from_secs(10);
++    for (path, id) in [(&other_slot, uuid), (&directory, uuid::Uuid::new_v4())] {
++        let error = server
++            .drain_legacy_source_until(path, id, deadline())
++            .await
++            .err()
++            .expect("different slot or UUID must not drain the owner");
++        assert!(error.to_string().contains("not the exact selected source"));
++    }
++    let expired = server
++        .drain_legacy_source_until(&directory, uuid, tokio::time::Instant::now())
++        .await
++        .err()
++        .expect("an already expired deadline must not close the owner");
++    assert!(expired.to_string().contains("deadline expired"));
++    assert!(!server.profile_stop.is_cancelled());
++
++    let tail = CanonicalMessage::text(MessageRole::User, "legacy owner still writes");
++    store
++        .append_history(thread, None, &[tail])
++        .await
++        .expect("wrong target and expired deadline have no writer effect");
++    let before = store.journal_snapshot().expect("source snapshot");
++    let proof = server
++        .drain_legacy_source_until(&directory, uuid, deadline())
+         .await
+         .expect("owner writer release confirmed");
++    let duplicate = server
++        .drain_legacy_source_until(&directory, uuid, deadline())
++        .await
++        .err()
++        .expect("a released owner cannot issue a second witness");
++    assert!(duplicate.to_string().contains("retired"));
++
++    let other = AgentAppServer::launch(
++        crate::test_model::config(),
++        workspace.path().to_owned(),
++        Some(&config.path().join("config.toml")),
++    )
++    .await
++    .expect("separate app-server owner");
++    assert!(proof.check_target(&other, &directory, uuid).is_err());
++    assert!(proof.check_target(&server, &other_slot, uuid).is_err());
++    assert!(
++        proof
++            .check_target(&server, &directory, uuid::Uuid::new_v4())
++            .is_err()
++    );
++
++    let retained = server.clone();
++    let (staged, generation) = proof
++        .into_fence_inputs(&retained, &directory, uuid)
++        .expect("witness is bound to the original owner and exact target");
++    assert!(!generation.is_nil());
++    assert_eq!(staged.session, before.session);
++    assert_eq!(staged.revision, before.revision);
++    assert_eq!(staged.content_sha256, before.content_sha256);
++    other.shutdown().await;
+ 
+     let after = crate::core::SessionStore::open(store.storage_service(), directory)
+         .expect("source remains openable for reading")
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer.rs b/crates/proteus-core/src/core/session_store/remote/writer.rs
+index d981c6b..b1af7f1 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -270,12 +270,14 @@ impl RemoteSessionStore {
+         tokio::spawn(async move { operation(&mut writer).await }).await?
+     }
+ 
+-    /// Release this shared handle's token, not every writer of the storage slot.
+-    /// A later reader must acquire the physical slot before accepting a final cutoff.
++    /// Capture the final local prefix and release this shared handle's token.
++    /// A later reader must acquire the physical slot and verify the current
++    /// generation and contents; this does not drain other owners' tokens.
++    #[cfg(any(test, feature = "private-conversation"))]
+     pub(crate) async fn retire_writer_for_handoff_until(
+         &self,
+         deadline: tokio::time::Instant,
+-    ) -> Result<uuid::Uuid> {
++    ) -> Result<(StorageSnapshot, uuid::Uuid)> {
+         use tokio::time::{Instant, timeout_at};
+         let expired = || anyhow!("session writer retirement deadline elapsed");
+         let retire = self.transaction(move |writer| {
+@@ -293,29 +295,54 @@ impl RemoteSessionStore {
+                     .clone()
+                     .ok_or_else(|| anyhow!("no owned session writer token to release"))?;
+                 let generation = lease.generation;
+-                let response = timeout_at(
+-                    deadline,
+-                    writer.service.execute(Request::ReleaseWriter { lease }),
+-                )
+-                .await
+-                .map_err(|_| expired())??;
++                ensure!(!generation.is_nil(), "legacy writer has no generation");
++                let service = &writer.service;
++                let request = |request| async move {
++                    ensure!(
++                        Instant::now() < deadline,
++                        "session writer retirement deadline elapsed"
++                    );
++                    timeout_at(deadline, service.execute(request))
++                        .await
++                        .map_err(|_| expired())?
++                };
++                let Response::Snapshot { snapshot } = request(Request::OpenSnapshot {
++                    session: lease.session.clone(),
++                })
++                .await?
++                else {
++                    bail!("storage did not capture the legacy writer snapshot");
++                };
++                ensure!(
++                    snapshot.session == lease.session,
++                    "legacy writer snapshot belongs to another session"
++                );
++                let closed = request(Request::ReleaseSnapshot {
++                    snapshot: snapshot.clone(),
++                })
++                .await?;
++                ensure!(
++                    matches!(closed, Response::Done) && snapshot.revision == writer.revision,
++                    "legacy writer snapshot did not match the final acknowledged revision"
++                );
++                let response = request(Request::ReleaseWriter { lease }).await?;
+                 ensure!(
+                     matches!(response, Response::Done),
+                     "storage did not acknowledge releasing the session writer"
+                 );
+                 // On an uncertain response keep the token only for best-effort cleanup in Drop.
+                 writer.lease = None;
+-                Ok(generation)
++                Ok((snapshot, generation))
+             })
+         });
+-        let generation = timeout_at(deadline, retire)
++        let terminal = timeout_at(deadline, retire)
+             .await
+             .map_err(|_| expired())??;
+         ensure!(
+             Instant::now() < deadline,
+             "session writer retirement deadline elapsed"
+         );
+-        Ok(generation)
++        Ok(terminal)
+     }
+ 
+     pub(crate) async fn begin_display_capture(&self) {

@@ -1,0 +1,244 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs b/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs
+index 87311e1..e3c5724 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d_cold.rs
+@@ -4,8 +4,13 @@
+ //! image, birth, and exact known Finish. This test only reads the copy.
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+-    contracts::StorageRevision,
+-    record_store::conversation::{self as wire, Binding, Sha256, Terminal},
++    contracts::{ExecutionAttribution, StorageResumeState, StorageRevision, storage_value_etag},
++    domain::{AgentOutput, RecordId, TurnId},
++    model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
++    record_store::{
++        LogId,
++        conversation::{self as wire, Binding, Sha256, Terminal},
++    },
+ };
+ use record_store::{
+     sqlite_conversation::{
+@@ -14,12 +19,14 @@ use record_store::{
+     },
+     sqlite_rows::open_pinned,
+ };
+-use serde::Deserialize;
++use serde::{Deserialize, Serialize};
+ use std::{
++    collections::HashSet,
+     fs,
+     os::unix::fs::{MetadataExt, PermissionsExt},
+     path::{Path, PathBuf},
+ };
++use uuid::Uuid;
+ 
+ const DATABASE: &str = "conversation.sqlite";
+ const REPORT_MAX: usize = 8 << 20;
+@@ -114,6 +121,7 @@ fn cold_confirm_known_e2d_terminal() -> Result<()> {
+         verify_closed_image(&slot, &pins.sqlite_sha256)? == db_path,
+         "cold receiver inventory changed"
+     );
++    let advanced = advanced_projection_if_requested(&pins, &body)?;
+     println!(
+         "E2D_COLD_CONFIRMED={}",
+         serde_json::json!({
+@@ -128,6 +136,199 @@ fn cold_confirm_known_e2d_terminal() -> Result<()> {
+             "closed_rollback_image": true,
+         })
+     );
++    if let Some(advanced) = advanced {
++        println!("E2D_COLD_ADVANCED={advanced}");
++    }
++    Ok(())
++}
++
++// This is the retained, independently pinned cutover report, not a second
++// seed chosen by the cold reader. The report also carries source metadata
++// that this test does not interpret. Its entire literal file is pinned.
++#[derive(Deserialize)]
++struct CutoverSeed {
++    version: u8,
++    scope: Uuid,
++    log_id: LogId,
++    generation: Uuid,
++    session_id: Uuid,
++    base_seal_sha256: Sha256,
++    source_cutoff: StorageRevision,
++    canonical_seed_sha256: Sha256,
++    seed: StorageResumeState,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct TurnEnvelope<T> {
++    body: T,
++    body_sha256: Sha256,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct TurnBody {
++    version: u8,
++    binding: TurnIdentity,
++    expected: StorageRevision,
++    history: TurnHistory,
++    output: AgentOutput,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct TurnIdentity {
++    operation_id: RecordId,
++    opened_record_id: RecordId,
++    attribution: ExecutionAttribution,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum TurnHistory {
++    Append { messages: Vec<CanonicalMessage> },
++}
++
++#[derive(Serialize)]
++struct AdvancedProjection<'a> {
++    schema: u8,
++    terminal: &'a wire::TerminalReceipt,
++    last_history_turn: TurnId,
++    source_cutoff: StorageRevision,
++    base_seal_sha256: &'a Sha256,
++    canonical_seed_sha256: String,
++    seed: serde_json::Value,
++}
++
++fn advanced_projection_if_requested(
++    pins: &ColdPins,
++    physical_body: &[u8],
++) -> Result<Option<String>> {
++    let (path, sha) = match (
++        std::env::var_os("PROTEUS_TEST_E2D_COLD_V2_BASE"),
++        std::env::var_os("PROTEUS_TEST_E2D_COLD_V2_BASE_SHA256"),
++    ) {
++        (None, None) => return Ok(None),
++        (Some(path), Some(sha)) => (PathBuf::from(path), sha),
++        _ => anyhow::bail!("cold projection requires the retained base and its independent digest"),
++    };
++    let sha = Sha256::new(
++        sha.into_string()
++            .map_err(|_| anyhow::anyhow!("base digest is not UTF-8"))?,
++    )?;
++    private_root(path.parent().context("cutover base has no parent")?)?;
++    ensure!(
++        !path.starts_with(&pins.receiver_root),
++        "retained cutover report cannot reside in the receiver"
++    );
++    let CutoverSeed {
++        version,
++        scope,
++        log_id,
++        generation,
++        session_id,
++        base_seal_sha256,
++        source_cutoff,
++        canonical_seed_sha256,
++        mut seed,
++    } = serde_json::from_slice(&read_pinned(&path, 64 << 10, &sha)?)?;
++    ensure!(
++        version == 1
++            && scope == pins.binding.scope
++            && log_id == pins.binding.log_id
++            && generation == pins.binding.incarnation
++            && session_id == pins.binding.session_id
++            && base_seal_sha256 == pins.base_seal_sha256
++            && source_cutoff.history_revision == pins.base_history_revision
++            && seed.conversation.revision == source_cutoff
++            && seed.usage.session_id == session_id
++            && !seed.conversation.messages.is_empty()
++            && storage_value_etag(&serde_json::to_value(&seed)?)? == canonical_seed_sha256.as_str(),
++        "retained seed differs from the exact verified receiving base"
++    );
++
++    // Parse the bytes returned by the physical read, not the controller's
++    // expected body, request text, or post-write history. This narrow test
++    // interpreter understands only the existing canonical V1 text append.
++    let TurnEnvelope::<TurnBody> { body, body_sha256 } = serde_json::from_slice(physical_body)?;
++    let mut canonical_body = serde_json::to_value(&body)?;
++    canonical_body.sort_all_objects();
++    ensure!(
++        storage_value_etag(&canonical_body)? == body_sha256.as_str()
++            && serde_json::to_vec(&TurnEnvelope {
++                body: canonical_body,
++                body_sha256
++            })?
++            .as_slice()
++                == physical_body,
++        "physical Turn envelope is not canonically sealed"
++    );
++    let expected = &pins.terminal.receipt;
++    let agent = body
++        .binding
++        .attribution
++        .agent
++        .context("physical append did not record an attributed history turn")?;
++    ensure!(
++        body.version == 1
++            && body.expected == expected.predecessor
++            && body.binding.operation_id == expected.owner.terminal_operation_id
++            && body.binding.opened_record_id == expected.owner.opened_id
++            && body.binding.attribution.execution_id == expected.owner.execution_id
++            && agent.session_id == session_id
++            && !agent.thread_id.is_nil()
++            && !agent.turn_id.is_nil()
++            && seed.last_history_turn != Some(agent.turn_id),
++        "physical Turn binding does not describe the known first successor"
++    );
++    let TurnHistory::Append { messages } = body.history;
++    confirm_text_append(&seed.conversation.messages, &messages)?;
++    seed.conversation.messages.extend(messages);
++    seed.conversation.revision = expected.current;
++    seed.last_history_turn = Some(agent.turn_id);
++    // No new usage, context, or interrupted-turn data is asserted by a
++    // V1 terminal. Those slices are the original seed, not a live snapshot.
++    let seed = serde_json::to_value(seed)?;
++    let projection = AdvancedProjection {
++        schema: 1,
++        terminal: expected,
++        last_history_turn: agent.turn_id,
++        source_cutoff,
++        base_seal_sha256: &pins.base_seal_sha256,
++        canonical_seed_sha256: storage_value_etag(&seed)?,
++        seed,
++    };
++    Ok(Some(serde_json::to_string(&projection)?))
++}
++
++fn confirm_text_append(prefix: &[CanonicalMessage], appended: &[CanonicalMessage]) -> Result<()> {
++    ensure!(
++        matches!(appended, [input, answer]
++            if input.role == MessageRole::User && answer.role == MessageRole::Assistant)
++            && appended.iter().all(|message| message.name.is_none()
++                && message.tool_call_id.is_none()
++                && message.metadata.is_null()
++                && !message.parts.is_empty()
++                && message
++                    .parts
++                    .iter()
++                    .all(|part| part.scope == PartScope::Conversation
++                        && matches!(&part.payload, ContentPart::Text { .. }))),
++        "physical terminal is not one plain user and assistant append"
++    );
++    let mut messages = HashSet::new();
++    let mut parts = HashSet::new();
++    for message in prefix.iter().chain(appended) {
++        ensure!(
++            !message.id.is_nil()
++                && messages.insert(message.id)
++                && message
++                    .parts
++                    .iter()
++                    .all(|part| !part.part_id.is_nil() && parts.insert(part.part_id)),
++            "physical append collides with a retained message or part identity"
++        );
++    }
+     Ok(())
+ }
+ 

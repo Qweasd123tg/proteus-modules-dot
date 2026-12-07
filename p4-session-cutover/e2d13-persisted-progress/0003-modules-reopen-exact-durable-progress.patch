@@ -1,0 +1,167 @@
+diff --git a/storage/session-storage/src/service/handoff/owner_resolution.rs b/storage/session-storage/src/service/handoff/owner_resolution.rs
+index e65764190c47e346f84376ec644a90d970dc1428..bb8f979e8ac2476075832fef8c3cfee3e594348a 100644
+--- a/storage/session-storage/src/service/handoff/owner_resolution.rs
++++ b/storage/session-storage/src/service/handoff/owner_resolution.rs
+@@ -93,6 +93,48 @@ impl FencedCommittedStock {
+     }
+ }
+ 
++#[cfg(feature = "private-owner-resolution")]
++use record_store::sqlite_conversation::prefix_seal::AcceptedPrefixSeal;
++
++/// Opaque private observation of V2/V3. A persisted pending expectation is
++/// never silently read as confirmed. Only for that case, retain the *exact*
++/// receiver fence from before observation until after the stock-side CAS.
++/// Field order releases the receiver before the stock lease.
++#[cfg(feature = "private-owner-resolution")]
++#[must_use]
++pub(in crate::service) struct FencedProgressStock {
++    pending_receiver: Option<SqliteConversationWriter>,
++    stock: FencedStockOwner<control::ProgressLineage>,
++    confirmed: AcceptedPrefixSeal,
++    observed: AcceptedPrefixSeal,
++    state: StorageResumeState,
++}
++
++#[cfg(feature = "private-owner-resolution")]
++impl FencedProgressStock {
++    pub(in crate::service) fn slot(&self) -> &Path {
++        &self.stock.slot
++    }
++    pub(in crate::service) fn lease(&self) -> &SessionWriteOwnership {
++        &self.stock.stock_lock
++    }
++    pub(in crate::service) fn lineage(&self) -> &control::ProgressLineage {
++        &self.stock.detail
++    }
++    pub(in crate::service) fn confirmed_seal(&self) -> &AcceptedPrefixSeal {
++        &self.confirmed
++    }
++    pub(in crate::service) fn observed_seal(&self) -> &AcceptedPrefixSeal {
++        &self.observed
++    }
++    pub(in crate::service) fn pending_receiver(&self) -> Option<&SqliteConversationWriter> {
++        self.pending_receiver.as_ref()
++    }
++    pub(in crate::service) fn state(&self) -> &StorageResumeState {
++        &self.state
++    }
++}
++
+ /// A point-in-time result, never a lease. Only the bounded read variant
+ /// requests state; observations retain neither the projection nor audit.
+ struct CommittedView {
+@@ -626,6 +668,113 @@ impl BoundOwnerObserver {
+         project_terminal_prefix(base, &binding, first, trusted_tip, records)
+     }
+ 
++    /// Private V2/V3 proof for an already selected stock slot. Determine the
++    /// head solely from the fenced ledger; no head, seal or path in a request.
++    /// A V2 first receipt is independently pinned but has no prior rolling
++    /// seal. All V3 checkpoint seals must match the actual physical prefix.
++    pub(in crate::service) fn fence_progress(
++        &self,
++        request: &wire::ReadSeed,
++    ) -> Result<FencedProgressStock> {
++        use super::advanced_projection::{MAX_TERMINAL_PREFIX_TURNS, project_terminal_prefix};
++        use record_store::sqlite_conversation::read_quiescent_terminal_prefix;
++
++        request.validate()?;
++        let pins = &self.pins;
++        let (stock, seed) = self
++            .service
++            .fence_checked_owner(
++                &pins.config_root,
++                &pins.workspace,
++                Selection::SavedSlot {
++                    basename: request.saved_basename.as_str(),
++                    expected: Some(request.expected_session_id),
++                },
++                &OwnerProfile::from(&pins.profile),
++                &pins.prepared_root,
++                &pins.receiver_root,
++                Some(wire::MAX_SEED_REPLY_BYTES),
++                |slot| {
++                    let (incarnation, lineage) = control::exact_progress_record(slot)?;
++                    Ok((incarnation, Some((lineage.anchor().owner.clone(), lineage))))
++                },
++            )?
++            .context("progress requires an explicit V2/V3 stock owner")?;
++        let binding = stock.receiver_binding();
++        let base = self.verified_base(request, &binding, stock.owner.donor_revision, seed)?;
++        let lineage = &stock.detail;
++        let first = &lineage.anchor().expected_first_terminal;
++        let confirmed = lineage.confirmed();
++        let pending = lineage.pending();
++        let head = pending.map_or(confirmed, |(terminal, _)| terminal);
++        ensure!(
++            (1..=MAX_TERMINAL_PREFIX_TURNS).contains(&usize::try_from(head.current.session_seq)?),
++            "progress exceeds bounded terminal count"
++        );
++        let (first_boundary, first_pin) = physical_tip(first);
++        let (head_boundary, head_pin) = physical_tip(head);
++        let pending_receiver = if pending.is_some() {
++            Some(SqliteConversationWriter::open_quiescent(
++                &pins.receiver_root,
++                &binding,
++                ExpectedTip {
++                    boundary: head_boundary,
++                    terminal: Some(head_pin),
++                },
++            )?)
++        } else {
++            None
++        };
++        let records = read_quiescent_terminal_prefix(
++            &pins.receiver_root,
++            &binding,
++            first_boundary,
++            first_pin,
++            head_boundary,
++            head_pin,
++            MAX_TERMINAL_PREFIX_TURNS,
++            wire::MAX_SEED_REPLY_BYTES,
++        )?;
++        let mut observed = AcceptedPrefixSeal::from_base(&binding)?;
++        let mut confirmed_seal = None;
++        let (confirmed_boundary, confirmed_pin) = physical_tip(confirmed);
++        for (open, receipt, body) in &records {
++            observed = observed.advance(open, receipt)?;
++            if observed.boundary() == confirmed_boundary {
++                // With a pending turn this is an interior row, not necessarily
++                // covered by the endpoint checks in the projection or reader.
++                ensure!(
++                    open.owner == confirmed_pin.owner
++                        && receipt.record_sha256 == confirmed_pin.record_sha256
++                        && open.previous.sequence == confirmed.predecessor.session_seq
++                        && open.previous.history_revision == confirmed.predecessor.history_revision
++                        && wire::Sha256::of_bytes(body) == confirmed.body_sha256
++                        && lineage
++                            .confirmed_sha256()
++                            .is_none_or(|pin| observed.sha256() == pin),
++                    "confirmed progress differs from physical history"
++                );
++                confirmed_seal = Some(observed.clone());
++            }
++        }
++        let confirmed = confirmed_seal.context("confirmed progress absent from selected prefix")?;
++        ensure!(
++            observed.boundary() == head_boundary
++                && pending.is_none_or(|(_, pin)| observed.sha256() == pin),
++            "pending progress differs from physical history"
++        );
++        // Checks literal first/head pins, canonical dense success-only turns
++        // and attribution, without copying the records for another reader.
++        let state = project_terminal_prefix(base, &binding, first, head, records)?;
++        Ok(FencedProgressStock {
++            pending_receiver,
++            stock,
++            confirmed,
++            observed,
++            state,
++        })
++    }
++
+     // Return the guard with its checked base: either projection must keep
+     // the exact stock slot locked until the receiver read has finished.
+     fn fenced_anchored_base(

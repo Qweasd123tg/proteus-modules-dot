@@ -1,0 +1,370 @@
+diff --git a/crates/proteus-core/Cargo.toml b/crates/proteus-core/Cargo.toml
+index 6a3242e..bef9db3 100644
+--- a/crates/proteus-core/Cargo.toml
++++ b/crates/proteus-core/Cargo.toml
+@@ -13,6 +13,8 @@ path = "src/bin/local_aggregate.rs"
+ required-features = ["local-aggregate-lab"]
+ 
+ [features]
++# Matched private worker only; not part of the default slot authority table.
++private-conversation = ["proteus-module-protocol/private-conversation"]
+ local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab", "tokio/signal"]
+ # Native gate only: build with two approved, separately supplied aggregate workers.
+ local-aggregate-lab-pinned-fixtures = ["local-aggregate-lab"]
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index 608c5fd..88dfb86 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -42,6 +42,26 @@ pub(crate) struct BoundProcessGeneration {
+ }
+ 
+ impl BoundProcessGeneration {
++    /// Inspect this exact broker's immutable admitted descriptor, without
++    /// querying the actor, starting a worker or reading runtime metadata.
++    #[cfg(feature = "private-conversation")]
++    pub(super) fn sole_admitted_export(
++        &self,
++    ) -> Result<(
++        &proteus_module_protocol::ProcessExportBinding,
++        proteus_module_protocol::ProcessContractAuthority,
++    )> {
++        let mut exports = self.client.broker.binding().admitted_exports();
++        let (export, authority) = exports
++            .next()
++            .context("private Conversation worker lacks an admitted export")?;
++        ensure!(
++            exports.next().is_none() && export.export_ref() == self.client.target,
++            "private Conversation requires one exact admitted export",
++        );
++        Ok((export, authority))
++    }
++
+     pub(crate) async fn invoke<P, R>(
+         &self,
+         method: &str,
+diff --git a/crates/proteus-core/src/process_adapters/mod.rs b/crates/proteus-core/src/process_adapters/mod.rs
+index 8d27dab..90e1040 100644
+--- a/crates/proteus-core/src/process_adapters/mod.rs
++++ b/crates/proteus-core/src/process_adapters/mod.rs
+@@ -11,6 +11,8 @@ mod mcp;
+ mod model;
+ mod policy;
+ mod sandbox;
++#[cfg(feature = "private-conversation")]
++pub(crate) mod selected_conversation;
+ mod session_storage;
+ mod tool;
+ mod workflow;
+diff --git a/crates/proteus-core/src/process_adapters/selected_conversation.rs b/crates/proteus-core/src/process_adapters/selected_conversation.rs
+new file mode 100644
+index 0000000..d3f0e2d
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/selected_conversation.rs
+@@ -0,0 +1,307 @@
++//! One already admitted private Conversation carrier. No path, environment,
++//! registration, legacy fallback or generation-start authority lives here.
++
++use std::fmt;
++
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::conversation::{
++    AttemptOwner, Launch, Operation, Outcome, Request, Response,
++};
++use proteus_module_protocol::{
++    ProcessContractAuthority, ProcessExportBinding, UnaryProcessFamily,
++    private_conversation::{ConversationFamily, MODULE_ID},
++};
++
++use crate::contracts::CancellationToken;
++
++use super::BoundProcessGeneration;
++
++/// Preserve the transport cause underneath the disposition. Even an error
++/// admitting a broker command is never interpreted as a durable negative ACK.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ConversationExchangeFailure {
++    RejectedBeforeSend,
++    WriteUnconfirmed,
++    StatusUnanswered,
++}
++
++impl fmt::Display for ConversationExchangeFailure {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str(match self {
++            Self::RejectedBeforeSend => "private Conversation request rejected before send",
++            Self::WriteUnconfirmed => "private Conversation write unconfirmed; no redispatch",
++            Self::StatusUnanswered => "private Conversation status unanswered; no reopen",
++        })
++    }
++}
++
++impl std::error::Error for ConversationExchangeFailure {}
++
++pub(crate) struct SelectedConversationClient {
++    launch: Launch,
++    worker: BoundProcessGeneration,
++}
++
++impl SelectedConversationClient {
++    /// The trusted controller already admitted/initialized the carrier and
++    /// owns its lease. The actor validated the live manifest against this
++    /// same broker binding at start. Comparing the bound export again here
++    /// does not read a fresh manifest (which could reconnect a lost worker).
++    pub(crate) fn from_admitted(launch: Launch, worker: BoundProcessGeneration) -> Result<Self> {
++        let (export, authority) = worker.sole_admitted_export()?;
++        validate_admitted_launch(&launch, export, authority)?;
++        Ok(Self { launch, worker })
++    }
++
++    pub(crate) async fn open_or_fact(
++        &self,
++        operation: Operation,
++        run_cancellation: &CancellationToken,
++    ) -> Result<Outcome> {
++        use ConversationExchangeFailure::RejectedBeforeSend;
++        ensure!(
++            matches!(operation, Operation::Open { .. } | Operation::Fact { .. }),
++            RejectedBeforeSend,
++        );
++        ensure!(!run_cancellation.is_cancelled(), RejectedBeforeSend);
++        self.exchange(operation, run_cancellation).await
++    }
++
++    /// Caller already consumed the kernel's admitted candidate. A late run
++    /// cancellation cannot turn this bounded physical ACK into a canceled Turn.
++    pub(crate) async fn finish_admitted(&self, operation: Operation) -> Result<Outcome> {
++        ensure!(
++            matches!(operation, Operation::Finish { .. }),
++            ConversationExchangeFailure::RejectedBeforeSend,
++        );
++        self.exchange(operation, &CancellationToken::new()).await
++    }
++
++    /// One exact owner query on the same generation. A failed query is
++    /// unanswered, not Absent and not permission to launch another carrier.
++    pub(crate) async fn terminal_status(&self, owner: AttemptOwner) -> Result<Outcome> {
++        self.exchange(
++            Operation::TerminalStatus { owner },
++            &CancellationToken::new(),
++        )
++        .await
++    }
++
++    async fn exchange(
++        &self,
++        operation: Operation,
++        cancellation: &CancellationToken,
++    ) -> Result<Outcome> {
++        let request = prepare_request(&self.launch, operation)?;
++        let failure = unanswered(&request);
++        // Keep the original typed request for correlation, without cloning
++        // the bounded body to give it to the serializer.
++        let response: Response = self
++            .worker
++            .invoke(
++                ConversationFamily::CONTRACT.method(),
++                &request,
++                cancellation,
++            )
++            .await
++            .context(failure)?;
++        validate_response(&request, response)
++    }
++}
++
++fn validate_admitted_launch(
++    launch: &Launch,
++    export: &ProcessExportBinding,
++    authority: ProcessContractAuthority,
++) -> Result<()> {
++    launch.validate()?;
++    let contract = ConversationFamily::CONTRACT.authority();
++    ensure!(
++        &authority == contract
++            && export.slot == contract.slot
++            && export.module_id == MODULE_ID
++            && export.contract_version == contract.contract_version
++            && export.module_config == serde_json::to_value(launch)?,
++        "private Conversation launch differs from its exact admitted export/authority",
++    );
++    Ok(())
++}
++
++fn prepare_request(launch: &Launch, operation: Operation) -> Result<Request> {
++    let request = Request {
++        binding: launch.binding,
++        request: operation,
++    };
++    launch
++        .validate_request(&request)
++        .context(ConversationExchangeFailure::RejectedBeforeSend)?;
++    Ok(request)
++}
++
++fn unanswered(request: &Request) -> ConversationExchangeFailure {
++    match request.request {
++        Operation::TerminalStatus { .. } => ConversationExchangeFailure::StatusUnanswered,
++        _ => ConversationExchangeFailure::WriteUnconfirmed,
++    }
++}
++
++fn validate_response(request: &Request, response: Response) -> Result<Outcome> {
++    response
++        .validate_for(request)
++        .context(unanswered(request))?;
++    Ok(response.response)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use proteus_contracts::{
++        contracts::StorageRevision,
++        domain::{ExecutionId, new_record_id, new_session_id},
++        record_store::{
++            LogId,
++            conversation::{Binding, BoundedBody, ExpectedHead, LaunchMode, Sha256},
++        },
++    };
++    use uuid::Uuid;
++
++    fn owner() -> AttemptOwner {
++        AttemptOwner {
++            opened_id: new_record_id(),
++            execution_id: ExecutionId::from_uuid(Uuid::new_v4()),
++            terminal_operation_id: new_record_id(),
++        }
++    }
++
++    fn launch(mode: LaunchMode) -> Launch {
++        Launch {
++            binding: Binding {
++                scope: Uuid::new_v4(),
++                log_id: LogId::from_uuid(Uuid::new_v4()),
++                session_id: new_session_id(),
++                incarnation: Uuid::new_v4(),
++            },
++            base_history_revision: 3,
++            base_seal_sha256: Sha256::of_bytes(b"fixture base seal"),
++            expected_head: ExpectedHead::SealedBase {},
++            mode,
++        }
++    }
++
++    #[test]
++    fn found_worker_cannot_substitute_launch_authority_or_mode() -> Result<()> {
++        let launch = launch(LaunchMode::ContinueExisting);
++        let authority = *ConversationFamily::CONTRACT.authority();
++        let mut export = ProcessExportBinding::new(
++            authority.slot,
++            MODULE_ID,
++            authority.contract_version,
++            serde_json::to_value(&launch)?,
++        )?;
++        validate_admitted_launch(&launch, &export, authority)?;
++        let mut other = launch.clone();
++        other.mode = LaunchMode::ObserveExisting;
++        assert!(validate_admitted_launch(&other, &export, authority).is_err());
++        other = launch.clone();
++        other.binding.incarnation = Uuid::new_v4();
++        assert!(validate_admitted_launch(&other, &export, authority).is_err());
++        let mut substituted = authority;
++        substituted.module_methods = &["foreign.operation"];
++        assert!(validate_admitted_launch(&launch, &export, substituted).is_err());
++        export.module_id = "another-carrier".into();
++        assert!(validate_admitted_launch(&launch, &export, authority).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn rejected_input_and_unanswered_status_are_not_wire_outcomes() -> Result<()> {
++        let launch = launch(LaunchMode::ObserveExisting);
++        let owner = owner();
++        let rejected = prepare_request(
++            &launch,
++            Operation::Open {
++                owner,
++                predecessor: launch.expected_revision(),
++                body: BoundedBody::new("{}".into())?,
++            },
++        )
++        .unwrap_err();
++        assert_eq!(
++            rejected.downcast_ref::<ConversationExchangeFailure>(),
++            Some(&ConversationExchangeFailure::RejectedBeforeSend),
++        );
++        let status = prepare_request(&launch, Operation::TerminalStatus { owner })?;
++        let answered = Response {
++            binding: launch.binding,
++            response: Outcome::Absent { owner },
++        };
++        assert_eq!(
++            validate_response(&status, answered)?,
++            Outcome::Absent { owner }
++        );
++        let mut foreign = launch.binding;
++        foreign.incarnation = Uuid::new_v4();
++        let bad = Response {
++            binding: foreign,
++            response: Outcome::Absent { owner },
++        };
++        assert_eq!(
++            validate_response(&status, bad)
++                .unwrap_err()
++                .downcast_ref::<ConversationExchangeFailure>(),
++            Some(&ConversationExchangeFailure::StatusUnanswered),
++        );
++        let foreign = Response {
++            binding: launch.binding,
++            response: Outcome::Unconfirmed {
++                owner: AttemptOwner {
++                    terminal_operation_id: new_record_id(),
++                    ..owner
++                },
++                predecessor: StorageRevision {
++                    session_seq: 0,
++                    history_revision: 3,
++                },
++                fact_count: 0,
++            },
++        };
++        assert_eq!(
++            validate_response(&status, foreign)
++                .unwrap_err()
++                .downcast_ref::<ConversationExchangeFailure>(),
++            Some(&ConversationExchangeFailure::StatusUnanswered),
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn crossed_fact_ack_cannot_be_treated_as_successful_effect() -> Result<()> {
++        let launch = launch(LaunchMode::ContinueExisting);
++        let owner = owner();
++        let request = prepare_request(
++            &launch,
++            Operation::Fact {
++                owner,
++                fact_id: new_record_id(),
++                prior_count: 2,
++                body: BoundedBody::new("{}".into())?,
++            },
++        )?;
++        let foreign = Response {
++            binding: launch.binding,
++            response: Outcome::FactStored {
++                owner,
++                fact_id: new_record_id(),
++                fact_count: 3,
++                record_sha256: Sha256::of_bytes(b"another fact"),
++            },
++        };
++        assert_eq!(
++            validate_response(&request, foreign)
++                .unwrap_err()
++                .downcast_ref::<ConversationExchangeFailure>(),
++            Some(&ConversationExchangeFailure::WriteUnconfirmed),
++        );
++        Ok(())
++    }
++}

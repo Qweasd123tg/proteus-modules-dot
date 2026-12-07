@@ -1,0 +1,290 @@
+diff --git a/storage/record-store/src/sqlite_conversation.rs b/storage/record-store/src/sqlite_conversation.rs
+index c31782d103d784bb5def3454b7b8e076389738a9..c8e716093f3c508bbe238228a07ef1a6fd0662a0 100644
+--- a/storage/record-store/src/sqlite_conversation.rs
++++ b/storage/record-store/src/sqlite_conversation.rs
+@@ -27,8 +27,9 @@ const FORMAT: &str = "sqlite-conversation-attempt/v1";
+ mod attempt;
+ pub mod prefix_seal;
+ pub use attempt::{
+-    AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, OwnedTerminalStatus,
+-    RecoveredAttempt, RecoveredFact, read_conversation_attempt, read_owned_terminal_status,
++    AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, OriginalOpen,
++    OwnedTerminalStatus, RecoveredAttempt, RecoveredFact, read_conversation_attempt,
++    read_owned_terminal_status,
+ };
+ const FILE_NAME: &str = "conversation.sqlite";
+ const MAX_BODY: usize = 65 << 20;
+@@ -459,6 +460,21 @@ pub fn read_quiescent_terminal(
+     binding: &ConversationBinding,
+     expected: Boundary,
+     pin: TerminalPin<'_>,
++) -> Result<OwnedTerminalStatus> {
++    read_quiescent_terminal_with_open(root, binding, expected, pin, None)
++}
++
++/// Optional semantic inspection inside the same pinned transaction. It can
++/// reject a read but confers no write authority. Do not publish from a callback.
++pub type InspectOriginalOpen<'a> =
++    dyn FnMut(OriginalOpen<'_>, &TurnReceipt, &[u8]) -> Result<()> + 'a;
++
++pub fn read_quiescent_terminal_with_open(
++    root: &Path,
++    binding: &ConversationBinding,
++    expected: Boundary,
++    pin: TerminalPin<'_>,
++    inspect: Option<&mut InspectOriginalOpen<'_>>,
+ ) -> Result<OwnedTerminalStatus> {
+     validate_tip(
+         binding,
+@@ -480,7 +496,12 @@ pub fn read_quiescent_terminal(
+     let (receipt, body) = terminal
+         .flatten()
+         .ok_or(ConversationVerificationError::TerminalPinMismatch)?;
+-    let open = attempt::verify_tip_owner(&db, binding, pin.owner, &receipt)?;
++    let open = attempt::project_tip_owner(&db, binding, pin.owner, &receipt, |open| {
++        if let Some(inspect) = inspect {
++            inspect(open, &receipt, &body)?;
++        }
++        Ok(())
++    })?;
+     Ok(OwnedTerminalStatus::Committed {
+         open,
+         receipt,
+@@ -560,6 +581,34 @@ pub fn observe_quiescent_terminal_prefix(
+ ) -> Result<(
+     Option<TerminalPrefixFence>,
+     Vec<(AttemptReceipt, TurnReceipt, Vec<u8>)>,
++)> {
++    observe_quiescent_terminal_prefix_with_open(
++        root,
++        binding,
++        (first_boundary, first),
++        (expected_head, tip),
++        max_turns,
++        max_body_bytes,
++        retain_fence,
++        None,
++    )
++}
++
++/// Existing proof and retention budget, plus an optional view of each coupled
++/// admission and terminal. Check the complete physical prefix before calling
++/// the inspector. Raw Open bytes are neither accumulated nor assumed to be JSON.
++pub fn observe_quiescent_terminal_prefix_with_open(
++    root: &Path,
++    binding: &ConversationBinding,
++    (first_boundary, first): (Boundary, TerminalPin<'_>),
++    (expected_head, tip): (Boundary, TerminalPin<'_>),
++    max_turns: usize,
++    max_body_bytes: usize,
++    retain_fence: bool,
++    inspect: Option<&mut InspectOriginalOpen<'_>>,
++) -> Result<(
++    Option<TerminalPrefixFence>,
++    Vec<(AttemptReceipt, TurnReceipt, Vec<u8>)>,
+ )> {
+     if first_boundary.sequence != 1 {
+         return Err(ConversationVerificationError::InvalidTip.into());
+@@ -622,6 +671,11 @@ pub fn observe_quiescent_terminal_prefix(
+         Ok(())
+     })?;
+     ensure!(opens.len() == 0, "Conversation admission without terminal");
++    if let Some(inspect) = inspect {
++        for (open, terminal, body) in &selected {
++            inspect(attempt::pinned_original(&db, binding, open), terminal, body)?;
++        }
++    }
+     Ok((fence, selected))
+ }
+ 
+diff --git a/storage/record-store/src/sqlite_conversation/attempt.rs b/storage/record-store/src/sqlite_conversation/attempt.rs
+index af0dd53bc95cddae4ae8bb41112d4851e8b0d918..c28bcc290abe98f17bfcd56d28ba982fc6d14377 100644
+--- a/storage/record-store/src/sqlite_conversation/attempt.rs
++++ b/storage/record-store/src/sqlite_conversation/attempt.rs
+@@ -480,15 +480,81 @@ fn owned_terminal_status(
+     }
+ }
+ 
++/// A read-only view of one physically verified original admission. The literal
++/// and its owning SQLite transaction cannot outlive the callback. It is not a
++/// schema assertion about opaque Open bytes or an independently pinned digest.
++pub struct OriginalOpen<'a> {
++    receipt: &'a AttemptReceipt,
++    source: OriginalSource<'a>,
++}
++
++enum OriginalSource<'a> {
++    Literal(&'a [u8]),
++    Pinned(&'a Connection, &'a ConversationBinding),
++}
++
++impl OriginalOpen<'_> {
++    pub fn receipt(&self) -> &AttemptReceipt {
++        self.receipt
++    }
++
++    /// Only a consumer which actually needs this literal incurs a lookup in a
++    /// multi-turn prefix. No full-prefix reread, fact copies or second snapshot.
++    pub fn with_literal<T>(self, project: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
++        match self.source {
++            OriginalSource::Literal(bytes) => project(bytes),
++            OriginalSource::Pinned(db, binding) => {
++                with_open(db, binding, self.receipt.owner.opened_id, |row| {
++                    ensure!(
++                        row.receipt == *self.receipt,
++                        "original Conversation admission differs from verified receipt"
++                    );
++                    project(row.body)
++                })?
++                .context("verified Conversation admission is missing")
++            }
++        }
++    }
++}
++
++pub(super) fn pinned_original<'a>(
++    db: &'a Connection,
++    binding: &'a ConversationBinding,
++    receipt: &'a AttemptReceipt,
++) -> OriginalOpen<'a> {
++    OriginalOpen {
++        receipt,
++        source: OriginalSource::Pinned(db, binding),
++    }
++}
++
+ pub(super) fn verify_tip_owner(
+     db: &Connection,
+     binding: &ConversationBinding,
+     owner: AttemptOwner,
+     terminal: &TurnReceipt,
+ ) -> Result<AttemptReceipt> {
+-    with_open(db, binding, owner.opened_id, |found| Ok(found.receipt))?
+-        .filter(|found| found.owner == owner && found.previous == terminal.previous)
+-        .ok_or_else(|| ConversationVerificationError::ForeignOwner.into())
++    project_tip_owner(db, binding, owner, terminal, |_| Ok(()))
++}
++
++pub(super) fn project_tip_owner(
++    db: &Connection,
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++    terminal: &TurnReceipt,
++    project: impl FnOnce(OriginalOpen<'_>) -> Result<()>,
++) -> Result<AttemptReceipt> {
++    with_open(db, binding, owner.opened_id, |found| {
++        if found.receipt.owner != owner || found.receipt.previous != terminal.previous {
++            return Err(ConversationVerificationError::ForeignOwner.into());
++        }
++        project(OriginalOpen {
++            receipt: &found.receipt,
++            source: OriginalSource::Literal(found.body),
++        })?;
++        Ok(found.receipt)
++    })?
++    .ok_or_else(|| ConversationVerificationError::ForeignOwner.into())
+ }
+ 
+ // Returns whether the verified admitted prefix extends one row past the
+diff --git a/storage/record-store/src/sqlite_conversation/tests.rs b/storage/record-store/src/sqlite_conversation/tests.rs
+index 630749e313c2eb8bc893658b25a25c612de96640..8ca2ab819b84201ff5e406775a2dcbffae4cf493 100644
+--- a/storage/record-store/src/sqlite_conversation/tests.rs
++++ b/storage/record-store/src/sqlite_conversation/tests.rs
+@@ -747,3 +747,97 @@ fn fresh_first_expectation_matches_the_terminal_without_promoting_exact_retry()
+     );
+     Ok(())
+ }
++
++#[test]
++fn cold_anchor_and_progress_inspect_only_their_same_row_original_open() -> Result<()> {
++    let root = private_root();
++    let bind = binding();
++    let first = owner();
++    let second = owner();
++    let base = boundary(0, bind.base_history_revision);
++    let mut writer = SqliteConversationWriter::create(root.path(), &bind)?;
++    let first_open = b"open\0\xff\x01";
++    let second_open = b"open\0\xff\x02";
++    writer.open_attempt(first, base, first_open)?;
++    let first_done = writer.finish_attempt(first, 0, request(first, base, 5, b"finish-one"))?;
++    let first_pin = tip(first, &first_done).terminal.unwrap();
++    let mut first_seen = 0;
++    let anchored = read_quiescent_terminal_with_open(
++        root.path(),
++        &bind,
++        first_done.current,
++        first_pin,
++        Some(&mut |open, terminal, body| {
++            assert_eq!(open.receipt().owner, first);
++            assert_eq!(open.receipt().previous, base);
++            assert_eq!(terminal, &first_done);
++            assert_eq!(body, b"finish-one");
++            open.with_literal(|bytes| {
++                assert_eq!(bytes, first_open);
++                first_seen += 1;
++                Ok(())
++            })
++        }),
++    )?;
++    assert_eq!(first_seen, 1);
++    assert_eq!(
++        anchored,
++        read_quiescent_terminal(root.path(), &bind, first_done.current, first_pin)?
++    );
++
++    writer.open_attempt(second, first_done.current, second_open)?;
++    let second_done = writer.finish_attempt(
++        second,
++        0,
++        request(second, first_done.current, 6, b"finish-two"),
++    )?;
++    drop(writer);
++    let last_pin = tip(second, &second_done).terminal.unwrap();
++    let select = |tip, inspect: Option<&mut InspectOriginalOpen<'_>>| {
++        observe_quiescent_terminal_prefix_with_open(
++            root.path(),
++            &bind,
++            (first_done.current, first_pin),
++            (second_done.current, tip),
++            2,
++            64,
++            false,
++            inspect,
++        )
++    };
++    let mut count = 0;
++    let (_, rows) = select(
++        last_pin,
++        Some(&mut |open, terminal, body| {
++            let (who, previous, literal, finish) = [
++                (first, base, first_open, b"finish-one"),
++                (second, first_done.current, second_open, b"finish-two"),
++            ][count];
++            assert_eq!(open.receipt().owner, who);
++            assert_eq!(open.receipt().previous, previous);
++            assert_eq!(terminal.operation_id, who.terminal_operation_id);
++            assert_eq!(body, finish);
++            open.with_literal(|bytes| {
++                assert_eq!(bytes, literal);
++                Ok(())
++            })?;
++            count += 1;
++            Ok(())
++        }),
++    )?;
++    assert_eq!(count, 2);
++    assert_eq!(rows, select(last_pin, None)?.1);
++
++    let foreign = TerminalPin {
++        owner: first,
++        ..last_pin
++    };
++    assert!(
++        select(
++            foreign,
++            Some(&mut |_, _, _| panic!("must check both pins before inspection"))
++        )
++        .is_err()
++    );
++    Ok(())
++}

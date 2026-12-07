@@ -1,0 +1,548 @@
+diff --git a/crates/proteus-core/Cargo.toml b/crates/proteus-core/Cargo.toml
+index 59e48fb..a4438d5 100644
+--- a/crates/proteus-core/Cargo.toml
++++ b/crates/proteus-core/Cargo.toml
+@@ -13,6 +13,8 @@ path = "src/bin/local_aggregate.rs"
+ required-features = ["local-aggregate-lab"]
+ 
+ [features]
++# Nonshipping acceptance only: same-release owner/socket/SDK against synthetic slots.
++private-installed-e2d56 = ["private-conversation"]
+ private-installed-pilot = ["private-conversation"]
+ # Matched private worker only; not part of the default slot authority table.
+ private-conversation = ["proteus-module-protocol/private-conversation", "proteus-module-protocol/private-owner-resolution"]
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index fb4f4b9..e7cc5dc 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -154,6 +154,20 @@ pub async fn run_http_app_server_exact(
+     expected_session_id: SessionId,
+     http_config: HttpServerConfig,
+ ) -> Result<()> {
++    #[cfg(all(target_os = "linux", feature = "private-installed-e2d56"))]
++    if let Some(operation) = super::startup::installed_fixture::requested_operation()? {
++        return super::startup::installed_fixture::run(
++            operation,
++            config,
++            cwd,
++            config_path,
++            resume_session_dir,
++            expected_session_id,
++            http_config,
++        )
++        .await;
++    }
++
+     #[cfg(all(unix, feature = "private-installed-pilot"))]
+     return super::startup::serve_build_pinned_pilot_genesis(
+         config,
+@@ -179,7 +193,7 @@ pub async fn run_http_app_server_exact(
+ 
+ // Terminal stock branch: a checked non-enrollment must not re-enter
+ // installation selection (or the build-pinned pilot).
+-async fn run_ordinary_exact_saved(
++pub(super) async fn run_ordinary_exact_saved(
+     config: AppConfig,
+     cwd: PathBuf,
+     config_path: Option<PathBuf>,
+diff --git a/crates/proteus-core/src/app_server/startup/saved_owner/installed_fixture.rs b/crates/proteus-core/src/app_server/startup/saved_owner/installed_fixture.rs
+new file mode 100644
+index 0000000..96e8ba9
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/startup/saved_owner/installed_fixture.rs
+@@ -0,0 +1,438 @@
++//! Nonshipping end-to-end witness for an installed pair on generated data.
++//! An environment selector is not installation authority and cannot enable
++//! this code in normal builds. This fixture has no receipt/seed/digest input.
++use super::{AdmittedSavedOwner, admitted_export, launch_preflighted_exact_saved_writer};
++use crate::{
++    app_server::http::{HttpServerConfig, run_ordinary_exact_saved, serve_exact_saved_writer},
++    contracts::{CancellationToken, storage_value_etag},
++    core::{
++        AppConfig, MatchedSavedWriterSeed, PreparedSavedConversationWriter, config_store_root,
++        saved_stock_observation,
++    },
++    process_adapters::ProcessComponentConfig,
++};
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::{
++    INTERNAL_WORKER_ENV,
++    conversation::Launch,
++    owner_resolution::{
++        Backend, Init, MAX_SEED_REPLY_BYTES, Profile, ReadSeed, Sha256, VerifiedAnchoredFirst,
++        VerifiedConfirmedProgress, VerifiedSeed,
++    },
++};
++use proteus_process_host::ProcessSpec;
++use serde::{Deserialize, Serialize};
++use std::{
++    os::{
++        fd::OwnedFd,
++        unix::{fs::PermissionsExt, net::UnixStream},
++    },
++    path::{Path, PathBuf},
++    process::Stdio,
++    time::Duration,
++};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use uuid::Uuid;
++
++const MODE: &str = "package-installed-fixture-v1";
++const OPT_IN: &str = "PROTEUS_E2D56_FIXTURE";
++const STORAGE: &str = "proteus-session-storage-module";
++const COMPONENT_ID: &str = "e2d56-storage";
++const HEAD_DOMAIN: &str = "proteus-installed-selected-sqlite-head/v1";
++const FRAME_LIMIT: usize = 32 * 1024;
++const REPLY_LIMIT: usize = MAX_SEED_REPLY_BYTES + FRAME_LIMIT;
++const DEADLINE: Duration = Duration::from_secs(12);
++
++#[derive(Clone, Copy, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub(in crate::app_server) enum Operation {
++    Publish,
++    Inspect,
++}
++
++pub(in crate::app_server) fn requested_operation() -> Result<Option<Operation>> {
++    let Some(operation) = std::env::var_os(OPT_IN) else {
++        return Ok(None);
++    };
++    Ok(Some(match operation.to_str() {
++        Some("publish") => Operation::Publish,
++        Some("inspect") => Operation::Inspect,
++        _ => anyhow::bail!("unknown installed synthetic fixture operation"),
++    }))
++}
++
++#[derive(Serialize)]
++struct Request<'a> {
++    operation: Operation,
++    config_root: &'a Path,
++    workspace: &'a Path,
++    backend: Backend,
++    profile: &'a Profile,
++    target: &'a ReadSeed,
++}
++
++#[derive(Clone, Copy, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum Phase {
++    Genesis,
++    Anchored,
++    Progress,
++}
++
++impl Phase {
++    fn proof(
++        self,
++        seed: serde_json::Value,
++        init: &Init,
++        target: &ReadSeed,
++    ) -> Result<(&'static str, MatchedSavedWriterSeed, Sha256, Option<Sha256>)> {
++        Ok(match self {
++            Self::Genesis => {
++                let proof = VerifiedSeed::decode_for(seed, init, target)?;
++                let selection = proof.owner_selection_sha256.clone();
++                (
++                    "genesis",
++                    MatchedSavedWriterSeed::Genesis(proof),
++                    selection,
++                    None,
++                )
++            }
++            Self::Anchored => {
++                let proof = VerifiedAnchoredFirst::decode_for(seed, init, target)?;
++                let selection = proof.owner_selection_sha256.clone();
++                (
++                    "anchored",
++                    MatchedSavedWriterSeed::First(proof),
++                    selection,
++                    None,
++                )
++            }
++            Self::Progress => {
++                let proof = VerifiedConfirmedProgress::decode_for(seed, init, target)?;
++                let selection = proof.owner_selection_sha256.clone();
++                let prefix = proof.confirmed_prefix_sha256.clone();
++                (
++                    "progress",
++                    MatchedSavedWriterSeed::Progress(proof),
++                    selection,
++                    Some(prefix),
++                )
++            }
++        })
++    }
++}
++
++#[derive(Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum Reply {
++    Ordinary {},
++    Published {
++        phase: Phase,
++        head_sha256: Sha256,
++        seed: serde_json::Value,
++        launch: Launch,
++    },
++}
++
++fn exact(path: &Path) -> Result<()> {
++    ensure!(
++        path.canonicalize()?.as_os_str() == path.as_os_str(),
++        "synthetic fixture requires an exact canonical path"
++    );
++    Ok(())
++}
++
++fn private_dir(path: &Path) -> Result<()> {
++    exact(path)?;
++    let m = std::fs::symlink_metadata(path)?;
++    ensure!(
++        m.is_dir() && m.permissions().mode() & 0o777 == 0o700,
++        "synthetic fixture directory must be private"
++    );
++    Ok(())
++}
++
++fn release(worker_source: &Path) -> Result<(&Path, &Path)> {
++    exact(worker_source)?;
++    ensure!(
++        worker_source.file_name().and_then(|p| p.to_str()) == Some("proteus"),
++        "synthetic fixture requires an installed Core image"
++    );
++    let release = worker_source.parent().context("missing fixture release")?;
++    let (stamp, pid) = release
++        .file_name()
++        .and_then(|p| p.to_str())
++        .and_then(|p| p.split_once('-'))
++        .context("missing fixture release identity")?;
++    let stamp = stamp.as_bytes();
++    ensure!(
++        stamp.len() == 16
++            && stamp[8] == b'T'
++            && stamp[15] == b'Z'
++            && stamp[..8].iter().all(u8::is_ascii_digit)
++            && stamp[9..15].iter().all(u8::is_ascii_digit)
++            && !pid.is_empty()
++            && pid.len() <= 10
++            && pid.as_bytes()[0].is_ascii_digit()
++            && pid.as_bytes()[0] != b'0'
++            && pid.bytes().all(|b| b.is_ascii_digit()),
++        "synthetic fixture requires a physical stamped release"
++    );
++    let releases = release.parent().context("missing releases directory")?;
++    let home = releases.parent().context("missing fixture home")?;
++    let bench = home.parent().context("missing fixture bench")?;
++    let suffix = bench
++        .file_name()
++        .and_then(|p| p.to_str())
++        .and_then(|p| p.strip_prefix("proteus-e2d56-"))
++        .context("missing synthetic fixture identity")?;
++    ensure!(
++        releases == home.join("releases")
++            && home == bench.join("runtime")
++            && bench.parent() == Some(Path::new("/tmp"))
++            && (8..=32).contains(&suffix.len())
++            && suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
++        "fixture must be installed in its isolated /tmp bench"
++    );
++    private_dir(bench)?;
++    Ok((bench, release))
++}
++
++fn slot_leaf(home: &Path, config_root: &Path, workspace: &Path, basename: &str) -> PathBuf {
++    let mut key = b"proteus-installed-selection/v1\0".to_vec();
++    for part in [
++        config_root.as_os_str().as_encoded_bytes(),
++        workspace.as_os_str().as_encoded_bytes(),
++        basename.as_bytes(),
++    ] {
++        key.extend_from_slice(&(part.len() as u64).to_le_bytes());
++        key.extend_from_slice(part);
++    }
++    home.join("state/session-cutover-v1")
++        .join(Sha256::of_bytes(&key).as_str())
++}
++
++async fn observe_once(spec: ProcessSpec, request: Request<'_>) -> Result<Reply> {
++    ensure!(
++        spec.sandbox.is_none() && spec.args.is_empty(),
++        "synthetic observer requires a direct pinned executable"
++    );
++    spec.validate_launch()?;
++    let mut frame = serde_json::to_vec(&request)?;
++    frame.push(b'\n');
++    ensure!(
++        frame.len() <= FRAME_LIMIT,
++        "synthetic observer request exceeds limit"
++    );
++    let (input, child_input) = UnixStream::pair()?;
++    input.set_nonblocking(true)?;
++    let mut input = tokio::net::UnixStream::from_std(input)?;
++    let mut process = tokio::process::Command::new(&spec.command);
++    process
++        .env_clear()
++        .envs(spec.resolved_environment()?)
++        .stdin(Stdio::from(OwnedFd::from(child_input)))
++        .stdout(Stdio::piped())
++        .stderr(Stdio::inherit())
++        .kill_on_drop(true);
++    if let Some(cwd) = &spec.cwd {
++        process.current_dir(cwd);
++    }
++    let mut child = process.spawn().context("launch exact synthetic observer")?;
++    drop(process);
++    let stdout = child
++        .stdout
++        .take()
++        .context("missing synthetic observer stdout")?;
++    let result = tokio::time::timeout(DEADLINE, async {
++        input.write_all(&frame).await?;
++        // EOF after the request; preserve the socket and its peer until exit.
++        input.shutdown().await?;
++        let mut bytes = Vec::new();
++        stdout
++            .take((REPLY_LIMIT + 1) as u64)
++            .read_to_end(&mut bytes)
++            .await?;
++        ensure!(
++            bytes.len() <= REPLY_LIMIT,
++            "synthetic observer response exceeds limit"
++        );
++        ensure!(
++            child.wait().await?.success(),
++            "exact synthetic observer failed"
++        );
++        let line = bytes
++            .strip_suffix(b"\n")
++            .context("unframed synthetic observer response")?;
++        ensure!(
++            !line.is_empty() && !line.contains(&b'\n') && !line.contains(&b'\r'),
++            "expected one synthetic observer response"
++        );
++        Ok::<_, anyhow::Error>(serde_json::from_slice(line)?)
++    })
++    .await;
++    match result {
++        Ok(Ok(reply)) => Ok(reply),
++        failed => {
++            let _ = child.kill().await;
++            failed.context("synthetic observer deadline expired")?
++        }
++    }
++}
++
++pub(in crate::app_server) async fn run(
++    operation: Operation,
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: Option<PathBuf>,
++    saved: PathBuf,
++    expected_id: Uuid,
++    http: HttpServerConfig,
++) -> Result<()> {
++    let core = std::env::current_exe()?;
++    let (bench, release) = release(&core)?;
++    let (backend, lane) = match config.modules.session_storage.as_deref() {
++        Some("jsonl") => (Backend::Jsonl, "jsonl"),
++        Some("sqlite") => (Backend::Sqlite, "sqlite"),
++        _ => anyhow::bail!("synthetic fixture requires a stock storage backend"),
++    };
++    let config_root = bench.join(lane).join("config");
++    let profile_path = config_root.join("profile.json");
++    let workspace = bench.join(lane).join("workspace");
++    let cp = config_path.context("synthetic fixture requires its root profile")?;
++    ensure!(
++        cp.as_os_str() == profile_path.as_os_str()
++            && cwd.as_os_str() == workspace.as_os_str()
++            && config_store_root(&cp).as_os_str() == config_root.as_os_str(),
++        "outside the exact synthetic fixture profile or workspace"
++    );
++    for path in [&workspace, &config_root] {
++        private_dir(path)?;
++    }
++    exact(&profile_path)?;
++    ensure!(
++        std::fs::metadata(&profile_path)?.is_file(),
++        "missing synthetic fixture profile"
++    );
++    let basename = saved
++        .file_name()
++        .and_then(|s| s.to_str())
++        .context("missing stock slot")?;
++    let leaf = slot_leaf(&bench.join("runtime"), &config_root, &workspace, basename);
++    let init = Init {
++        backend,
++        config_root,
++        workspace,
++        profile: Profile {
++            path: profile_path.clone(),
++            file_sha256: Sha256::of_bytes(&std::fs::read(&profile_path)?),
++            effective_sha256: Sha256::new(storage_value_etag(&serde_json::to_value((
++                "proteus-loaded-profile/v0",
++                &config,
++                &config.behavior_tools,
++            ))?)?)?,
++            role_path: Vec::new(),
++            permission: config.permissions.mode,
++        },
++        prepared_root: leaf.join("prepared"),
++        receiver_root: leaf.join("receiver"),
++    };
++    let target = saved_stock_observation::read_seed_request(&init, &saved, expected_id)?;
++    exact(&saved)?;
++    ensure!(
++        std::fs::metadata(&saved)?.is_dir(),
++        "missing synthetic stock slot"
++    );
++
++    // This fixture's descriptor is fixed by the build, not supplied by the
++    // loaded profile. Resolve and freeze the physical pair for each launch.
++    let component: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
++        "command": STORAGE,
++        "env_allowlist": ["PATH"],
++        "exports": { "session_storage": { "jsonl": {}, "sqlite": {} } },
++    }))?;
++    let owner = AdmittedSavedOwner {
++        component_id: COMPONENT_ID.into(),
++        component,
++        init,
++    };
++    let expected_worker = release.join("bin").join(STORAGE);
++    exact(&expected_worker)?;
++    let (catalog, selected) = admitted_export(&config, &cwd, &cp, &owner)?;
++    let spec = selected
++        .bind_packaged_stock_executable(&owner.component, &owner.init, &expected_worker)?
++        .env(INTERNAL_WORKER_ENV, MODE);
++    let reply = observe_once(
++        spec,
++        Request {
++            operation,
++            config_root: &owner.init.config_root,
++            workspace: &owner.init.workspace,
++            backend,
++            profile: &owner.init.profile,
++            target: &target,
++        },
++    )
++    .await?;
++
++    let Reply::Published {
++        phase,
++        head_sha256,
++        seed,
++        launch,
++    } = reply
++    else {
++        ensure!(
++            matches!(operation, Operation::Inspect),
++            "synthetic publication did not produce its expected receipt"
++        );
++        eprintln!("e2d56-fixture ordinary");
++        return run_ordinary_exact_saved(config, cwd, Some(cp), saved, expected_id, http).await;
++    };
++    let (phase, proof, selection, prefix) = phase.proof(seed, &owner.init, &target)?;
++    let prepared = PreparedSavedConversationWriter::verify(&owner.init, &target, proof)?;
++    let checked = Sha256::new(storage_value_etag(&serde_json::to_value((
++        HEAD_DOMAIN,
++        phase,
++        prepared.launch(),
++        &selection,
++        &prefix,
++    ))?)?)?;
++    ensure!(
++        prepared.launch() == &launch && checked == head_sha256,
++        "installed observation differs from the exact typed head"
++    );
++    if matches!(operation, Operation::Publish) {
++        eprintln!("e2d56-fixture published {phase}");
++        return Ok(());
++    }
++    let stop = CancellationToken::new();
++    let prepare = async {
++        let writer = tokio::task::block_in_place(|| {
++            let generation = selected.start_packaged_selected_writer(
++                &owner.component,
++                &owner.init,
++                &target,
++                &expected_worker,
++                prepared.launch(),
++                checked,
++            )?;
++            prepared.admit(generation)
++        })?;
++        eprintln!("e2d56-fixture admitted {phase}");
++        // Use an owned clone for the final target check because the admitted
++        // writer deliberately borrows the exact original request.
++        launch_preflighted_exact_saved_writer(
++            config,
++            cwd,
++            &saved,
++            expected_id,
++            &owner,
++            catalog,
++            target.clone(),
++            std::future::ready(Ok(writer)),
++        )
++        .await
++    };
++    serve_exact_saved_writer(prepare, &http, &stop).await
++}
+diff --git a/crates/proteus-core/src/app_server/startup/saved_owner.rs b/crates/proteus-core/src/app_server/startup/saved_owner.rs
+index 1e4f119..6e80d1b 100644
+--- a/crates/proteus-core/src/app_server/startup/saved_owner.rs
++++ b/crates/proteus-core/src/app_server/startup/saved_owner.rs
+@@ -9,6 +9,8 @@ use uuid::Uuid;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ #[path = "build_pinned_pilot.rs"]
+ mod build_pinned_pilot;
++#[cfg(all(target_os = "linux", feature = "private-installed-e2d56"))]
++pub(in crate::app_server) mod installed_fixture;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ pub(in crate::app_server) use build_pinned_pilot::serve_build_pinned_pilot_genesis;
+ 
+@@ -157,6 +159,30 @@ pub(in crate::app_server) async fn launch_exact_saved_writer<'a>(
+     let ExactSavedHttpRead {
+         catalog, request, ..
+     } = preflight_exact_saved_http(&config, &cwd, config_path, saved, expected_id, admitted)?;
++    launch_preflighted_exact_saved_writer(
++        config,
++        cwd,
++        saved,
++        expected_id,
++        admitted,
++        catalog,
++        request,
++        writer,
++    )
++    .await
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn launch_preflighted_exact_saved_writer<'a>(
++    config: AppConfig,
++    cwd: PathBuf,
++    saved: &Path,
++    expected_id: Uuid,
++    admitted: &AdmittedSavedOwner,
++    catalog: ModuleCatalog,
++    request: ReadSeed,
++    writer: impl std::future::Future<Output = Result<AdmittedSavedConversationWriter<'a>>>,
++) -> Result<ExactSavedWriterReady> {
+     let writer = writer.await?;
+     writer.check_saved_target(&admitted.init, &request)?;
+     let selection = MigratedTextSelection::from_admitted_saved_writer(&config, writer)?;
+diff --git a/crates/proteus-core/src/app_server/startup.rs b/crates/proteus-core/src/app_server/startup.rs
+index fc6db4c..c4957e2 100644
+--- a/crates/proteus-core/src/app_server/startup.rs
++++ b/crates/proteus-core/src/app_server/startup.rs
+@@ -44,6 +44,8 @@ mod e2b_native;
+ mod saved_genesis;
+ #[cfg(feature = "private-conversation")]
+ mod saved_owner;
++#[cfg(all(target_os = "linux", feature = "private-installed-e2d56"))]
++pub(super) use saved_owner::installed_fixture;
+ #[cfg(all(test, feature = "private-conversation"))]
+ use saved_owner::observe_saved_http_owner;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]

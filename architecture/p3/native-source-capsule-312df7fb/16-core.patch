@@ -1,0 +1,696 @@
+diff --git a/crates/proteus-module-sdk/src/runtime.rs b/crates/proteus-module-sdk/src/runtime.rs
+index 2dd3a64fc2bc8ae8a0ca64a43a10b4c95a4b9c08..d8d4b40bdba67c6e35ffc03e5bd05d1835d2f3fe 100644
+--- a/crates/proteus-module-sdk/src/runtime.rs
++++ b/crates/proteus-module-sdk/src/runtime.rs
+@@ -1,5 +1,6 @@
+ use std::{
+     collections::{BTreeMap, BTreeSet, HashMap},
++    marker::PhantomData,
+     sync::{
+         Arc, Mutex,
+         atomic::{AtomicBool, Ordering},
+@@ -11,16 +12,18 @@ use anyhow::{Context, Result, anyhow, bail};
+ use proteus_contracts::contracts::{
+     PROCESS_COMPONENT_INITIALIZE_METHOD, PROCESS_COMPONENT_PROTOCOL_VERSION,
+     PROCESS_MODULE_CANCEL_METHOD, PROCESS_MODULE_CANCELLED_CODE, ProcessComponentExportInitialize,
+-    ProcessComponentInitialize, ProcessComponentInvocation, ProcessComponentManifest,
+-    ProcessInvocationLineage, ProcessModuleCancel,
++    ProcessComponentExportManifest, ProcessComponentInitialize, ProcessComponentInvocation,
++    ProcessComponentManifest, ProcessInvocationLineage, ProcessModuleCancel,
+ };
++use proteus_contracts::{record_store, standard_process_authority::process_contract_authority};
+ use proteus_module_protocol::{
+-    ProcessContractAuthority, ProcessModuleRpcError, process_contract_authority,
++    ProcessContractAuthority, ProcessModuleRpcError, UnaryProcessFamily,
+     v3::{
+         ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
+         parse_wire_id,
+     },
+ };
++use serde::Deserialize;
+ use serde_json::Value;
+ 
+ use crate::{
+@@ -31,6 +34,38 @@ use crate::{
+ 
+ const MAX_ACTIVE_INVOCATIONS: usize = 32;
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum WorkerContract {
++    Standard,
++    RecordStore(record_store::RecordStoreFormat),
++    Unary(&'static ProcessContractAuthority),
++    #[cfg(feature = "local-aggregate-lab")]
++    LocalAggregate,
++}
++
++impl WorkerContract {
++    fn authority(self, slot: &str, version: &str) -> Option<&'static ProcessContractAuthority> {
++        match self {
++            Self::Standard => process_contract_authority(slot, version),
++            Self::RecordStore(_)
++                if slot == record_store::SLOT && version == record_store::CONTRACT_VERSION =>
++            {
++                Some(&record_store::AUTHORITY)
++            }
++            Self::RecordStore(_) => None,
++            Self::Unary(authority) => (slot == authority.slot
++                && version == authority.contract_version)
++                .then_some(authority),
++            #[cfg(feature = "local-aggregate-lab")]
++            Self::LocalAggregate => {
++                let authority = &proteus_contracts::aggregate_lab::AUTHORITY;
++                (slot == authority.slot && version == authority.contract_version)
++                    .then_some(authority)
++            }
++        }
++    }
++}
++
+ struct ModuleExports {
+     component_id: String,
+     exports: BTreeMap<(String, String), BoundExport>,
+@@ -69,6 +104,142 @@ pub fn run(
+     )
+ }
+ 
++/// Serve one explicitly selected, callback-free unary family over stdin/stdout.
++///
++/// The factory must accept only supported module IDs and configurations. The SDK
++/// supplies the manifest and passes only the typed request to the handler. Shared
++/// handlers may run concurrently. Cancellation still governs the terminal reply,
++/// but the handler is not notified of cancellation while computing.
++pub fn run_unary_family<F, H>(
++    factory: impl Fn(&ProcessComponentExportInitialize) -> Result<H>,
++) -> Result<()>
++where
++    F: UnaryProcessFamily + 'static,
++    H: Fn(F::Request) -> Result<F::Response> + Send + Sync + 'static,
++{
++    serve_worker(
++        std::io::BufReader::new(std::io::stdin()),
++        std::io::stdout(),
++        ComponentTransportConfig::from_environment()?,
++        WorkerContract::Unary(F::CONTRACT.authority()),
++        move |binding| -> Result<Box<dyn Export>> {
++            let handle = factory(&binding)?;
++            Ok(Box::new(UnaryExport::<F, H> {
++                manifest: ProcessComponentExportManifest {
++                    slot: binding.slot,
++                    module_id: binding.module_id,
++                    contract_version: binding.contract_version,
++                    composition: binding.composition,
++                    module_features: Vec::new(),
++                    config_schema: None,
++                },
++                handle,
++                family: PhantomData,
++            }))
++        },
++    )
++}
++
++struct UnaryExport<F, H> {
++    manifest: ProcessComponentExportManifest,
++    handle: H,
++    family: PhantomData<fn() -> F>,
++}
++
++impl<F, H> Export for UnaryExport<F, H>
++where
++    F: UnaryProcessFamily,
++    H: Fn(F::Request) -> Result<F::Response> + Send + Sync,
++{
++    fn manifest(&self) -> ProcessComponentExportManifest {
++        self.manifest.clone()
++    }
++
++    fn invoke(&self, _method: &str, params: Value, _host: &HostBridge) -> Result<Value> {
++        // ModuleExports::dispatch already admits only the single family method.
++        let request = serde_json::from_value(params).context("invalid unary family request")?;
++        let response = (self.handle)(request)?;
++        serde_json::to_value(response).context("invalid unary family response")
++    }
++}
++
++/// Fixed host-only storage worker entry; never selected by the SDK's default run.
++#[doc(hidden)]
++pub fn run_record_store(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    run_fixed_record_store(record_store::RecordStoreFormat::SqliteAggregateV1, factory)
++}
++
++/// Fixed sibling entry, not an SDK-supplied choice of path, authority, or callback.
++#[doc(hidden)]
++pub fn run_jsonl_record_store(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    run_fixed_record_store(record_store::RecordStoreFormat::JsonlAggregateV1, factory)
++}
++
++/// Opt-in private SQLite execution log. The launcher must select this exact layout.
++#[doc(hidden)]
++pub fn run_sqlite_execution_log(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    run_fixed_execution_log(
++        record_store::RecordStoreFormat::SqliteExecutionLogV1,
++        factory,
++    )
++}
++
++/// Opt-in private JSONL execution log. Never infer the layout from the incoming request.
++#[doc(hidden)]
++pub fn run_jsonl_execution_log(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    run_fixed_execution_log(
++        record_store::RecordStoreFormat::JsonlExecutionLogV1,
++        factory,
++    )
++}
++
++fn run_fixed_execution_log(
++    format: record_store::RecordStoreFormat,
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    let control = std::env::var_os(record_store::INTERNAL_WORKER_ENV);
++    anyhow::ensure!(
++        control.as_deref() == Some(std::ffi::OsStr::new(format.worker_control())),
++        "execution log worker requires its exact private launch mode"
++    );
++    run_fixed_record_store(format, factory)
++}
++
++fn run_fixed_record_store(
++    format: record_store::RecordStoreFormat,
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    serve_worker(
++        std::io::BufReader::new(std::io::stdin()),
++        std::io::stdout(),
++        ComponentTransportConfig::from_environment()?,
++        WorkerContract::RecordStore(format),
++        factory,
++    )
++}
++
++#[cfg(feature = "local-aggregate-lab")]
++#[doc(hidden)]
++pub fn run_local_aggregate(
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    serve_worker(
++        std::io::BufReader::new(std::io::stdin()),
++        std::io::stdout(),
++        ComponentTransportConfig::from_environment()?,
++        WorkerContract::LocalAggregate,
++        factory,
++    )
++}
++
+ /// Serve the same protocol over owned streams, useful for worker integration tests.
+ /// stdin must have a single reader; invocation threads share the synchronized writer.
+ pub fn serve(
+@@ -86,6 +257,16 @@ pub fn serve_with_transport(
+     writer: impl std::io::Write + Send + 'static,
+     transport: ComponentTransportConfig,
+     factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
++) -> Result<()> {
++    serve_worker(reader, writer, transport, WorkerContract::Standard, factory)
++}
++
++fn serve_worker(
++    reader: impl std::io::BufRead + 'static,
++    writer: impl std::io::Write + Send + 'static,
++    transport: ComponentTransportConfig,
++    contract: WorkerContract,
++    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+ ) -> Result<()> {
+     transport.validate()?;
+     let mut reader = FrameReader::new(reader, transport.max_frame_bytes);
+@@ -109,7 +290,7 @@ pub fn serve_with_transport(
+     }
+     let binding: ProcessComponentInitialize =
+         serde_json::from_value(params).context("invalid process component initialize params")?;
+-    validate_initialize(&binding)?;
++    validate_initialize(&binding, contract)?;
+ 
+     let mut exports = BTreeMap::new();
+     let mut manifests = Vec::with_capacity(binding.exports.len());
+@@ -134,7 +315,8 @@ pub fn serve_with_transport(
+                 bail!("export confirmed an unoffered or duplicate feature {feature:?}");
+             }
+         }
+-        let authority = process_contract_authority(&manifest.slot, &manifest.contract_version)
++        let authority = contract
++            .authority(&manifest.slot, &manifest.contract_version)
+             .expect("validated export authority");
+         exports.insert(
+             key,
+@@ -455,7 +637,10 @@ fn validate_lineage_id(id: &str, generation: u64) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
++fn validate_initialize(
++    binding: &ProcessComponentInitialize,
++    contract: WorkerContract,
++) -> Result<()> {
+     if binding.protocol_version != PROCESS_COMPONENT_PROTOCOL_VERSION {
+         bail!("unsupported process component protocol version");
+     }
+@@ -465,6 +650,30 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
+     if binding.exports.is_empty() {
+         bail!("process component must declare exports");
+     }
++    if matches!(contract, WorkerContract::Unary(_)) {
++        anyhow::ensure!(
++            matches!(&binding.exports[..], [export] if export.host_features.is_empty()),
++            "unary family worker requires one export without host features"
++        );
++    }
++    if let WorkerContract::RecordStore(format) = contract {
++        anyhow::ensure!(
++            matches!(&binding.exports[..], [export]
++                if export.module_id == format.module_id() && export.host_features.is_empty()
++                    && export.module_config.get("format")
++                        .and_then(|v| record_store::RecordStoreFormat::deserialize(v).ok()) == Some(format)),
++            "record store worker requires one exact callback-free export"
++        );
++    }
++    #[cfg(feature = "local-aggregate-lab")]
++    if contract == WorkerContract::LocalAggregate {
++        use proteus_contracts::aggregate_lab::{FEATURE, MODULE_ID};
++        anyhow::ensure!(
++            matches!(&binding.exports[..], [export]
++                if export.module_id == MODULE_ID && export.host_features == [FEATURE]),
++            "aggregate worker requires one exact callback-free typed export"
++        );
++    }
+     let mut seen = BTreeSet::new();
+     for export in &binding.exports {
+         if !export.module_config.is_object() {
+@@ -481,7 +690,8 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
+                 export.module_id
+             );
+         }
+-        let authority = process_contract_authority(&export.slot, &export.contract_version)
++        let authority = contract
++            .authority(&export.slot, &export.contract_version)
+             .ok_or_else(|| {
+                 anyhow!(
+                     "unknown process contract {}/{}",
+@@ -520,3 +730,136 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++mod unary_family_tests {
++    use super::*;
++    use proteus_contracts::contracts::ProcessModuleComposition;
++    use proteus_module_protocol::UnaryProcessContract;
++    use serde_json::json;
++
++    #[test]
++    fn unary_family_admits_only_one_exact_callback_free_binding() {
++        static CONTRACT: UnaryProcessContract =
++            UnaryProcessContract::new("test_unary", "v1", &["evaluate"]);
++        let worker = WorkerContract::Unary(CONTRACT.authority());
++        let export = ProcessComponentExportInitialize::new(
++            "test_unary",
++            "fixture",
++            "v1",
++            ProcessModuleComposition::SelectOne,
++            json!({}),
++            Vec::<String>::new(),
++        );
++        let bind = |e| ProcessComponentInitialize::new("fixture", [e]);
++        assert!(validate_initialize(&bind(export.clone()), worker).is_ok());
++        assert!(validate_initialize(&bind(export.clone()), WorkerContract::Standard).is_err());
++        for other in [
++            ProcessComponentExportInitialize {
++                slot: "model".into(),
++                ..export.clone()
++            },
++            ProcessComponentExportInitialize {
++                contract_version: "v2".into(),
++                ..export.clone()
++            },
++            ProcessComponentExportInitialize {
++                composition: ProcessModuleComposition::OrderedMany,
++                ..export.clone()
++            },
++            ProcessComponentExportInitialize {
++                host_features: vec!["extra".into()],
++                ..export.clone()
++            },
++        ] {
++            assert!(validate_initialize(&bind(other), worker).is_err());
++        }
++        let mut sibling = export.clone();
++        sibling.module_id = "other".into();
++        let multiple = ProcessComponentInitialize::new("fixture", [export, sibling]);
++        assert!(validate_initialize(&multiple, worker).is_err());
++    }
++}
++
++#[cfg(test)]
++mod fixed_record_store_tests {
++    use super::*;
++    use record_store::RecordStoreFormat::{
++        JsonlAggregateV1, JsonlExecutionLogV1, SqliteAggregateV1, SqliteExecutionLogV1,
++    };
++    use serde_json::json;
++
++    #[test]
++    fn fixed_storage_entries_do_not_admit_each_other_or_standard_workers() {
++        let cases = [
++            (SqliteAggregateV1, "sqlite-aggregate/v1", "1"),
++            (JsonlAggregateV1, "jsonl-aggregate/v1", "jsonl-v1"),
++            (
++                SqliteExecutionLogV1,
++                "sqlite-execution-log/v1",
++                "sqlite-execution-log-v1",
++            ),
++            (
++                JsonlExecutionLogV1,
++                "jsonl-execution-log/v1",
++                "jsonl-execution-log-v1",
++            ),
++        ];
++        for (format, wire, control) in cases {
++            assert_eq!(serde_json::to_value(format).unwrap(), wire);
++            assert_eq!(format.worker_control(), control);
++            let export = ProcessComponentExportInitialize::new(
++                record_store::SLOT,
++                format.module_id(),
++                record_store::CONTRACT_VERSION,
++                record_store::AUTHORITY.composition,
++                json!({"format": wire}),
++                Vec::<String>::new(),
++            );
++            let bind = |export| ProcessComponentInitialize::new("fixture", [export]);
++            let own = WorkerContract::RecordStore(format);
++            assert!(validate_initialize(&bind(export.clone()), own).is_ok());
++            assert!(validate_initialize(&bind(export.clone()), WorkerContract::Standard).is_err());
++            for (other, _, _) in cases {
++                if other == format {
++                    continue;
++                }
++                // In particular, legacy and ExecutionLog share a physical module id.
++                assert!(
++                    validate_initialize(&bind(export.clone()), WorkerContract::RecordStore(other))
++                        .is_err()
++                );
++                let mut invalid = export.clone();
++                invalid.module_config = json!({"format":other});
++                assert!(validate_initialize(&bind(invalid), own).is_err());
++            }
++            let other_module = if format.module_id() == "sqlite" {
++                "jsonl"
++            } else {
++                "sqlite"
++            };
++            for (module_id, config, features) in [
++                (other_module, json!({"format":format}), vec![]),
++                (format.module_id(), json!({}), vec![]),
++                (
++                    format.module_id(),
++                    json!({"format":format}),
++                    vec!["extra".to_owned()],
++                ),
++            ] {
++                let mut invalid = export.clone();
++                invalid.module_id = module_id.to_owned();
++                invalid.module_config = config;
++                invalid.host_features = features;
++                assert!(validate_initialize(&bind(invalid), own).is_err());
++            }
++            assert!(
++                validate_initialize(
++                    &ProcessComponentInitialize::new("fixture", [export.clone(), export]),
++                    own
++                )
++                .is_err()
++            );
++        }
++    }
++}
+diff --git a/crates/proteus-module-sdk/tests/transport_process.rs b/crates/proteus-module-sdk/tests/transport_process.rs
+index 972e4cb2c59d1403e941bb8ab4adebbeb8cf2783..efe0da27df2a3aa3805d6bc60eabeaea3068e0d7 100644
+--- a/crates/proteus-module-sdk/tests/transport_process.rs
++++ b/crates/proteus-module-sdk/tests/transport_process.rs
+@@ -2,6 +2,7 @@
+ use std::{sync::Mutex, time::Duration};
+ 
+ use anyhow::{Result, bail, ensure};
++use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+ use proteus_module_sdk::{
+     Export,
+     contracts::contracts::{
+@@ -93,6 +94,7 @@ fn broker(host_limit: usize, child_limit: usize) -> Result<ComponentBroker> {
+             PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
+             json!({}),
+         )?],
++        PROCESS_CONTRACT_AUTHORITIES,
+     )?;
+     let options = ComponentTransportConfig {
+         max_frame_bytes: host_limit,
+diff --git a/docs/architecture/architecture.md b/docs/architecture/architecture.md
+index 7bd357754f73b0d6d361be3a03a340ceecb09edd..d9bf1f97d91711ae1f37ac4b3a6a7fdd3dfc7717 100644
+--- a/docs/architecture/architecture.md
++++ b/docs/architecture/architecture.md
+@@ -58,8 +58,10 @@ Native extension ABI отсутствует: нет dylib loader, `plugin.toml`,
+ 
+ ```text
+ crates/
+-  proteus-contracts/       canonical DTO, traits, process module helper API
+-  proteus-module-protocol/ handshake, authority table, JSON-RPC session
++  proteus-kernel-contracts/ нейтральное описание контракта и прав вызова
++  proteus-kernel/          идентичность выполнения и отмена; пока без отдельного engine
++  proteus-contracts/       canonical DTO, traits, standard process authority table
++  proteus-module-protocol/ handshake, проверка переданных хостом прав, JSON-RPC session
+   proteus-process-host/    bounded duplex stdio + lifecycle без знания slots
+   proteus-core/            runtime, wiring, adapters, CLI, app-server
+ configs/                   packaged profiles
+diff --git a/docs/architecture/execution-runtime.md b/docs/architecture/execution-runtime.md
+index 5bc1fd98be028ef3720f1a66dac76e6494276007..ed956f9b32f175f86469c836c7f0afe4e004e760 100644
+--- a/docs/architecture/execution-runtime.md
++++ b/docs/architecture/execution-runtime.md
+@@ -79,7 +79,7 @@ Conversation history, user/assistant messages, turns и compaction относя
+ 
+ | Граница | Текущее поведение | Значение для контрольного сценария |
+ |---|---|---|
+-| Идентичность | [ExecutionScope](../../crates/proteus-contracts/src/contracts/execution.rs) содержит `ExecutionId` и cancellation без chat identity | Уже есть основа одного выполнения; `TurnId` и broker `InvocationRef` остаются отдельными identity |
++| Идентичность | [ExecutionScope](../../crates/proteus-kernel/src/execution_scope.rs) содержит `ExecutionId` и отмену без идентичности чата. `proteus-contracts` переэкспортирует тот же Rust-тип | Уже есть основа одного выполнения; `TurnId` и broker `InvocationRef` остаются отдельными identity |
+ | Component invocation | [Component Runtime v2 / wire v3](process-module-architecture.md) обслуживает persistent multi-export процессы, callbacks, deadlines, отмену и restart | Общий process lifecycle можно использовать; terminal одного вызова не является durable settlement всей задачи |
+ | Снимок и admission | [AgentRuntime](../../crates/proteus-core/src/core/runtime/execution.rs) захватывает snapshot и scope для Turn и `execute_tool`; `/remember` использует этот же tool path | Механизм уже есть для этих входов; публичного входа произвольной предметной задачи пока нет |
+ | Самостоятельный Workflow | [WorkflowInvocationContext](../../crates/proteus-contracts/src/contracts/workflow/invocation.rs) имеет `Execution` без conversation; [registry](../../crates/proteus-core/src/core/registry.rs) создаёт такой context | Прямой вызов процессора без модели и диалога возможен; отдельный registry invocation не получает admission и settlement произвольной операции от `AgentRuntime` |
+@@ -87,7 +87,7 @@ Conversation history, user/assistant messages, turns и compaction относя
+ | Разрешённые действия | [WorkflowHostRuntime](../../crates/proteus-core/src/core/workflow_host.rs) исполняет detached tools через `BoundTools` | Общий policy/approval/safety path уже применяется без чата |
+ | События и checkpoint | [EventEnvelope](../../crates/proteus-contracts/src/domain/events.rs) требует session/thread; `host.events.emit`, history checkpoint и compaction требуют `Agent` context | Для standalone вычисления отсутствуют предметный progress stream и checkpoint состояния |
+ | Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) допускает detached model/tool facts; `TurnSettled` относится к chat lifecycle | Запись отдельных effects не даёт общего durable `ExecutionSettled` и cold result произвольной задачи |
+-| Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-module-protocol/src/authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
++| Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-contracts/src/standard_process_authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
+ 
+ Ненастроенная модель действительно отсутствует. Другие невыбранные services
+ получают текущие `Null`/`No*`/empty реализации в registry. Это поведение сборки
+diff --git a/docs/architecture/modules.md b/docs/architecture/modules.md
+index 11e5555e8bfe629ab5d49de137421156ff3ebe39..dc25b1aece8d65fd3614215b50a8328529e92618 100644
+--- a/docs/architecture/modules.md
++++ b/docs/architecture/modules.md
+@@ -623,8 +623,9 @@ memory/policy/context/preparation/workflow paths, включая callbacks.
+ Правила процессной границы поддерживаются в одном месте:
+ 
+ - форматы данных, версии и имена методов принадлежат `proteus-contracts`;
+-- допустимые контракты, правила выбора и разрешённые обратные вызовы собраны в
+-  `proteus-module-protocol::PROCESS_CONTRACT_AUTHORITIES`;
++- стандартные контракты, правила выбора и разрешённые обратные вызовы собраны в
++  `proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES`.
++  Core передаёт эту таблицу при создании связи; транспорт не выбирает правила за хост;
+ - реализация слота ищется через `ProcessComponentBinding::export`, а параметры
+   запуска остаются в конфигурации Core;
+ - имя и версия в каталоге берутся из проверенной записи реализации, без
+@@ -714,7 +715,7 @@ hook и tool в JSON и восстанавливает `ModelFailure` из да
+ ## Как Добавить Модуль
+ 
+ 1. Найти slot contract в `proteus-contracts`.
+-2. Проверить authority в `proteus-module-protocol/src/authority.rs`.
++2. Проверить authority в `proteus-contracts/src/standard_process_authority.rs`.
+ 3. Реализовать executable без зависимости от `proteus-core`.
+ 4. Добавить component export и explicit selection.
+ 5. Пройти component conformance и slot boundary test.
+diff --git a/docs/architecture/process-module-architecture.md b/docs/architecture/process-module-architecture.md
+index 5dd7e3aeea7d2a15960e1ad680d336d0ff7e9785..3a59456fb2096ba9c447dad8a7e09d1e15b22906 100644
+--- a/docs/architecture/process-module-architecture.md
++++ b/docs/architecture/process-module-architecture.md
+@@ -413,7 +413,7 @@ Rust host и модуль используют один
+ | workflow | v23 | `run` | runtime status, context, model, context preparation, history checkpoint, tool visibility/selection/execution, events |
+ 
+ Canonical source:
+-`crates/proteus-module-protocol/src/authority.rs`. Изменение таблицы требует
++`crates/proteus-contracts/src/standard_process_authority.rs`. Изменение таблицы требует
+ DTO, adapter, protocol/conformance и swap evidence в одном commit.
+ 
+ Общие model/tool callbacks для hooks/tools и подготовка рабочей истории
+@@ -922,7 +922,7 @@ JS/TS [`hook-process`](../../examples/modules/hook-process/README.md) испол
+ Новый component проверяется CLI:
+ 
+ ```bash
+-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
++cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
+   --component-id python-search \
+   --export '{"slot":"tool","module_id":"python_rg","contract_version":"v7","module_config":{}}' \
+   --probe-export tool/python_rg \
+diff --git a/docs/development/testing.md b/docs/development/testing.md
+index 03f362c7f57f02d47ffa0397fda695df18d036c8..e8efa6cd7e32728cc8a88b6768af630e6039f659 100644
+--- a/docs/development/testing.md
++++ b/docs/development/testing.md
+@@ -103,9 +103,9 @@ Runner готовит reference-модуль из отдельного Proteus-m
+ и в полном gate; его свежесть обеспечивает вызывающий сценарий. Отсутствующий
+ файл — ошибка. Отложенный DCP не подготавливается общим runner.
+ 
+-Conformance CLI включается feature `proteus-module-protocol/conformance-cli`.
++Conformance CLI включается feature `proteus-module-sdk/conformance-cli`.
+ `full` включает её явно, сохраняя unit tests бинарника. Для отдельной проверки:
+-`./scripts/test.py -p proteus-module-protocol --features conformance-cli`.
++`./scripts/test.py -p proteus-module-sdk --features conformance-cli`.
+ Обычная зависимость от protocol не включает CLI parser; wire, authority,
+ cancellation и schema validation не меняются. Cargo features объединяются:
+ отдельно проверьте normal dependency tree выбранного worker, а не только
+diff --git a/examples/modules/agent-worker/README.md b/examples/modules/agent-worker/README.md
+index 748b7f596815709d88095e4eab051d5f9bc161e6..2c687113582777bb2c8caf0b9842e45c624f7aec 100644
+--- a/examples/modules/agent-worker/README.md
++++ b/examples/modules/agent-worker/README.md
+@@ -31,7 +31,7 @@ executable + config-ом без Rust adapter под конкретный `module
+ Из корня репозитория:
+ 
+ ```bash
+-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
++cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
+   --component-id python-agent \
+   --export '{"slot":"workflow","module_id":"python_agent_loop","contract_version":"v23","module_config":{}}' \
+   -- python3 -B examples/modules/agent-worker/agent.py
+diff --git a/examples/modules/context-preparation-process/README.md b/examples/modules/context-preparation-process/README.md
+index 3d74bb1591773913218b2fd9d02ef78ff6e7088f..5ee5f70ecf75faa0d9802cf81e6d18a3dfc9ae40 100644
+--- a/examples/modules/context-preparation-process/README.md
++++ b/examples/modules/context-preparation-process/README.md
+@@ -62,7 +62,7 @@ Model request nullable: алгоритм работает и без модели
+ можно проверить отдельно от core:
+ 
+ ```bash
+-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
++cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
+   --component-id python-compactor \
+   --export '{"slot":"hook","module_id":"python_suffix","contract_version":"v8","module_config":{"trigger_messages":12,"retain_user_turns":2}}' \
+   -- python3 examples/modules/context-preparation-process/prepare.py
+diff --git a/examples/modules/hook-process/README.md b/examples/modules/hook-process/README.md
+index d507fbcbea64a877fda220790698fdd3852e44a7..814fafa869559177c1c64b76922cafddefbc587d 100644
+--- a/examples/modules/hook-process/README.md
++++ b/examples/modules/hook-process/README.md
+@@ -230,7 +230,7 @@ contract. Они не считаются успешно перенесённым
+ ```bash
+ node --test examples/modules/hook-process/tests/*.test.mjs
+ ./scripts/test.py -p proteus-core --test hook_runtime --test module_swap
+-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
++cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
+   --component-id js-hooks \
+   --export '{"slot":"hook","module_id":"ported-pi","contract_version":"v8","module_config":{"entry":"examples/modules/hook-process/entries/pi.ts"}}' \
+   --probe-export hook/ported-pi --probe-method hook.invoke \
+diff --git a/examples/modules/rust-tool/README.md b/examples/modules/rust-tool/README.md
+index dfedc5b7fc4886632785c30ea6d3cc501543d6fd..b77c0009a04ffeb43159120928d51c813b85c755 100644
+--- a/examples/modules/rust-tool/README.md
++++ b/examples/modules/rust-tool/README.md
+@@ -48,7 +48,7 @@ workflow и context. Если `[tools]` уже существует, добав
+ Из корня Core соберите публичный conformance CLI один раз:
+ 
+ ```bash
+-cargo build --locked -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance
++cargo build --locked -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance
+ python3 examples/modules/rust-tool/smoke.py \
+   --conformance target/debug/proteus-component-conformance \
+   --module examples/modules/rust-tool/target/debug/proteus-rust-tool-example
+diff --git a/examples/modules/search-process/README.md b/examples/modules/search-process/README.md
+index d82b8700b71b92567ee98399d66bbe0ff07edd0f..d77faee1600cf6f490140c62e7840079f775fd68 100644
+--- a/examples/modules/search-process/README.md
++++ b/examples/modules/search-process/README.md
+@@ -48,7 +48,7 @@ Tool получает canonical `ToolCall`, cwd и обязательную exec
+ protocol smoke без запуска всего `proteus-core`:
+ 
+ ```bash
+-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
++cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
+   --component-id python-search \
+   --export '{"slot":"tool","module_id":"python_rg","contract_version":"v7","module_config":{}}' \
+   --probe-export tool/python_rg \
+diff --git a/examples/research/dcp/hook_runtime/dcp.rs b/examples/research/dcp/hook_runtime/dcp.rs
+index 690cd97a1d5cc69ab21bde80e801acccb6abf4a0..8a20c85db6fba098e28e867e1813a97d2ebf4189 100644
+--- a/examples/research/dcp/hook_runtime/dcp.rs
++++ b/examples/research/dcp/hook_runtime/dcp.rs
+@@ -156,7 +156,9 @@ async fn dcp_process_preserves_history_changes_only_outgoing_context_and_replays
+         assert_replay(&runtime, &config).await;
+         assert_eq!(std::fs::read(&persisted[0]).unwrap(), decompressed);
+     }
+-    let authority = proteus_module_protocol::current_process_contract_authority("tool").unwrap();
++    let authority =
++        proteus_contracts::standard_process_authority::current_process_contract_authority("tool")
++            .unwrap();
+     assert_eq!(
+         authority.host_methods,
+         &[
+diff --git a/scripts/test.py b/scripts/test.py
+index 611f6e537855f91548a6b1ff397b5a3a7373b9d1..85acbaa967257d12db73bebc99e44b8d6b0e10ea 100755
+--- a/scripts/test.py
++++ b/scripts/test.py
+@@ -106,7 +106,7 @@ def main(args):
+     )
+     if full:
+         args = ["--workspace", "--no-fail-fast",
+-                "--features", "proteus-module-protocol/conformance-cli", *args[1:]]
++                "--features", "proteus-module-sdk/conformance-cli", *args[1:]]
+     elif not selected_packages(args):
+         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
+     env = test_env()
+diff --git a/scripts/test_conformance_selection.py b/scripts/test_conformance_selection.py
+index dff0874414e21ad41cd30086cf7b8a79910c8ef4..dcc66ab71b150b6d64192a15b4b5ab94ea9c8914 100644
+--- a/scripts/test_conformance_selection.py
++++ b/scripts/test_conformance_selection.py
+@@ -25,7 +25,7 @@ class ConformanceSelection(unittest.TestCase):
+         command, packages, reference, env = self.invoke(["full", "--", "--nocapture"])
+         self.assertEqual(command, [
+             "cargo", "test", "--locked", "--workspace", "--no-fail-fast",
+-            "--features", "proteus-module-protocol/conformance-cli",
++            "--features", "proteus-module-sdk/conformance-cli",
+             "--", "--nocapture",
+         ])
+         self.assertEqual((packages, reference), (1, 1))
+@@ -37,7 +37,7 @@ class ConformanceSelection(unittest.TestCase):
+         command, packages, reference, _ = self.invoke(["full", "--locked", "--", "--locked"])
+         self.assertEqual(command, [
+             "cargo", "test", "--workspace", "--no-fail-fast",
+-            "--features", "proteus-module-protocol/conformance-cli",
++            "--features", "proteus-module-sdk/conformance-cli",
+             "--locked", "--", "--locked",
+         ])
+         self.assertEqual((packages, reference), (1, 1))
+@@ -357,7 +357,7 @@ class ConformanceSelection(unittest.TestCase):
+         self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
+ 
+     def test_explicit_cli_feature_is_forwarded_without_core_fixtures(self):
+-        arguments = ["-p", "proteus-module-protocol", "--features", "conformance-cli"]
++        arguments = ["-p", "proteus-module-sdk", "--features", "conformance-cli"]
+         command, packages, reference, env = self.invoke(arguments)
+         self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
+         self.assertEqual((packages, reference), (0, 0))
+@@ -369,7 +369,7 @@ class ConformanceSelection(unittest.TestCase):
+                 command, packages, reference, env = self.invoke(["full", "--no-run", *flags])
+                 self.assertEqual(command, [
+                     "cargo", "test", "--locked", "--workspace", "--no-fail-fast",
+-                    "--features", "proteus-module-protocol/conformance-cli", "--no-run", *flags,
++                    "--features", "proteus-module-sdk/conformance-cli", "--no-run", *flags,
+                 ])
+                 self.assertEqual((packages, reference), (0, 0))
+                 self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))

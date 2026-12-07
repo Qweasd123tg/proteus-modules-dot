@@ -1,0 +1,741 @@
+diff --git a/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs b/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..89b125df9a6dd8d198ccde832ccba15634be801b
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/effect_disposition_tests.rs
+@@ -0,0 +1,124 @@
++use super::*;
++use crate::{
++    contracts::{
++        ExecutionAttribution, PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, Tool,
++        ToolContext,
++    },
++    domain::{SkillRuntimeSettings, ToolCall, new_execution_id},
++    process_adapters::{ProcessInvocationError, ProcessInvocationFailure, build_process_tools},
++};
++use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
++use serde_json::json;
++
++const NAME: &str = "effect_disposition_probe";
++
++async fn wait_for(label: &str, mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
++    tokio::time::timeout(Duration::from_secs(5), async {
++        loop {
++            if condition()? {
++                return Ok(());
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .with_context(|| format!("timed out waiting for {label}"))?
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn active_effect_and_queued_tool_share_the_same_loss_disposition() -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let root = dir.path().canonicalize()?;
++    let entries = root.join("handler.log");
++    let effects = root.join("effect.log");
++    std::fs::write(&entries, b"")?;
++    std::fs::write(&effects, b"")?;
++    let script =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_effect_disposition.py");
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": "python3",
++        "args": ["-B", script, root],
++        "exports": {"tool": {(NAME): {"timeout_ms": 30_000}}}
++    }))?;
++    let binding = ProcessComponentBinding::new(
++        "effect-disposition",
++        [ProcessExportBinding::new(
++            "tool",
++            NAME,
++            PROCESS_TOOL_CONTRACT_VERSION,
++            json!({}),
++        )?],
++        PROCESS_CONTRACT_AUTHORITIES,
++    )?;
++    // Only the fixture's broker has one active root. No global/configuration knob.
++    let broker = Arc::new(ComponentBroker::connect(
++        config.process_spec(&root)?,
++        binding.clone(),
++        ComponentBrokerOptions {
++            max_active_roots: 1,
++            ..Default::default()
++        },
++    )?);
++    let launcher = ProcessComponentLauncher::new(config, binding)?;
++    launcher
++        .brokers
++        .lock()
++        .expect("fixture catalog mutex")
++        .insert(root.clone(), ComponentEntry::Connected(Arc::clone(&broker)));
++    let mut tools = build_process_tools(
++        &[launcher.export("tool", NAME)?],
++        &root,
++        &SkillRuntimeSettings::default(),
++    )?;
++    let tool = tools.remove(NAME).expect("listed process Tool/v7").tool;
++    let launch = |id: &'static str, tool: Arc<dyn Tool>| {
++        let ctx = ToolContext::new(
++            root.clone(),
++            ExecutionAttribution::detached(new_execution_id()),
++        );
++        tokio::spawn(async move { tool.invoke(&ToolCall::new(id, NAME, json!({})), ctx).await })
++    };
++    let initial = broker.snapshot()?;
++    let active = launch("active", Arc::clone(&tool));
++    wait_for("active tool's durable marker", || {
++        Ok(std::fs::read(&effects)? == b"active\n")
++    })
++    .await?;
++    let queued = launch("queued", tool);
++    wait_for("second root admitted but not active", || {
++        let state = broker.snapshot()?;
++        anyhow::ensure!(
++            state.generation == initial.generation,
++            "worker exited before barrier"
++        );
++        Ok(state.active_invocations == 1
++            && state.pending_invocations == 2
++            && state.pending_callbacks == 0)
++    })
++    .await?;
++    assert_eq!(std::fs::read(&entries)?, b"active\n");
++    // The worker cannot exit normally before both host root dispositions are known.
++    std::fs::write(root.join("release"), b"go")?;
++    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
++        tokio::join!(active, queued)
++    })
++    .await?;
++    let mut failures = vec![];
++    for answer in [a?, b?] {
++        let err = answer.expect_err("a disappeared worker cannot provide a ToolResult");
++        let typed = err
++            .downcast_ref::<ProcessInvocationError>()
++            .context("Tool/v7 no longer carries typed adapter failure")?;
++        assert_eq!(typed.method(), PROCESS_TOOL_INVOKE_METHOD);
++        assert_eq!(typed.module_id(), NAME);
++        match typed.failure() {
++            ProcessInvocationFailure::ComponentLost(cause) => failures.push(*cause),
++            other => anyhow::bail!("unexpected terminal {other:?}"),
++        }
++    }
++    assert_eq!(failures[0], failures[1]);
++    assert_eq!(broker.snapshot()?.last_failure, Some(failures[0]));
++    assert_eq!(std::fs::read(entries)?, b"active\n");
++    assert_eq!(std::fs::read(effects)?, b"active\n");
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/process_adapters/config/record_store_client.rs b/crates/proteus-core/src/process_adapters/config/record_store_client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..355dbc811c11cec6162e19be61b794a05456e43c
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/record_store_client.rs
+@@ -0,0 +1,184 @@
++//! Fixed callback-free private RecordStore transport, not a public slot.
++use super::*;
++use crate::process_adapters::ProcessExportClient;
++use proteus_contracts::record_store::{
++    ACCEPTED, APPEND_ACCEPTED, AUTHORITY, AcceptedRead, AppendAccepted, CONTRACT_VERSION,
++    ReadAccepted, RecordStoreFormat, RecordStoreInit, RecordStoreReceipt, SLOT,
++    execution_log::{
++        AggregateExecutionFact, ExecutionLogAppend, ExecutionLogBinding, ExecutionLogInit,
++        ExecutionLogRead, ExecutionLogReadRequest,
++    },
++};
++use serde_json::json;
++
++pub(crate) struct RecordStoreClient {
++    client: ProcessExportClient,
++    execution: Option<ExecutionLogBinding>,
++}
++
++impl RecordStoreClient {
++    pub(crate) fn connect(
++        worker: &Path,
++        root: &Path,
++        init: RecordStoreInit,
++        private_control: bool,
++    ) -> Result<Self> {
++        init.validate().map_err(anyhow::Error::msg)?;
++        anyhow::ensure!(
++            !init.format.is_execution_log(),
++            "legacy init does not open ExecutionLog/v1"
++        );
++        Self::connect_bound(worker, root, init.format, &init, private_control, None)
++    }
++
++    pub(crate) fn connect_execution(
++        worker: &Path,
++        root: &Path,
++        init: ExecutionLogInit,
++    ) -> Result<Self> {
++        init.validate()?;
++        Self::connect_bound(worker, root, init.format, &init, true, Some(init.binding))
++    }
++
++    fn connect_bound(
++        worker: &Path,
++        root: &Path,
++        format: RecordStoreFormat,
++        init: &impl serde::Serialize,
++        private_control: bool,
++        execution: Option<ExecutionLogBinding>,
++    ) -> Result<Self> {
++        anyhow::ensure!(
++            worker.is_absolute() && root.is_absolute(),
++            "worker and root paths must be absolute"
++        );
++        let worker = worker.canonicalize()?;
++        let root = root.canonicalize()?;
++        let root_meta = root.metadata()?;
++        anyhow::ensure!(root_meta.is_dir(), "record store needs an approved root");
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            anyhow::ensure!(
++                root_meta.permissions().mode() & 0o077 == 0,
++                "record store root must be private"
++            );
++        }
++
++        // The explicit private owner selects the approved worker and root. Neither
++        // an AppConfig nor an inference caller can fill these arguments.
++        let module_id = format.module_id();
++        let config: ProcessComponentConfig = serde_json::from_value(json!({
++            "command": worker,
++            "exports": { (SLOT): { (module_id): {} } }
++        }))?;
++        config.validate_for("private-test-store", "private record store")?;
++        let export = ProcessExportBinding::new(
++            SLOT,
++            module_id,
++            CONTRACT_VERSION,
++            serde_json::to_value(init)?,
++        )?;
++        let binding = ProcessComponentBinding::new("private-test-store", [export], &[AUTHORITY])?;
++        let mut launcher = ProcessComponentLauncher::new(config, binding)?;
++        Arc::get_mut(&mut launcher)
++            .expect("new launcher")
++            .record_store_control = private_control.then_some(format);
++        let config = launcher.export(SLOT, module_id)?;
++        Ok(Self {
++            client: ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 3000)?,
++            execution,
++        })
++    }
++
++    pub(crate) async fn append_accepted(
++        &self,
++        request: &AppendAccepted,
++    ) -> Result<RecordStoreReceipt> {
++        anyhow::ensure!(
++            self.execution.is_none(),
++            "legacy operation on ExecutionLog/v1"
++        );
++        request.validate().map_err(anyhow::Error::msg)?;
++        let receipt: RecordStoreReceipt = self.client.invoke(APPEND_ACCEPTED, request).await?;
++        anyhow::ensure!(
++            receipt.operation_id == request.operation_id
++                && receipt.sequence.checked_sub(1) == Some(request.expected_sequence)
++                && receipt.accepted == request.accepted,
++            "inconsistent record store append receipt"
++        );
++        Ok(receipt)
++    }
++
++    pub(crate) async fn accepted(&self, request: ReadAccepted) -> Result<AcceptedRead> {
++        anyhow::ensure!(
++            self.execution.is_none(),
++            "legacy operation on ExecutionLog/v1"
++        );
++        request.validate().map_err(anyhow::Error::msg)?;
++        let outcome = self.client.invoke(ACCEPTED, &request).await?;
++        if let AcceptedRead::VerifiedAccepted { receipt } = &outcome {
++            anyhow::ensure!(
++                receipt.operation_id == request.operation_id
++                    && (1..=i64::MAX as u64).contains(&receipt.sequence),
++                "inconsistent record store read receipt"
++            );
++            receipt.accepted.validate().map_err(anyhow::Error::msg)?;
++        }
++        Ok(outcome)
++    }
++    pub(crate) async fn append_execution(
++        &self,
++        request: &ExecutionLogAppend,
++    ) -> Result<RecordStoreReceipt> {
++        let binding = self.execution.context("not an ExecutionLog/v1 port")?;
++        let AggregateExecutionFact::ResultAccepted {
++            admission_record,
++            candidate,
++        } = &request.row.fact
++        else {
++            anyhow::bail!("expected a result fact");
++        };
++        candidate.validate().map_err(anyhow::Error::msg)?;
++        anyhow::ensure!(
++            request.expected_sequence == 1
++                && request.row.sequence == 2
++                && request.row.log_id == binding.log_id
++                && request.row.execution_id == binding.execution_id
++                && request.row.generation == binding.generation
++                && request.row.record_id == binding.completion.record_id
++                && request.row.operation_id == binding.completion.operation_id
++                && *admission_record == binding.admission.record_id,
++            "execution result does not match the bound admission"
++        );
++        let receipt: RecordStoreReceipt = self.client.invoke(APPEND_ACCEPTED, request).await?;
++        anyhow::ensure!(
++            receipt.operation_id == binding.completion.operation_id
++                && receipt.sequence == 2
++                && receipt.accepted == *candidate,
++            "invalid execution result receipt"
++        );
++        Ok(receipt)
++    }
++
++    pub(crate) async fn read_execution(
++        &self,
++        request: ExecutionLogReadRequest,
++    ) -> Result<ExecutionLogRead> {
++        let binding = self.execution.context("not an ExecutionLog/v1 port")?;
++        request.validate()?;
++        anyhow::ensure!(
++            request.operation_id == binding.completion.operation_id,
++            "unexpected execution result key"
++        );
++        let outcome: ExecutionLogRead = self.client.invoke(ACCEPTED, &request).await?;
++        if let ExecutionLogRead::VerifiedAccepted { receipt } = &outcome {
++            anyhow::ensure!(
++                receipt.operation_id == binding.completion.operation_id && receipt.sequence == 2,
++                "invalid durable execution result receipt"
++            );
++            receipt.accepted.validate().map_err(anyhow::Error::msg)?;
++        }
++        Ok(outcome)
++    }
++}
+diff --git a/crates/proteus-core/src/process_adapters/config/record_store_integration.rs b/crates/proteus-core/src/process_adapters/config/record_store_integration.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4560ef741f2c4efb3230163675e66a9a6d2fa4cb
+--- /dev/null
++++ b/crates/proteus-core/src/process_adapters/config/record_store_integration.rs
+@@ -0,0 +1,136 @@
++//! Native private composition proof. No Program owner or public execution entry.
++use super::RecordStoreClient;
++use super::*;
++use crate::core::ModuleCatalog;
++use proteus_contracts::record_store::{
++    AcceptedRead, AggregateCandidate, AppendAccepted, LogId, ReadAccepted, RecordStoreFormat,
++    RecordStoreInit, RecordStoreMode, SLOT,
++};
++use serde_json::json;
++use uuid::Uuid;
++
++#[test]
++fn normal_catalog_and_environment_cannot_admit_private_store() {
++    for format in [
++        RecordStoreFormat::SqliteAggregateV1,
++        RecordStoreFormat::JsonlAggregateV1,
++    ] {
++        let desired: crate::core::AppConfig = serde_json::from_value(json!({
++        "components": {"public-choice": {"command": "unused", "exports": { (SLOT): {(format.module_id()): {}}}}}
++    }))
++    .unwrap();
++        let error = ModuleCatalog::from_config(&desired)
++            .err()
++            .expect("private slot admitted");
++        assert!(error.to_string().contains("unsupported component slot"));
++    }
++    for config in [
++        json!({"command":"unused","exports":{"tool":{"probe":{}}},"env":{ (INTERNAL_WORKER_ENV):"1"}}),
++        json!({"command":"unused","exports":{"tool":{"probe":{}}},"env":{ (INTERNAL_WORKER_ENV):"jsonl-v1"}}),
++        json!({"command":"unused","exports":{"tool":{"probe":{}}},"env_allowlist":[INTERNAL_WORKER_ENV]}),
++    ] {
++        let config: ProcessComponentConfig = serde_json::from_value(config).unwrap();
++        assert!(
++            config
++                .process_spec(Path::new("."))
++                .unwrap_err()
++                .to_string()
++                .contains("reserved for private host control")
++        );
++    }
++}
++
++#[tokio::test]
++#[ignore = "requires exact native Modules RecordStore worker and native aggregate candidate"]
++async fn real_worker_accepts_once_and_reopens_same_private_store() -> Result<()> {
++    let worker = PathBuf::from(
++        std::env::var_os("PROTEUS_TEST_RECORD_STORE_WORKER")
++            .context("exact Modules worker required")?,
++    );
++    let candidate = std::env::var_os("PROTEUS_TEST_RECORD_STORE_CANDIDATE")
++        .context("synthetic native Program candidate required")?;
++    let accepted: AggregateCandidate = serde_json::from_slice(&std::fs::read(candidate)?)?;
++    anyhow::ensure!(
++        accepted.input_sha256 == "dd721bd49cefea019e37a73f8fe14a51996bb435d171930cb8d9c042ab3c736a",
++        "candidate must be the fixed native proof input"
++    );
++    assert_eq!(
++        (
++            accepted.result.count,
++            accepted.result.sum,
++            accepted.result.min,
++            accepted.result.max
++        ),
++        (4, 11, -4, 10)
++    );
++
++    let root = tempfile::tempdir()?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
++    }
++    let init = RecordStoreInit {
++        scope: Uuid::from_u128(0x401),
++        log_id: LogId::from_uuid(Uuid::from_u128(0x402)),
++        incarnation: Uuid::from_u128(0x403),
++        format: RecordStoreFormat::SqliteAggregateV1,
++        mode: RecordStoreMode::OpenExisting,
++    };
++    assert!(RecordStoreClient::connect(&worker, root.path(), init, true).is_err());
++    assert!(
++        std::fs::read_dir(root.path())?.next().is_none(),
++        "open must not create a store"
++    );
++
++    let operation_id = Uuid::from_u128(0x404);
++    let request = AppendAccepted {
++        operation_id,
++        expected_sequence: 0,
++        accepted,
++    };
++    let read = ReadAccepted { operation_id };
++    let create = RecordStoreInit {
++        mode: RecordStoreMode::CreateNew,
++        ..init
++    };
++    assert!(
++        RecordStoreClient::connect(&worker, root.path(), create, false).is_err(),
++        "the standard worker's SDK path must reject the private family"
++    );
++    assert!(std::fs::read_dir(root.path())?.next().is_none());
++    let writer = RecordStoreClient::connect(&worker, root.path(), create, true)?;
++    assert_eq!(
++        writer.accepted(read).await?,
++        AcceptedRead::VerifiedAbsent {}
++    );
++    let committed = writer.append_accepted(&request).await?;
++    assert_eq!(committed.sequence, 1);
++    drop(writer);
++
++    assert!(
++        RecordStoreClient::connect(&worker, root.path(), create, true).is_err(),
++        "create must never replace an initialized store"
++    );
++    let incorrect = RecordStoreInit {
++        incarnation: Uuid::from_u128(0x405),
++        ..init
++    };
++    assert!(RecordStoreClient::connect(&worker, root.path(), incorrect, true).is_err());
++    let reopened = RecordStoreClient::connect(&worker, root.path(), init, true)?;
++    assert_eq!(
++        reopened.accepted(read).await?,
++        AcceptedRead::VerifiedAccepted {
++            receipt: committed.clone()
++        }
++    );
++    assert_eq!(reopened.append_accepted(&request).await?, committed);
++    let mut conflict = request;
++    conflict.accepted.input_sha256 = "c".repeat(64);
++    assert!(reopened.append_accepted(&conflict).await.is_err());
++    assert_eq!(
++        reopened.accepted(read).await?,
++        AcceptedRead::VerifiedAccepted { receipt: committed }
++    );
++    Ok(())
++}
+diff --git a/crates/proteus-core/src/process_adapters/mod.rs b/crates/proteus-core/src/process_adapters/mod.rs
+index 72e73dcb111746828239aeeaac1e6f36d7e925f7..8d27dabf2316b03dda3a83ad0c5c981ea93e5df9 100644
+--- a/crates/proteus-core/src/process_adapters/mod.rs
++++ b/crates/proteus-core/src/process_adapters/mod.rs
+@@ -19,6 +19,8 @@ pub use config::{ProcessComponentConfig, ProcessExportLaunchConfig};
+ pub use mcp::mcp_server_process_spec;
+ 
+ pub(crate) use client::*;
++#[cfg(feature = "local-aggregate-lab")]
++pub(crate) use config::RecordStoreClient;
+ pub(crate) use config::{ProcessComponentLauncher, ProcessExportConfig};
+ pub(crate) use context::*;
+ pub(crate) use hook::*;
+diff --git a/crates/proteus-core/tests/capability_environment.rs b/crates/proteus-core/tests/capability_environment.rs
+index e3c91c73fb516e536190e0e53e35f85ab81069f7..4f09f5ed72a930649a60a6c466713e39175d5c73 100644
+--- a/crates/proteus-core/tests/capability_environment.rs
++++ b/crates/proteus-core/tests/capability_environment.rs
+@@ -6,6 +6,7 @@ use std::{
+ };
+ 
+ use anyhow::{Result, ensure};
++use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+ use proteus_contracts::{
+     contracts::{
+         ExecutionAttribution, PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+@@ -141,7 +142,11 @@ async fn worker_scenario() -> Result<()> {
+     let tool_ref = tool.export_ref();
+     let broker = ComponentBroker::connect(
+         spec,
+-        ProcessComponentBinding::new("reference-capabilities", [provider, tool])?,
++        ProcessComponentBinding::new(
++            "reference-capabilities",
++            [provider, tool],
++            PROCESS_CONTRACT_AUTHORITIES,
++        )?,
+         ComponentBrokerOptions::default(),
+     )?;
+     for (source, body) in [("user", "User body."), ("project", "Project override.")] {
+diff --git a/crates/proteus-core/tests/config_profiles.rs b/crates/proteus-core/tests/config_profiles.rs
+index fed57baf8f11c848ea5952bed0a720165df5f5e7..fcbd164b3589a118e890fb01374636a9549e8ba3 100644
+--- a/crates/proteus-core/tests/config_profiles.rs
++++ b/crates/proteus-core/tests/config_profiles.rs
+@@ -1,7 +1,7 @@
+ use std::path::{Path, PathBuf};
+ 
++use proteus_contracts::standard_process_authority::current_process_contract_authority;
+ use proteus_core::core::{AppConfig, ModuleCatalog};
+-use proteus_module_protocol::current_process_contract_authority;
+ 
+ #[path = "config_profiles/working.rs"]
+ mod working;
+diff --git a/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py b/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6df9665162b4e04b20b8b11e1c490fd04087782a
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py
+@@ -0,0 +1,58 @@
++"""Private aggregate/v1 test worker. Write witnesses only in the test cwd."""
++import json
++import sys
++import time
++from pathlib import Path
++
++
++def receive():
++    data = sys.stdin.readline()
++    return json.loads(data) if data else None
++
++
++def reply(request, **payload):
++    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **payload}), flush=True)
++
++
++def witness(name, value):
++    Path(name + ".tmp").write_text(value, encoding="ascii")
++    Path(name + ".tmp").replace(name)
++
++
++initialize = receive()
++assert initialize["method"] == "initialize"
++config = initialize["params"]
++assert config["exports"] == [{
++    "slot": "calculations", "module_id": "fixture", "contract_version": "v1",
++    "composition": "select_one", "module_config": {}, "host_features": ["typed_sums"],
++}]
++witness("handshake", initialize["id"])
++if sys.argv[1] == "hold-handshake":
++    deadline = time.monotonic() + 5
++    while not Path("release").is_file():
++        assert time.monotonic() < deadline, "test did not release handshake"
++        time.sleep(0.002)
++reply(initialize, result={
++    "protocol_version": "v3", "component_id": config["component_id"],
++    "exports": [{
++        "slot": "calculations", "module_id": "fixture", "contract_version": "v1",
++        "composition": "select_one", "module_features": ["typed_sums"], "config_schema": None,
++    }],
++})
++
++call = receive()
++if call is not None:
++    assert call["method"] == "calculation.aggregate"
++    assert call["params"]["params"] == {"values": [5, -4, 10, 0]}
++    witness("dispatch", call["id"])
++    cancellation = receive()
++    if cancellation is not None:
++        assert cancellation["method"] == "$/cancelRequest"
++        assert cancellation["params"]["invocation_id"] == call["id"]
++        cause = cancellation["params"]["cause"]
++        assert cause in ("user", "timeout")
++        witness("cancellation", cause)
++        reply(call, error={"code": -32800, "message": "canceled after dispatch"})
++        # Broker owns normal worker shutdown; don't replace a terminal response
++        # with competing component-exit evidence.
++        sys.stdin.read()
+diff --git a/crates/proteus-core/tests/fixtures/process_effect_disposition.py b/crates/proteus-core/tests/fixtures/process_effect_disposition.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcff3b697f2971c44b3940b5ab2488b2a3b4c3ab
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/process_effect_disposition.py
+@@ -0,0 +1,54 @@
++"""Local Tool/v7 fixture: two distinct calls, one harmless file effect."""
++import os
++import sys
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
++from component_runtime import ProtocolError, run_component
++
++NAME = "effect_disposition_probe"
++
++
++def initialize(params):
++    export, = params["exports"]
++    if (export["slot"], export["module_id"], export["contract_version"], export["composition"]) != ("tool", NAME, "v7", "ordered_many"):
++        raise ProtocolError("expected the one fixture tool")
++    descriptor = {key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}
++    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": [
++        {**descriptor, "module_features": [], "config_schema": None}]}
++
++
++def invoke(context, method, params):
++    if method == "list":
++        return {"result": [{"spec": {
++            "name": NAME, "description": "Local marker for the test harness",
++            "input_schema": {"type": "object"},
++            "surface": {"kind": "function", "strict": False, "output_schema": None},
++            "safety": "WritesFiles", "supports_parallel_tool_calls": False,
++            "timeout_ms": 30_000, "metadata": {}},
++            "model_visible": True, "user_command": None}]}
++    root = Path(sys.argv[1])
++    call_id = params["call"]["id"]
++    if (method != "invoke" or params["call"]["name"] != NAME or
++            call_id not in {"active", "queued"} or Path(params["cwd"]) != root):
++        raise ProtocolError("unexpected invocation")
++    for name in ("handler.log", "effect.log"):
++        fd = os.open(root / name, os.O_WRONLY | os.O_APPEND)
++        with os.fdopen(fd, "wb") as out:
++            out.write((call_id + "\n").encode("ascii"))
++            out.flush()
++            os.fsync(out.fileno())
++    # A mistakenly dispatched queued sibling leaves its own visible marker.
++    if call_id == "queued":
++        return {"result": {"call_id": call_id, "ok": True, "output": "unexpected delivery",
++                           "content": [], "error": None, "metadata": {}}}
++    deadline = time.monotonic() + 20
++    while not (root / "release").exists():
++        if time.monotonic() >= deadline:
++            raise ProtocolError("host did not reach the disposition barrier")
++        time.sleep(0.005)
++    os._exit(23)  # terminate only this synthetic worker, before returning a result
++
++
++run_component(initialize, invoke)
+diff --git a/crates/proteus-core/tests/fixtures/process_model.py b/crates/proteus-core/tests/fixtures/process_model.py
+index 223e9bc8303c6c687786459027f357dd7ed05839..5662ca59aa1351652788672d3ba79968b043c6cf 100644
+--- a/crates/proteus-core/tests/fixtures/process_model.py
++++ b/crates/proteus-core/tests/fixtures/process_model.py
+@@ -32,6 +32,18 @@ def initialize(params):
+     return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+ 
+ 
++def fill_pressure_text(dataset):
++    texts = {}
++    for message in dataset["terminal"]["response"]["messages"]:
++        part = message["parts"][0]["payload"]["Text"]
++        prefix = part["text"]
++        part["text"] = texts[message["id"]] = prefix + "x" * (dataset["text_bytes"] - len(prefix))
++    for event in dataset["events"]:
++        if "MessageCompleted" in event:
++            message = event["MessageCompleted"]["message"]
++            message["parts"][0]["payload"]["Text"]["text"] = texts[message["id"]]
++
++
+ def invoke(context, method, params):
+     config = settings[context.export["module_id"]]
+     if method in config.get("metadata_errors", {}):
+@@ -127,6 +139,18 @@ def invoke(context, method, params):
+         os._exit(23)
+     if mode == "forbidden":
+         context.host_call("host.workflow.execute_tool", {})
++    # Only a test template lives on disk; the full payloads stay in memory.
++    # Reuse the ordinary emit/ACK/event_count loop; do not manufacture acknowledgments.
++    if mode == "approval_pressure":
++        while not Path(config["pressure_release"]).exists():
++            context.ensure_active()
++            time.sleep(0.005)
++        with Path(config["pressure_dataset"]).open() as file:
++            dataset = json.load(file)
++        fill_pressure_text(dataset)
++        config = {**config, "events": dataset["events"], "terminal": dataset["terminal"]}
++        if config.get("pressure_bad_count"):
++            mode = "bad_count"
+     events = config.get("events", [])
+     repeat = config.get("repeat", 1)
+     count = 0
+diff --git a/crates/proteus-core/tests/fixtures/process_probe_tool.py b/crates/proteus-core/tests/fixtures/process_probe_tool.py
+index 5e1c5e115c30ed338bd15d0fc1428288e297d05d..0dcf5abdb76e244bcde99296089daed23b90052f 100644
+--- a/crates/proteus-core/tests/fixtures/process_probe_tool.py
++++ b/crates/proteus-core/tests/fixtures/process_probe_tool.py
+@@ -1,4 +1,5 @@
+ """Small tool/v7 component for reload and checkpoint revision evidence."""
++import os
+ import sys
+ from pathlib import Path
+ 
+@@ -22,7 +23,8 @@ def invoke(context, method, params):
+             "name": name, "description": "Process probe fixture",
+             "input_schema": {"type": "object"},
+             "surface": {"kind": "function", "strict": False, "output_schema": None},
+-            "safety": "ReadOnly", "supports_parallel_tool_calls": False,
++            "safety": "WritesFiles" if name == "effect_reply_probe" else "ReadOnly",
++            "supports_parallel_tool_calls": False,
+             "timeout_ms": 3000, "metadata": {},
+         }, "model_visible": True, "user_command": None}]}
+     if method != "invoke" or params["call"]["name"] != name:
+@@ -30,6 +32,26 @@ def invoke(context, method, params):
+     attribution = params["attribution"]
+     if not attribution["execution_id"]:
+         raise ProtocolError("execution attribution is required")
++    if name == "effect_reply_probe":
++        call = params["call"]
++        root = Path(sys.argv[1])
++        if root != Path(params["cwd"]) or call["id"] != "marker":
++            raise ProtocolError("expected isolated fixture workspace and marker call")
++        mode = call["args"]["mode"]
++        if mode not in {"pre_canceled", "ack", "lose_reply"}:
++            raise ProtocolError("unknown test mode")
++        # Only pre-created files under the test-owned directory are writable.
++        # dispatch.log observes handler entries; effect.log is the test operation.
++        for filename in ("dispatch.log", "effect.log"):
++            fd = os.open(root / filename, os.O_WRONLY | os.O_APPEND)
++            with os.fdopen(fd, "wb") as marker:
++                marker.write(b"marker\n")
++                marker.flush()
++                os.fsync(marker.fileno())
++        if mode == "lose_reply":
++            os._exit(23)  # terminate this fixture only, before protocol acknowledgement
++        return {"result": {"call_id": call["id"], "ok": True, "output": "committed",
++                           "content": [], "error": None, "metadata": {}}}
+     return {"result": {"call_id": params["call"]["id"], "ok": True,
+                        "output": "child" if name == "checkpoint_probe" else "ok",
+                        "content": [], "error": None, "metadata": {}}}
+diff --git a/crates/proteus-kernel-contracts/Cargo.toml b/crates/proteus-kernel-contracts/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e80caf43769d321364b933ec3fba8d5b6decf5ab
+--- /dev/null
++++ b/crates/proteus-kernel-contracts/Cargo.toml
+@@ -0,0 +1,9 @@
++[package]
++name = "proteus-kernel-contracts"
++version = "0.1.0-alpha.2"
++edition = "2024"
++
++[dependencies]
++serde = { version = "1", features = ["derive"] }
++serde_json = "1"
++uuid = { version = "1", features = ["serde", "v4"] }

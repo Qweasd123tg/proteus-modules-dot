@@ -1,0 +1,844 @@
+From 644ca17dac2b9177a49b6d287710e46fa0997240 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:11:18 +0800
+Subject: [PATCH] Bind the private RecordStore worker to the shared SQLite row
+ engine
+
+---
+ components/session-storage-module/Cargo.toml  |   3 +
+ components/session-storage-module/src/main.rs |  17 +
+ .../src/record_store.rs                       |  53 +++
+ .../tests/record_store_process.rs             | 254 +++++++++++
+ storage/session-storage/Cargo.toml            |   3 +
+ storage/session-storage/src/backend/mod.rs    |   2 +
+ storage/session-storage/src/backend/sqlite.rs |   2 +
+ .../src/backend/sqlite/record_store.rs        | 393 ++++++++++++++++++
+ storage/session-storage/src/lib.rs            |   2 +
+ 9 files changed, 729 insertions(+)
+ create mode 100644 components/session-storage-module/src/record_store.rs
+ create mode 100644 components/session-storage-module/tests/record_store_process.rs
+ create mode 100644 storage/session-storage/src/backend/sqlite/record_store.rs
+
+diff --git a/components/session-storage-module/Cargo.toml b/components/session-storage-module/Cargo.toml
+index da84320..138aa24 100644
+--- a/components/session-storage-module/Cargo.toml
++++ b/components/session-storage-module/Cargo.toml
+@@ -15,6 +15,9 @@ path = "src/main.rs"
+ test = false
+ bench = false
+ 
++[features]
++private-record-store = ["session-storage/private-record-store"]
++
+ [dependencies]
+ # Keep this revision in sync with the other Core dependencies in the workspace.
+ proteus-module-sdk = { workspace = true }
+diff --git a/components/session-storage-module/src/main.rs b/components/session-storage-module/src/main.rs
+index 074496b..58a50c6 100644
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -15,6 +15,8 @@ use serde_json::Value;
+ use session_storage::{BackendKind, StorageService};
+ 
+ mod display_reply;
++#[cfg(feature = "private-record-store")]
++mod record_store;
+ 
+ #[derive(Clone)]
+ struct Backend(Arc<StorageService>);
+@@ -97,6 +99,21 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
+     }))
+ }
+ fn main() {
++    #[cfg(feature = "private-record-store")]
++    if let Some(mode) = std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV) {
++        let result = if mode == "1" {
++            proteus_module_sdk::run_record_store(record_store::load)
++        } else {
++            Err(anyhow::anyhow!(
++                "invalid private RecordStore worker launch mode"
++            ))
++        };
++        if let Err(error) = result {
++            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
++            std::process::exit(1);
++        }
++        return;
++    }
+     let arguments: Vec<_> = std::env::args_os().collect();
+     if arguments.len() == 2 && arguments[1] == "--version" {
+         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+diff --git a/components/session-storage-module/src/record_store.rs b/components/session-storage-module/src/record_store.rs
+new file mode 100644
+index 0000000..e2c8ba7
+--- /dev/null
++++ b/components/session-storage-module/src/record_store.rs
+@@ -0,0 +1,53 @@
++//! Factory for one private, callback-free aggregate RecordStore slot.
++use anyhow::{Result, bail, ensure};
++use proteus_contracts::record_store::{
++    ACCEPTED, APPEND_ACCEPTED, CONTRACT_VERSION, MODULE_ID, SLOT,
++};
++use proteus_module_sdk::{
++    Export,
++    contracts::contracts::{
++        ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
++    },
++    hosts::HostBridge,
++};
++use serde_json::Value;
++use session_storage::RecordStore;
++
++struct Store(RecordStore);
++
++pub(super) fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
++    ensure!(
++        binding.slot == SLOT
++            && binding.module_id == MODULE_ID
++            && binding.contract_version == CONTRACT_VERSION
++            && binding.composition == ProcessModuleComposition::SelectOne
++            && binding.host_features.is_empty(),
++        "invalid private RecordStore binding"
++    );
++    let init = serde_json::from_value(binding.module_config)?;
++    let host_root = std::env::current_dir()?;
++    Ok(Box::new(Store(RecordStore::bind(&host_root, init)?)))
++}
++
++impl Export for Store {
++    fn manifest(&self) -> ProcessComponentExportManifest {
++        ProcessComponentExportManifest {
++            slot: SLOT.into(),
++            module_id: MODULE_ID.into(),
++            contract_version: CONTRACT_VERSION.into(),
++            composition: ProcessModuleComposition::SelectOne,
++            module_features: Vec::new(),
++            config_schema: None,
++        }
++    }
++
++    fn invoke(&self, method: &str, params: Value, _host: &HostBridge) -> Result<Value> {
++        Ok(match method {
++            APPEND_ACCEPTED => {
++                serde_json::to_value(self.0.append_accepted(serde_json::from_value(params)?)?)?
++            }
++            ACCEPTED => serde_json::to_value(self.0.accepted(serde_json::from_value(params)?)?)?,
++            _ => bail!("unsupported private RecordStore method"),
++        })
++    }
++}
+diff --git a/components/session-storage-module/tests/record_store_process.rs b/components/session-storage-module/tests/record_store_process.rs
+new file mode 100644
+index 0000000..c0dc89b
+--- /dev/null
++++ b/components/session-storage-module/tests/record_store_process.rs
+@@ -0,0 +1,254 @@
++#![cfg(all(unix, feature = "private-record-store"))]
++//! Real worker process over existing v3 transport. No production fault hook.
++use std::{
++    fs::{self, Permissions},
++    io::{BufRead, BufReader, Read, Write},
++    os::unix::fs::PermissionsExt,
++    path::Path,
++    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
++};
++
++use proteus_contracts::record_store::{
++    ACCEPTED, APPEND_ACCEPTED, AcceptedRead, AggregateCandidate, AggregateResult, AppendAccepted,
++    CONTRACT_VERSION, INTERNAL_WORKER_ENV, LogId, MODULE_ID, ReadAccepted, RecordStoreFormat,
++    RecordStoreInit, RecordStoreMode, RecordStoreReceipt, SLOT,
++};
++use serde_json::{Value, json};
++
++struct Client {
++    process: Child,
++    input: ChildStdin,
++    output: BufReader<ChildStdout>,
++    request: u64,
++}
++
++impl Client {
++    fn start(root: &Path, private: bool) -> Self {
++        let mut command = Command::new(env!("CARGO_BIN_EXE_proteus-session-storage-module"));
++        command
++            .current_dir(root)
++            .env_remove(INTERNAL_WORKER_ENV)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped());
++        if private {
++            command.env(INTERNAL_WORKER_ENV, "1");
++        }
++        let mut process = command.spawn().unwrap();
++        Self {
++            input: process.stdin.take().unwrap(),
++            output: BufReader::new(process.stdout.take().unwrap()),
++            process,
++            request: 0,
++        }
++    }
++
++    fn write(&mut self, frame: &Value) {
++        serde_json::to_writer(&mut self.input, frame).unwrap();
++        self.input.write_all(b"\n").unwrap();
++        self.input.flush().unwrap();
++    }
++
++    fn read(&mut self) -> Option<Value> {
++        let mut line = String::new();
++        if self.output.read_line(&mut line).unwrap() == 0 {
++            return None;
++        }
++        let frame: Value = serde_json::from_str(&line).unwrap();
++        assert!(frame.get("method").is_none(), "worker initiated a callback");
++        Some(frame)
++    }
++
++    fn initialize(&mut self, exports: Vec<Value>) -> Option<Value> {
++        self.write(
++            &json!({"jsonrpc":"2.0","id":"h:1:0","method":"initialize","params":{
++                "protocol_version":"v3","component_id":"record-store-private-test","exports":exports
++            }}),
++        );
++        self.read()
++    }
++
++    fn send(&mut self, method: &str, params: Value) {
++        self.request += 1;
++        let id = format!("h:1:{}", self.request);
++        self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":{
++            "export":{"slot":SLOT,"module_id":MODULE_ID},
++            "lineage":{"root_invocation_id":id,"parent_invocation_id":null,"depth":0},
++            "params":params
++        }}));
++    }
++
++    fn call(&mut self, method: &str, params: Value) -> Value {
++        self.send(method, params);
++        self.read().expect("no worker RPC result")
++    }
++
++    fn kill(&mut self) {
++        if matches!(self.process.try_wait(), Ok(None)) {
++            self.process.kill().unwrap();
++            assert!(!self.process.wait().unwrap().success());
++        }
++    }
++}
++
++impl Drop for Client {
++    fn drop(&mut self) {
++        self.kill();
++    }
++}
++
++fn binding(init: RecordStoreInit) -> Value {
++    json!({
++        "slot": SLOT, "module_id": MODULE_ID, "contract_version": CONTRACT_VERSION,
++        "composition": "select_one", "module_config": init, "host_features": []
++    })
++}
++
++fn init(mode: RecordStoreMode) -> RecordStoreInit {
++    RecordStoreInit {
++        scope: "00000000-0000-4000-8000-000000000133".parse().unwrap(),
++        log_id: LogId::from_uuid("00000000-0000-4000-8000-000000000134".parse().unwrap()),
++        incarnation: "00000000-0000-4000-8000-000000000135".parse().unwrap(),
++        format: RecordStoreFormat::SqliteAggregateV1,
++        mode,
++    }
++}
++
++fn request() -> AppendAccepted {
++    AppendAccepted {
++        operation_id: "00000000-0000-4000-8000-000000000136".parse().unwrap(),
++        expected_sequence: 0,
++        accepted: AggregateCandidate {
++            schema_version: 1,
++            contract: "aggregate/v1".into(),
++            input_sha256: "a".repeat(64),
++            result: AggregateResult {
++                count: 4,
++                sum: 11,
++                min: -4,
++                max: 10,
++            },
++        },
++    }
++}
++
++fn ensure_handshake(client: &mut Client, init: RecordStoreInit) {
++    let manifest = client.initialize(vec![binding(init)]).unwrap();
++    let exports = manifest["result"]["exports"]
++        .as_array()
++        .expect("missing manifest exports");
++    assert_eq!(exports.len(), 1);
++    assert_eq!(exports[0]["slot"], SLOT);
++    assert_eq!(exports[0]["module_id"], MODULE_ID);
++    assert_eq!(exports[0]["contract_version"], CONTRACT_VERSION);
++    assert_eq!(exports[0]["module_features"], json!([]));
++}
++
++fn private_root() -> tempfile::TempDir {
++    let root = tempfile::tempdir().unwrap();
++    fs::set_permissions(root.path(), Permissions::from_mode(0o700)).unwrap();
++    root
++}
++
++fn assert_denied(frame: Option<Value>) {
++    assert!(frame.is_none_or(|v| v.get("result").is_none() && v.get("error").is_some()));
++}
++
++#[test]
++fn private_record_store_worker_returns_same_receipt_after_lost_transport() {
++    let root = private_root();
++    let mut first = Client::start(root.path(), true);
++    ensure_handshake(&mut first, init(RecordStoreMode::CreateNew));
++    let append = request();
++    let read = json!(ReadAccepted {
++        operation_id: append.operation_id
++    });
++    let absent = first.call(ACCEPTED, read.clone());
++    assert_eq!(
++        serde_json::from_value::<AcceptedRead>(absent["result"].clone()).unwrap(),
++        AcceptedRead::VerifiedAbsent {}
++    );
++    first.send(APPEND_ACCEPTED, json!(&append));
++    // The SDK writes success only after commit. Read only the first byte: the
++    // caller has not received an application-level receipt when transport dies.
++    let mut lead = [0];
++    first.output.read_exact(&mut lead).unwrap();
++    assert_eq!(lead, [b'{']);
++    first.kill();
++
++    let mut second = Client::start(root.path(), true);
++    ensure_handshake(&mut second, init(RecordStoreMode::OpenExisting));
++    let reply = second.call(ACCEPTED, read.clone());
++    let AcceptedRead::VerifiedAccepted { receipt } =
++        serde_json::from_value(reply["result"].clone()).unwrap()
++    else {
++        panic!("no durable receipt: {reply}")
++    };
++    assert_eq!(receipt.operation_id, append.operation_id);
++    assert_eq!(receipt.accepted, append.accepted);
++    assert_eq!(receipt.sequence, 1);
++    assert_eq!(
++        serde_json::from_value::<RecordStoreReceipt>(
++            second.call(APPEND_ACCEPTED, json!(&append))["result"].clone()
++        )
++        .unwrap(),
++        receipt
++    );
++    let mut changed = append.clone();
++    changed.expected_sequence = 1;
++    assert_denied(Some(second.call(APPEND_ACCEPTED, json!(&changed))));
++    assert_denied(Some(second.call(
++        ACCEPTED,
++        json!({"operation_id":append.operation_id,"path":"."}),
++    )));
++    assert_denied(Some(second.call("execute", json!({}))));
++
++    let mut following = append;
++    following.operation_id = "00000000-0000-4000-8000-000000000137".parse().unwrap();
++    following.expected_sequence = 1;
++    assert_eq!(
++        second.call(APPEND_ACCEPTED, json!(following))["result"]["sequence"],
++        2
++    );
++    assert_eq!(
++        second.call(ACCEPTED, read)["result"],
++        json!(AcceptedRead::VerifiedAccepted { receipt })
++    );
++    assert!(!root.path().join("sessions").exists());
++}
++
++#[test]
++fn private_worker_refuses_missing_binding_mixed_exports_and_wrong_incarnation() {
++    let root = private_root();
++    let create = init(RecordStoreMode::CreateNew);
++    let public = tempfile::tempdir().unwrap();
++    fs::set_permissions(public.path(), Permissions::from_mode(0o755)).unwrap();
++    assert_denied(Client::start(public.path(), true).initialize(vec![binding(create)]));
++    assert!(!public.path().join("record-store-v1").exists());
++    let existing = init(RecordStoreMode::OpenExisting);
++    let mut stock = Client::start(root.path(), false);
++    assert_denied(stock.initialize(vec![binding(create)]));
++    let mut missing = Client::start(root.path(), true);
++    assert_denied(missing.initialize(vec![binding(existing)]));
++    let mut mixed = Client::start(root.path(), true);
++    assert_denied(mixed.initialize(vec![
++        binding(create),
++        json!({"slot":"session_storage","module_id":"sqlite","contract_version":"v2",
++            "composition":"select_one","module_config":{},"host_features":[]}),
++    ]));
++    assert!(!root.path().join("record-store-v1").exists());
++
++    let mut owner = Client::start(root.path(), true);
++    ensure_handshake(&mut owner, create);
++    let mut repeated = Client::start(root.path(), true);
++    assert_denied(repeated.initialize(vec![binding(create)]));
++    let mut foreign = Client::start(root.path(), true);
++    let other = RecordStoreInit {
++        incarnation: create.scope,
++        ..existing
++    };
++    assert_denied(foreign.initialize(vec![binding(other)]));
++    let mut unknown = Client::start(root.path(), true);
++    let mut forbidden = binding(existing);
++    forbidden["module_config"]["root"] = json!(".");
++    assert_denied(unknown.initialize(vec![forbidden]));
++}
+diff --git a/storage/session-storage/Cargo.toml b/storage/session-storage/Cargo.toml
+index afa55cc..a687faa 100644
+--- a/storage/session-storage/Cargo.toml
++++ b/storage/session-storage/Cargo.toml
+@@ -5,6 +5,9 @@ edition = "2024"
+ license = "MIT"
+ publish = false
+ 
++[features]
++private-record-store = []
++
+ [dependencies]
+ proteus-contracts = { workspace = true }
+ proteus-session-semantics = { workspace = true }
+diff --git a/storage/session-storage/src/backend/mod.rs b/storage/session-storage/src/backend/mod.rs
+index 85f3593..b096846 100644
+--- a/storage/session-storage/src/backend/mod.rs
++++ b/storage/session-storage/src/backend/mod.rs
+@@ -12,6 +12,8 @@ mod jsonl;
+ mod sqlite;
+ pub(crate) use jsonl::Jsonl;
+ pub(crate) use sqlite::Sqlite;
++#[cfg(feature = "private-record-store")]
++pub use sqlite::record_store::RecordStore;
+ 
+ // Basenames of the canonical records in a session directory.
+ pub(crate) const JSONL_JOURNAL_FILE: &str = "journal.jsonl";
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index 1abd1bb..685720f 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -5,6 +5,8 @@ use ring::digest::{Context as HashContext, SHA256};
+ use rusqlite::{Connection, params};
+ mod encoded_rows;
+ mod record;
++#[cfg(feature = "private-record-store")]
++pub(crate) mod record_store;
+ #[cfg(test)]
+ mod record_store_proof;
+ 
+diff --git a/storage/session-storage/src/backend/sqlite/record_store.rs b/storage/session-storage/src/backend/sqlite/record_store.rs
+new file mode 100644
+index 0000000..5637ded
+--- /dev/null
++++ b/storage/session-storage/src/backend/sqlite/record_store.rs
+@@ -0,0 +1,393 @@
++//! The privately admitted SQLite aggregate result log, independent of session v21.
++use std::{
++    fs::{self, Metadata, OpenOptions},
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Result, ensure};
++use proteus_contracts::record_store::{
++    AcceptedRead, AggregateCandidate, AppendAccepted, ReadAccepted, RecordStoreFormat,
++    RecordStoreInit, RecordStoreMode, RecordStoreReceipt,
++};
++use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++use super::{WRITER_JOURNAL_SCHEMA, encoded_rows, payload_bytes, writer_journal_for_display};
++use crate::{
++    io::{create_dir_all_durable, sync_directory},
++    lease::SessionWriteOwnership,
++};
++
++const NAMESPACE: &str = "record-store-v1";
++const DATABASE: &str = "records.sqlite";
++const FORMAT: &str = "sqlite-aggregate/v1";
++const MAX_ROWS: u64 = 4096;
++const MAX_ROW_BYTES: usize = 1024;
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct StoredAccepted {
++    expected_sequence: u64,
++    accepted: AggregateCandidate,
++}
++
++/// This type is compiled only into the private build. The root belongs to the
++/// launcher, never the RPC request. Its filesystem guarantees (no guest can
++/// mutate it) are part of admission, not inferred from a receipt.
++pub struct RecordStore {
++    host_root: PathBuf,
++    paths: [PathBuf; 3],
++    scope: Uuid,
++    log_id: Uuid,
++    incarnation: Uuid,
++}
++
++impl RecordStore {
++    pub fn bind(host_root: &Path, init: RecordStoreInit) -> Result<Self> {
++        init.validate().map_err(anyhow::Error::msg)?;
++        let log_id = init.log_id.into_uuid();
++        ensure!(
++            init.format == RecordStoreFormat::SqliteAggregateV1,
++            "invalid RecordStore format"
++        );
++        Self::check_root(host_root)?;
++        let namespace = host_root.join(NAMESPACE);
++        let owner = namespace.join(init.scope.to_string());
++        let slot = owner.join(log_id.to_string());
++        let store = Self {
++            host_root: host_root.to_owned(),
++            paths: [namespace, owner, slot],
++            scope: init.scope,
++            log_id,
++            incarnation: init.incarnation,
++        };
++        match init.mode {
++            RecordStoreMode::CreateNew => store.create()?,
++            RecordStoreMode::OpenExisting => {
++                let db = encoded_rows::open_pinned(&store.path(false)?)?;
++                store.check_identity(&db)?;
++            }
++        }
++        Ok(store)
++    }
++
++    fn check_root(root: &Path) -> Result<()> {
++        ensure!(
++            root.is_absolute() && root == root.canonicalize()?,
++            "RecordStore root must be canonical"
++        );
++        let metadata = fs::symlink_metadata(root)?;
++        ensure!(
++            metadata.is_dir() && private_directory(&metadata),
++            "RecordStore root must be private"
++        );
++        Ok(())
++    }
++
++    /// Check every derived component: never follow aliases out of the host root.
++    /// The host keeps these directories outside the guest write namespace.
++    fn path(&self, creating: bool) -> Result<PathBuf> {
++        Self::check_root(&self.host_root)?;
++        for dir in &self.paths {
++            match fs::symlink_metadata(dir) {
++                Ok(meta) => ensure!(meta.is_dir(), "invalid RecordStore directory"),
++                Err(e) if creating && e.kind() == std::io::ErrorKind::NotFound => {}
++                Err(e) => return Err(e.into()),
++            }
++        }
++        let file = self.paths[2].join(DATABASE);
++        match fs::symlink_metadata(&file) {
++            Ok(meta) => ensure!(meta.is_file(), "invalid RecordStore file"),
++            Err(e) if creating && e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(e) => return Err(e.into()),
++        }
++        Ok(file)
++    }
++
++    fn create(&self) -> Result<()> {
++        self.path(true)?;
++        let slot = &self.paths[2];
++        create_dir_all_durable(slot)?;
++        let _ownership = SessionWriteOwnership::acquire_slot(slot)?;
++        let path = self.path(true)?;
++        let mut options = OpenOptions::new();
++        options.create_new(true).write(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        // No adoption of an existing or partially created path.
++        options.open(&path)?;
++        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
++        encoded_rows::configure_writer(&db)?;
++        let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        txn.execute_batch(WRITER_JOURNAL_SCHEMA)?;
++        txn.execute_batch(
++            "CREATE TABLE record_store_identity (
++                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
++                 scope TEXT NOT NULL, log_id TEXT NOT NULL,
++                 format TEXT NOT NULL, incarnation TEXT NOT NULL,
++                 head INTEGER NOT NULL CHECK(head>=0)
++             );",
++        )?;
++        txn.execute(
++            "INSERT INTO record_store_identity VALUES (1,?1,?2,?3,?4,0)",
++            params![
++                self.scope.to_string(),
++                self.log_id.to_string(),
++                FORMAT,
++                self.incarnation.to_string()
++            ],
++        )?;
++        txn.commit()?;
++        sync_directory(slot)
++    }
++
++    fn check_identity(&self, db: &Connection) -> Result<u64> {
++        ensure!(
++            writer_journal_for_display(db),
++            "RecordStore journal schema mismatch"
++        );
++        let mut statement = db.prepare(
++            "SELECT singleton,scope,log_id,format,incarnation,head FROM record_store_identity",
++        )?;
++        let mut rows = statement.query([])?;
++        let row = rows
++            .next()?
++            .ok_or_else(|| anyhow::anyhow!("RecordStore identity missing"))?;
++        let measured = (
++            row.get::<_, i64>(0)?,
++            row.get_ref(1)?.as_str()?,
++            row.get_ref(2)?.as_str()?,
++            row.get_ref(3)?.as_str()?,
++            row.get_ref(4)?.as_str()?,
++        );
++        ensure!(
++            measured
++                == (
++                    1,
++                    self.scope.to_string().as_str(),
++                    self.log_id.to_string().as_str(),
++                    FORMAT,
++                    self.incarnation.to_string().as_str()
++                ),
++            "RecordStore identity mismatch"
++        );
++        let head = u64::try_from(row.get::<_, i64>(5)?)?;
++        ensure!(rows.next()?.is_none(), "multiple RecordStore identities");
++        Ok(head)
++    }
++
++    /// Authenticate the full contiguous prefix in one pinned transaction, even
++    /// after a match. A malformed suffix is never a valid absence or a receipt.
++    fn scan(
++        &self,
++        db: &Connection,
++        operation_id: Uuid,
++    ) -> Result<(u64, Option<(u64, StoredAccepted)>)> {
++        let end = self.check_identity(db)?;
++        ensure!(
++            encoded_rows::max_sequence(db)? == end,
++            "RecordStore committed head differs from journal"
++        );
++        ensure!(
++            end <= MAX_ROWS,
++            "RecordStore log exceeds admitted row limit"
++        );
++        let mut statement =
++            db.prepare("SELECT sequence,record_id,payload FROM journal ORDER BY sequence")?;
++        let mut rows = statement.query([])?;
++        let mut seen = 0_u64;
++        let mut found = None;
++        while let Some(row) = rows.next()? {
++            let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
++            ensure!(
++                sequence == seen + 1 && sequence <= end,
++                "RecordStore sequence is invalid"
++            );
++            let raw_key: &str = row.get_ref(1)?.as_str()?;
++            let key = Uuid::parse_str(raw_key)?;
++            ensure!(
++                !key.is_nil() && key.to_string() == raw_key,
++                "invalid stored operation id"
++            );
++            let bytes = payload_bytes(row, 2)?;
++            ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
++            let record: StoredAccepted = serde_json::from_slice(bytes)?;
++            record.accepted.validate().map_err(anyhow::Error::msg)?;
++            ensure!(
++                record.expected_sequence == seen && serde_json::to_vec(&record)? == bytes,
++                "invalid RecordStore receipt sequence or encoding"
++            );
++            if key == operation_id {
++                ensure!(found.is_none(), "duplicate stored operation id");
++                found = Some((sequence, record));
++            }
++            seen = sequence;
++        }
++        ensure!(seen == end, "incomplete RecordStore prefix");
++        Ok((end, found))
++    }
++
++    pub fn accepted(&self, request: ReadAccepted) -> Result<AcceptedRead> {
++        request.validate().map_err(anyhow::Error::msg)?;
++        let db = encoded_rows::open_pinned(&self.path(false)?)?;
++        let (_, found) = self.scan(&db, request.operation_id)?;
++        Ok(match found {
++            Some((sequence, stored)) => AcceptedRead::VerifiedAccepted {
++                receipt: RecordStoreReceipt {
++                    operation_id: request.operation_id,
++                    sequence,
++                    accepted: stored.accepted,
++                },
++            },
++            None => AcceptedRead::VerifiedAbsent {},
++        })
++    }
++
++    pub fn append_accepted(&self, request: AppendAccepted) -> Result<RecordStoreReceipt> {
++        request.validate().map_err(anyhow::Error::msg)?;
++        self.path(false)?;
++        let _ownership = SessionWriteOwnership::acquire_slot(&self.paths[2])?;
++        let path = self.path(false)?;
++        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
++        self.check_identity(&db)?;
++        encoded_rows::configure_writer(&db)?;
++        let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        let (head, existing) = self.scan(&txn, request.operation_id)?;
++        let requested = StoredAccepted {
++            expected_sequence: request.expected_sequence,
++            accepted: request.accepted,
++        };
++        let bytes = serde_json::to_vec(&requested)?;
++        ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
++        if let Some((sequence, stored)) = existing {
++            ensure!(
++                serde_json::to_vec(&stored)? == bytes,
++                "RecordStore retry conflicts with the original accepted result"
++            );
++            return Ok(RecordStoreReceipt {
++                operation_id: request.operation_id,
++                sequence,
++                accepted: stored.accepted,
++            });
++        }
++        ensure!(
++            requested.expected_sequence == head && head < MAX_ROWS,
++            "RecordStore expected sequence conflict or log limit"
++        );
++        let sequence = head + 1;
++        encoded_rows::insert_next(&txn, sequence, &request.operation_id.to_string(), &bytes)?;
++        ensure!(
++            txn.execute(
++                "UPDATE record_store_identity SET head=?1 WHERE singleton=1 AND head=?2",
++                params![i64::try_from(sequence)?, i64::try_from(head)?]
++            )? == 1,
++            "RecordStore committed head moved"
++        );
++        txn.commit()?;
++        Ok(RecordStoreReceipt {
++            operation_id: request.operation_id,
++            sequence,
++            accepted: requested.accepted,
++        })
++    }
++}
++
++fn private_directory(metadata: &Metadata) -> bool {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        metadata.permissions().mode() & 0o077 == 0
++    }
++    #[cfg(not(unix))]
++    {
++        // Until the launcher has equivalent Windows ACL admission, keep the
++        // private opt-in unavailable rather than guess from a Path alone.
++        let _ = metadata;
++        false
++    }
++}
++
++#[cfg(all(test, unix))]
++#[test]
++fn neither_a_partial_prefix_nor_a_missing_file_is_verified_absence() {
++    use proteus_contracts::record_store::{AggregateResult, LogId};
++
++    let root = tempfile::tempdir().unwrap();
++    use std::os::unix::fs::PermissionsExt;
++    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
++
++    let init = RecordStoreInit {
++        scope: Uuid::from_u128(5),
++        log_id: LogId::from_uuid(Uuid::from_u128(6)),
++        incarnation: Uuid::from_u128(7),
++        format: RecordStoreFormat::SqliteAggregateV1,
++        mode: RecordStoreMode::CreateNew,
++    };
++    let store = RecordStore::bind(root.path(), init).unwrap();
++    let receipt = AggregateCandidate {
++        schema_version: 1,
++        contract: "aggregate/v1".into(),
++        input_sha256: "0".repeat(64),
++        result: AggregateResult {
++            count: 1,
++            sum: 3,
++            min: 3,
++            max: 3,
++        },
++    };
++    let append = |expected_sequence, operation_id| AppendAccepted {
++        operation_id: Uuid::from_u128(operation_id),
++        expected_sequence,
++        accepted: receipt.clone(),
++    };
++    let first = append(0, 9);
++    let read = ReadAccepted {
++        operation_id: first.operation_id,
++    };
++    assert_eq!(
++        store.accepted(read).unwrap(),
++        AcceptedRead::VerifiedAbsent {}
++    );
++    assert_eq!(store.append_accepted(first).unwrap().sequence, 1);
++    assert_eq!(store.append_accepted(append(1, 10)).unwrap().sequence, 2);
++
++    let path = store.path(false).unwrap();
++    let db = Connection::open(&path).unwrap();
++    let payload: Vec<u8> = db
++        .query_row("SELECT payload FROM journal WHERE sequence=2", [], |r| {
++            r.get(0)
++        })
++        .unwrap();
++    // Synthetic corruption in this temporary fixture only.
++    db.execute(
++        "UPDATE journal SET payload=?1 WHERE sequence=2",
++        [b"invalid bytes".as_slice()],
++    )
++    .unwrap();
++    assert!(store.accepted(read).is_err());
++    assert!(
++        store
++            .accepted(ReadAccepted {
++                operation_id: Uuid::from_u128(12)
++            })
++            .is_err()
++    );
++    assert!(store.append_accepted(append(2, 11)).is_err());
++    db.execute("UPDATE journal SET payload=?1 WHERE sequence=2", [payload])
++        .unwrap();
++    db.execute("DELETE FROM journal WHERE sequence=2", [])
++        .unwrap();
++    assert!(store.accepted(read).is_err());
++    assert!(store.append_accepted(append(1, 11)).is_err());
++    drop(db);
++
++    let detached_path = path.with_extension("fixture-moved");
++    fs::rename(&path, &detached_path).unwrap();
++    assert!(store.accepted(read).is_err());
++    assert!(store.append_accepted(append(0, 9)).is_err());
++    assert!(!path.exists());
++}
+diff --git a/storage/session-storage/src/lib.rs b/storage/session-storage/src/lib.rs
+index 96f93a2..445ff3a 100644
+--- a/storage/session-storage/src/lib.rs
++++ b/storage/session-storage/src/lib.rs
+@@ -16,6 +16,8 @@ mod snapshot;
+ mod workspace_dir;
+ 
+ pub use backend::BackendKind;
++#[cfg(feature = "private-record-store")]
++pub use backend::RecordStore;
+ pub use service::StorageService;
+ 
+ #[cfg(test)]
+-- 
+2.56.1
+

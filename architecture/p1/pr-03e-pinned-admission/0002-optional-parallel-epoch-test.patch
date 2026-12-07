@@ -1,0 +1,192 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/snapshot_atomicity.rs b/crates/proteus-core/src/core/runtime/tests/snapshot_atomicity.rs
+index 25eaad6f129fe27fd9df764532162f56ef78533e..308d8106728d9bb562f14c8af5891c3a08a1c241 100644
+--- a/crates/proteus-core/src/core/runtime/tests/snapshot_atomicity.rs
++++ b/crates/proteus-core/src/core/runtime/tests/snapshot_atomicity.rs
+@@ -8,10 +8,11 @@ use tokio::sync::{Mutex, Semaphore};
+ use super::*;
+ use crate::{
+     contracts::{
+-        ApprovalPolicy, EventSink, Model, ModelEventStream, PolicyContext, PolicyVisibilityContext,
+-        Workflow, WorkflowOutput,
++        ApprovalPolicy, EventSink, HookEvent, HookHandler, HookHost, HookInput, HookResponse,
++        HookStepOutcome, Model, ModelEventStream, PolicyContext, PolicyVisibilityContext, Workflow,
++        WorkflowOutput,
+     },
+-    core::SessionConfigSnapshot,
++    core::{JournalEntry, SessionConfigSnapshot, TurnSettlementStatus},
+     domain::{
+         Event, EventEnvelope, ModelRef, PermissionMode, PolicyDecision, ReasoningConfig, ToolCall,
+         ToolSafety, ToolSpec,
+@@ -108,6 +109,7 @@ struct ExecutionObservation {
+ }
+ 
+ struct AtomicityProbeWorkflow {
++    label: &'static str,
+     observations: Arc<Mutex<Vec<ExecutionObservation>>>,
+ }
+ 
+@@ -151,7 +153,18 @@ impl Workflow for AtomicityProbeWorkflow {
+             write_decision,
+             has_late_tool: ctx.execution.tools.spec("late_tool").is_ok(),
+         });
+-        Ok(successful_messages(history, task, "done"))
++        let mut outcome = successful_messages(history, task, self.label);
++        outcome.output = AgentOutput::text(self.label);
++        Ok(outcome)
++    }
++}
++
++struct SettlementProbe;
++
++#[async_trait]
++impl HookHandler for SettlementProbe {
++    async fn invoke(&self, _: HookInput, _: Arc<dyn HookHost>) -> Result<HookResponse> {
++        Ok(HookResponse::Continue)
+     }
+ }
+ 
+@@ -163,6 +176,7 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+     let gate = Arc::new(TurnStartedGate::new());
+     let observations = Arc::new(Mutex::new(Vec::new()));
+     let workflow = Arc::new(AtomicityProbeWorkflow {
++        label: "workflow-a",
+         observations: observations.clone(),
+     });
+     let mut config = AppConfig::default();
+@@ -178,7 +192,8 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+     );
+     {
+         let mut state = runtime.services.execution_state.write().await;
+-        state.registry_mut().workflow = workflow.clone();
++        state.registry_mut().workflow = workflow;
++        state.registry_mut().hooks = vec![("settlement-a".into(), Arc::new(SettlementProbe))];
+         state.registry_mut().policy = Arc::new(AskPolicy);
+         state
+             .registry_mut()
+@@ -223,6 +238,11 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+         .expect("first turn reaches post-admission gate")
+         .forget();
+ 
++    assert!(
++        observations.lock().await.is_empty(),
++        "old workflow not dispatched"
++    );
++
+     let mut next_config = crate::test_model::config();
+     add_probe_tool(&mut next_config, "late_tool");
+     let next_catalog = crate::test_support::module_catalog_for(&next_config);
+@@ -233,7 +253,11 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+         next_catalog,
+     )
+     .expect("next assembly");
+-    next_assembly.registry_mut().workflow = workflow;
++    next_assembly.registry_mut().workflow = Arc::new(AtomicityProbeWorkflow {
++        label: "workflow-b",
++        observations: observations.clone(),
++    });
++    next_assembly.registry_mut().hooks = vec![("settlement-b".into(), Arc::new(SettlementProbe))];
+     next_assembly.registry_mut().policy = Arc::new(AskPolicy);
+     next_assembly
+         .registry_mut()
+@@ -259,12 +283,33 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+         .unwrap();
+     runtime.set_permission_mode(PermissionMode::Plan).await;
+ 
++    // Prove the replacement is already available to a *different* execution
++    // while the admitted turn remains blocked before its Workflow dispatch.
++    let late = tokio::time::timeout(
++        Duration::from_secs(5),
++        runtime.execute_tool(
++            ToolCall::new("late-after-reload", "late_tool", serde_json::json!({})),
++            crate::contracts::CancellationToken::new(),
++        ),
++    )
++    .await
++    .expect("new tool finishes without the old turn making progress")
++    .expect("the new assembly can invoke its process tool");
++    assert!(late.ok);
++    assert_eq!(late.output, "ok");
++    assert!(
++        observations.lock().await.is_empty(),
++        "old workflow still blocked"
++    );
++
+     gate.proceed.add_permits(1);
+-    first
++    let old = first
+         .await
+         .expect("first turn task")
+         .expect("first turn output");
+-    runtime.run("second".to_owned()).await.expect("second turn");
++    assert_eq!(old.text, "workflow-a");
++    let new = runtime.run("second".to_owned()).await.expect("second turn");
++    assert_eq!(new.text, "workflow-b");
+ 
+     let observations = observations.lock().await.clone();
+     assert_eq!(observations.len(), 2);
+@@ -292,20 +337,57 @@ async fn admitted_turn_freezes_registry_and_effective_settings_until_settlement(
+     ));
+     assert!(observations[1].has_late_tool);
+ 
+-    let opened = runtime
++    let records = runtime
+         .session
+         .session_store
+         .as_ref()
+         .expect("session store")
+         .load_records()
+-        .expect("journal records")
+-        .into_iter()
+-        .filter_map(|record| match record.entry {
+-            crate::core::JournalEntry::TurnOpened(opened) => Some(opened),
+-            _ => None,
+-        })
+-        .collect::<Vec<_>>();
++        .expect("journal records");
++    let mut opened = Vec::new();
++    let mut settlement_hooks = Vec::new();
++    let mut settled = Vec::new();
++    for record in &records {
++        match &record.entry {
++            JournalEntry::TurnOpened(input) => opened.push((record, input)),
++            JournalEntry::HookInvoked(trace)
++                if matches!(&trace.input.event, HookEvent::TurnSettled { .. }) =>
++            {
++                settlement_hooks.push((record, trace));
++            }
++            JournalEntry::TurnSettled(output) => settled.push((record, output)),
++            _ => {}
++        }
++    }
+     assert_eq!(opened.len(), 2);
++    assert_eq!(settlement_hooks.len(), 2);
++    assert_eq!(settled.len(), 2);
++    for (index, (expected_hook, expected_output)) in [
++        ("settlement-a", "workflow-a"),
++        ("settlement-b", "workflow-b"),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let (opening, _) = opened[index];
++        let (hook, trace) = settlement_hooks[index];
++        let (terminal, outcome) = settled[index];
++        assert_eq!(opening.turn_id, hook.turn_id);
++        assert_eq!(opening.turn_id, terminal.turn_id);
++        assert!(opening.execution_id.is_some());
++        assert_eq!(opening.execution_id, hook.execution_id);
++        assert!(opening.session_seq < hook.session_seq);
++        assert!(hook.session_seq < terminal.session_seq);
++        assert_eq!(trace.steps.len(), 1);
++        assert_eq!(trace.steps[0].module_id, expected_hook);
++        assert!(matches!(
++            &trace.steps[0].outcome,
++            HookStepOutcome::Accepted { .. }
++        ));
++        assert_eq!(outcome.status, TurnSettlementStatus::Success);
++        assert_eq!(outcome.output.as_ref().unwrap().text, expected_output);
++    }
++    let opened: Vec<_> = opened.into_iter().map(|(_, input)| input).collect();
+     assert_eq!(opened[0].intent, observations[0].intent);
+     assert_eq!(opened[1].intent, None);
+     assert_eq!(opened[0].module_epoch, 0);

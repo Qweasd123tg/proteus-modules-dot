@@ -1,0 +1,1023 @@
+diff --git a/storage/record-store/src/lib.rs b/storage/record-store/src/lib.rs
+index a2f71c8..c30ab2c 100644
+--- a/storage/record-store/src/lib.rs
++++ b/storage/record-store/src/lib.rs
+@@ -12,6 +12,9 @@ pub mod object_io;
+ pub mod sealed_jsonl;
+ #[cfg(feature = "sqlite-row-io")]
+ pub mod sqlite_rows;
++#[cfg(all(feature = "object-io", feature = "sqlite-row-io"))]
++#[doc(hidden)]
++pub mod sqlite_stage;
+ pub use lease::{SlotWriterLease, ownership_path};
+ 
+ pub fn sync_directory(path: &Path) -> Result<()> {
+diff --git a/storage/record-store/src/sqlite_stage.rs b/storage/record-store/src/sqlite_stage.rs
+new file mode 100644
+index 0000000..ca6d62e
+--- /dev/null
++++ b/storage/record-store/src/sqlite_stage.rs
+@@ -0,0 +1,307 @@
++//! Offline proof of an opaque conversation carrier using the shared physical rows.
++//! The selected launcher supplies the source identity. This never discovers or
++//! opens a live session, resumes writes, or activates the destination.
++
++use std::{
++    fs::{self, OpenOptions},
++    io::ErrorKind,
++    path::Path,
++};
++
++use anyhow::{Context, Result, ensure};
++use ring::digest::{self, SHA256};
++use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
++use uuid::Uuid;
++
++use crate::{
++    object_io::digest_hex,
++    sqlite_rows::{self, PrefixRows, PrefixStatus},
++    sync_directory,
++};
++
++const STAGE_FORMAT: &str = "sqlite-conversation-stage/v0";
++const MAX_MANIFEST_BYTES: usize = 1 << 20;
++const MAX_ROW_BYTES: usize = 65 << 20;
++const MAX_STAGE_BYTES: usize = 256 << 20;
++const MAX_ROWS: u64 = 1 << 20;
++const MANIFEST_SCHEMA: &str = "CREATE TABLE stage_manifest (
++    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
++    format TEXT NOT NULL, scope TEXT NOT NULL, log_id TEXT NOT NULL,
++    incarnation TEXT NOT NULL, source_manifest BLOB NOT NULL,
++    row_count INTEGER NOT NULL CHECK(row_count>=0), seal_sha256 TEXT NOT NULL
++)";
++
++pub struct StageIdentity<'a> {
++    pub scope: &'a str,
++    pub log_id: &'a str,
++    pub incarnation: &'a str,
++    pub source_manifest: &'a [u8],
++}
++
++pub struct StageRecord<'a> {
++    pub key: &'a str,
++    pub body: &'a [u8],
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct StageReceipt {
++    pub rows: u64,
++    pub seal_sha256: String,
++}
++
++/// Write once to a fresh file in an existing private staging directory. Rolls
++/// back uncommitted rows on error and never deletes or reuses that destination.
++pub fn write_stage<'a>(
++    path: &Path,
++    id: &StageIdentity<'_>,
++    records: impl IntoIterator<Item = StageRecord<'a>>,
++) -> Result<StageReceipt> {
++    let mut scan = Seal::new(id)?;
++    let parent = private_parent(path)?;
++    refuse_sidecars(path)?;
++    let mut create = OpenOptions::new();
++    create.create_new(true).write(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        create.mode(0o600);
++    }
++    let file = create.open(path).context("reserve new SQLite stage")?;
++    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
++    // The offline artifact is one independently readable file. Unlike the
++    // legacy/live SQLite writer, its transient rollback journal cannot survive
++    // a successful staging commit or accompany a cold read.
++    db.execute_batch(
++        "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
++    )?;
++    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++    tx.execute_batch(sqlite_rows::WRITER_JOURNAL_SCHEMA)?;
++    tx.execute_batch(MANIFEST_SCHEMA)?;
++    for row in records {
++        let seq = scan.rows + 1;
++        scan.push(seq, row.key, row.body)?;
++        sqlite_rows::insert_next(&tx, seq, row.key, row.body)?;
++    }
++    let receipt = scan.finish();
++    tx.execute(
++        "INSERT INTO stage_manifest (singleton,format,scope,log_id,incarnation,source_manifest,row_count,seal_sha256)
++         VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
++        params![
++            STAGE_FORMAT,
++            id.scope,
++            id.log_id,
++            id.incarnation,
++            id.source_manifest,
++            i64::try_from(receipt.rows)?,
++            receipt.seal_sha256,
++        ],
++    )?;
++    tx.commit()?;
++    db.close().map_err(|(_, error)| error)?;
++    refuse_sidecars(path)?;
++    file.sync_all()?;
++    sync_directory(parent)?;
++    Ok(receipt)
++}
++
++/// Verify the exact expected identity, manifest and ordered content in one
++/// read-only snapshot. A visitor may stage provisional observations; it must
++/// not act on or publish them unless this function returns successfully.
++pub fn verify_stage(
++    path: &Path,
++    id: &StageIdentity<'_>,
++    expected_seal_sha256: &str,
++    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
++) -> Result<StageReceipt> {
++    let mut scan = Seal::new(id)?;
++    private_parent(path)?;
++    require_regular_file(path)?;
++    refuse_sidecars(path)?;
++    ensure!(
++        expected_seal_sha256.len() == 64
++            && expected_seal_sha256
++                .bytes()
++                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
++        "invalid expected stage seal"
++    );
++    let db = sqlite_rows::open_pinned(path)?;
++    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
++    ensure!(
++        sqlite_rows::is_writer_journal(&db)
++            && db.query_row(
++                "SELECT count(*) FROM main.sqlite_schema
++                 WHERE type='table' AND name='stage_manifest' AND rootpage>0 AND sql=?1",
++                [MANIFEST_SCHEMA],
++                |row| row.get::<_, i64>(0),
++            )? == 1,
++        "incorrect SQLite stage schema"
++    );
++    let head = db.query_row(
++        "SELECT format,scope,log_id,incarnation,source_manifest,row_count,seal_sha256
++         FROM main.stage_manifest WHERE singleton=1",
++        [],
++        |row| {
++            let matches = row.get_ref(0)?.as_str()? == STAGE_FORMAT
++                && row.get_ref(1)?.as_str()? == id.scope
++                && row.get_ref(2)?.as_str()? == id.log_id
++                && row.get_ref(3)?.as_str()? == id.incarnation
++                && sqlite_rows::payload_bytes(row, 4)? == id.source_manifest
++                && row.get_ref(6)?.as_str()? == expected_seal_sha256;
++            Ok((matches, row.get::<_, i64>(5)?))
++        },
++    )?;
++    let (matches, head) = head;
++    let head = u64::try_from(head).context("negative SQLite stage row count")?;
++    ensure!(
++        matches && head <= MAX_ROWS,
++        "SQLite stage manifest mismatch"
++    );
++    ensure!(
++        sqlite_rows::visit_strict_prefix(&db, head, PrefixRows::AllWithKey, |seq, row| {
++            let key = row.get_ref(1)?.as_str()?;
++            let body = sqlite_rows::payload_bytes(row, 2)?;
++            scan.push(seq, key, body)?;
++            visit(seq, key, body)
++        })? == PrefixStatus::Complete,
++        "incomplete or noncontiguous SQLite stage"
++    );
++    let observed = scan.finish();
++    ensure!(
++        observed.seal_sha256 == expected_seal_sha256,
++        "SQLite stage content seal mismatch"
++    );
++    refuse_sidecars(path)?;
++    Ok(observed)
++}
++
++fn canonical_uuid(text: &str) -> bool {
++    Uuid::parse_str(text).is_ok_and(|id| {
++        !id.is_nil() && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text
++    })
++}
++
++struct Seal {
++    hash: digest::Context,
++    rows: u64,
++    bytes: usize,
++}
++
++impl Seal {
++    fn new(id: &StageIdentity<'_>) -> Result<Self> {
++        ensure!(
++            [id.scope, id.log_id, id.incarnation]
++                .into_iter()
++                .all(canonical_uuid),
++            "noncanonical SQLite stage identity"
++        );
++        ensure!(
++            !id.source_manifest.is_empty() && id.source_manifest.len() <= MAX_MANIFEST_BYTES,
++            "SQLite stage source manifest outside byte budget"
++        );
++        let mut hash = digest::Context::new(&SHA256);
++        hash.update(b"proteus-record-store\0");
++        for field in [
++            STAGE_FORMAT.as_bytes(),
++            id.scope.as_bytes(),
++            id.log_id.as_bytes(),
++            id.incarnation.as_bytes(),
++            id.source_manifest,
++        ] {
++            digest_field(&mut hash, field);
++        }
++        Ok(Self {
++            hash,
++            rows: 0,
++            bytes: 0,
++        })
++    }
++
++    fn push(&mut self, seq: u64, key: &str, body: &[u8]) -> Result<()> {
++        ensure!(
++            seq == self.rows + 1 && seq <= MAX_ROWS && canonical_uuid(key),
++            "invalid SQLite stage record identity or ordinal"
++        );
++        ensure!(
++            !body.is_empty() && body.len() <= MAX_ROW_BYTES,
++            "SQLite stage row outside byte budget"
++        );
++        self.bytes = self
++            .bytes
++            .checked_add(body.len())
++            .filter(|&bytes| bytes <= MAX_STAGE_BYTES)
++            .context("SQLite stage payload exceeds aggregate byte budget")?;
++        self.hash.update(&[1]);
++        self.hash.update(&seq.to_be_bytes());
++        digest_field(&mut self.hash, key.as_bytes());
++        digest_field(&mut self.hash, body);
++        self.rows = seq;
++        Ok(())
++    }
++
++    fn finish(mut self) -> StageReceipt {
++        self.hash.update(&[0]);
++        self.hash.update(&self.rows.to_be_bytes());
++        StageReceipt {
++            rows: self.rows,
++            seal_sha256: digest_hex(self.hash.finish()),
++        }
++    }
++}
++
++fn digest_field(hash: &mut digest::Context, bytes: &[u8]) {
++    hash.update(&(bytes.len() as u64).to_be_bytes());
++    hash.update(bytes);
++}
++
++fn private_parent(path: &Path) -> Result<&Path> {
++    let parent = path.parent().context("missing SQLite stage directory")?;
++    let metadata = fs::symlink_metadata(parent)?;
++    #[cfg(unix)]
++    let private = {
++        use std::os::unix::fs::PermissionsExt;
++        metadata.permissions().mode() & 0o077 == 0
++    };
++    #[cfg(not(unix))]
++    let private = false;
++    ensure!(
++        path.is_absolute()
++            && path.file_name().is_some()
++            && metadata.is_dir()
++            && private
++            && parent == parent.canonicalize()?,
++        "SQLite stage needs an absolute path in a canonical private directory"
++    );
++    Ok(parent)
++}
++
++fn require_regular_file(path: &Path) -> Result<()> {
++    let metadata = fs::symlink_metadata(path)?;
++    #[cfg(unix)]
++    let single_link = {
++        use std::os::unix::fs::MetadataExt;
++        metadata.nlink() == 1
++    };
++    #[cfg(not(unix))]
++    let single_link = false;
++    ensure!(
++        metadata.is_file() && single_link,
++        "SQLite stage is not a regular single-linked file"
++    );
++    Ok(())
++}
++
++fn refuse_sidecars(path: &Path) -> Result<()> {
++    for suffix in ["-journal", "-wal", "-shm"] {
++        let mut name = path.as_os_str().to_os_string();
++        name.push(suffix);
++        match fs::symlink_metadata(Path::new(&name)) {
++            Err(error) if error.kind() == ErrorKind::NotFound => {}
++            Err(error) => return Err(error.into()),
++            Ok(_) => anyhow::bail!("SQLite stage has an unexpected sidecar {suffix}"),
++        }
++    }
++    Ok(())
++}
++
++#[cfg(all(test, unix))]
++mod tests;
+diff --git a/storage/record-store/src/sqlite_stage/tests.rs b/storage/record-store/src/sqlite_stage/tests.rs
+new file mode 100644
+index 0000000..ddf3161
+--- /dev/null
++++ b/storage/record-store/src/sqlite_stage/tests.rs
+@@ -0,0 +1,148 @@
++use std::os::unix::fs::PermissionsExt;
++
++use super::*;
++
++fn private_tempdir() -> tempfile::TempDir {
++    tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()
++        .unwrap()
++}
++
++const SCOPE: &str = "00000000-0000-0000-0000-000000000001";
++const LOG: &str = "00000000-0000-0000-0000-000000000002";
++const GENERATION: &str = "00000000-0000-0000-0000-000000000003";
++const OTHER: &str = "00000000-0000-0000-0000-000000000004";
++
++fn identity() -> StageIdentity<'static> {
++    StageIdentity {
++        scope: SCOPE,
++        log_id: LOG,
++        incarnation: GENERATION,
++        source_manifest: br#"{"revision":12,"format":"synthetic"}"#,
++    }
++}
++
++#[test]
++fn dense_cold_opaque_rows_survive_without_sidecars() {
++    let dir = private_tempdir();
++    let path = dir.path().join("records.sqlite");
++    let first = [0xf0, 0x00, 0x42];
++    let large = vec![0xa0; 8192];
++    let id = identity();
++    let receipt = write_stage(
++        &path,
++        &id,
++        [
++            StageRecord {
++                key: SCOPE,
++                body: &first,
++            },
++            StageRecord {
++                key: OTHER,
++                body: &large,
++            },
++        ],
++    )
++    .unwrap();
++    assert_eq!(receipt.rows, 2);
++    let before = fs::read(&path).unwrap();
++    let mut rows = Vec::new();
++    let cold = verify_stage(&path, &id, &receipt.seal_sha256, |seq, key, body| {
++        rows.push((seq, key.to_owned(), body.to_vec()));
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(receipt, cold);
++    assert_eq!(
++        rows,
++        [
++            (1, SCOPE.to_owned(), first.to_vec()),
++            (2, OTHER.to_owned(), large)
++        ]
++    );
++    assert_eq!(fs::read(&path).unwrap(), before);
++    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
++}
++
++#[test]
++fn cold_read_rejects_foreign_expected_identity_or_seal_before_rows() {
++    let dir = private_tempdir();
++    let path = dir.path().join("records.sqlite");
++    let id = identity();
++    let row = [StageRecord {
++        key: OTHER,
++        body: b"record",
++    }];
++    let receipt = write_stage(&path, &id, row).unwrap();
++    let mut foreign = identity();
++    foreign.incarnation = OTHER;
++    assert!(verify_stage(&path, &foreign, &receipt.seal_sha256, |_, _, _| panic!()).is_err());
++    foreign = identity();
++    foreign.source_manifest = br#"{"revision":13}"#;
++    assert!(verify_stage(&path, &foreign, &receipt.seal_sha256, |_, _, _| panic!()).is_err());
++    assert!(verify_stage(&path, &id, &"0".repeat(64), |_, _, _| panic!()).is_err());
++}
++
++#[test]
++fn tampered_body_and_extra_or_missing_rows_are_rejected() {
++    for update in [
++        "UPDATE journal SET payload=x'AB' WHERE sequence=1",
++        "DELETE FROM journal WHERE sequence=1",
++        "INSERT INTO journal VALUES (2, '00000000-0000-0000-0000-000000000001', x'FF')",
++    ] {
++        let dir = private_tempdir();
++        let path = dir.path().join("records.sqlite");
++        let id = identity();
++        let row = [StageRecord {
++            key: OTHER,
++            body: b"record",
++        }];
++        let receipt = write_stage(&path, &id, row).unwrap();
++        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
++            .unwrap()
++            .execute_batch(update)
++            .unwrap();
++        assert!(verify_stage(&path, &id, &receipt.seal_sha256, |_, _, _| Ok(())).is_err());
++    }
++}
++
++#[test]
++fn failed_second_row_rolls_back_rows_and_seal_and_does_not_enable_reuse() {
++    let dir = private_tempdir();
++    let path = dir.path().join("records.sqlite");
++    let id = identity();
++    let row = || StageRecord {
++        key: OTHER,
++        body: b"record",
++    };
++    assert!(write_stage(&path, &id, [row(), row()]).is_err());
++    let db = sqlite_rows::open_pinned(&path).unwrap();
++    let objects: i64 = db
++        .query_row("SELECT count(*) FROM main.sqlite_schema", [], |row| {
++            row.get(0)
++        })
++        .unwrap();
++    assert_eq!(objects, 0);
++    assert!(verify_stage(&path, &id, &"0".repeat(64), |_, _, _| panic!()).is_err());
++    assert!(write_stage(&path, &id, [row()]).is_err());
++}
++
++#[test]
++fn unexpected_sidecar_is_never_used_removed_or_overwritten() {
++    let dir = private_tempdir();
++    let path = dir.path().join("records.sqlite");
++    let sidecar = dir.path().join("records.sqlite-wal");
++    let id = identity();
++    fs::write(&sidecar, b"retained").unwrap();
++    assert!(write_stage(&path, &id, []).is_err());
++    assert!(!path.exists());
++    assert_eq!(fs::read(&sidecar).unwrap(), b"retained");
++
++    let other = dir.path().join("other.sqlite");
++    let receipt = write_stage(&other, &id, []).unwrap();
++    let sidecar = dir.path().join("other.sqlite-journal");
++    fs::write(&sidecar, b"retained").unwrap();
++    assert!(verify_stage(&other, &id, &receipt.seal_sha256, |_, _, _| panic!()).is_err());
++    assert_eq!(fs::read(&sidecar).unwrap(), b"retained");
++}
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index 238d323..ac66798 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -1,6 +1,9 @@
+ //! Private conversion boundary; this does not register a storage request.
+ use super::*;
++use proteus_contracts::contracts::session_storage::StorageResumeState;
+ 
++#[cfg(unix)]
++mod base;
+ mod receipt;
+ 
+ /// Stable coordinates observed while acquiring this exact slot. A temporary
+@@ -19,6 +22,7 @@ pub(crate) struct FencedLegacySource {
+     slot: PathBuf,
+     kind: BackendKind,
+     origin: FencedOrigin,
++    resume: StorageResumeState,
+     _ownership: SessionWriteOwnership,
+ }
+ 
+@@ -63,7 +67,7 @@ impl StorageService {
+         let (source, fold) =
+             self.kind
+                 .replay_with_boundary(&key.path, id, None, |fold: &mut Fold, record, _| {
+-                    fold.apply_validated(id, record)
++                    fold.apply(id, record)
+                 })?;
+         if matches!(self.kind, BackendKind::Jsonl) {
+             ensure!(
+@@ -84,6 +88,7 @@ impl StorageService {
+                 revision: fold.revision(),
+                 content_sha256: source.fingerprint().to_owned(),
+             },
++            resume: fold.into_resume(id),
+             _ownership: ownership,
+         })
+     }
+diff --git a/storage/session-storage/src/service/handoff/base.rs b/storage/session-storage/src/service/handoff/base.rs
+new file mode 100644
+index 0000000..d3a88b6
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/base.rs
+@@ -0,0 +1,199 @@
++//! Private, write-once resume projection. Not a journal, a cutover marker,
++//! or a replacement for ordinary writable conversation storage.
++use super::FencedLegacySource;
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::contracts::session_storage::{StorageResumeState, StorageRevision};
++use record_store::sqlite_stage::{StageIdentity, StageRecord, verify_stage, write_stage};
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::BTreeMap,
++    path::{Component, Path},
++};
++use uuid::Uuid;
++
++const BASE_FILENAME: &str = "resume-base.sqlite";
++// Artifact namespace only; the log ID and incarnation below come from the
++// stock session locator and released writer generation respectively.
++const BASE_SCOPE: &str = "e938ffbc-11a7-44fe-8154-007e91778f99";
++// This prototype materializes one sealed packet. Large projections are not
++// silently truncated or subjected to this limit on the normal storage path.
++const MAX_BASE_BYTES: usize = 64 << 20;
++
++pub(super) struct ResumeBasePin {
++    session_id: Uuid,
++    revision: StorageRevision,
++    generation: Uuid,
++    manifest: Vec<u8>,
++    seal: String,
++}
++
++pub(super) struct ResumeBase {
++    pub(super) state: StorageResumeState,
++    auxiliary: BTreeMap<String, Vec<u8>>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct AuxiliaryHeader<'a> {
++    // Owned strings are needed when JSON escapes occur in a legitimate path.
++    name: std::borrow::Cow<'a, str>,
++    sha256: std::borrow::Cow<'a, str>,
++}
++
++fn relative_key(path: &Path) -> Result<&str> {
++    let name = path
++        .to_str()
++        .context("resume base needs UTF-8 auxiliary keys")?;
++    ensure!(
++        !name.is_empty()
++            && path
++                .components()
++                .all(|part| matches!(part, Component::Normal(_))),
++        "invalid resume base auxiliary key"
++    );
++    Ok(name)
++}
++
++fn row_key(seq: u64) -> String {
++    // The physical row API uses UUID keys. These are private ordinals, not
++    // message IDs, record IDs or a new identity for the source session.
++    Uuid::from_u128(u128::from(seq)).to_string()
++}
++
++impl FencedLegacySource {
++    pub(super) fn stage_resume_base(&self, destination: &Path) -> Result<ResumeBasePin> {
++        let destination_is_separate = !destination
++            .canonicalize()?
++            .starts_with(self.slot.canonicalize()?);
++        ensure!(
++            destination_is_separate,
++            "destination must be outside the donor slot"
++        );
++        let inventory = self.auxiliary_inventory()?;
++        let state_len = crate::io::compact_json_len(&self.resume)?;
++        let mut remaining = MAX_BASE_BYTES
++            .checked_sub(state_len)
++            .context("resume base too large")?;
++        // Preflight the complete packet before retaining any verified file
++        // bodies. Also account for headers of empty files.
++        let mut rows = BTreeMap::new();
++        for (path, file) in &inventory.files {
++            let name = relative_key(path)?;
++            let mut header = serde_json::to_vec(&AuxiliaryHeader {
++                name: name.into(),
++                sha256: file.sha256.as_str().into(),
++            })?;
++            header.push(b'\n');
++            remaining = remaining
++                .checked_sub(header.len())
++                .and_then(|left| left.checked_sub(usize::try_from(file.bytes).ok()?))
++                .context("resume base too large")?;
++            rows.insert(name.to_owned(), header);
++        }
++        inventory.visit_verified_files(|path, _, data| {
++            rows.get_mut(relative_key(path)?)
++                .context("unknown auxiliary entry")?
++                .extend_from_slice(data);
++            Ok(())
++        })?;
++        let origin = &self.origin;
++        let manifest = serde_json::to_vec(&(
++            "storage-resume-and-aux/v0",
++            &origin.session,
++            origin.generation,
++            origin.revision,
++            &origin.content_sha256,
++        ))?;
++        let state = serde_json::to_vec(&self.resume)?;
++        let keys: Vec<_> = (1..=1 + rows.len() as u64).map(row_key).collect();
++        let session_id = origin.session.session_id;
++        let generation = origin.generation;
++        let receipt = write_stage(
++            &destination.join(BASE_FILENAME),
++            &StageIdentity {
++                scope: BASE_SCOPE,
++                log_id: &session_id.to_string(),
++                incarnation: &generation.to_string(),
++                source_manifest: &manifest,
++            },
++            keys.iter()
++                .zip(std::iter::once(&state).chain(rows.values()))
++                .map(|(key, body)| StageRecord { key, body }),
++        )?;
++        Ok(ResumeBasePin {
++            session_id,
++            generation,
++            revision: origin.revision,
++            manifest,
++            seal: receipt.seal_sha256,
++        })
++    }
++}
++
++impl ResumeBasePin {
++    /// The expected seal and manifest are furnished by the fence owner.
++    /// Never derive them from the file being checked or reopen the old root.
++    pub(super) fn open(&self, destination: &Path) -> Result<ResumeBase> {
++        let mut state = None;
++        let mut auxiliary = BTreeMap::new();
++        let mut remaining = MAX_BASE_BYTES;
++        verify_stage(
++            &destination.join(BASE_FILENAME),
++            &StageIdentity {
++                scope: BASE_SCOPE,
++                log_id: &self.session_id.to_string(),
++                incarnation: &self.generation.to_string(),
++                source_manifest: &self.manifest,
++            },
++            &self.seal,
++            |seq, key, body| {
++                remaining = remaining
++                    .checked_sub(body.len())
++                    .context("resume base too large")?;
++                ensure!(key == row_key(seq), "unexpected resume base row");
++                if seq == 1 {
++                    let projection: StorageResumeState = serde_json::from_slice(body)?;
++                    ensure!(
++                        projection.usage.session_id == self.session_id
++                            && projection.conversation.revision == self.revision,
++                        "resume projection does not match verified origin"
++                    );
++                    state = Some(projection);
++                } else {
++                    let sep = body
++                        .iter()
++                        .position(|&b| b == b'\n')
++                        .context("missing auxiliary header")?;
++                    let header: AuxiliaryHeader<'_> = serde_json::from_slice(&body[..sep])?;
++                    relative_key(Path::new(header.name.as_ref()))?;
++                    let data = &body[sep + 1..];
++                    ensure!(
++                        crate::io::sha256_hex(data) == header.sha256.as_ref(),
++                        "auxiliary fingerprint mismatch"
++                    );
++                    ensure!(
++                        auxiliary
++                            .insert(header.name.into_owned(), data.to_owned())
++                            .is_none(),
++                        "duplicate auxiliary key"
++                    );
++                }
++                Ok(())
++            },
++        )?;
++        Ok(ResumeBase {
++            state: state.context("missing resume projection")?,
++            auxiliary,
++        })
++    }
++}
++
++impl ResumeBase {
++    /// Logical key lookup only. No extraction to paths on the filesystem.
++    pub(super) fn auxiliary(&self, path: &Path) -> Result<Option<Vec<u8>>> {
++        Ok(self.auxiliary.get(relative_key(path)?).cloned())
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests;
+diff --git a/storage/session-storage/src/service/handoff/base/tests.rs b/storage/session-storage/src/service/handoff/base/tests.rs
+new file mode 100644
+index 0000000..342888b
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/base/tests.rs
+@@ -0,0 +1,131 @@
++use crate::{
++    StorageService,
++    io::sha256_hex,
++    tests::{Fixture, backends, text},
++};
++use proteus_contracts::contracts::session_storage::{
++    SessionStorageRequest as Req, SessionStorageResponse as Res,
++};
++use std::{collections::BTreeMap, fs, path::Path};
++use uuid::Uuid;
++
++#[test]
++fn sealed_base_cold_opens_history_and_settings_without_donor_root() {
++    for kind in backends() {
++        let mut donor = Fixture::new(kind);
++        let messages = [text("earlier history"), text("later history")];
++        for message in &messages {
++            donor.append(vec![message.clone()]);
++        }
++        let session = donor.descriptor.session.clone();
++        let settings_key = "config_snapshot.json";
++        let operation = Uuid::new_v4();
++        let settings = serde_json::json!({"profile": "изолированный", "theme": "dark"});
++        let Res::Metadata {
++            document: Some(written),
++        } = donor
++            .service
++            .execute(Req::CompareExchangeMetadata {
++                lease: donor.lease.clone(),
++                operation_id: operation,
++                key: settings_key.into(),
++                expected_etag: None,
++                value: Some(settings.clone()),
++            })
++            .unwrap()
++        else {
++            panic!("stock metadata write");
++        };
++        assert_eq!(written.value, settings);
++        let Res::Resumed { state: expected } = donor
++            .service
++            .execute(Req::Resume {
++                lease: donor.lease.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock resume");
++        };
++        assert_eq!(expected.conversation.messages.as_slice(), &messages);
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot { session })
++            .unwrap()
++        else {
++            panic!("stock snapshot");
++        };
++        assert_eq!(snapshot.revision, expected.conversation.revision);
++        let generation = donor.lease.generation;
++        assert!(matches!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        ));
++        assert!(matches!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        ));
++        drop(donor.service);
++
++        // The receiver and the parked donor live outside each other's roots.
++        // Both and the input belong exclusively to this test.
++        let parent = donor.root.path().parent().unwrap();
++        let destination = tempfile::Builder::new()
++            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
++            .tempdir_in(parent)
++            .unwrap();
++        let destination_path = destination.path().canonicalize().unwrap();
++        let parking = tempfile::tempdir_in(parent).unwrap();
++        let (pin, expected_files) = {
++            let service = StorageService::new(kind);
++            let guard = service.fence_legacy_source(generation, &snapshot).unwrap();
++            let inventory = guard.auxiliary_inventory().unwrap();
++            let files: BTreeMap<_, _> = inventory
++                .files
++                .into_iter()
++                .map(|(rel, info)| {
++                    let bytes = fs::read(guard.session_dir().join(&rel)).unwrap();
++                    assert_eq!(bytes.len() as u64, info.bytes);
++                    assert_eq!(sha256_hex(&bytes), info.sha256);
++                    (rel, (info.sha256, bytes))
++                })
++                .collect();
++            (guard.stage_resume_base(&destination_path).unwrap(), files)
++        };
++        fs::rename(donor.root.path(), parking.path().join("offline")).unwrap();
++        assert!(!donor.root.path().try_exists().unwrap());
++
++        // This must be a fresh receiver read, not the donor's in-memory fold.
++        let base = pin.open(&destination_path).unwrap();
++        assert_eq!(base.state, expected);
++        for (rel, (expected_hash, bytes)) in &expected_files {
++            let restored = base.auxiliary(rel.as_path()).unwrap().unwrap();
++            assert_eq!(sha256_hex(&restored), *expected_hash, "{rel:?}");
++            assert_eq!(&restored, bytes, "{rel:?}");
++        }
++        assert!(expected_files.contains_key(Path::new("session.json")));
++        let ledger = base
++            .auxiliary(Path::new(".storage-metadata.json"))
++            .unwrap()
++            .unwrap();
++        let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
++        let doc = &ledger["documents"][settings_key];
++        assert_eq!(doc["etag"].as_str(), Some(written.etag.as_str()));
++        assert_eq!(&ledger["receipts"][operation.to_string()]["document"], doc);
++        let hash = doc["object_sha256"].as_str().unwrap();
++        let object = Path::new(".metadata-objects").join(format!("{hash}.json"));
++        let bytes = base.auxiliary(&object).unwrap().unwrap();
++        assert_eq!(sha256_hex(&bytes), hash);
++        assert_eq!(
++            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
++            settings
++        );
++    }
++}
+diff --git a/storage/session-storage/src/service/handoff/receipt.rs b/storage/session-storage/src/service/handoff/receipt.rs
+index 42f6eaa..5d67679 100644
+--- a/storage/session-storage/src/service/handoff/receipt.rs
++++ b/storage/session-storage/src/service/handoff/receipt.rs
+@@ -28,13 +28,64 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
+ 
+ impl FencedLegacySource {
+     pub(super) fn auxiliary_inventory(&self) -> Result<AuxiliaryInventory<'_>> {
++        let mut files = BTreeMap::new();
++        let mut remaining = MAX_BYTES;
++        let mut buf = [0; 16 * 1024];
++        self.walk_auxiliary_files(|relative, path| {
++            let mut file = File::open(path)?;
++            let meta = file.metadata()?;
++            ensure!(meta.is_file(), "source inventory entry changed");
++            let bytes = meta.len();
++            ensure!(bytes <= remaining, "source inventory byte budget exceeded");
++            let mut hash = Context::new(&SHA256);
++            let mut read = 0;
++            loop {
++                let n = file.read(&mut buf)?;
++                if n == 0 {
++                    break;
++                }
++                read += n as u64;
++                ensure!(
++                    read <= bytes,
++                    "source inventory file grew during inspection"
++                );
++                hash.update(&buf[..n]);
++            }
++            ensure!(
++                read == bytes,
++                "source inventory file shortened during inspection"
++            );
++            remaining -= read;
++            ensure!(
++                files
++                    .insert(
++                        relative,
++                        AuxiliaryFile {
++                            bytes,
++                            sha256: crate::io::digest_hex(hash.finish()),
++                        }
++                    )
++                    .is_none(),
++                "duplicate source inventory entry"
++            );
++            Ok(())
++        })?;
++        Ok(AuxiliaryInventory {
++            source: self,
++            files,
++        })
++    }
++
++    // Derive names only from directory entries under the held stock writer
++    // fence. Neither the inventory nor the copy visitor supplies input paths.
++    fn walk_auxiliary_files(
++        &self,
++        mut visit: impl FnMut(PathBuf, &Path) -> Result<()>,
++    ) -> Result<()> {
+         let root = self.session_dir();
+         let journal = self.kind.description_path(root);
+         let mut dirs = vec![PathBuf::new()];
+-        let mut files = BTreeMap::new();
+         let mut entries = 0;
+-        let mut remaining = MAX_BYTES;
+-        let mut buf = [0; 16 * 1024];
+         while let Some(dir) = dirs.pop() {
+             for entry in fs::read_dir(root.join(&dir))? {
+                 let entry = entry?;
+@@ -50,46 +101,51 @@ impl FencedLegacySource {
+                     continue;
+                 }
+                 ensure!(ty.is_file(), "unsupported source inventory entry");
+-                if entry.path() == journal || disposable(&relative) {
+-                    continue;
++                let path = entry.path();
++                if path != journal && !disposable(&relative) {
++                    visit(relative, &path)?;
+                 }
+-                let mut file = File::open(entry.path())?;
+-                let meta = file.metadata()?;
+-                ensure!(meta.is_file(), "source inventory entry changed");
+-                let bytes = meta.len();
+-                ensure!(bytes <= remaining, "source inventory byte budget exceeded");
+-                let mut hash = Context::new(&SHA256);
+-                let mut read = 0;
+-                loop {
+-                    let n = file.read(&mut buf)?;
+-                    if n == 0 {
+-                        break;
+-                    }
+-                    read += n as u64;
+-                    ensure!(
+-                        read <= bytes,
+-                        "source inventory file grew during inspection"
+-                    );
+-                    hash.update(&buf[..n]);
+-                }
+-                ensure!(
+-                    read == bytes,
+-                    "source inventory file shortened during inspection"
+-                );
+-                remaining -= read;
+-                files.insert(
+-                    relative,
+-                    AuxiliaryFile {
+-                        bytes,
+-                        sha256: crate::io::digest_hex(hash.finish()),
+-                    },
+-                );
+             }
+         }
+-        Ok(AuxiliaryInventory {
+-            source: self,
+-            files,
+-        })
++        Ok(())
++    }
++}
++
++impl AuxiliaryInventory<'_> {
++    /// Deliver one verified byte slice at a time, with no path-taking public
++    /// reader. The consumer must discard any partial result if this returns an
++    /// error (including a missing entry discovered at the end).
++    pub(super) fn visit_verified_files(
++        &self,
++        mut accept: impl FnMut(&Path, &AuxiliaryFile, &[u8]) -> Result<()>,
++    ) -> Result<()> {
++        let mut visited = 0;
++        let mut remaining = MAX_BYTES;
++        self.source.walk_auxiliary_files(|relative, path| {
++            let file = self
++                .files
++                .get(&relative)
++                .ok_or_else(|| anyhow::anyhow!("unexpected source inventory entry"))?;
++            ensure!(
++                file.bytes <= remaining,
++                "source inventory byte budget exceeded"
++            );
++            let limit = usize::try_from(file.bytes)?;
++            let mut bytes = vec![0; limit];
++            let n = crate::io::bounded_read_into(path, limit, &mut bytes)?;
++            ensure!(
++                n == limit && crate::io::sha256_matches(&bytes, &file.sha256),
++                "source inventory bytes changed"
++            );
++            remaining -= file.bytes;
++            visited += 1;
++            accept(&relative, file, &bytes)
++        })?;
++        ensure!(
++            visited == self.files.len(),
++            "missing source inventory entry"
++        );
++        Ok(())
+     }
+ }
+ 

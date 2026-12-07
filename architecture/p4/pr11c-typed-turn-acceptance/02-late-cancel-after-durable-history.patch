@@ -1,0 +1,191 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests/settlement.rs b/crates/proteus-core/src/core/runtime/tests/settlement.rs
+index f4e48c3..44cb67b 100644
+--- a/crates/proteus-core/src/core/runtime/tests/settlement.rs
++++ b/crates/proteus-core/src/core/runtime/tests/settlement.rs
+@@ -150,3 +150,186 @@ async fn hanging_settlement_hook_preserves_durable_timeout_and_releases_the_turn
+         HookStepOutcome::Failed { message, .. } if message.contains("turn_settled hook chain timed out")
+     ));
+ }
++
++type CommitGate = (
++    tokio::sync::oneshot::Sender<crate::contracts::StorageRevision>,
++    tokio::sync::oneshot::Receiver<()>,
++);
++
++struct DelayFinalHistoryAck {
++    inner: crate::core::StorageService,
++    gate: std::sync::Mutex<Option<CommitGate>>,
++}
++
++#[async_trait]
++impl crate::contracts::SessionStorage for DelayFinalHistoryAck {
++    async fn execute(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        use crate::contracts::{SessionStorageRequest as Request, SessionStorageResponse as Reply};
++
++        let final_history = matches!(
++            &request,
++            Request::Commit { commit } if matches!(
++                &commit.entry,
++                JournalEntry::HistoryMutated(mutation)
++                    if matches!(
++                        mutation.messages.as_slice(),
++                        [message] if message.role == MessageRole::Assistant
++                            && message_text_for_test(message) == "done"
++                    )
++            )
++        );
++        let response = self.inner.execute(request).await?;
++        if final_history {
++            let gate = self.gate.lock().expect("history ACK gate").take();
++            if let Some((durable, release)) = gate {
++                let Reply::Committed { ack } = &response else {
++                    panic!("underlying storage did not acknowledge the final history")
++                };
++                durable
++                    .send(ack.revision)
++                    .expect("test waits for durable history");
++                release.await?;
++            }
++        }
++        Ok(response)
++    }
++
++    fn execute_blocking(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        self.inner.execute_blocking(request)
++    }
++
++    fn supports_display_projection(&self) -> bool {
++        self.inner.supports_display_projection()
++    }
++}
++
++#[tokio::test]
++async fn cancellation_after_durable_history_acceptance_keeps_turn_and_stops_followup() {
++    use super::super::steering::UserMessageReservation;
++    use crate::contracts::CancellationToken;
++    use tokio::{sync::oneshot, time::timeout};
++
++    let root = tempfile::tempdir().unwrap();
++    let config_path = root.path().join("config.toml");
++    let inner = crate::test_support::storage(root.path());
++    let (durable, reached) = oneshot::channel();
++    let (release, wait) = oneshot::channel();
++    let storage = Arc::new(DelayFinalHistoryAck {
++        inner: inner.clone(),
++        gate: std::sync::Mutex::new(Some((durable, wait))),
++    });
++    let runtime = Arc::new(
++        AgentRuntime::builder(AppConfig::default(), root.path().to_owned())
++            .with_config_path(Some(&config_path))
++            .with_session_storage(storage)
++            .with_module_catalog(test_catalog())
++            .build()
++            .unwrap(),
++    );
++    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
++    replace_workflow_for_test(
++        &runtime,
++        Arc::new(ExecutionScopeProbeWorkflow {
++            seen: calls.clone(),
++        }),
++    )
++    .await;
++    let cancellation = CancellationToken::new();
++    let running = tokio::spawn({
++        let runtime = runtime.clone();
++        let cancellation = cancellation.clone();
++        async move {
++            runtime
++                .run_with_cancellation("first".into(), cancellation)
++                .await
++        }
++    });
++    let revision = timeout(Duration::from_secs(10), reached)
++        .await
++        .expect("final history reached the real storage worker")
++        .expect("underlying write returned a durable ACK");
++    assert_eq!(revision.history_revision, 2);
++    assert!(!running.is_finished(), "canonical ACK is withheld");
++
++    let session_dir = runtime.session_dir().expect("persistent turn").to_owned();
++    let before = tokio::task::spawn_blocking({
++        let inner = inner.clone();
++        let session_dir = session_dir.clone();
++        move || {
++            SessionStore::open(inner, session_dir)
++                .unwrap()
++                .load_projection()
++                .unwrap()
++        }
++    })
++    .await
++    .unwrap();
++    let [turn_id] = before.unsettled_turns.as_slice() else {
++        panic!("expected one unsettled turn behind the withheld ACK")
++    };
++    assert_eq!(
++        before
++            .history
++            .iter()
++            .map(message_text_for_test)
++            .collect::<Vec<_>>(),
++        ["first", "done"]
++    );
++
++    match runtime
++        .reserve_user_message("must not start".into())
++        .await
++        .unwrap()
++    {
++        UserMessageReservation::Queued(receipt) => assert_eq!(receipt.active_turn_id, *turn_id),
++        UserMessageReservation::Start(_) => panic!("an accepting root still owns the session"),
++    }
++    cancellation.cancel();
++    release.send(()).expect("release the real durable ACK");
++    let output = timeout(Duration::from_secs(10), running)
++        .await
++        .expect("turn settles despite cancellation")
++        .expect("turn task did not panic")
++        .expect("late cancellation cannot withdraw the accepted turn");
++    assert_eq!(output.text, "done");
++    assert_eq!(
++        calls.lock().unwrap().len(),
++        1,
++        "no follow-up execution admitted"
++    );
++
++    drop(runtime);
++    let after = SessionStore::open(inner, session_dir)
++        .unwrap()
++        .load_projection()
++        .unwrap();
++    assert!(after.unsettled_turns.is_empty());
++    assert_eq!(
++        after.history, before.history,
++        "queued input did not enter history"
++    );
++    let opens = after
++        .records
++        .iter()
++        .filter(|r| matches!(r.entry, JournalEntry::TurnOpened(_)));
++    assert_eq!(opens.count(), 1);
++    let settlements = after
++        .records
++        .iter()
++        .filter_map(|record| match &record.entry {
++            JournalEntry::TurnSettled(settled) => Some((record, settled)),
++            _ => None,
++        })
++        .collect::<Vec<_>>();
++    let [(row, settled)] = settlements.as_slice() else {
++        panic!("expected exactly one durable success")
++    };
++    assert_eq!(row.turn_id, Some(*turn_id));
++    assert_eq!(settled.status, TurnSettlementStatus::Success);
++}

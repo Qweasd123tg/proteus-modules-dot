@@ -1,0 +1,472 @@
+diff --git a/src/preferences/tab_stamps.rs b/src/preferences/tab_stamps.rs
+index 36caf902f8bf3855a4753825d1628d448055bdb2..4a8babf0612a59215a76674bba16b0fad51a1afa 100644
+--- a/src/preferences/tab_stamps.rs
++++ b/src/preferences/tab_stamps.rs
+@@ -1,6 +1,9 @@
+ //! Optional restore evidence for one saved window; never a writer credential.
+ //! The original preferences file and normal startup do not use this codec.
+ use super::TabWorkspace;
++#[path = "tab_stamps/durable.rs"]
++pub(crate) mod durable;
++
+ use crate::conversations::SavedProteusSelection;
+ use crate::tabs::{self, PaneId, TabLayout};
+ use anyhow::{Result, ensure};
+diff --git a/src/preferences/tab_stamps/durable.rs b/src/preferences/tab_stamps/durable.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a49e8d93058825d29047cf454a610af29a42710
+--- /dev/null
++++ b/src/preferences/tab_stamps/durable.rs
+@@ -0,0 +1,452 @@
++//! Explicit, single-window checkpoint. The old preferences file is unchanged.
++use super::{Limited, MAX_BYTES, Mark, TabWorkspace, WindowStamps, layout_bytes};
++use crate::conversations::SavedProteusSelection;
++use crate::tabs::{self, ChatSpaces, PaneId, TabLayout};
++use anyhow::{Result, ensure};
++use serde::{Deserialize, Serialize};
++use std::{
++    fs::{self, File, OpenOptions},
++    io::Read,
++    path::{Path, PathBuf},
++};
++use uuid::Uuid;
++
++const NAME: &str = "admitted-window-v2.json";
++const STAGE: &str = "admitted-window-v2.tmp";
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
++enum Checkpoint {
++    Blocked { epoch: Uuid },
++    Ready { epoch: Uuid, stamps: WindowStamps },
++}
++
++fn replace(dir: &Path, value: &Checkpoint) -> Result<()> {
++    let stage = dir.join(STAGE);
++    let mut file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&stage)?;
++    let staged = (|| -> Result<()> {
++        serde_json::to_writer(Limited(&mut file, MAX_BYTES), value)?;
++        file.sync_all()?;
++        Ok(())
++    })();
++    drop(file);
++    let saved = staged.and_then(|()| Ok(fs::rename(&stage, dir.join(NAME))?));
++    if saved.is_err() {
++        let _ = fs::remove_file(&stage);
++    }
++    saved?;
++    // The publication is not confirmed until the containing directory is flushed.
++    #[cfg(unix)]
++    File::open(dir)?.sync_all()?;
++    Ok(())
++}
++
++fn load(dir: &Path) -> Result<Checkpoint> {
++    // Interrupted staging needs explicit recovery, not an implicit reuse of
++    // an older Ready record. Metadata errors other than missing also refuse.
++    match fs::symlink_metadata(dir.join(STAGE)) {
++        Ok(_) => anyhow::bail!("unfinished admission checkpoint"),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++        Err(error) => return Err(error.into()),
++    }
++    let mut bytes = Vec::new();
++    File::open(dir.join(NAME))?
++        .take((MAX_BYTES + 1) as u64)
++        .read_to_end(&mut bytes)?;
++    ensure!(bytes.len() <= MAX_BYTES, "oversize admission checkpoint");
++    Ok(serde_json::from_slice(&bytes)?)
++}
++
++/// Check before any pilot layout/owner/attachment mutation, even when the new
++/// layout will serialize identically. A failed invalidation means abort the
++/// mutation (not merely log the error). Call only from one serial owner in a
++/// dedicated pilot directory. No cross-process lock or directory discovery.
++pub(crate) fn block_before_change(dir: &Path) -> Result<PendingPublication> {
++    let epoch = Uuid::new_v4();
++    replace(dir, &Checkpoint::Blocked { epoch })?;
++    Ok(PendingPublication {
++        epoch,
++        dir: dir.into(),
++    })
++}
++
++pub(crate) struct PendingPublication {
++    epoch: Uuid,
++    dir: PathBuf,
++}
++
++impl PendingPublication {
++    pub(crate) fn epoch(&self) -> Uuid {
++        self.epoch
++    }
++
++    /// Publish only from current, acknowledged admissions, never original
++    /// catalog choices alone. The adapter must come from the live ticket
++    /// owner and be queried after the final layout and current admission check.
++    pub(crate) fn publish_from<'a>(
++        self,
++        namespace: TabWorkspace,
++        windows: usize,
++        spaces: &ChatSpaces,
++        mut admission: impl FnMut(
++            Uuid,
++            &str,
++            PaneId,
++            &str,
++        ) -> Option<&'a crate::ui::AdmittedCatalogSelection>,
++    ) -> Result<()> {
++        self.publish_checked(namespace, windows, spaces, |epoch, owner, pane, tab| {
++            admission(epoch, owner, pane, tab).map(|entry| entry.selection())
++        })
++    }
++
++    fn publish_checked<'a>(
++        self,
++        namespace: TabWorkspace,
++        windows: usize,
++        spaces: &ChatSpaces,
++        admission: impl FnMut(Uuid, &str, PaneId, &str) -> Option<&'a SavedProteusSelection>,
++    ) -> Result<()> {
++        let (owner, layout) = single_window_owner(windows, &namespace, spaces)?;
++        ensure!(
++            matches!(load(&self.dir)?, Checkpoint::Blocked { epoch } if epoch == self.epoch),
++            "admission checkpoint generation has advanced"
++        );
++        let mut marks = Vec::new();
++        let mut admission = admission;
++        for (pane, tab) in required_tabs(owner, layout)? {
++            let selected = admission(self.epoch, owner, pane, tab).ok_or_else(|| {
++                anyhow::anyhow!("required slot has no current admitted selection")
++            })?;
++            marks.push(Mark {
++                pane,
++                tab: tab.to_owned(),
++                selected: selected.clone(),
++            });
++        }
++        let stamps =
++            WindowStamps::capture(namespace, Some(owner.to_owned()), layout.clone(), marks)?;
++        replace(
++            &self.dir,
++            &Checkpoint::Ready {
++                epoch: self.epoch,
++                stamps,
++            },
++        )
++    }
++}
++
++fn single_window_owner<'a>(
++    windows: usize,
++    namespace: &TabWorkspace,
++    spaces: &'a ChatSpaces,
++) -> Result<(&'a str, &'a TabLayout)> {
++    ensure!(
++        windows == 1
++            && namespace.workspace.is_absolute()
++            && namespace.profile.as_ref().is_some_and(|p| !p.is_empty()),
++        "an explicitly scoped single pilot window is required"
++    );
++    spaces.validate().map_err(anyhow::Error::msg)?;
++    let owner = spaces
++        .active_root()
++        .ok_or_else(|| anyhow::anyhow!("no known owner"))?;
++    ensure!(
++        spaces.roots().count() == 1
++            && spaces
++                .all_layouts()
++                .next()
++                .is_some_and(|l| l.panes().iter().all(|p| p.tabs.is_empty())),
++        "merged or inactive areas are unsupported"
++    );
++    ensure!(
++        tabs::chat_dir(owner).is_some(),
++        "only a Proteus area owns this pilot"
++    );
++    Ok((owner, spaces.active_layout()))
++}
++
++/// Enumerate the exact pane order and slots before legacy Path-based
++/// deduplication. A hidden owner without its own pane cannot borrow a stamp.
++fn required_tabs<'a>(owner: &str, layout: &'a TabLayout) -> Result<Vec<(PaneId, &'a str)>> {
++    ensure!(
++        layout.pane_of(owner).is_some(),
++        "no actual tab for the owner"
++    );
++    let command = layout.active_chat(None);
++    let mut required = Vec::new();
++    for pane in layout.panes() {
++        for tab in &pane.tabs {
++            if tabs::chat_dir(tab).is_some()
++                && (pane.active.as_deref() == Some(tab)
++                    || command.as_deref() == Some(tab)
++                    || owner == tab)
++            {
++                required.push((pane.id, tab.as_str()));
++            }
++        }
++    }
++    Ok(required)
++}
++
++/// Read-only opt-in. No legacy v1 admission or implicit fallback. The returned
++/// UUIDs remain expectations, not instructions to trust an occupant or write.
++pub(crate) fn load_expected(
++    dir: &Path,
++    namespace: &TabWorkspace,
++    windows: usize,
++    spaces: &ChatSpaces,
++) -> Result<WindowStamps> {
++    let (owner, layout) = single_window_owner(windows, namespace, spaces)?;
++    let Checkpoint::Ready { epoch, stamps } = load(dir)? else {
++        anyhow::bail!("the last pilot checkpoint is blocked")
++    };
++    ensure!(!epoch.is_nil(), "invalid admission generation");
++    stamps.validate()?;
++    ensure!(
++        stamps.namespace.workspace.as_os_str() == namespace.workspace.as_os_str()
++            && stamps.namespace.profile == namespace.profile
++            && stamps.owner.as_deref() == Some(owner)
++            && layout_bytes(&stamps.layout)? == layout_bytes(layout)?,
++        "saved window does not match"
++    );
++    let required = required_tabs(owner, layout)?;
++    ensure!(
++        stamps.marks.len() == required.len()
++            && stamps
++                .marks
++                .iter()
++                .zip(required)
++                .all(|(m, (p, t))| m.pane == p && m.tab == t),
++        "missing, extra or re-ordered admission evidence"
++    );
++    Ok(stamps)
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use crate::tabs::Edge;
++
++    struct Fixture {
++        dir: PathBuf,
++        scope: TabWorkspace,
++        spaces: ChatSpaces,
++        a: SavedProteusSelection,
++        b: SavedProteusSelection,
++    }
++
++    impl Fixture {
++        fn new() -> Self {
++            let root = std::env::temp_dir().join(format!("proteus-e72-{}", Uuid::new_v4()));
++            fs::create_dir(&root).unwrap();
++            fs::write(root.join("preferences.json"), b"strict legacy bytes").unwrap();
++            let scope = TabWorkspace {
++                workspace: "/project".into(),
++                profile: Some("pilot".into()),
++            };
++            let selection = |path: &str, id| SavedProteusSelection {
++                workspace: scope.workspace.clone(),
++                session_dir: path.into(),
++                session_id: Uuid::from_u128(id),
++            };
++            let a = selection("/a", 1);
++            let b = selection("/b", 2);
++            let mut l = TabLayout::default();
++            l.open("chat:/a", |_| false);
++            l.open("chat:/b", |_| false);
++            l.split("chat:/b", PaneId(0), Edge::Right);
++            let mut spaces = ChatSpaces::default();
++            assert!(spaces.set_active(Some("chat:/a"), l));
++            Self {
++                dir: root,
++                scope,
++                spaces,
++                a,
++                b,
++            }
++        }
++
++        fn publish(&self, p: PendingPublication) -> Result<()> {
++            let e = p.epoch();
++            p.publish_checked(
++                self.scope.clone(),
++                1,
++                &self.spaces,
++                |epoch, owner, _, tab| {
++                    assert_eq!(e, epoch);
++                    assert_eq!("chat:/a", owner);
++                    match tab {
++                        "chat:/a" => Some(&self.a),
++                        "chat:/b" => Some(&self.b),
++                        _ => None,
++                    }
++                },
++            )
++        }
++
++        fn expected(&self) -> Result<WindowStamps> {
++            load_expected(&self.dir, &self.scope, 1, &self.spaces)
++        }
++    }
++
++    impl Drop for Fixture {
++        fn drop(&mut self) {
++            fs::remove_dir_all(&self.dir).unwrap();
++        }
++    }
++
++    #[test]
++    fn publishing_is_transactional_across_staging_and_reloaded_layout() {
++        let f = Fixture::new();
++        assert!(f.expected().is_err());
++        let next = block_before_change(&f.dir).unwrap();
++        assert!(f.expected().is_err());
++        f.publish(next).unwrap();
++        let spaces = serde_json::from_slice(&serde_json::to_vec(&f.spaces).unwrap()).unwrap();
++        let ready = load_expected(&f.dir, &f.scope, 1, &spaces).unwrap();
++        assert_eq!(ready.mark(PaneId(0), "chat:/a"), Some(&f.a));
++        assert_eq!(
++            ready.mark(
++                f.spaces.active_layout().pane_of("chat:/b").unwrap(),
++                "chat:/b"
++            ),
++            Some(&f.b)
++        );
++        assert_eq!(
++            fs::read(f.dir.join("preferences.json")).unwrap(),
++            b"strict legacy bytes"
++        );
++        fs::write(f.dir.join(STAGE), b"other incomplete publication").unwrap();
++        assert!(block_before_change(&f.dir).is_err());
++        // Caller must abort if invalidation fails; unfinished staging cannot
++        // silently resurrect a previously ready checkpoint.
++        assert!(f.expected().is_err());
++    }
++
++    #[test]
++    fn incomplete_or_superseded_attempt_cannot_reuse_a_prior_ready_snapshot() {
++        let f = Fixture::new();
++        f.publish(block_before_change(&f.dir).unwrap()).unwrap();
++        let old = block_before_change(&f.dir).unwrap();
++        let now = block_before_change(&f.dir).unwrap();
++        assert!(f.publish(old).is_err());
++        assert!(f.expected().is_err());
++        assert!(
++            now.publish_checked(f.scope.clone(), 1, &f.spaces, |_, _, _, tab| (tab
++                == "chat:/a")
++                .then_some(&f.a))
++                .is_err()
++        );
++        assert!(f.expected().is_err());
++        let p = block_before_change(&f.dir).unwrap();
++        f.publish(p).unwrap();
++        assert!(f.expected().is_ok());
++    }
++
++    #[test]
++    fn earlier_optional_record_never_counts_as_admitted_and_partial_on_disk_refuses() {
++        let f = Fixture::new();
++        let l = f.spaces.active_layout();
++        let one = || Mark {
++            pane: l.pane_of("chat:/a").unwrap(),
++            tab: "chat:/a".into(),
++            selected: f.a.clone(),
++        };
++        let record = || {
++            WindowStamps::capture(
++                f.scope.clone(),
++                Some("chat:/a".into()),
++                l.clone(),
++                vec![one()],
++            )
++            .unwrap()
++        };
++        record().save_in(&f.dir).unwrap();
++        assert!(f.expected().is_err());
++        replace(
++            &f.dir,
++            &Checkpoint::Ready {
++                epoch: Uuid::new_v4(),
++                stamps: record(),
++            },
++        )
++        .unwrap();
++        assert!(f.expected().is_err());
++        replace(
++            &f.dir,
++            &Checkpoint::Ready {
++                epoch: Uuid::nil(),
++                stamps: record(),
++            },
++        )
++        .unwrap();
++        assert!(f.expected().is_err());
++    }
++
++    #[test]
++    fn multiple_windows_owners_and_missing_owner_refuse() {
++        let f = Fixture::new();
++        f.publish(block_before_change(&f.dir).unwrap()).unwrap();
++        assert!(load_expected(&f.dir, &f.scope, 2, &f.spaces).is_err());
++        let mut multiple = f.spaces.clone();
++        multiple.select("chat:/another");
++        multiple.select("chat:/a");
++        assert!(load_expected(&f.dir, &f.scope, 1, &multiple).is_err());
++        let l = f.spaces.active_layout().clone();
++        let mut missing = ChatSpaces::default();
++        missing.set_active(Some("chat:/absent"), l);
++        let p = block_before_change(&f.dir).unwrap();
++        assert!(
++            p.publish_checked(f.scope.clone(), 1, &missing, |_, _, _, _| Some(&f.a))
++                .is_err()
++        );
++        assert!(f.expected().is_err());
++    }
++    #[test]
++    fn checkpoint_survives_writer_exit_and_reader_spawn() {
++        const MODE: &str = "PROTEUS_TEST_E72_CHECKPOINT_MODE";
++        const ROOT: &str = "PROTEUS_TEST_E72_CHECKPOINT_ROOT";
++        let f = Fixture::new();
++        let Some(mode) = std::env::var_os(MODE) else {
++            let test = "checkpoint_survives_writer_exit_and_reader_spawn";
++            for mode in ["write", "read"] {
++                let output = std::process::Command::new(std::env::current_exe().unwrap())
++                    .arg(test)
++                    .env(MODE, mode)
++                    .env(ROOT, &f.dir)
++                    .output()
++                    .unwrap();
++                let out = String::from_utf8_lossy(&output.stdout);
++                assert!(output.status.success() && out.contains("1 passed"), "{out}");
++            }
++            return;
++        };
++        let dir = PathBuf::from(std::env::var_os(ROOT).unwrap());
++        if mode == "write" {
++            fs::write(
++                dir.join("layout-fixture.json"),
++                serde_json::to_vec(&f.spaces).unwrap(),
++            )
++            .unwrap();
++            f.publish(block_before_change(&dir).unwrap()).unwrap();
++        } else {
++            assert_eq!(mode, "read");
++            let layout =
++                serde_json::from_slice(&fs::read(dir.join("layout-fixture.json")).unwrap())
++                    .unwrap();
++            let read = load_expected(&dir, &f.scope, 1, &layout).unwrap();
++            assert_eq!(
++                read.mark(PaneId(0), "chat:/a").unwrap().session_id,
++                Uuid::from_u128(1)
++            );
++            assert_eq!(
++                fs::read(dir.join("preferences.json")).unwrap(),
++                b"strict legacy bytes"
++            );
++        }
++    }
++}

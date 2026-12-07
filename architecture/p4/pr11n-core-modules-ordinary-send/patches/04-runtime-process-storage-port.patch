@@ -1,0 +1,266 @@
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index da85218..31c225c 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -27,6 +27,8 @@ mod registry;
+ mod reviewed_workflow;
+ mod runtime;
+ pub(crate) use runtime::MigratedTextSelection;
++#[cfg(feature = "private-conversation")]
++pub(crate) use runtime::migrated_text_process::ProcessMigratedTextStore;
+ #[cfg(test)]
+ #[allow(unused_imports)]
+ pub(crate) use runtime::migrated_text_test_reusable_selection;
+diff --git a/crates/proteus-core/src/core/runtime/migrated_text_process.rs b/crates/proteus-core/src/core/runtime/migrated_text_process.rs
+new file mode 100644
+index 0000000..06a53b3
+--- /dev/null
++++ b/crates/proteus-core/src/core/runtime/migrated_text_process.rs
+@@ -0,0 +1,219 @@
++//! Selected process adapter for the existing migrated text storage traits.
++//! The trusted caller prepares the exact seed and already-started generation;
++//! this type does not resolve paths, launch peers or recover another lease.
++use std::sync::Mutex;
++
++use anyhow::{Context, Result, bail, ensure};
++use async_trait::async_trait;
++use proteus_contracts::{
++    contracts::{StorageResumeState, StorageRevision, storage_value_etag},
++    domain::{ExecutionId, RecordId, SessionId},
++    record_store::conversation::{self as wire, BoundedBody, LaunchMode, Operation, Outcome},
++};
++
++use super::migrated_text_session::{MigratedTextBirth, MigratedTextSeedStore};
++use crate::{
++    contracts::CancellationToken,
++    core::session_store::migrated_text::{
++        AttemptOwner, FactAck, MigratedTextStore, OpenAck, TerminalAck,
++    },
++    process_adapters::selected_conversation::SelectedConversationClient,
++};
++
++pub(crate) struct ProcessMigratedTextStore {
++    client: SelectedConversationClient,
++    birth: MigratedTextBirth,
++    // Exactly one runtime takes ownership of the canonical seed. Keep the
++    // independently checked birth, not another resident clone of history.
++    seed: Mutex<Option<StorageResumeState>>,
++}
++
++impl ProcessMigratedTextStore {
++    pub(crate) fn new(
++        client: SelectedConversationClient,
++        birth: MigratedTextBirth,
++        seed: StorageResumeState,
++    ) -> Result<Self> {
++        let launch = client.launch();
++        ensure!(
++            launch.mode == LaunchMode::ContinueExisting
++                && birth.session_id == launch.binding.session_id
++                && birth.scope == launch.binding.scope
++                && birth.log_id == launch.binding.log_id.into_uuid()
++                && birth.generation == launch.binding.incarnation
++                && birth.base_seal_sha256 == launch.base_seal_sha256.as_str()
++                && birth.boundary == launch.expected_revision(),
++            "verified migrated text birth differs from the selected process"
++        );
++        let seed_revision = seed.conversation.revision;
++        ensure!(
++            seed_revision.history_revision == birth.boundary.history_revision
++                // At sealed genesis the legacy absolute sequence belongs
++                // to the archive; from then on use the carrier's dense ordinal.
++                && (birth.boundary.session_seq == 0 || seed_revision == birth.boundary)
++                && seed.usage.session_id == birth.session_id
++                && !seed.conversation.messages.is_empty()
++                && seed.interrupted_turns.is_empty()
++                && storage_value_etag(&serde_json::to_value(&seed)?)? == birth.canonical_seed_sha256,
++            "canonical migrated text seed differs from the independently verified birth"
++        );
++        Ok(Self {
++            client,
++            birth,
++            seed: Mutex::new(Some(seed)),
++        })
++    }
++
++    async fn open_or_fact(&self, operation: Operation) -> Result<Outcome> {
++        // The existing persistence trait does not pass a run token. Do not
++        // equate in-flight cancellation with a negative durable write result.
++        // Run cancellation and dispatch still belong to the admitted Core Turn.
++        self.client
++            .open_or_fact(operation, &CancellationToken::new())
++            .await
++    }
++}
++
++impl MigratedTextSeedStore for ProcessMigratedTextStore {
++    fn load_verified_birth(&self, requested: &MigratedTextBirth) -> Result<StorageResumeState> {
++        ensure!(
++            self.birth == *requested,
++            "foreign migrated text seed request"
++        );
++        self.seed
++            .lock()
++            .map_err(|_| anyhow::anyhow!("selected migrated text seed lock poisoned"))?
++            .take()
++            .context("selected migrated text seed already admitted to a runtime")
++    }
++}
++
++#[async_trait]
++impl MigratedTextStore for ProcessMigratedTextStore {
++    fn session_id(&self) -> SessionId {
++        self.birth.session_id
++    }
++
++    async fn open_attempt(
++        &self,
++        owner: AttemptOwner,
++        predecessor: StorageRevision,
++        payload: &[u8],
++    ) -> Result<OpenAck> {
++        match self
++            .open_or_fact(Operation::Open {
++                owner: to_wire(owner),
++                predecessor,
++                body: to_body(payload)?,
++            })
++            .await?
++        {
++            Outcome::Opened { owner, predecessor } => Ok(OpenAck::Opened {
++                owner: from_wire(owner),
++                predecessor,
++            }),
++            Outcome::Existing { .. } => Ok(OpenAck::Existing),
++            _ => bail!("unexpected selected process open acknowledgement"),
++        }
++    }
++
++    async fn append_fact(
++        &self,
++        owner: AttemptOwner,
++        fact: RecordId,
++        expected_fact_count: u64,
++        payload: &[u8],
++    ) -> Result<FactAck> {
++        match self
++            .open_or_fact(Operation::Fact {
++                owner: to_wire(owner),
++                fact_id: fact,
++                prior_count: expected_fact_count,
++                body: to_body(payload)?,
++            })
++            .await?
++        {
++            Outcome::FactStored {
++                owner,
++                fact_id,
++                fact_count,
++                ..
++            } => Ok(FactAck {
++                owner: from_wire(owner),
++                fact: fact_id,
++                count: fact_count,
++            }),
++            _ => bail!("unexpected selected process fact acknowledgement"),
++        }
++    }
++
++    async fn finish_attempt(
++        &self,
++        owner: AttemptOwner,
++        expected_fact_count: u64,
++        predecessor: StorageRevision,
++        history_revision: u64,
++        payload: &[u8],
++    ) -> Result<TerminalAck> {
++        match self
++            .client
++            .finish_admitted(Operation::Finish {
++                owner: to_wire(owner),
++                predecessor,
++                fact_count: expected_fact_count,
++                next_history_revision: history_revision,
++                body: to_body(payload)?,
++            })
++            .await?
++        {
++            Outcome::Finished { terminal } => Ok(terminal_ack(terminal)),
++            _ => bail!("unexpected selected process terminal acknowledgement"),
++        }
++    }
++
++    async fn read_terminal(&self, owner: AttemptOwner) -> Result<Option<TerminalAck>> {
++        match self.client.terminal_status(to_wire(owner)).await? {
++            Outcome::Committed { terminal } => Ok(Some(terminal_ack(terminal))),
++            Outcome::Absent { .. } => Ok(None),
++            Outcome::Unconfirmed { .. } => bail!("selected process reports an unconfirmed attempt"),
++            _ => bail!("unexpected selected process terminal status"),
++        }
++    }
++}
++
++fn terminal_ack(terminal: wire::Terminal) -> TerminalAck {
++    // SelectedConversationClient validated the transport envelope/identity
++    // and body SHA. The existing Core Turn receipt matcher checks these
++    // same literal bytes against its originally admitted canonical payload.
++    TerminalAck {
++        owner: from_wire(terminal.receipt.owner),
++        predecessor: terminal.receipt.predecessor,
++        revision: terminal.receipt.current,
++        payload: terminal.body.into_bytes(),
++    }
++}
++
++fn to_body(payload: &[u8]) -> Result<BoundedBody> {
++    ensure!(
++        !payload.is_empty() && payload.len() <= wire::MAX_BODY_BYTES,
++        "selected process payload exceeds the private Conversation body bound"
++    );
++    let raw = std::str::from_utf8(payload).context("selected process payload is not UTF-8")?;
++    BoundedBody::new(raw.to_owned())
++}
++
++fn to_wire(owner: AttemptOwner) -> wire::AttemptOwner {
++    wire::AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: ExecutionId::from_uuid(owner.execution_id),
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
++
++fn from_wire(owner: wire::AttemptOwner) -> AttemptOwner {
++    AttemptOwner {
++        opened_id: owner.opened_id,
++        execution_id: owner.execution_id.into_uuid(),
++        terminal_operation_id: owner.terminal_operation_id,
++    }
++}
+diff --git a/crates/proteus-core/src/core/runtime.rs b/crates/proteus-core/src/core/runtime.rs
+index c56c746..50cb110 100644
+--- a/crates/proteus-core/src/core/runtime.rs
++++ b/crates/proteus-core/src/core/runtime.rs
+@@ -31,6 +31,8 @@ mod failed_history;
+ mod history;
+ mod hooks;
+ mod images;
++#[cfg(feature = "private-conversation")]
++pub(crate) mod migrated_text_process;
+ mod migrated_text_profile;
+ mod migrated_text_session;
+ mod paths;
+diff --git a/crates/proteus-core/src/process_adapters/selected_conversation.rs b/crates/proteus-core/src/process_adapters/selected_conversation.rs
+index d3f0e2d..6654348 100644
+--- a/crates/proteus-core/src/process_adapters/selected_conversation.rs
++++ b/crates/proteus-core/src/process_adapters/selected_conversation.rs
+@@ -53,6 +53,10 @@ impl SelectedConversationClient {
+         Ok(Self { launch, worker })
+     }
+ 
++    pub(crate) fn launch(&self) -> &Launch {
++        &self.launch
++    }
++
+     pub(crate) async fn open_or_fact(
+         &self,
+         operation: Operation,

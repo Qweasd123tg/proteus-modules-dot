@@ -1,0 +1,638 @@
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index 63a3f5f..09f7e02 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -35,6 +35,8 @@ mod responses;
+ mod security;
+ #[cfg(any(test, feature = "private-conversation"))]
+ mod selected_desktop_attach;
++#[cfg(feature = "private-conversation")]
++pub(super) mod selected_image;
+ mod sessions;
+ mod sse;
+ mod state;
+@@ -128,20 +130,17 @@ pub(super) async fn run_http_launch(
+         HttpLaunch::Selected { plan, owner_stop } => {
+             validate_selected_binding(&http_config)?;
+             let ready = super::startup::launch_selected_http(plan).await?;
++            let server = ready.server.clone();
+             let result = async {
+-                let (listener, state, shutdown) = bind_admitted_selected_listener(
+-                    ready.server.clone(),
+-                    ready.alias,
+-                    &http_config,
+-                )
+-                .await?;
++                let (listener, state, shutdown) =
++                    bind_admitted_selected_listener(ready, &http_config).await?;
+                 announce_http_listener(&listener, &http_config)?;
+                 serve_selected_http_listener(listener, state, shutdown, &owner_stop).await
+             }
+             .await;
+             // Binding, writing readiness and serving can all fail after the
+             // selected runtime has acquired its worker. Always terminate it.
+-            ready.server.shutdown().await;
++            server.shutdown().await;
+             return result;
+         }
+     };
+@@ -239,17 +238,26 @@ pub(super) async fn bind_selected_http_listener(
+     alias: std::path::PathBuf,
+     config: &HttpServerConfig,
+ ) -> Result<(TcpListener, HttpAppState, broadcast::Receiver<()>)> {
+-    config.validate()?;
+-    validate_selected_binding(config)?;
+-    bind_admitted_selected_listener(server, alias, config).await
++    bind_selected_parts(server, alias, None, config).await
+ }
+ 
+ #[cfg(feature = "private-conversation")]
+ async fn bind_admitted_selected_listener(
++    ready: super::startup::SelectedHttpReady,
++    config: &HttpServerConfig,
++) -> Result<(TcpListener, HttpAppState, broadcast::Receiver<()>)> {
++    bind_selected_parts(ready.server, ready.alias, ready.selected_images, config).await
++}
++
++#[cfg(feature = "private-conversation")]
++async fn bind_selected_parts(
+     server: AppServerHandle,
+     alias: PathBuf,
++    images: Option<super::startup::AdmittedSelectedImages>,
+     config: &HttpServerConfig,
+ ) -> Result<(TcpListener, HttpAppState, broadcast::Receiver<()>)> {
++    config.validate()?;
++    validate_selected_binding(config)?;
+     let (shutdown, rx) = broadcast::channel(1);
+     let state = HttpAppState::with_migrated_text_fixture(
+         server,
+@@ -258,7 +266,8 @@ async fn bind_admitted_selected_listener(
+         HttpSecurity::from_config(config),
+     )
+     .await?
+-    .enable_selected_desktop_attach()?;
++    .enable_selected_desktop_attach()?
++    .with_selected_images(images)?;
+     let listener = TcpListener::bind(config.bind).await?;
+     Ok((listener, state, rx))
+ }
+@@ -315,6 +324,33 @@ fn should_log_http_connection_error(error: &hyper::Error) -> bool {
+     !(error.is_closed() || error.is_incomplete_message())
+ }
+ 
++#[cfg(feature = "private-conversation")]
++async fn selected_image_response(
++    fixture: &state::MigratedTextFixture,
++    images: &selected_image::SelectedImages,
++    query: Option<&str>,
++) -> HttpResponse {
++    let address = query::required_session_query(query).and_then(|alias| {
++        let digest = query::query_path(query)?;
++        Ok((alias, digest))
++    });
++    let (alias, digest) = match address {
++        Ok(address) => address,
++        Err(error) => return error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
++    };
++    let _settled = match fixture.settled_server(&alias).await {
++        Ok(settled) => settled,
++        Err(error) if error.is::<state::MigratedReadPending>() => {
++            return error_response(StatusCode::CONFLICT, &format!("{error:#}"));
++        }
++        Err(error) => return error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
++    };
++    match images.get(&digest) {
++        Some((bytes, mime)) => responses::response_with_body(StatusCode::OK, mime, bytes),
++        None => error_response(StatusCode::NOT_FOUND, "selected image not found"),
++    }
++}
++
+ async fn route_request<B>(
+     state: HttpAppState,
+     request: Request<B>,
+@@ -375,6 +411,17 @@ where
+             add_cors_headers(&mut response, cors_origin.as_ref());
+             return Ok(response);
+         }
++        // The selected reader serves only its immutable, pre-bound bytes.
++        // Never delegate this route to the ordinary session image directory.
++        #[cfg(feature = "private-conversation")]
++        if method == Method::GET
++            && path == "/image"
++            && let Some(images) = &fixture.selected_images
++        {
++            let mut response = selected_image_response(fixture, images, query.as_deref()).await;
++            add_cors_headers(&mut response, cors_origin.as_ref());
++            return Ok(response);
++        }
+         let allowed = match (&method, path.as_str()) {
+             (&Method::POST, "/send") => true,
+             #[cfg(feature = "private-conversation")]
+diff --git a/crates/proteus-core/src/app_server/http/selected_image.rs b/crates/proteus-core/src/app_server/http/selected_image.rs
+new file mode 100644
+index 0000000..4bb4573
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/selected_image.rs
+@@ -0,0 +1,87 @@
++//! Read capability for the conversation images of one selected birth.
++//! No path is opened here, including the historical path in an image reference.
++use std::collections::BTreeMap;
++
++use anyhow::{Context, Result, ensure};
++use bytes::Bytes;
++use proteus_contracts::{
++    contracts::{StorageResumeState, storage_value_etag},
++    domain::{MAX_IMAGE_BYTES, image_mime_type},
++    model_standard::{ContentPart, PartScope},
++    record_store::conversation::Sha256,
++};
++
++use crate::core::MigratedTextBirth;
++
++pub(in crate::app_server) struct SelectedImages {
++    birth: MigratedTextBirth,
++    by_id: BTreeMap<String, (Bytes, &'static str)>,
++}
++
++impl SelectedImages {
++    /// Called only by the internal receiver after it verifies the resume carrier
++    /// against an independent owner pin. Auxiliary member names are map keys,
++    /// never disk locators. Unreferenced entries are not retained.
++    pub(in crate::app_server) fn from_sealed_parts(
++        birth: &MigratedTextBirth,
++        seed: &StorageResumeState,
++        mut auxiliary: BTreeMap<String, Vec<u8>>,
++    ) -> Result<Self> {
++        ensure!(
++            seed.usage.session_id == birth.session_id
++                && storage_value_etag(&serde_json::to_value(seed)?)? == birth.canonical_seed_sha256,
++            "selected image seed does not match the independently verified birth"
++        );
++        let mut by_id = BTreeMap::<String, (Bytes, &'static str)>::new();
++        for part in seed
++            .conversation
++            .messages
++            .iter()
++            .flat_map(|message| &message.parts)
++        {
++            let ContentPart::Image { image } = &part.payload else {
++                continue;
++            };
++            if part.scope != PartScope::Conversation {
++                continue;
++            }
++            if let Some((_, mime)) = by_id.get(&image.id) {
++                ensure!(
++                    *mime == image.mime_type,
++                    "inconsistent MIME for selected image"
++                );
++                continue;
++            }
++            ensure!(image.id.len() == 64, "invalid selected image ID");
++            let bytes = auxiliary
++                .remove(&format!("images/{}", image.id))
++                .context("selected conversation references a missing sealed image")?;
++            ensure!(
++                bytes.len() <= MAX_IMAGE_BYTES && Sha256::of_bytes(&bytes).as_str() == image.id,
++                "invalid sealed image size or digest"
++            );
++            let mime = image_mime_type(&bytes).context("unsupported sealed image format")?;
++            ensure!(
++                mime == image.mime_type,
++                "sealed image MIME differs from its reference"
++            );
++            by_id.insert(image.id.clone(), (Bytes::from(bytes), mime));
++        }
++        ensure!(
++            !by_id.is_empty(),
++            "selected seed contains no conversation images"
++        );
++        Ok(Self {
++            birth: birth.clone(),
++            by_id,
++        })
++    }
++
++    pub(in crate::app_server) fn matches_birth(&self, birth: &MigratedTextBirth) -> bool {
++        &self.birth == birth
++    }
++
++    pub(in crate::app_server) fn get(&self, id: &str) -> Option<(Bytes, &'static str)> {
++        self.by_id.get(id).cloned()
++    }
++}
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index dca8419..cbc9f08 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -48,6 +48,8 @@ pub(super) struct MigratedTextFixture {
+     pub(super) desktop_attach_enabled: bool,
+     #[cfg(feature = "private-conversation")]
+     pub(super) desktop_stream_enabled: bool,
++    #[cfg(feature = "private-conversation")]
++    pub(super) selected_images: Option<Arc<super::selected_image::SelectedImages>>,
+     #[cfg(test)]
+     pub(super) events_enabled: bool,
+ }
+@@ -143,6 +145,8 @@ impl HttpAppState {
+             desktop_attach_enabled: false,
+             #[cfg(feature = "private-conversation")]
+             desktop_stream_enabled: false,
++            #[cfg(feature = "private-conversation")]
++            selected_images: None,
+             #[cfg(test)]
+             events_enabled: false,
+         });
+@@ -179,6 +183,22 @@ impl HttpAppState {
+         Ok(self)
+     }
+ 
++    #[cfg(feature = "private-conversation")]
++    pub(super) fn with_selected_images(
++        mut self,
++        images: Option<crate::app_server::startup::AdmittedSelectedImages>,
++    ) -> anyhow::Result<Self> {
++        if let Some(images) = images {
++            let fixture = self
++                .migrated_text_fixture
++                .as_mut()
++                .filter(|fixture| fixture.desktop_attach_enabled)
++                .ok_or_else(|| anyhow::anyhow!("selected images require a scoped Desktop binding"))?;
++            fixture.selected_images = Some(images.into_shared());
++        }
++        Ok(self)
++    }
++
+     #[cfg(feature = "private-conversation")]
+     pub(super) fn enable_selected_desktop_stream(mut self) -> anyhow::Result<Self> {
+         let fixture = self
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+index 98347fb..bc3bf41 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text.rs
+@@ -3,6 +3,9 @@
+ use super::*;
+ use anyhow::{Result, ensure};
+ use tokio::sync::Mutex;
++#[cfg(all(unix, feature = "private-conversation"))]
++#[path = "migrated_text_image.rs"]
++mod selected_image;
+ 
+ #[cfg(all(unix, proteus_sqlite_http_fixture))]
+ #[path = "migrated_text_ap.rs"]
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs
+new file mode 100644
+index 0000000..f56e2ab
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs
+@@ -0,0 +1,203 @@
++//! A synthetic selected reader with the same red-pixel fixture as the storage
++//! tests. The trusted input below is in memory; this is a client/HTTP test,
++//! not a second claim that a physical converter reopened a particular archive.
++use super::*;
++use crate::{
++    app_server::{
++        http::{
++            HttpServerConfig, bind_admitted_selected_listener, selected_image::SelectedImages,
++            serve_selected_http_listener,
++        },
++        startup::{SelectedHttpPlan, launch_selected_http},
++    },
++    contracts::{Model, ModelEventStream},
++    core::migrated_text_test_readonly_selection,
++    domain::{ImageRef, ModelRef},
++    model_standard::{ContentPart, ModelCapabilities},
++};
++use anyhow::Context;
++use base64::{Engine, engine::general_purpose::STANDARD};
++use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, net::SocketAddr, path::Path};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++const PNG: &str =
++    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
++const ID: &str = "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640";
++const ORIGIN: &str = "https://desktop.example.test";
++
++struct UnusedModel(String);
++
++#[async_trait::async_trait]
++impl Model for UnusedModel {
++    fn id(&self) -> Cow<'static, str> {
++        Cow::Owned(self.0.clone())
++    }
++    fn capabilities(&self, _: &ModelRef) -> Result<ModelCapabilities> {
++        Ok(ModelCapabilities::empty())
++    }
++    async fn stream(&self, _: CanonicalModelRequest) -> Result<ModelEventStream> {
++        anyhow::bail!("opening a saved image must not call a model")
++    }
++}
++
++fn local_profile() -> Result<(AppConfig, ModuleCatalog)> {
++    let mut config = AppConfig::default();
++    config.modules.session_storage = None;
++    config.agent_control.surface = AgentControlSurface::None;
++    config.tools.enabled.clear();
++    config.modules.hooks.clear();
++    config.modules.workflow = Some("fixture.text".into());
++    config.modules.context = Some("fixture.context".into());
++    let provider = config.active_provider.clone().context("fixture provider")?;
++    config
++        .providers
++        .get_mut(&provider)
++        .context("unbound provider")?
++        .stream = false;
++    let mut catalog = ModuleCatalog::from_config(&config)?;
++    catalog.register_test_model(&provider, Arc::new(UnusedModel(provider.clone())));
++    catalog.register_test_workflow("fixture.text", Arc::new(TextWorkflow));
++    catalog.register_test_context(
++        "fixture.context",
++        Arc::new(crate::stubs::EmptyContextBuilder),
++    );
++    Ok((config, catalog))
++}
++
++async fn get_image(addr: SocketAddr, alias: &Path, token: &str, expected: &[u8]) -> Result<()> {
++    let mut query_alias = String::new();
++    for byte in alias.as_os_str().as_encoded_bytes() {
++        write!(&mut query_alias, "%{byte:02X}")?;
++    }
++    let request = format!(
++        "GET /image?session_dir={query_alias}&path={ID} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
++    );
++    let mut stream = tokio::net::TcpStream::connect(addr).await?;
++    stream.write_all(request.as_bytes()).await?;
++    let mut wire = Vec::new();
++    stream.take(16 * 1024).read_to_end(&mut wire).await?;
++    let split = wire
++        .windows(4)
++        .position(|s| s == b"\r\n\r\n")
++        .context("no complete HTTP response")?;
++    let headers = std::str::from_utf8(&wire[..split])?;
++    ensure!(
++        headers.lines().next() == Some("HTTP/1.1 200 OK"),
++        "unexpected image response: {headers}"
++    );
++    ensure!(
++        headers
++            .lines()
++            .any(|h| h.eq_ignore_ascii_case("content-type: image/png")),
++        "no PNG MIME type"
++    );
++    ensure!(
++        &wire[split + 4..] == expected,
++        "returned bytes differ from saved PNG"
++    );
++    Ok(())
++}
++
++#[tokio::test]
++async fn selected_http_serves_captured_png_without_legacy_path() -> Result<()> {
++    let workspace = tempfile::tempdir()?;
++    let cwd = workspace.path().canonicalize()?;
++    let alias = cwd.join("selected image transcript");
++    let absent = cwd.join("offline-source").join("pixel.png");
++    ensure!(!absent.try_exists()?);
++    let bytes = STANDARD.decode(PNG)?;
++    let session_id = crate::domain::new_session_id();
++    let source_cutoff = StorageRevision {
++        session_seq: 4,
++        history_revision: 1,
++    };
++    let image = ImageRef {
++        id: ID.into(),
++        name: "pixel.png".into(),
++        mime_type: "image/png".into(),
++        path: absent.clone(),
++    };
++    let seed = StorageResumeState {
++        conversation: StorageConversation {
++            messages: vec![CanonicalMessage::new(
++                MessageRole::User,
++                vec![ContentPart::Image { image }],
++            )],
++            revision: source_cutoff,
++            model_context: vec![],
++        },
++        usage: SessionUsageSnapshot {
++            session_id,
++            revision: 4,
++            latest_turn_id: None,
++            requests: vec![],
++        },
++        last_history_turn: None,
++        interrupted_turns: vec![],
++    };
++    let birth = MigratedTextBirth {
++        scope: uuid::Uuid::new_v4(),
++        log_id: uuid::Uuid::new_v4(),
++        generation: uuid::Uuid::new_v4(),
++        session_id,
++        base_seal_sha256: "a".repeat(64),
++        canonical_seed_sha256: storage_value_etag(&serde_json::to_value(&seed)?)?,
++        source_cutoff,
++        boundary: StorageRevision {
++            session_seq: 0,
++            history_revision: 1,
++        },
++    };
++    let images = SelectedImages::from_sealed_parts(
++        &birth,
++        &seed,
++        BTreeMap::from([(format!("images/{ID}"), bytes.clone())]),
++    )?;
++    let port = Arc::new(Port {
++        birth: birth.clone(),
++        seed,
++        records: Mutex::new(vec![]),
++        terminal: Mutex::new(None),
++    });
++    let (config, catalog) = local_profile()?;
++    let selection =
++        migrated_text_test_readonly_selection(&config, cwd.clone(), port.clone(), birth)?;
++    let plan = SelectedHttpPlan::new(config, cwd.clone(), alias.clone(), catalog, selection)?
++        .with_selected_images(images)?;
++    let ready = launch_selected_http(plan).await?;
++    let server = ready.server.clone();
++    let http = HttpServerConfig {
++        bind: "127.0.0.1:0".parse()?,
++        require_session_token: true,
++        allowed_origins: vec![ORIGIN.into()],
++        ..Default::default()
++    };
++    let result = async {
++        let (listener, state, rx) = bind_admitted_selected_listener(ready, &http).await?;
++        let addr = listener.local_addr()?;
++        let stop = CancellationToken::new();
++        let owner = stop.clone();
++        let task =
++            tokio::spawn(
++                async move { serve_selected_http_listener(listener, state, rx, &owner).await },
++            );
++        let read = tokio::time::timeout(
++            Duration::from_secs(5),
++            get_image(addr, &alias, &http.session_token, &bytes),
++        )
++        .await;
++        stop.cancel();
++        tokio::time::timeout(Duration::from_secs(5), task).await???;
++        read??;
++        ensure!(
++            port.records.lock().await.is_empty()
++                && server.storage.is_none()
++                && server.runtime.session_store().is_none()
++        );
++        ensure!(!absent.try_exists()?);
++        Ok(())
++    }
++    .await;
++    server.shutdown().await;
++    result
++}
+diff --git a/crates/proteus-core/src/app_server/startup.rs b/crates/proteus-core/src/app_server/startup.rs
+index 6897779..d7e34f7 100644
+--- a/crates/proteus-core/src/app_server/startup.rs
++++ b/crates/proteus-core/src/app_server/startup.rs
+@@ -3,6 +3,8 @@ use std::{
+     sync::Arc,
+ };
+ 
++#[cfg(feature = "private-conversation")]
++use super::http::selected_image::SelectedImages;
+ use super::{AgentAppServer, AppServerHandle};
+ use crate::core::AppConfig;
+ use anyhow::Result;
+@@ -100,6 +102,8 @@ pub(super) struct SelectedHttpPlan {
+     alias: PathBuf,
+     catalog: crate::core::ModuleCatalog,
+     selection: crate::core::MigratedTextSelection,
++    #[cfg(feature = "private-conversation")]
++    selected_images: Option<AdmittedSelectedImages>,
+ }
+ 
+ #[cfg(any(test, feature = "private-conversation"))]
+@@ -118,8 +122,37 @@ impl SelectedHttpPlan {
+             alias,
+             catalog,
+             selection,
++            #[cfg(feature = "private-conversation")]
++            selected_images: None,
+         })
+     }
++
++    #[cfg(feature = "private-conversation")]
++    pub(super) fn with_selected_images(mut self, images: SelectedImages) -> Result<Self> {
++        // The capability describes an immutable imported view. A writable
++        // selection may replace its visible history after this binding.
++        anyhow::ensure!(
++            self.selection.is_read_only(),
++            "selected images require a read-only selection"
++        );
++        anyhow::ensure!(
++            images.matches_birth(self.selection.birth()),
++            "selected images belong to a different conversation birth"
++        );
++        self.selected_images = Some(AdmittedSelectedImages(Arc::new(images)));
++        Ok(self)
++    }
++}
++
++/// Only a plan that matched the complete selected birth can admit image bytes.
++#[cfg(feature = "private-conversation")]
++pub(super) struct AdmittedSelectedImages(Arc<SelectedImages>);
++
++#[cfg(feature = "private-conversation")]
++impl AdmittedSelectedImages {
++    pub(super) fn into_shared(self) -> Arc<SelectedImages> {
++        self.0
++    }
+ }
+ 
+ #[cfg(any(test, feature = "private-conversation"))]
+@@ -152,6 +185,8 @@ fn validate_selected_http_target(config: &AppConfig, workspace: &Path, alias: &P
+ pub(super) struct SelectedHttpReady {
+     pub(super) server: AppServerHandle,
+     pub(super) alias: PathBuf,
++    #[cfg(feature = "private-conversation")]
++    pub(super) selected_images: Option<AdmittedSelectedImages>,
+ }
+ 
+ /// A strict branch. Errors propagate without consulting legacy preference,
+@@ -164,6 +199,8 @@ pub(super) async fn launch_selected_http(plan: SelectedHttpPlan) -> Result<Selec
+         alias,
+         catalog,
+         selection,
++        #[cfg(feature = "private-conversation")]
++        selected_images,
+     } = plan;
+     let server =
+         AgentAppServer::launch_selected_conversation(config, workspace.clone(), catalog, selection)
+@@ -180,7 +217,12 @@ pub(super) async fn launch_selected_http(plan: SelectedHttpPlan) -> Result<Selec
+         server.shutdown().await;
+         anyhow::bail!("selected HTTP startup did not produce a confirmed scoped transcript");
+     }
+-    Ok(SelectedHttpReady { server, alias })
++    Ok(SelectedHttpReady {
++        server,
++        alias,
++        #[cfg(feature = "private-conversation")]
++        selected_images,
++    })
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index f26cb86..6ec79ab 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -35,8 +35,10 @@ pub(crate) use runtime::migrated_text_test_readonly_selection;
+ #[cfg(test)]
+ #[allow(unused_imports)]
+ pub(crate) use runtime::migrated_text_test_reusable_selection;
++#[cfg(any(test, feature = "private-conversation"))]
++pub(crate) use runtime::MigratedTextBirth;
+ #[cfg(test)]
+-pub(crate) use runtime::{MigratedTextBirth, MigratedTextSeedStore, migrated_text_test_selection};
++pub(crate) use runtime::{MigratedTextSeedStore, migrated_text_test_selection};
+ #[cfg(test)]
+ pub(crate) use session_store::migrated_text as migrated_text_test_port;
+ mod session_journal;
+diff --git a/crates/proteus-core/src/core/runtime.rs b/crates/proteus-core/src/core/runtime.rs
+index b968a4e..490c685 100644
+--- a/crates/proteus-core/src/core/runtime.rs
++++ b/crates/proteus-core/src/core/runtime.rs
+@@ -51,10 +51,10 @@ pub(crate) use migrated_text_session::migrated_text_test_readonly_selection;
+ #[cfg(test)]
+ #[allow(unused_imports)]
+ pub(crate) use migrated_text_session::migrated_text_test_reusable_selection;
++#[cfg(any(test, feature = "private-conversation"))]
++pub(crate) use migrated_text_session::MigratedTextBirth;
+ #[cfg(test)]
+-pub(crate) use migrated_text_session::{
+-    MigratedTextBirth, MigratedTextSeedStore, migrated_text_test_selection,
+-};
++pub(crate) use migrated_text_session::{MigratedTextSeedStore, migrated_text_test_selection};
+ pub use paths::{config_store_root, event_log_path};
+ 
+ use execution::ExecutionAdmissionSnapshot;
+diff --git a/crates/proteus-core/src/core/runtime/migrated_text_session.rs b/crates/proteus-core/src/core/runtime/migrated_text_session.rs
+index 29655b7..30a155f 100644
+--- a/crates/proteus-core/src/core/runtime/migrated_text_session.rs
++++ b/crates/proteus-core/src/core/runtime/migrated_text_session.rs
+@@ -79,6 +79,16 @@ impl MigratedTextSelection {
+         self
+     }
+ 
++    #[cfg(feature = "private-conversation")]
++    pub(crate) fn birth(&self) -> &MigratedTextBirth {
++        &self.birth
++    }
++
++    #[cfg(feature = "private-conversation")]
++    pub(crate) fn is_read_only(&self) -> bool {
++        self.admissions == 0
++    }
++
+     pub(super) fn profile(&self) -> &MigratedTextProfile {
+         &self.profile
+     }

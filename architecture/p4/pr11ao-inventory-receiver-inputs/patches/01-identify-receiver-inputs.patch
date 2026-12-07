@@ -1,0 +1,274 @@
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index 3856ccf..238d323 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -1,11 +1,24 @@
+ //! Private conversion boundary; this does not register a storage request.
+ use super::*;
+ 
++mod receipt;
++
++/// Stable coordinates observed while acquiring this exact slot. A temporary
++/// snapshot ID conveys no ownership and is deliberately not retained.
++struct FencedOrigin {
++    session: SessionLocator,
++    generation: Uuid,
++    revision: StorageRevision,
++    content_sha256: String,
++}
++
+ /// Dropping this value releases the existing physical writer lock. A caller
+ /// must keep it alive across the final decision and its durable publication.
+ #[must_use = "the source is fenced only while this guard is held"]
+ pub(crate) struct FencedLegacySource {
+     slot: PathBuf,
++    kind: BackendKind,
++    origin: FencedOrigin,
+     _ownership: SessionWriteOwnership,
+ }
+ 
+@@ -64,6 +77,13 @@ impl StorageService {
+         );
+         Ok(FencedLegacySource {
+             slot: key.path,
++            kind: self.kind,
++            origin: FencedOrigin {
++                session: descriptor.session,
++                generation: control.generation,
++                revision: fold.revision(),
++                content_sha256: source.fingerprint().to_owned(),
++            },
+             _ownership: ownership,
+         })
+     }
+diff --git a/storage/session-storage/src/service/handoff/receipt.rs b/storage/session-storage/src/service/handoff/receipt.rs
+new file mode 100644
+index 0000000..42f6eaa
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/receipt.rs
+@@ -0,0 +1,112 @@
++//! A conservative inventory of files beside the verified legacy journal.
++//! It says nothing about what a destination can restore; it is not a receipt.
++use super::FencedLegacySource;
++use anyhow::{Result, ensure};
++use ring::digest::{Context, SHA256};
++use std::{
++    collections::BTreeMap,
++    fs::{self, File},
++    io::Read,
++    path::{Path, PathBuf},
++};
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) struct AuxiliaryFile {
++    pub(super) bytes: u64,
++    pub(super) sha256: String,
++}
++
++pub(super) struct AuxiliaryInventory<'a> {
++    pub(super) source: &'a FencedLegacySource,
++    pub(super) files: BTreeMap<PathBuf, AuxiliaryFile>,
++}
++
++// Private inspection limits, never limits on using a normal session. Refuse
++// larger inventories rather than return a truncated list or a partial hash.
++const MAX_ENTRIES: usize = 16_384;
++const MAX_BYTES: u64 = 256 * 1024 * 1024;
++
++impl FencedLegacySource {
++    pub(super) fn auxiliary_inventory(&self) -> Result<AuxiliaryInventory<'_>> {
++        let root = self.session_dir();
++        let journal = self.kind.description_path(root);
++        let mut dirs = vec![PathBuf::new()];
++        let mut files = BTreeMap::new();
++        let mut entries = 0;
++        let mut remaining = MAX_BYTES;
++        let mut buf = [0; 16 * 1024];
++        while let Some(dir) = dirs.pop() {
++            for entry in fs::read_dir(root.join(&dir))? {
++                let entry = entry?;
++                entries += 1;
++                ensure!(
++                    entries <= MAX_ENTRIES,
++                    "source inventory entry budget exceeded"
++                );
++                let relative = dir.join(entry.file_name());
++                let ty = entry.file_type()?;
++                if ty.is_dir() {
++                    dirs.push(relative);
++                    continue;
++                }
++                ensure!(ty.is_file(), "unsupported source inventory entry");
++                if entry.path() == journal || disposable(&relative) {
++                    continue;
++                }
++                let mut file = File::open(entry.path())?;
++                let meta = file.metadata()?;
++                ensure!(meta.is_file(), "source inventory entry changed");
++                let bytes = meta.len();
++                ensure!(bytes <= remaining, "source inventory byte budget exceeded");
++                let mut hash = Context::new(&SHA256);
++                let mut read = 0;
++                loop {
++                    let n = file.read(&mut buf)?;
++                    if n == 0 {
++                        break;
++                    }
++                    read += n as u64;
++                    ensure!(
++                        read <= bytes,
++                        "source inventory file grew during inspection"
++                    );
++                    hash.update(&buf[..n]);
++                }
++                ensure!(
++                    read == bytes,
++                    "source inventory file shortened during inspection"
++                );
++                remaining -= read;
++                files.insert(
++                    relative,
++                    AuxiliaryFile {
++                        bytes,
++                        sha256: crate::io::digest_hex(hash.finish()),
++                    },
++                );
++            }
++        }
++        Ok(AuxiliaryInventory {
++            source: self,
++            files,
++        })
++    }
++}
++
++// Cache writers are not canonical writers. Exclude exactly what the stock
++// builders generate at the root, not similarly named unknown files or WALs.
++fn disposable(relative: &Path) -> bool {
++    if relative == Path::new(".storage-catalog-v1.json") {
++        return true;
++    }
++    let Some(name) = relative.to_str() else {
++        return false;
++    };
++    name.strip_prefix(".storage-cache-")
++        .and_then(|s| s.strip_suffix(".json"))
++        .is_some_and(|s| {
++            s.len() == 64
++                && s.bytes()
++                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++        })
++}
+diff --git a/storage/session-storage/src/service/handoff/tests.rs b/storage/session-storage/src/service/handoff/tests.rs
+index 4bb7596..3e8a9d9 100644
+--- a/storage/session-storage/src/service/handoff/tests.rs
++++ b/storage/session-storage/src/service/handoff/tests.rs
+@@ -92,3 +92,108 @@ fn released_writer_source_is_verified_under_the_stock_slot_lock() {
+         lock.unlock().unwrap();
+     }
+ }
++
++#[test]
++fn fenced_inventory_keeps_metadata_outside_the_journal() {
++    use std::path::Path;
++    use uuid::Uuid;
++
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        f.append(vec![text("one plain message")]);
++        let session = f.descriptor.session.clone();
++        let value = serde_json::json!({"fixture": "profile metadata"});
++        let Res::Metadata {
++            document: Some(metadata),
++        } = f
++            .service
++            .execute(Req::CompareExchangeMetadata {
++                lease: f.lease.clone(),
++                operation_id: Uuid::new_v4(),
++                key: "config_snapshot.json".into(),
++                expected_etag: None,
++                value: Some(value),
++            })
++            .unwrap()
++        else {
++            panic!("expected an ordinary committed metadata document");
++        };
++        let Res::Snapshot { snapshot } = f
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("expected an ordinary committed journal");
++        };
++        let Res::CacheWritten { etag: Some(_) } = f
++            .service
++            .execute(Req::WriteCache {
++                session: session.clone(),
++                key: "view.head".into(),
++                source: snapshot.clone(),
++                value: serde_json::json!({"title":"derived"}),
++            })
++            .unwrap()
++        else {
++            panic!("expected a derived cache file");
++        };
++        assert!(matches!(
++            f.service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        ));
++        let generation = f.lease.generation;
++        assert!(matches!(
++            f.service
++                .execute(Req::ReleaseWriter { lease: f.lease })
++                .unwrap(),
++            Res::Done
++        ));
++        drop(f.service);
++
++        let dir = f.descriptor.local_path.as_deref().unwrap();
++        let cold = StorageService::new(kind);
++        let fence = cold.fence_legacy_source(generation, &snapshot).unwrap();
++        let inventory = fence.auxiliary_inventory().unwrap();
++        assert!(std::ptr::eq(inventory.source, &fence));
++        let files = &inventory.files;
++        assert_eq!(fence.origin.session, session);
++        assert_eq!(fence.origin.generation, generation);
++        assert_eq!(fence.origin.revision, snapshot.revision);
++        assert_eq!(fence.origin.content_sha256, snapshot.content_sha256);
++        assert!(files.contains_key(Path::new("session.json")));
++        assert!(files.contains_key(Path::new(".storage-metadata.json")));
++        assert!(
++            files
++                .keys()
++                .any(|path| path.starts_with(".metadata-objects"))
++        );
++        assert!(
++            files
++                .keys()
++                .all(|path| !path.to_string_lossy().starts_with(".storage-cache-"))
++        );
++        for (relative, observed) in files {
++            let bytes = std::fs::read(dir.join(relative)).unwrap();
++            assert_eq!(observed.bytes, bytes.len() as u64);
++            assert_eq!(observed.sha256, crate::io::sha256_hex(&bytes));
++        }
++        let read_back = cold
++            .execute(Req::ReadMetadata {
++                session,
++                key: "config_snapshot.json".into(),
++            })
++            .unwrap();
++        assert_eq!(
++            read_back,
++            Res::Metadata {
++                document: Some(metadata)
++            }
++        );
++    }
++}

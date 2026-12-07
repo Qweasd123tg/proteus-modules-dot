@@ -1,0 +1,203 @@
+diff --git a/crates/proteus-core/src/local_aggregate_lab.rs b/crates/proteus-core/src/local_aggregate_lab.rs
+index d1b94dd5640728c7e994ae8ad948cf801a16cbe1..6aebb9436841a18dd7fbe13840c3d04df81e8b58 100644
+--- a/crates/proteus-core/src/local_aggregate_lab.rs
++++ b/crates/proteus-core/src/local_aggregate_lab.rs
+@@ -6,7 +6,7 @@ mod provider;
+ 
+ use std::{
+     fs::{self, DirBuilder, File},
+-    io::ErrorKind,
++    io::{self, ErrorKind, Write},
+     os::unix::fs::{DirBuilderExt, PermissionsExt},
+     path::{Path, PathBuf},
+ };
+@@ -76,6 +76,9 @@ enum Action {
+         event: Event,
+         #[arg(long, value_enum)]
+         implementation: Implementation,
++        /// Emit a JSON line after durable admission, before launching the compute worker.
++        #[arg(long)]
++        emit_admission: bool,
+         #[arg(
+             long,
+             required = true,
+@@ -90,6 +93,18 @@ enum Action {
+     },
+ }
+ 
++#[derive(Serialize)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++enum AdmissionNotice {
++    Admitted { execution_id: ExecutionId },
++}
++
++fn write_admission(mut writer: impl Write, notice: AdmissionNotice) -> Result<()> {
++    writeln!(writer, "{}", serde_json::to_string(&notice)?)?;
++    writer.flush()?;
++    Ok(())
++}
++
+ #[derive(Serialize)]
+ struct Output {
+     source: String,
+@@ -391,11 +406,27 @@ async fn accept_or_reconcile(
+     }
+ }
+ 
+-async fn execute(options: Options, cancellation: CancellationToken) -> Result<Output> {
++async fn execute(
++    options: Options,
++    cancellation: CancellationToken,
++    report_admission: impl FnOnce(AdmissionNotice) -> Result<()>,
++) -> Result<Output> {
+     ensure!(
+         !cancellation.is_cancelled(),
+         "canceled before event admission"
+     );
++    if matches!(
++        &options.action,
++        Action::Run {
++            emit_admission: true,
++            ..
++        }
++    ) {
++        ensure!(
++            options.store_format.is_execution_log(),
++            "--emit-admission requires an ExecutionLog/v1 store format"
++        );
++    }
+     check_directory(&options.root)?;
+     ensure!(
+         options.store_worker.is_absolute(),
+@@ -413,11 +444,12 @@ async fn execute(options: Options, cancellation: CancellationToken) -> Result<Ou
+         Action::Run {
+             event,
+             implementation,
++            emit_admission,
+             values,
+         } => {
+             let batch = AggregateBatch { values };
+             batch.validate()?;
+-            (event, Some((implementation, batch)))
++            (event, Some((implementation, batch, emit_admission)))
+         }
+         Action::Show { event } => (event, None),
+     };
+@@ -427,7 +459,7 @@ async fn execute(options: Options, cancellation: CancellationToken) -> Result<Ou
+         .join(format!("aggregate-event-{}", admission.log_id));
+     let receipt = match run {
+         None => read(&worker, &event_root, &admission).await?,
+-        Some((implementation, batch)) => {
++        Some((implementation, batch, emit_admission)) => {
+             let sha256 = input_digest(&batch)?;
+             ensure!(
+                 !cancellation.is_cancelled(),
+@@ -462,6 +494,16 @@ async fn execute(options: Options, cancellation: CancellationToken) -> Result<Ou
+                     !admitted.scope().cancellation.is_cancelled(),
+                     "event reserved; canceled before dispatch; no retry"
+                 );
++                if emit_admission {
++                    // Only CreateNew's successful initialize proves the durable H1.
++                    // An output error leaves that admission intact without dispatch.
++                    report_admission(AdmissionNotice::Admitted {
++                        execution_id: admitted.scope().execution_id,
++                    })
++                    .context(
++                        "event admitted; could not write admission notice; no dispatch or retry",
++                    )?;
++                }
+                 let result = provider::invoke(
+                     binding.implementation,
+                     batch,
+@@ -540,7 +582,10 @@ pub fn main() -> Result<()> {
+                     watcher_token.cancel();
+                 }
+             });
+-            let output = execute(options, cancellation).await;
++            let output = execute(options, cancellation, |notice| {
++                write_admission(io::stdout().lock(), notice)
++            })
++            .await;
+             watcher.abort();
+             output
+         })?;
+@@ -616,6 +661,66 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn admission_notice_requires_logged_format_and_confirmed_create() -> Result<()> {
++        let temporary = tempfile::tempdir()?;
++        let worker = temporary.path().join("not-executable");
++        fs::write(&worker, b"not an executable")?;
++        for (format, expected, reserved) in [
++            ("sqlite", "--emit-admission requires", false),
++            ("jsonl", "--emit-admission requires", false),
++            ("sqlite-execution-log", "store init unconfirmed", true),
++            ("jsonl-execution-log", "store init unconfirmed", true),
++        ] {
++            let root = temporary.path().join(format);
++            DirBuilder::new().mode(0o700).create(&root)?;
++            let root = root.canonicalize()?;
++            let opts = Options::try_parse_from([
++                "lab",
++                "--root",
++                root.to_str().unwrap(),
++                "--store-worker",
++                worker.to_str().unwrap(),
++                "--store-format",
++                format,
++                "run",
++                "--source",
++                "test",
++                "--event",
++                "notice",
++                "--implementation",
++                "fold",
++                "--values=1",
++                "--emit-admission",
++            ])?;
++            let Err(error) = execute(opts, CancellationToken::new(), |_| {
++                panic!("unconfirmed creation reported admission")
++            })
++            .await
++            else {
++                panic!("execution returned a result for {format}");
++            };
++            assert!(error.to_string().contains(expected), "{error:#}");
++            assert_eq!(fs::read_dir(root)?.count(), usize::from(reserved));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn admission_notice_has_its_own_json_line() -> Result<()> {
++        let mut bytes = Vec::new();
++        let execution_id = ExecutionId::from_uuid(Uuid::from_u128(1));
++        write_admission(&mut bytes, AdmissionNotice::Admitted { execution_id })?;
++        let expected = serde_json::json!({"kind": "admitted", "execution_id": execution_id});
++        assert_eq!(
++            serde_json::from_slice::<serde_json::Value>(&bytes)?,
++            expected
++        );
++        assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
++        assert_eq!(bytes.last(), Some(&b'\n'));
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn pre_canceled_run_never_reserves_an_event() -> Result<()> {
+         let temporary = tempfile::tempdir()?;
+@@ -634,10 +739,12 @@ mod tests {
+                         event: "pre-canceled".into(),
+                     },
+                     implementation: Implementation::Fold,
++                    emit_admission: true,
+                     values: vec![2],
+                 },
+             },
+             cancellation,
++            |_| panic!("pre-canceled execution reported admission"),
+         )
+         .await;
+         let Err(error) = result else {

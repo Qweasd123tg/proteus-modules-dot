@@ -1,0 +1,175 @@
+diff --git a/crates/proteus-module-protocol/Cargo.toml b/crates/proteus-module-protocol/Cargo.toml
+index 8824b6a9f1bf56e8236e4451f2ee639f50b4a80f..31a02f7d5921fa990430df825b79e355b549c1f7 100644
+--- a/crates/proteus-module-protocol/Cargo.toml
++++ b/crates/proteus-module-protocol/Cargo.toml
+@@ -7,6 +7,8 @@ edition = "2024"
+ default = ["host"]
+ host = ["dep:proteus-process-host", "dep:tokio"]
+ private-conversation = ["dep:proteus-contracts"]
++# Stand-only: a selected converter owns its opaque writer before strict v3 init.
++private-conversation-fixture = ["host", "private-conversation"]
+ private-owner-resolution = ["dep:proteus-contracts"]
+ 
+ [dependencies]
+diff --git a/crates/proteus-module-protocol/src/v3/broker.rs b/crates/proteus-module-protocol/src/v3/broker.rs
+index a67e5f657b9ee6d19421eaf8bdbe75c888c854f6..c018abf20d6e460328761477d9dacc5cea12c18d 100644
+--- a/crates/proteus-module-protocol/src/v3/broker.rs
++++ b/crates/proteus-module-protocol/src/v3/broker.rs
+@@ -190,21 +190,32 @@ impl ComponentBroker {
+         options: ComponentBrokerOptions,
+     ) -> Result<Self> {
+         options.validate()?;
+-        let wake = ProcessWake::default();
++        let broker = Self::start_actor(spec, binding, options, ProcessWake::default(), |_| Ok(()))?;
++        broker.ensure_initialized()?;
++        Ok(broker)
++    }
++
++    /// The actor takes ownership of its transport and shares its wake with
++    /// all channels, including when the stand seeds its initial generation.
++    fn start_actor(
++        spec: ProcessSpec,
++        binding: ProcessComponentBinding,
++        options: ComponentBrokerOptions,
++        wake: ProcessWake,
++        prepare: impl FnOnce(&mut LoopState) -> Result<()>,
++    ) -> Result<Self> {
+         let (root_tx, root_rx) = signal::channel(options.root_command_capacity, &wake);
+         let (control_tx, control_rx) = signal::channel(options.control_command_capacity, &wake);
+-        let thread_control_tx = control_tx.clone();
+-        let thread_binding = binding.clone();
++        let mut state = LoopState::new(spec, binding.clone(), options, control_tx.clone(), wake);
++        prepare(&mut state)?;
+         let stopped = Arc::new(AtomicBool::new(false));
+         let thread_stopped = Arc::clone(&stopped);
+         let thread = thread::Builder::new()
+             .name(format!("component-v3-{}", binding.component_id()))
+             .spawn(move || {
+-                let mut state =
+-                    LoopState::new(spec, thread_binding, options, thread_control_tx, wake);
+                 state.run(root_rx, control_rx, &thread_stopped);
+             })?;
+-        let broker = Self {
++        Ok(Self {
+             inner: Arc::new(BrokerInner {
+                 root_tx,
+                 control_tx,
+@@ -213,9 +224,58 @@ impl ComponentBroker {
+                 stopped,
+                 thread: Mutex::new(Some(thread)),
+             }),
++        })
++    }
++
++    /// Stand-only bootstrap for the one pinned selected-writer fixture.
++    /// The caller pins the executable, owns the fresh private rendezvous
++    /// directory and bounds its readiness wait. The PID is observation only:
++    /// no handle, binding, authority or already-running process can be supplied.
++    #[cfg(all(unix, feature = "private-conversation-fixture"))]
++    #[doc(hidden)]
++    pub fn connect_selected_conversation_fixture(
++        spec: ProcessSpec,
++        options: ComponentBrokerOptions,
++        read_launch: impl FnOnce(u32) -> Result<proteus_contracts::record_store::conversation::Launch>,
++    ) -> Result<(Self, proteus_contracts::record_store::conversation::Launch)> {
++        use crate::{
++            ProcessExportBinding, UnaryProcessFamily,
++            private_conversation::{ConversationFamily, MODULE_ID},
+         };
+-        broker.ensure_initialized()?;
+-        Ok(broker)
++        use proteus_contracts::record_store::conversation::LaunchMode;
++        use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
++
++        options.validate()?;
++        let wake = ProcessWake::default();
++        let transport = ProcessTransport::spawn_with_wake(
++            &spec,
++            NewlineJsonFraming::new(options.max_inbound_frame_bytes),
++            options.transport_limits(),
++            wake.clone(),
++        )?;
++        let launch = read_launch(transport.pid())?;
++        launch.validate()?;
++        anyhow::ensure!(
++            launch.mode == LaunchMode::ContinueExisting,
++            "selected writer fixture only supports an existing writable destination"
++        );
++        let authority = ConversationFamily::CONTRACT.authority();
++        let export = ProcessExportBinding::new(
++            authority.slot,
++            MODULE_ID,
++            authority.contract_version,
++            serde_json::to_value(&launch)?,
++        )?;
++        let binding = ProcessComponentBinding::new(
++            "native-private-conversation-fixture",
++            [export],
++            &[*authority],
++        )?;
++        let broker = Self::start_actor(spec, binding, options, wake, move |state| {
++            state.selected_fixture_no_respawn = true;
++            state.initialize_worker(transport).map(|_| ())
++        })?;
++        Ok((broker, launch))
+     }
+ 
+     /// Park an opted-in worker after the catalog probes have completed. Once
+diff --git a/crates/proteus-module-protocol/src/v3/pending.rs b/crates/proteus-module-protocol/src/v3/pending.rs
+index 0da6b8c2a3b11da59a97df518418a0f366a9fbdc..1f7211b283eae5fe0d6e93b1f9e25deffd952ead 100644
+--- a/crates/proteus-module-protocol/src/v3/pending.rs
++++ b/crates/proteus-module-protocol/src/v3/pending.rs
+@@ -107,7 +107,10 @@ pub(super) struct LoopState {
+     pub generation: u64,
+     pub next_host_sequence: u64,
+     pub worker: Option<WorkerGeneration>,
+-    pub retired_manifest: Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
++    #[cfg(all(unix, feature = "private-conversation-fixture"))]
++    pub selected_fixture_no_respawn: bool,
++    pub retired_manifest:
++        Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
+     pub pending: HashMap<String, PendingInvocation>,
+     pub queued_roots: VecDeque<String>,
+     pub callbacks: HashMap<String, PendingCallback>,
+@@ -137,6 +140,8 @@ impl LoopState {
+             generation: 1,
+             next_host_sequence: 1,
+             worker: None,
++            #[cfg(all(unix, feature = "private-conversation-fixture"))]
++            selected_fixture_no_respawn: false,
+             retired_manifest: None,
+             pending: HashMap::new(),
+             queued_roots: VecDeque::new(),
+diff --git a/crates/proteus-module-protocol/src/v3/runtime.rs b/crates/proteus-module-protocol/src/v3/runtime.rs
+index 98d4c2ddace5d369deb7f0414dcac0ddb57e10a6..e95af18ac63a2edc8b90f76085464503b2d03abc 100644
+--- a/crates/proteus-module-protocol/src/v3/runtime.rs
++++ b/crates/proteus-module-protocol/src/v3/runtime.rs
+@@ -215,8 +215,13 @@ impl LoopState {
+         if let Some(worker) = &self.worker {
+             return Ok(worker.pid);
+         }
++        #[cfg(all(unix, feature = "private-conversation-fixture"))]
++        anyhow::ensure!(
++            !self.selected_fixture_no_respawn,
++            "selected fixture's initial generation is no longer available"
++        );
+         self.retired_manifest = None;
+-        let mut transport = match ProcessTransport::spawn_with_wake(
++        let transport = match ProcessTransport::spawn_with_wake(
+             &self.spec,
+             NewlineJsonFraming::new(self.options.max_inbound_frame_bytes),
+             self.options.transport_limits(),
+@@ -231,6 +236,13 @@ impl LoopState {
+                 return Err(error);
+             }
+         };
++        self.initialize_worker(transport)
++    }
++
++    pub(super) fn initialize_worker(
++        &mut self,
++        mut transport: ProcessTransport<NewlineJsonFraming>,
++    ) -> Result<u32> {
+         let manifest = match initialize_transport(
+             &mut transport,
+             &self.binding,

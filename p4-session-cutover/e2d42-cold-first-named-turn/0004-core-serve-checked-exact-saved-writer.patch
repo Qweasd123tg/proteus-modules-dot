@@ -1,0 +1,242 @@
+--- a/crates/proteus-core/src/app_server/startup/saved_owner.rs
++++ b/crates/proteus-core/src/app_server/startup/saved_owner.rs
+@@ -118,6 +118,23 @@
+     })
+ }
+ 
++/// Only the checked saved-writer launch can pair a live runtime with this raw
++/// stock address. The listener must not register the address as a legacy path.
++pub(in crate::app_server) struct ExactSavedWriterReady {
++    server: super::AppServerHandle,
++    saved: PathBuf,
++}
++
++impl ExactSavedWriterReady {
++    pub(in crate::app_server) fn server(&self) -> &super::AppServerHandle {
++        &self.server
++    }
++
++    pub(in crate::app_server) fn into_parts(self) -> (super::AppServerHandle, PathBuf) {
++        (self.server, self.saved)
++    }
++}
++
+ /// Compose the exact saved runtime using the installation's already-owned
+ /// writer. The saved locator is an identity check only: it must never be
+ /// handed to the legacy launcher or treated as a lease. Listener binding and
+@@ -130,7 +147,7 @@
+     expected_id: Uuid,
+     admitted: &AdmittedSavedOwner,
+     writer: AdmittedSavedConversationWriter<'_>,
+-) -> Result<super::AppServerHandle> {
++) -> Result<ExactSavedWriterReady> {
+     let ExactSavedHttpRead {
+         catalog, request, ..
+     } = preflight_exact_saved_http(&config, &cwd, config_path, saved, expected_id, admitted)?;
+@@ -148,7 +165,10 @@
+         server.shutdown().await;
+         anyhow::bail!("selected writer startup did not retain the exact saved session");
+     }
+-    Ok(server)
++    Ok(ExactSavedWriterReady {
++        server,
++        saved: saved.to_owned(),
++    })
+ }
+ 
+ /// Preserve the original alias and profile for this read-only view. Each
+--- a/crates/proteus-core/src/app_server/startup.rs
++++ b/crates/proteus-core/src/app_server/startup.rs
+@@ -48,8 +48,8 @@
+ use saved_owner::observe_saved_http_owner;
+ #[cfg(feature = "private-conversation")]
+ pub(super) use saved_owner::{
+-    AdmittedSavedOwner, ObservedSavedHttp, SavedReadKind, inspect_http_saved_start,
+-    launch_exact_saved_writer, prepare_saved_http_read,
++    AdmittedSavedOwner, ExactSavedWriterReady, ObservedSavedHttp, SavedReadKind,
++    inspect_http_saved_start, launch_exact_saved_writer, prepare_saved_http_read,
+ };
+ 
+ /// Decide which selector won, before consulting any storage or interpreting
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -180,8 +180,19 @@
+         Ok(state)
+     }
+ 
+-    /// The old exact stock address is a transport identifier only. Never
+-    /// canonicalize it, register it as a storage directory, or resolve a peer.
++    /// Do not canonicalize either saved lane's original address, consult the
++    /// filesystem, or register a legacy session server. A writable state must
++    /// arrive with its exact saved address from the checked writer launch.
++    #[cfg(feature = "private-conversation")]
++    pub(super) async fn with_exact_saved_writer(
++        ready: crate::app_server::startup::ExactSavedWriterReady,
++        shutdown: broadcast::Sender<()>,
++        security: HttpSecurity,
++    ) -> anyhow::Result<Self> {
++        let (server, alias) = ready.into_parts();
++        Self::with_saved_address(server, alias, shutdown, security, false).await
++    }
++
+     #[cfg(feature = "private-conversation")]
+     pub(super) async fn with_verified_saved_read(
+         server: AppServerHandle,
+@@ -190,17 +201,31 @@
+         security: HttpSecurity,
+     ) -> anyhow::Result<Self> {
+         anyhow::ensure!(
+-            server.runtime.is_verified_saved_read()
+-                && server.storage.is_none()
++            server.runtime.is_verified_saved_read(),
++            "invalid verified saved HTTP reader"
++        );
++        Self::with_saved_address(server, alias, shutdown, security, true).await
++    }
++
++    #[cfg(feature = "private-conversation")]
++    async fn with_saved_address(
++        server: AppServerHandle,
++        alias: PathBuf,
++        shutdown: broadcast::Sender<()>,
++        security: HttpSecurity,
++        desktop_attach: bool,
++    ) -> anyhow::Result<Self> {
++        anyhow::ensure!(
++            server.storage.is_none()
+                 && server.runtime.session_store().is_none()
+                 && server.session_dir_path().is_none()
+                 && alias.is_absolute()
+                 && security.require_session_token,
+-            "invalid verified saved HTTP reader"
++            "invalid saved HTTP binding"
+         );
+         let mut view = MigratedTextFixture::new(alias, server.clone());
+         view.reads_enabled = true;
+-        view.desktop_attach_enabled = true;
++        view.desktop_attach_enabled = desktop_attach;
+         let cwd = server.cwd.clone();
+         let mut state = Self::new_for_workspace(server, cwd, shutdown, security).await;
+         state.migrated_text_fixture = Some(view);
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -325,6 +325,40 @@
+     let listener = TcpListener::bind(config.bind).await?;
+     let ready = super::startup::launch_selected_http(prepare.await?).await?;
+     serve_ready_selected(ready, config, owner_stop, Some(listener)).await
++}
++
++/// Entry for a matched installation only. Put its admission, worker launch
++/// and exact saved preflight inside the preparation future. It is not polled
++/// on a rejected bind or an already-stopped owner. No CLI or HTTP request
++/// constructs this future or selects a writable saved session.
++#[cfg(feature = "private-conversation")]
++pub(super) async fn serve_exact_saved_writer(
++    prepare: impl std::future::Future<Output = Result<super::startup::ExactSavedWriterReady>>,
++    config: &HttpServerConfig,
++    owner_stop: &crate::contracts::CancellationToken,
++) -> Result<()> {
++    config.validate()?;
++    validate_selected_binding(config)?;
++    anyhow::ensure!(!owner_stop.is_cancelled(), "selected HTTP owner stopped");
++    let listener = TcpListener::bind(config.bind).await?;
++    anyhow::ensure!(!owner_stop.is_cancelled(), "selected HTTP owner stopped");
++    let ready = prepare.await?;
++    let server = ready.server().clone();
++    let result = async {
++        let (shutdown, rx) = broadcast::channel(1);
++        let state = HttpAppState::with_exact_saved_writer(
++            ready,
++            shutdown,
++            HttpSecurity::from_config(config),
++        )
++        .await?;
++        anyhow::ensure!(!owner_stop.is_cancelled(), "selected HTTP owner stopped");
++        announce_http_listener(&listener, config)?;
++        serve_selected_http_listener(listener, state, rx, owner_stop).await
++    }
++    .await;
++    server.shutdown().await;
++    result
+ }
+ 
+ #[cfg(feature = "private-conversation")]
+--- a/crates/proteus-core/src/app_server/http/tests.rs
++++ b/crates/proteus-core/src/app_server/http/tests.rs
+@@ -332,3 +332,6 @@
+ }
+ 
+ mod migrated_text_preflight;
++
++#[cfg(feature = "private-conversation")]
++mod exact_saved_writer_listener;
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/tests/exact_saved_writer_listener.rs
+@@ -0,0 +1,67 @@
++use std::{cell::Cell, net::SocketAddr};
++
++use super::{CancellationToken, HttpServerConfig, TcpListener, serve_exact_saved_writer};
++
++#[tokio::test]
++async fn rejected_bind_never_polls_exact_saved_writer() -> anyhow::Result<()> {
++    let called = Cell::new(0);
++    let prepare = || async {
++        called.set(called.get() + 1);
++        anyhow::bail!("injected preparation refusal")
++    };
++    let stopped = CancellationToken::new();
++    stopped.cancel();
++    let active = CancellationToken::new();
++    let valid = HttpServerConfig {
++        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
++        require_session_token: true,
++        ..Default::default()
++    };
++    for (config, owner, reason) in [
++        (valid.clone(), &stopped, "selected HTTP owner stopped"),
++        (
++            HttpServerConfig {
++                require_session_token: false,
++                ..valid.clone()
++            },
++            &active,
++            "authenticated loopback",
++        ),
++        (
++            HttpServerConfig {
++                session_token: String::new(),
++                ..valid.clone()
++            },
++            &active,
++            "token must not be empty",
++        ),
++    ] {
++        let error = serve_exact_saved_writer(prepare(), &config, owner)
++            .await
++            .unwrap_err();
++        assert!(error.to_string().contains(reason), "{error:#}");
++        assert_eq!(called.get(), 0);
++    }
++    let occupied = TcpListener::bind(valid.bind).await?;
++    let valid = HttpServerConfig {
++        bind: occupied.local_addr()?,
++        ..valid
++    };
++    let error = serve_exact_saved_writer(prepare(), &valid, &active)
++        .await
++        .unwrap_err();
++    assert_eq!(
++        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
++        Some(std::io::ErrorKind::AddrInUse)
++    );
++    assert_eq!(called.get(), 0);
++    drop(occupied);
++    let error = serve_exact_saved_writer(prepare(), &valid, &active)
++        .await
++        .unwrap_err();
++    assert_eq!(error.to_string(), "injected preparation refusal");
++    assert_eq!(called.get(), 1);
++    // The failed preparation must not retain the claimed listener.
++    let _again = TcpListener::bind(valid.bind).await?;
++    Ok(())
++}

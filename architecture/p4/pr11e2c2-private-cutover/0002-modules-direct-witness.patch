@@ -1,0 +1,255 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 140e156bfda728f30b98ea8f78d25a3a8508c227..9cd0caca067350bfe031c777263d8d3e7abe263c 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -1,4 +1,6 @@
+ mod bd_legacy;
++#[cfg(feature = "private-owner-resolution")]
++mod e2c2_cutover;
+ 
+ use crate::{
+     BackendKind, StorageService,
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2c2_cutover.rs b/storage/session-storage/src/service/handoff/audit/tests/e2c2_cutover.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..46ad64a00c494a12b099dbac6e20f62f29a6891b
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2c2_cutover.rs
+@@ -0,0 +1,238 @@
++//! Test the private coordinator itself, not the test-only publication helpers.
++use super::{BackendKind, Fixture, Req, Res, StorageService, backends, fs};
++use crate::service::{
++    control::{LegacyOwnershipTransferred, read_committed},
++    handoff::{cutover::publish_exact_cutover, owner_resolution::BoundOwnerObserver},
++};
++use proteus_contracts::{
++    domain::{PermissionMode, new_session_id},
++    record_store::owner_resolution::{
++        Backend, Init, Profile, ReadSeed, Request, Response, SavedBasename, Sha256,
++    },
++};
++use std::{os::unix::fs::PermissionsExt, path::Path};
++
++fn private_dir() -> tempfile::TempDir {
++    tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()
++        .unwrap()
++}
++
++fn assert_ownership_lock_released(slot: &Path) {
++    // Open the existing lock: unlike a writer request, this cannot conflate
++    // the lock being free with the persisted authority saying "retired".
++    let lock = fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(record_store::ownership_path(slot).unwrap())
++        .unwrap();
++    lock.try_lock()
++        .expect("coordinator retained a physical lock");
++}
++
++#[test]
++fn exact_offline_cutover_publishes_same_session_and_releases_both_locks() {
++    for kind in backends() {
++        let staged = private_dir();
++        let receiver = private_dir();
++        let mut donor = Fixture::new(kind);
++        let messages = [
++            crate::tests::text("first synthetic entry"),
++            crate::tests::text("second synthetic entry\ncontinued"),
++        ];
++        for message in &messages {
++            donor.append(vec![message.clone()]);
++        }
++        // Record the expectations through stock operations before the new
++        // history or the authority marker exists.
++        let Res::Resumed { state: stock } = donor
++            .service
++            .execute(Req::Resume {
++                lease: donor.lease.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock resume missing");
++        };
++        assert_eq!(stock.conversation.messages.as_slice(), &messages);
++        let session = donor.descriptor.session.clone();
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock snapshot missing");
++        };
++        assert_eq!(snapshot.revision.history_revision, 2);
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        let generation = donor.lease.generation;
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++
++        let config_root = donor.root.path().canonicalize().unwrap();
++        let workspace = donor.workspace.path().canonicalize().unwrap();
++        let Res::Session {
++            descriptor: sibling,
++        } = donor
++            .service
++            .execute(Req::Create {
++                config_root: config_root.clone(),
++                workspace_path: workspace.clone(),
++                session_id: new_session_id(),
++                parent_session_id: None,
++            })
++            .unwrap()
++        else {
++            panic!("missing independent stock sibling");
++        };
++        let Res::Writer { lease, revision } = donor
++            .service
++            .execute(Req::AcquireWriter {
++                session: sibling.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock sibling not materialized");
++        };
++        let sibling_before = (lease.generation, revision);
++        assert_eq!(
++            donor.service.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++
++        let slot = donor.descriptor.local_path.as_deref().unwrap();
++        let sibling_slot = sibling.local_path.as_deref().unwrap();
++        assert_eq!(slot.parent(), sibling_slot.parent());
++        assert_ne!(slot, sibling_slot);
++        let basename = slot.file_name().unwrap().to_str().unwrap();
++        let saved = SavedBasename::try_from(basename.to_owned()).unwrap();
++        let journal_path = kind.description_path(slot);
++        let journal_before = fs::read(&journal_path).unwrap();
++        let profile_path = config_root.join("e2c2-test-profile.json");
++        let profile = br#"{"profile":{"name":"synthetic-e2c2"}}"#;
++        fs::write(&profile_path, profile).unwrap();
++        let init = Init {
++            backend: match kind {
++                BackendKind::Jsonl => Backend::Jsonl,
++                BackendKind::Sqlite => Backend::Sqlite,
++            },
++            config_root,
++            workspace,
++            prepared_root: staged.path().canonicalize().unwrap(),
++            receiver_root: receiver.path().canonicalize().unwrap(),
++            profile: Profile {
++                path: profile_path,
++                file_sha256: Sha256::of_bytes(profile),
++                effective_sha256: Sha256::of_bytes(b"independent synthetic effective profile"),
++                role_path: vec![],
++                permission: PermissionMode::Normal,
++            },
++        };
++        let receipt = {
++            let service = StorageService::new(kind);
++            let source = service
++                .fence_legacy_source_for_audit(generation, &snapshot)
++                .unwrap();
++            let pin = source
++                .stage_session_bundle(&init.prepared_root)
++                .unwrap()
++                .save_prepared_receipt(&source, &init.prepared_root)
++                .unwrap();
++            Sha256::new(pin).unwrap()
++        };
++
++        let uuid = session.session_id;
++        let observe = Request::saved_basename(basename, Some(uuid)).unwrap();
++        let read = ReadSeed::new(basename, uuid).unwrap();
++        let before = BoundOwnerObserver::bind(init.clone()).unwrap();
++        assert_eq!(
++            before.observe(observe.clone()).unwrap(),
++            Response::LegacyExact
++        );
++        assert!(before.read_seed(read.clone()).is_err());
++
++        // A valid sibling UUID in the selected old basename is still wrong.
++        // Likewise, another SHA is not the independently prepared receipt.
++        let wrong_receipt = Sha256::of_bytes(b"another synthetic prepared receipt");
++        for (expected, pin) in [
++            (sibling.session.session_id, &receipt),
++            (uuid, &wrong_receipt),
++        ] {
++            assert!(
++                publish_exact_cutover(&init, &saved, expected, &snapshot, generation, pin).is_err()
++            );
++            assert!(read_committed(slot).unwrap().is_none());
++            assert!(fs::read_dir(&init.receiver_root).unwrap().next().is_none());
++            assert_ownership_lock_released(slot);
++        }
++        assert_eq!(
++            before.observe(observe.clone()).unwrap(),
++            Response::LegacyExact
++        );
++
++        publish_exact_cutover(&init, &saved, uuid, &snapshot, generation, &receipt).unwrap();
++
++        // Re-open from scratch, without the coordinator's locals. Assert
++        // released locks before any observer obtains its own fenced read.
++        let owner = read_committed(slot)
++            .unwrap()
++            .expect("missing committed owner");
++        assert_eq!(owner.donor, session);
++        assert_eq!(owner.donor_generation, generation);
++        assert_eq!(owner.donor_revision, snapshot.revision);
++        assert_eq!(owner.donor_content_sha256, snapshot.content_sha256);
++        assert_eq!(owner.receipt_sha256, receipt.as_str());
++        assert_eq!(owner.receiver_root, init.receiver_root);
++        assert_ownership_lock_released(slot);
++        assert_ownership_lock_released(
++            &init
++                .receiver_root
++                .join(owner.receiver_scope.to_string())
++                .join(owner.receiver_log.to_string()),
++        );
++
++        let after = BoundOwnerObserver::bind(init).unwrap();
++        assert_eq!(after.observe(observe).unwrap(), Response::CommittedGenesis);
++        let verified = after.read_seed(read).unwrap();
++        assert_eq!(verified.binding.session_id, uuid);
++        assert_eq!(verified.binding.incarnation, owner.receiver_generation);
++        assert_eq!(verified.source_cutoff, snapshot.revision);
++        assert_eq!(verified.seed, stock);
++        assert_eq!(fs::read(journal_path).unwrap(), journal_before);
++
++        let service = StorageService::new(kind);
++        let retired = service.execute(Req::AcquireWriter { session }).unwrap_err();
++        assert!(retired.is::<LegacyOwnershipTransferred>(), "{retired:#}");
++        assert!(read_committed(sibling_slot).unwrap().is_none());
++        let Res::Writer { lease, revision } = service
++            .execute(Req::AcquireWriter {
++                session: sibling.session,
++            })
++            .unwrap()
++        else {
++            panic!("unselected sibling is not writable");
++        };
++        assert_eq!((lease.generation, revision), sibling_before);
++        assert_eq!(
++            service.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++    }
++}

@@ -1,0 +1,259 @@
+diff --git a/crates/proteus-contracts/src/app_protocol/http.rs b/crates/proteus-contracts/src/app_protocol/http.rs
+index 4c66742..2b4d0ab 100644
+--- a/crates/proteus-contracts/src/app_protocol/http.rs
++++ b/crates/proteus-contracts/src/app_protocol/http.rs
+@@ -167,6 +167,10 @@ pub struct ComponentReplacement {
+ pub struct ResumeSessionRequest {
+     pub id: Option<String>,
+     pub session_dir: PathBuf,
++    /// The occupant selected by a saved-chat catalog. This checks identity
++    /// only and does not authorize opening a session.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub expected_session_id: Option<crate::domain::SessionId>,
+ }
+ 
+ /// A streamed resume can send one provisional history page before its acknowledgement.
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index 4fd95d4..598dac9 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -677,8 +677,16 @@ impl AgentAppServer {
+         session_dir: PathBuf,
+         storage: StorageService,
+     ) -> Result<AppServerHandle> {
+-        Self::launch_resumed_with_preview(config, cwd, config_path, session_dir, storage, None)
+-            .await
++        Self::launch_resumed_with_preview(
++            config,
++            cwd,
++            config_path,
++            session_dir,
++            storage,
++            None,
++            None,
++        )
++        .await
+     }
+ 
+     async fn launch_resumed_with_preview(
+@@ -687,11 +695,16 @@ impl AgentAppServer {
+         config_path: Option<&Path>,
+         session_dir: PathBuf,
+         storage: StorageService,
++        expected_session_id: Option<SessionId>,
+         preview: Option<ResumePreview>,
+     ) -> Result<AppServerHandle> {
+         let selected = storage.clone();
+         let resumed = tokio::task::spawn_blocking(move || {
+-            crate::core::PreparedSession::from_dir(selected, session_dir)
++            crate::core::PreparedSession::from_selected_dir(
++                selected,
++                session_dir,
++                expected_session_id,
++            )
+         })
+         .await
+         .map_err(|error| anyhow!("session restore task failed: {error}"))??;
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index f0321b0..f0c1fe5 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -538,9 +538,13 @@ where
+             } else {
+                 match read_json::<ResumeSessionRequest, _>(request).await {
+                     Ok(command) => {
+-                        let result = selected_desktop_attach::attach(fixture, &command.session_dir)
+-                            .await
+-                            .and_then(|opened| Ok(Some(serde_json::to_value(opened)?)));
++                        let result = selected_desktop_attach::attach(
++                            fixture,
++                            &command.session_dir,
++                            command.expected_session_id,
++                        )
++                        .await
++                        .and_then(|opened| Ok(Some(serde_json::to_value(opened)?)));
+                         json_response(StatusCode::OK, &command_response(command.id, result))
+                     }
+                     Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+@@ -838,7 +842,13 @@ where
+         }
+         (Method::POST, "/resume") => match read_json::<ResumeSessionRequest, _>(request).await {
+             Ok(command) => {
+-                let output = execute_resume(&state, command.id, command.session_dir).await;
++                let output = execute_resume(
++                    &state,
++                    command.id,
++                    command.session_dir,
++                    command.expected_session_id,
++                )
++                .await;
+                 json_response(StatusCode::OK, &output)
+             }
+             Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index 7b39f33..54da8ff 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -30,8 +30,14 @@ pub(super) async fn execute_resume(
+     state: &HttpAppState,
+     id: Option<String>,
+     session_dir: PathBuf,
++    expected_session_id: Option<crate::domain::SessionId>,
+ ) -> StdioOutput {
+-    command_response(id, resume_session(state, session_dir, None).await.map(Some))
++    command_response(
++        id,
++        resume_session(state, session_dir, expected_session_id, None)
++            .await
++            .map(Some),
++    )
+ }
+ 
+ pub(super) fn stream_resume(
+@@ -46,7 +52,7 @@ pub(super) fn stream_resume(
+         let (preview, mut page) = tokio::sync::oneshot::channel();
+         let deliver: ResumePreview =
+             Box::new(move |dir, page| send_resume_history(preview, dir, page));
+-        let resume = resume_session(&state, command.session_dir, Some(deliver));
++        let resume = resume_session(&state, command.session_dir, command.expected_session_id, Some(deliver));
+         tokio::pin!(resume);
+         // The same preparation supplies the preview and the live session.
+         // If both are ready, keep the preview before the acknowledgement.
+@@ -259,13 +265,31 @@ pub(super) async fn execute_delete_session(
+ async fn resume_session(
+     state: &HttpAppState,
+     session_dir: PathBuf,
++    expected_session_id: Option<crate::domain::SessionId>,
+     preview: Option<ResumePreview>,
+ ) -> Result<Value> {
+-    let session_dir = state
+-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
+-        .await?;
++    let session_dir = if let Some(expected) = expected_session_id {
++        anyhow::ensure!(!expected.is_nil(), "selected session ID cannot be nil");
++        let canonical = canonicalize_session_dir_path(session_dir.clone())?;
++        anyhow::ensure!(
++            canonical.as_os_str() == session_dir.as_os_str(),
++            "selected saved chat requires its exact session directory"
++        );
++        // A catalog selection already identifies the directory, not a
++        // journal alias. Keep it through the lifecycle gate; do not probe
++        // storage by path before the checked descriptor is consumed.
++        session_dir
++    } else {
++        state
++            .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
++            .await?
++    };
+     let _lifecycle = state.lock_session_lifecycle(&session_dir).await;
+     if let Some(existing) = state.server_for_session_dir(&session_dir).await {
++        anyhow::ensure!(
++            expected_session_id.is_none_or(|id| !id.is_nil() && id == existing.session_id()),
++            "saved chat no longer matches the selected session ID"
++        );
+         return session_opened(state, &existing).await;
+     }
+     let launch = &state.launch;
+@@ -277,6 +301,7 @@ async fn resume_session(
+         launch.config_path.as_deref(),
+         session_dir,
+         state.storage_service()?,
++        expected_session_id,
+         preview,
+     )
+     .await?;
+diff --git a/crates/proteus-core/src/app_server/http/selected_desktop_attach.rs b/crates/proteus-core/src/app_server/http/selected_desktop_attach.rs
+index 62e901a..a394fab 100644
+--- a/crates/proteus-core/src/app_server/http/selected_desktop_attach.rs
++++ b/crates/proteus-core/src/app_server/http/selected_desktop_attach.rs
+@@ -26,8 +26,13 @@ pub(super) async fn bootstrap(selected: &MigratedTextFixture) -> Result<AppBoots
+ pub(super) async fn attach(
+     selected: &MigratedTextFixture,
+     requested_alias: &Path,
++    expected_session_id: Option<crate::domain::SessionId>,
+ ) -> Result<SessionOpened> {
+     let (server, _admission) = selected.settled_server(requested_alias).await?;
++    ensure!(
++        expected_session_id.is_none_or(|id| !id.is_nil() && id == server.session_id()),
++        "saved chat no longer matches the selected session ID"
++    );
+     // The same admission gate confirmed no active run. Activity only samples
+     // resident approval/input counters; no registry, model calls or events.
+     let activity = server.session_activity(Vec::new()).await;
+diff --git a/crates/proteus-core/src/app_server/http/tests/addressing.rs b/crates/proteus-core/src/app_server/http/tests/addressing.rs
+index 39024cf..10b5c89 100644
+--- a/crates/proteus-core/src/app_server/http/tests/addressing.rs
++++ b/crates/proteus-core/src/app_server/http/tests/addressing.rs
+@@ -640,7 +640,7 @@ async fn http_rejects_storage_binding_drift_before_new_or_cold_resume() {
+         std::fs::write(config_path, toml::to_string_pretty(&changed).unwrap()).unwrap();
+         for response in [
+             execute_new_session(&state, None, None, None).await,
+-            execute_resume(&state, None, root.path().join("cold-session")).await,
++            execute_resume(&state, None, root.path().join("cold-session"), None).await,
+         ] {
+             let StdioOutput::Response {
+                 ok: false,
+diff --git a/crates/proteus-core/src/app_server/http/tests/live.rs b/crates/proteus-core/src/app_server/http/tests/live.rs
+index 3e610b3..88c95c3 100644
+--- a/crates/proteus-core/src/app_server/http/tests/live.rs
++++ b/crates/proteus-core/src/app_server/http/tests/live.rs
+@@ -38,6 +38,7 @@ async fn deleting_session_survives_waiter_cancel_without_blocking_other_sessions
+         &state,
+         None,
+         session_a.join("journal.jsonl"),
++        None,
+     ));
+     assert!(
+         std::future::poll_fn(|cx| Poll::Ready(resuming.as_mut().poll(cx)))
+@@ -60,7 +61,7 @@ async fn deleting_session_survives_waiter_cancel_without_blocking_other_sessions
+             serde_json::from_value(opened).expect("opened B");
+         assert_ne!(session_b.session_dir, session_a);
+         assert!(matches!(
+-            execute_resume(&state, None, session_b.session_dir.clone()).await,
++            execute_resume(&state, None, session_b.session_dir.clone(), None).await,
+             StdioOutput::Response { ok: true, .. }
+         ));
+         assert!(matches!(
+diff --git a/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs b/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs
+index 8a1ab0c..a46057a 100644
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_image.rs
+@@ -124,6 +124,7 @@ async fn restore_saved_tab(
+     let command = serde_json::to_string(&ResumeSessionRequest {
+         id: Some(id.into()),
+         session_dir: alias.to_owned(),
++        expected_session_id: None,
+     })?;
+     let (_, raw) = request_ok(addr, token, "/resume", Some(&command)).await?;
+     let StdioOutput::Response {
+diff --git a/crates/proteus-core/src/core/session_store/remote/prepared.rs b/crates/proteus-core/src/core/session_store/remote/prepared.rs
+index 9653a64..dcd3da4 100644
+--- a/crates/proteus-core/src/core/session_store/remote/prepared.rs
++++ b/crates/proteus-core/src/core/session_store/remote/prepared.rs
+@@ -23,7 +23,26 @@ enum PreparedHistory {
+ 
+ impl PreparedSession {
+     pub(crate) fn from_dir(service: StorageService, session_dir: PathBuf) -> Result<Self> {
++        Self::from_selected_dir(service, session_dir, None)
++    }
++
++    pub(crate) fn from_selected_dir(
++        service: StorageService,
++        session_dir: PathBuf,
++        expected_session_id: Option<crate::domain::SessionId>,
++    ) -> Result<Self> {
++        let expected = expected_session_id.map(|id| (session_dir.clone(), id));
+         let store = RemoteSessionStore::open(service, session_dir)?;
++        // Use the descriptor already returned by Open. All later reads
++        // and writer admission use that same complete storage locator.
++        anyhow::ensure!(
++            expected.is_none_or(|(dir, id)| {
++                !id.is_nil()
++                    && id == store.session_id()
++                    && dir.as_os_str() == store.session_dir().as_os_str()
++            }),
++            "saved chat no longer matches the selected session ID"
++        );
+         if let Some((source, view)) = store.saved_read_view() {
+             return Ok(Self {
+                 store,

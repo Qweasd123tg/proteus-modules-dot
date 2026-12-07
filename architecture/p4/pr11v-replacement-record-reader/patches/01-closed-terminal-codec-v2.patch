@@ -1,0 +1,563 @@
+--- a/crates/proteus-core/src/core/session_store/turn_terminal.rs
++++ b/crates/proteus-core/src/core/session_store/turn_terminal.rs
+@@ -1,7 +1,7 @@
+ //! Private successful Turn receipt for the neutral-carrier proof. No routing,
+ //! lease acquisition, dispatch, or compatibility-journal writes belong here.
+ 
+-use std::io;
++use std::{collections::HashSet, io};
+ 
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+@@ -10,7 +10,7 @@
+         storage_value_etag_with_len,
+     },
+     domain::{AgentOutput, RecordId},
+-    model_standard::CanonicalMessage,
++    model_standard::{CanonicalMessage, PartScope},
+     record_store::conversation::MAX_BODY_BYTES,
+ };
+ use serde::{Deserialize, Serialize};
+@@ -29,9 +29,36 @@
+ #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+ pub(super) enum TurnTerminalHistory {
+     NoChange,
++    Append {
++        messages: Vec<CanonicalMessage>,
++    },
++    Replace {
++        messages: Vec<CanonicalMessage>,
++        context_effect: TurnTerminalContextEffect,
++    },
++}
++
++/// Only the terminal effect is known by this version. This does not assert
++/// the position of a compaction among model observations within the Turn.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub(super) enum TurnTerminalContextEffect {
++    HistoryCompacted,
++}
++
++/// The installed selected-text writer cannot construct a replacement.
++pub(super) enum TurnTerminalHistoryV1 {
++    NoChange,
+     Append { messages: Vec<CanonicalMessage> },
+-    // Replacement, compaction and pending tool effects require the next
+-    // domain fold; refuse them rather than store a lossy change.
++}
++
++impl From<TurnTerminalHistoryV1> for TurnTerminalHistory {
++    fn from(history: TurnTerminalHistoryV1) -> Self {
++        match history {
++            TurnTerminalHistoryV1::NoChange => Self::NoChange,
++            TurnTerminalHistoryV1::Append { messages } => Self::Append { messages },
++        }
++    }
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -51,7 +78,8 @@
+     body_sha256: String,
+ }
+ 
+-const TURN_TERMINAL_VERSION: u8 = 1;
++const TURN_TERMINAL_V1: u8 = 1;
++const TURN_TERMINAL_V2: u8 = 2;
+ 
+ #[derive(Debug, PartialEq)]
+ pub(super) struct TurnTerminalReceipt {
+@@ -72,17 +100,40 @@
+     pub fn prepare(
+         binding: TurnTerminalBinding,
+         expected: StorageRevision,
+-        history: TurnTerminalHistory,
++        history: TurnTerminalHistoryV1,
+         output: AgentOutput,
+     ) -> Result<Self> {
+-        let body = Body {
+-            version: TURN_TERMINAL_VERSION,
++        Self::prepare_body(Body {
++            version: TURN_TERMINAL_V1,
+             binding,
+             expected,
+-            history,
++            history: history.into(),
+             output,
+-        };
++        })
++    }
++
++    #[cfg(test)]
++    pub fn prepare_replacement_for_test(
++        binding: TurnTerminalBinding,
++        expected: StorageRevision,
++        messages: Vec<CanonicalMessage>,
++        output: AgentOutput,
++    ) -> Result<Self> {
++        Self::prepare_body(Body {
++            version: TURN_TERMINAL_V2,
++            binding,
++            expected,
++            history: TurnTerminalHistory::Replace {
++                messages,
++                context_effect: TurnTerminalContextEffect::HistoryCompacted,
++            },
++            output,
++        })
++    }
++
++    fn prepare_body(body: Body) -> Result<Self> {
+         body.committed_revision()?;
++        let (binding, expected) = (body.binding, body.expected);
+         let (payload, _) = canonical_payload(&body.redact()?, MAX_BODY_BYTES)?;
+         Ok(Self {
+             binding,
+@@ -126,6 +177,23 @@
+         payload.len() <= SESSION_STORAGE_MAX_RECORD_BYTES,
+         "Turn terminal exceeds the row budget"
+     );
++    // V1 receipts exist under a larger legacy carrier budget. Only those
++    // may proceed to typed decoding above the current transport limit.
++    if payload.len() > MAX_BODY_BYTES {
++        #[derive(Deserialize)]
++        struct Header {
++            body: Version,
++        }
++        #[derive(Deserialize)]
++        struct Version {
++            version: u8,
++        }
++        let Header { body } = serde_json::from_slice(payload)?;
++        ensure!(
++            body.version == TURN_TERMINAL_V1,
++            "Turn terminal exceeds the current transport body budget"
++        );
++    }
+     let Envelope::<Body> { body, .. } = serde_json::from_slice(payload)?;
+     ensure!(
+         row_id == binding.operation_id && body.binding == binding,
+@@ -140,10 +208,15 @@
+         row_seq == revision.session_seq,
+         "Turn terminal sequence mismatch"
+     );
++    // Older isolated V1 receipts used the legacy row budget. V2 can only
++    // exist under the current private carrier limit.
++    let limit = if body.version == TURN_TERMINAL_V1 {
++        SESSION_STORAGE_MAX_RECORD_BYTES
++    } else {
++        MAX_BODY_BYTES
++    };
+     let body = body.redact()?;
+-    // Older isolated proof receipts used the legacy row budget. The new
+-    // admitted writer uses the transport limit before any exchange.
+-    let (canonical, body_sha256) = canonical_payload(&body, SESSION_STORAGE_MAX_RECORD_BYTES)?;
++    let (canonical, body_sha256) = canonical_payload(&body, limit)?;
+     ensure!(
+         payload == canonical,
+         "Turn terminal canonical bytes mismatch"
+@@ -159,10 +232,6 @@
+ 
+ impl Body {
+     fn committed_revision(&self) -> Result<StorageRevision> {
+-        ensure!(
+-            self.version == TURN_TERMINAL_VERSION,
+-            "unsupported Turn terminal version"
+-        );
+         let owner = self.binding.attribution.agent.filter(|owner| {
+             !owner.session_id.is_nil() && !owner.thread_id.is_nil() && !owner.turn_id.is_nil()
+         });
+@@ -174,12 +243,23 @@
+                 && self.binding.opened_record_id != self.binding.operation_id,
+             "invalid root Turn terminal identity"
+         );
+-        let revision_delta = match &self.history {
+-            TurnTerminalHistory::NoChange => 0,
+-            TurnTerminalHistory::Append { messages } => {
++        let revision_delta = match (self.version, &self.history) {
++            (TURN_TERMINAL_V1, TurnTerminalHistory::NoChange) => 0,
++            (TURN_TERMINAL_V1, TurnTerminalHistory::Append { messages }) => {
+                 ensure!(!messages.is_empty(), "empty Turn terminal append");
+                 1
+             }
++            (
++                TURN_TERMINAL_V2,
++                TurnTerminalHistory::Replace {
++                    messages,
++                    context_effect: TurnTerminalContextEffect::HistoryCompacted,
++                },
++            ) => {
++                validate_replacement(messages)?;
++                1
++            }
++            _ => anyhow::bail!("unsupported Turn terminal version or history kind"),
+         };
+         Ok(StorageRevision {
+             session_seq: self
+@@ -196,8 +276,12 @@
+     }
+ 
+     fn redact(mut self) -> Result<Self> {
+-        if let TurnTerminalHistory::Append { messages } = &mut self.history {
+-            *messages = proteus_session_semantics::redacted_history(messages)?;
++        match &mut self.history {
++            TurnTerminalHistory::Append { messages }
++            | TurnTerminalHistory::Replace { messages, .. } => {
++                *messages = proteus_session_semantics::redacted_history(messages)?;
++            }
++            TurnTerminalHistory::NoChange => {}
+         }
+         // Keep the same root output path as legacy TurnSettled redaction.
+         let mut value = serde_json::json!({ "output": self.output });
+@@ -207,6 +291,29 @@
+     }
+ }
+ 
++fn validate_replacement(messages: &[CanonicalMessage]) -> Result<()> {
++    ensure!(!messages.is_empty(), "empty Turn terminal replacement");
++    let mut message_ids = HashSet::with_capacity(messages.len());
++    let mut part_ids = HashSet::with_capacity(messages.len());
++    for message in messages {
++        ensure!(
++            !message.id.is_nil() && message_ids.insert(message.id),
++            "invalid or duplicate Turn terminal replacement message identity"
++        );
++        for part in &message.parts {
++            ensure!(
++                part.scope == PartScope::Conversation,
++                "Turn terminal replacement contains a non-conversation part"
++            );
++            ensure!(
++                !part.part_id.is_nil() && part_ids.insert(part.part_id),
++                "invalid or duplicate Turn terminal replacement part identity"
++            );
++        }
++    }
++    Ok(())
++}
++
+ fn canonical_payload(body: &Body, limit: usize) -> Result<(Vec<u8>, String)> {
+     let mut body = serde_json::to_value(body)?;
+     body.sort_all_objects();
+@@ -279,6 +386,243 @@
+     }
+ 
+     #[test]
++    fn v1_no_change_and_append_are_byte_compatible() -> Result<()> {
++        use ring::digest::{SHA256, digest};
++
++        let mut line = CanonicalMessage::text(MessageRole::Assistant, "history line")
++            .with_id(Uuid::from_u128(7));
++        line.parts[0].part_id = Uuid::from_u128(8);
++        for (history, bytes, sha, body_sha) in [
++            (
++                TurnTerminalHistoryV1::NoChange,
++                584,
++                "e4612d9e3eb19088438eb077721f439feb81b5d87b983a97fa073f97f8ea0ca8",
++                "f90c55e7d4ad4c16404154b936fbe69c0f60cddbf2fe75d43536dc828fb04782",
++            ),
++            (
++                TurnTerminalHistoryV1::Append {
++                    messages: vec![line],
++                },
++                868,
++                "d6ec7997a70361cb435367b19b582ad4e107ae827743c3f3edb70cbf9cb1f003",
++                "ed81647ff07c3d84272744b016d302c9d729d8fa52f16d257c9e051804597852",
++            ),
++        ] {
++            let b = binding();
++            let attempt =
++                EncodedTurnTerminal::prepare(b, PREVIOUS, history, AgentOutput::text("result"))?;
++            assert_eq!(attempt.payload().len(), bytes);
++            let actual: String = digest(&SHA256, attempt.payload())
++                .as_ref()
++                .iter()
++                .map(|b| format!("{b:02x}"))
++                .collect();
++            assert_eq!(actual, sha);
++            let receipt = recover(b, PREVIOUS, b.operation_id, 17, attempt.payload())?;
++            assert_eq!(receipt.body_sha256, body_sha);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn v2_replacement_binds_identity_revision_terminal_context_and_redaction() -> Result<()> {
++        let b = binding();
++        let line = CanonicalMessage::text(MessageRole::User, "replacement")
++            .with_metadata(json!({"secret": "test-history-secret"}));
++        let attempt = EncodedTurnTerminal::prepare_replacement_for_test(
++            b,
++            PREVIOUS,
++            vec![line.clone()],
++            AgentOutput::new("result", json!({"secret": "test-output-secret"})),
++        )?;
++        let receipt = attempt.confirm(b.operation_id, 17, attempt.payload())?;
++        assert_eq!(
++            receipt.revision,
++            StorageRevision {
++                session_seq: 17,
++                history_revision: 5
++            }
++        );
++        assert_eq!(
++            receipt.history,
++            TurnTerminalHistory::Replace {
++                messages: vec![line.with_metadata(json!({"secret": "[REDACTED]"}))],
++                context_effect: TurnTerminalContextEffect::HistoryCompacted,
++            }
++        );
++        assert_eq!(receipt.output.metadata["secret"], "[REDACTED]");
++        let shape: Envelope<Value> = serde_json::from_slice(attempt.payload())?;
++        assert_eq!(shape.body["version"], 2);
++        assert_eq!(shape.body["history"]["kind"], "replace");
++        assert_eq!(shape.body["history"]["context_effect"], "history_compacted");
++        assert!(!std::str::from_utf8(attempt.payload())?.contains("test-history-secret"));
++        assert!(!std::str::from_utf8(attempt.payload())?.contains("test-output-secret"));
++
++        assert!(recover(b, PREVIOUS, Uuid::from_u128(999), 17, attempt.payload()).is_err());
++        assert!(recover(b, PREVIOUS, b.operation_id, 18, attempt.payload()).is_err());
++        let wrong_revision = StorageRevision {
++            history_revision: 3,
++            ..PREVIOUS
++        };
++        assert!(recover(b, wrong_revision, b.operation_id, 17, attempt.payload()).is_err());
++        let wrong_binding = TurnTerminalBinding {
++            opened_record_id: Uuid::from_u128(111),
++            ..b
++        };
++        assert!(
++            recover(
++                wrong_binding,
++                PREVIOUS,
++                b.operation_id,
++                17,
++                attempt.payload()
++            )
++            .is_err()
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn replacement_rejects_unknown_kinds_and_crossed_versions() -> Result<()> {
++        let b = binding();
++        let attempt = EncodedTurnTerminal::prepare_replacement_for_test(
++            b,
++            PREVIOUS,
++            vec![CanonicalMessage::text(MessageRole::User, "replacement")],
++            AgentOutput::text("result"),
++        )?;
++        let Envelope::<Value> { body, .. } = serde_json::from_slice(attempt.payload())?;
++        let mut v1_replace = body.clone();
++        v1_replace["version"] = json!(1);
++        let mut v2_append = body.clone();
++        v2_append["history"] = json!({"kind": "append", "messages": body["history"]["messages"]});
++        let mut v2_no_change = body.clone();
++        v2_no_change["history"] = json!({"kind": "no_change"});
++        let mut v3 = body.clone();
++        v3["version"] = json!(3);
++        let mut unknown_context = body.clone();
++        unknown_context["history"]["context_effect"] = json!("unknown");
++        let mut missing_context = body.clone();
++        missing_context["history"]
++            .as_object_mut()
++            .unwrap()
++            .remove("context_effect");
++        let mut unknown_field = body;
++        unknown_field["history"]["ordered_observation_index"] = json!(0);
++        for mut body in [
++            v1_replace,
++            v2_append,
++            v2_no_change,
++            v3,
++            unknown_context,
++            missing_context,
++            unknown_field,
++        ] {
++            body.sort_all_objects();
++            let (body_sha256, _) = storage_value_etag_with_len(&body, MAX_BODY_BYTES)?;
++            let payload = encode_with_limit(&Envelope { body, body_sha256 }, MAX_BODY_BYTES)?;
++            assert!(recover(b, PREVIOUS, b.operation_id, 17, &payload).is_err());
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn replacement_rejects_empty_duplicate_nonconversation_and_overflow() -> Result<()> {
++        let b = binding();
++        let row = CanonicalMessage::text(MessageRole::User, "replacement");
++        let mut duplicate_part = row.clone().with_id(Uuid::from_u128(77));
++        duplicate_part.parts[0].part_id = row.parts[0].part_id;
++        let mut nil_message = row.clone();
++        nil_message.id = Uuid::nil();
++        let mut nil_part = row.clone();
++        nil_part.parts[0].part_id = Uuid::nil();
++        let mut nonconversation = row.clone();
++        nonconversation.parts[0].scope = PartScope::Trace;
++        for rows in [
++            vec![],
++            vec![row.clone(), row.clone()],
++            vec![row.clone(), duplicate_part],
++            vec![nil_message],
++            vec![nil_part],
++            vec![nonconversation],
++        ] {
++            assert!(
++                EncodedTurnTerminal::prepare_replacement_for_test(
++                    b,
++                    PREVIOUS,
++                    rows,
++                    AgentOutput::text("result")
++                )
++                .is_err()
++            );
++        }
++        for predecessor in [
++            StorageRevision {
++                history_revision: u64::MAX,
++                ..PREVIOUS
++            },
++            StorageRevision {
++                session_seq: u64::MAX,
++                ..PREVIOUS
++            },
++        ] {
++            assert!(
++                EncodedTurnTerminal::prepare_replacement_for_test(
++                    b,
++                    predecessor,
++                    vec![row.clone()],
++                    AgentOutput::text("result"),
++                )
++                .is_err()
++            );
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn v2_cannot_use_old_large_v1_reader_budget() -> Result<()> {
++        let b = binding();
++        let output = AgentOutput::text("x".repeat(MAX_BODY_BYTES));
++        let row = CanonicalMessage::text(MessageRole::User, "replacement");
++        assert!(
++            EncodedTurnTerminal::prepare_replacement_for_test(
++                b,
++                PREVIOUS,
++                vec![row.clone()],
++                output.clone(),
++            )
++            .is_err()
++        );
++        let v2 = Body {
++            version: TURN_TERMINAL_V2,
++            binding: b,
++            expected: PREVIOUS,
++            history: TurnTerminalHistory::Replace {
++                messages: vec![row],
++                context_effect: TurnTerminalContextEffect::HistoryCompacted,
++            },
++            output: output.clone(),
++        };
++        let (payload, _) = canonical_payload(&v2, SESSION_STORAGE_MAX_RECORD_BYTES)?;
++        assert!(payload.len() > MAX_BODY_BYTES);
++        assert!(recover(b, PREVIOUS, b.operation_id, 17, &payload).is_err());
++
++        let v1 = Body {
++            version: TURN_TERMINAL_V1,
++            binding: b,
++            expected: PREVIOUS,
++            history: TurnTerminalHistory::NoChange,
++            output,
++        };
++        let (payload, _) = canonical_payload(&v1, SESSION_STORAGE_MAX_RECORD_BYTES)?;
++        assert!(payload.len() > MAX_BODY_BYTES);
++        let receipt = recover(b, PREVIOUS, b.operation_id, 17, &payload)?;
++        assert_eq!(receipt.output, v1.output);
++        assert_eq!(receipt.revision.history_revision, PREVIOUS.history_revision);
++        Ok(())
++    }
++
++    #[test]
+     fn bounded_serializer_preserves_exact_bytes_and_checks_the_inclusive_limit() -> Result<()> {
+         let value = json!({"name": "text 🚀\u{0000}"});
+         let exact = serde_json::to_vec(&value)?;
+@@ -297,7 +641,7 @@
+             }),
+         );
+         let attempt =
+-            EncodedTurnTerminal::prepare(b, PREVIOUS, TurnTerminalHistory::NoChange, output)?;
++            EncodedTurnTerminal::prepare(b, PREVIOUS, TurnTerminalHistoryV1::NoChange, output)?;
+         let receipt = attempt.confirm(b.operation_id, 17, attempt.payload())?;
+         assert_eq!(
+             receipt.revision,
+@@ -333,7 +677,7 @@
+         let attempt = EncodedTurnTerminal::prepare(
+             b,
+             PREVIOUS,
+-            TurnTerminalHistory::Append { messages },
++            TurnTerminalHistoryV1::Append { messages },
+             AgentOutput::text("result"),
+         )?;
+         let receipt = recover(b, PREVIOUS, b.operation_id, 17, attempt.payload())?;
+@@ -355,7 +699,7 @@
+             EncodedTurnTerminal::prepare(
+                 b,
+                 PREVIOUS,
+-                TurnTerminalHistory::Append { messages: vec![] },
++                TurnTerminalHistoryV1::Append { messages: vec![] },
+                 AgentOutput::text("result"),
+             )
+             .is_err()
+@@ -369,7 +713,7 @@
+         let attempt = EncodedTurnTerminal::prepare(
+             b,
+             PREVIOUS,
+-            TurnTerminalHistory::NoChange,
++            TurnTerminalHistoryV1::NoChange,
+             AgentOutput::text("result"),
+         )?;
+         for not_bound in [
+@@ -413,13 +757,13 @@
+         let attempt = EncodedTurnTerminal::prepare(
+             b,
+             PREVIOUS,
+-            TurnTerminalHistory::NoChange,
++            TurnTerminalHistoryV1::NoChange,
+             AgentOutput::text("result"),
+         )?;
+         let changed = EncodedTurnTerminal::prepare(
+             b,
+             PREVIOUS,
+-            TurnTerminalHistory::NoChange,
++            TurnTerminalHistoryV1::NoChange,
+             AgentOutput::text("other result"),
+         )?;
+         assert!(
+--- a/crates/proteus-core/src/core/session_store/migrated_text.rs
++++ b/crates/proteus-core/src/core/session_store/migrated_text.rs
+@@ -20,7 +20,7 @@
+ use tokio::sync::Mutex;
+ 
+ use super::turn_terminal::{
+-    EncodedTurnTerminal, TurnTerminalBinding, TurnTerminalHistory, encode_bounded_body,
++    EncodedTurnTerminal, TurnTerminalBinding, TurnTerminalHistoryV1, encode_bounded_body,
+ };
+ 
+ /// One selected destination, already validated by the trusted launcher.
+@@ -292,12 +292,12 @@
+         );
+         let (history, next_history_revision) = if append.is_empty() {
+             (
+-                TurnTerminalHistory::NoChange,
++                TurnTerminalHistoryV1::NoChange,
+                 self.predecessor.history_revision,
+             )
+         } else {
+             (
+-                TurnTerminalHistory::Append { messages: append },
++                TurnTerminalHistoryV1::Append { messages: append },
+                 self.predecessor
+                     .history_revision
+                     .checked_add(1)

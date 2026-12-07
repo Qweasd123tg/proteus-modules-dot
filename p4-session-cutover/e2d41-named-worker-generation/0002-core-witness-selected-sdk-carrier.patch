@@ -1,0 +1,337 @@
+--- a/crates/proteus-core/src/process_adapters/config/private_conversation_fixture.rs
++++ b/crates/proteus-core/src/process_adapters/config/private_conversation_fixture.rs
+@@ -179,6 +179,7 @@
+     genesis: bool,
+     phase: Option<&'static str>,
+     installed_profile_pin: Option<String>,
++    named: Option<Launch>,
+     read_launch: impl FnOnce(u32) -> Result<Launch>,
+ ) -> Result<(SelectedConversationClient, Arc<ComponentBroker>)> {
+     use super::ComponentEntry;
+@@ -260,6 +261,7 @@
+         );
+         spec
+     };
++    let had_profile_pin = installed_profile_pin.is_some();
+     let spec = if let Some(pin) = installed_profile_pin {
+         ensure!(
+             phase.is_some(),
+@@ -269,15 +271,39 @@
+     } else {
+         spec
+     };
+-    let (broker, launch) = ComponentBroker::connect_selected_conversation_fixture(
+-        spec,
+-        Default::default(),
+-        read_launch,
+-    )?;
++    let is_named = named.is_some();
++    let (broker, launch, module_id) = if let Some(launch) = named {
++        ensure!(
++            phase == Some("resume") && !genesis && had_profile_pin,
++            "named witness requires the synthetic durable-resume profile"
++        );
++        let (broker, generation) = ComponentBroker::connect_selected_conversation(
++            spec.env("PROTEUS_E2D41_SELECTED_ADAPTER", "1"),
++            &launch,
++            Default::default(),
++        )?;
++        let initialized = broker.snapshot()?;
++        ensure!(generation == 1 && initialized.generation == generation);
++        let worker = initialized
++            .pid
++            .context("selected worker exited during initialization")?;
++        ensure!(
++            read_launch(worker)? == launch,
++            "worker disagrees with pre-admitted launch"
++        );
++        (broker, launch, "selected-sqlite")
++    } else {
++        let (broker, launch) = ComponentBroker::connect_selected_conversation_fixture(
++            spec,
++            Default::default(),
++            read_launch,
++        )?;
++        (broker, launch, MODULE_ID)
++    };
+     let broker = Arc::new(broker);
+     let authority = ConversationFamily::CONTRACT.authority();
+     let config: ProcessComponentConfig = serde_json::from_value(json!({
+-        "command": "/bin/false", "exports": { (authority.slot): { (MODULE_ID): {} } },
++        "command": "/bin/false", "exports": { (authority.slot): { (module_id): {} } },
+         "handshake_timeout_ms": TIMEOUT_MS,
+     }))?;
+     config.validate_for(COMPONENT, "test-only selected SDK worker")?;
+@@ -296,14 +322,16 @@
+     let export = ProcessExportClient::connect(
+         authority.slot,
+         authority.contract_version,
+-        launcher.export(authority.slot, MODULE_ID)?,
++        launcher.export(authority.slot, module_id)?,
+         root,
+         TIMEOUT_MS,
+     )?;
+-    let client = SelectedConversationClient::from_admitted(
+-        launch,
+-        export.pin_initial_fixture_worker(&CancellationToken::new())?,
+-    )?;
++    let admitted = export.pin_initial_fixture_worker(&CancellationToken::new())?;
++    let client = if is_named {
++        SelectedConversationClient::from_admitted_selected_writer(launch, admitted)?
++    } else {
++        SelectedConversationClient::from_admitted(launch, admitted)?
++    };
+     Ok((client, broker))
+ }
+ 
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_selected_sdk.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_selected_sdk.rs
+@@ -44,6 +44,78 @@
+     terminal: wire::Terminal,
+ }
+ 
++#[derive(serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct SelectedBinding {
++    module_id: String,
++    worker_pid: u32,
++    rejected_raw_id: bool,
++    rejected_wrong_launch: bool,
++    rejected_duplicate_claim: bool,
++}
++
++// Test-only process under the broker, never a PID picked by a CLI argument.
++// A pidfd identifies the child across a possible concurrent exit/PID reuse.
++#[cfg(target_os = "linux")]
++fn stop_selected_child(worker: u32) -> Result<()> {
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++
++    let pid: libc::pid_t = worker.try_into()?;
++    ensure!(
++        pid > 1 && worker != std::process::id(),
++        "not a fixture child"
++    );
++    // SAFETY: pidfd_open has no pointer inputs and returns a new owned fd.
++    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
++    if raw < 0 {
++        return Err(std::io::Error::last_os_error()).context("open exact fixture child pidfd");
++    }
++    // SAFETY: successful pidfd_open returned a new descriptor.
++    let fd = unsafe { OwnedFd::from_raw_fd(raw.try_into()?) };
++    let status = std::fs::read_to_string(format!("/proc/{worker}/status"))?;
++    let parent = status
++        .lines()
++        .find_map(|line| line.strip_prefix("PPid:"))
++        .context("missing fixture parent")?;
++    ensure!(
++        parent.trim().parse::<u32>()? == std::process::id(),
++        "refuse to signal a non-child"
++    );
++    let child_exe = std::fs::read_link(format!("/proc/{worker}/exe"))?;
++    let fixture_exe =
++        PathBuf::from(std::env::var_os("PROTEUS_E2D27_SDK_BIN").context("missing pinned SDK")?);
++    ensure!(
++        child_exe == fixture_exe,
++        "refuse to signal an unrelated child"
++    );
++    // SAFETY: the admitted child is pinned by fd. Null siginfo requests a
++    // standard signal; the kernel associates it with this specific process.
++    if unsafe {
++        libc::syscall(
++            libc::SYS_pidfd_send_signal,
++            fd.as_raw_fd(),
++            libc::SIGKILL,
++            std::ptr::null::<libc::siginfo_t>(),
++            0u32,
++        )
++    } < 0
++    {
++        return Err(std::io::Error::last_os_error()).context("stop exact fixture child");
++    }
++    Ok(())
++}
++
++#[cfg(not(target_os = "linux"))]
++fn stop_selected_child(_: u32) -> Result<()> {
++    anyhow::bail!("named selected-worker exit witness requires Linux pidfd")
++}
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum NamedWitness {
++    Turn,
++    ExitBeforeOpen,
++}
++
+ fn receipt<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+     const LIMIT: u64 = 1 << 20;
+     let deadline = Instant::now() + Duration::from_secs(12);
+@@ -80,22 +152,39 @@
+ #[tokio::test]
+ #[ignore = "requires the separately pinned Modules SDK fixture and a fresh private synthetic rendezvous"]
+ async fn e2d27_ordinary_send_persists_through_selected_sdk_worker() -> Result<()> {
+-    exercise_selected_sdk(false, false).await
++    exercise_selected_sdk(false, false, None).await
+ }
+ 
+ #[tokio::test]
+ #[ignore = "requires separate controller phases and a pinned synthetic Modules SDK worker"]
+ async fn e2d38_ordinary_send_persists_from_matched_confirmed_first() -> Result<()> {
+-    exercise_selected_sdk(true, false).await
++    exercise_selected_sdk(true, false, None).await
+ }
+ 
+ #[tokio::test]
+ #[ignore = "requires completed fixture publication and two isolated physical restarts"]
+ async fn e2d40_send_after_confirmed_progress_restart() -> Result<()> {
+-    exercise_selected_sdk(true, true).await
+-}
+-
+-async fn exercise_selected_sdk(installed_fixture: bool, progress: bool) -> Result<()> {
++    exercise_selected_sdk(true, true, None).await
++}
++
++#[tokio::test]
++#[ignore = "requires a private synthetic V3 publication and the matched named SDK"]
++async fn e2d41_named_sdk_persists_confirmed_turn() -> Result<()> {
++    exercise_selected_sdk(true, true, Some(NamedWitness::Turn)).await
++}
++
++#[cfg(target_os = "linux")]
++#[tokio::test]
++#[ignore = "requires a private synthetic V3 publication and Linux pidfd"]
++async fn e2d41_named_sdk_exit_before_open_never_falls_back() -> Result<()> {
++    exercise_selected_sdk(true, true, Some(NamedWitness::ExitBeforeOpen)).await
++}
++
++async fn exercise_selected_sdk(
++    installed_fixture: bool,
++    progress: bool,
++    named: Option<NamedWitness>,
++) -> Result<()> {
+     use crate::{
+         core::{MigratedTextSelection, ProcessMigratedTextStore},
+         process_adapters::start_selected_sdk_fixture,
+@@ -143,6 +232,24 @@
+         );
+         None
+     };
++    let named_launch = named
++        .map(|_| -> Result<_> {
++            ensure!(progress, "named fixture requires exact V3 predecessor");
++            // Trusted synthetic controller seed only, never an installation
++            // authority. SDK independently checks the committed physical head
++            // before accepting the advertised Launch.
++            let (old, prior) = prior
++                .as_ref()
++                .context("named fixture missing predecessor evidence")?;
++            prior.terminal.validate()?;
++            let mut launch = old.launch.clone();
++            launch.expected_head = wire::ExpectedHead::Terminal {
++                receipt: prior.terminal.receipt.clone(),
++            };
++            launch.validate()?;
++            Ok(launch)
++        })
++        .transpose()?;
+     let legacy = if installed_fixture {
+         ensure!(
+             phase.is_some(),
+@@ -171,7 +278,7 @@
+     let (client, broker, (cwd, seed, birth), worker) =
+         tokio::task::spawn_blocking(move || -> Result<_> {
+             let mut received = None;
+-            let (client, broker) = start_selected_sdk_fixture(&path, genesis, phase, profile_pin, |pid| {
++            let (client, broker) = start_selected_sdk_fixture(&path, genesis, phase, profile_pin, named_launch, |pid| {
+                 let Bootstrap {
+                     worker_pid,
+                     launch,
+@@ -355,6 +462,79 @@
+         );
+         assert_eq!(server.runtime.history().await?, previous);
+     }
++    if named.is_some() {
++        let admitted: SelectedBinding = receipt(&control.join("selected-sdk-bound.json"))?;
++        assert_eq!(admitted.module_id, "selected-sqlite");
++        assert_eq!(admitted.worker_pid, worker);
++        assert!(
++            admitted.rejected_raw_id
++                && admitted.rejected_wrong_launch
++                && admitted.rejected_duplicate_claim
++        );
++    }
++    if named == Some(NamedWitness::ExitBeforeOpen) {
++        stop_selected_child(worker)?;
++        let deadline = Instant::now() + Duration::from_secs(5);
++        let lost = loop {
++            let observed = broker.snapshot()?;
++            if observed.pid.is_none() && observed.last_failure.is_some() {
++                break observed;
++            }
++            ensure!(
++                Instant::now() < deadline && observed.pid == Some(worker),
++                "unexpected worker instead of exit"
++            );
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        };
++        // The failed worker epoch advances once upon exit without creating
++        // another process. A write on the pinned epoch must never reconnect.
++        assert_eq!(lost.generation, 2);
++        let refused = route_request(
++            state,
++            authed_json_request(
++                "/send",
++                json!({"text":"must never open","session_dir":alias}),
++            ),
++        )
++        .await?;
++        assert!(matches!(
++            response_output(refused).await,
++            StdioOutput::Response {
++                ok: false,
++                error: Some(_),
++                ..
++            }
++        ));
++        let after = broker.snapshot()?;
++        assert_eq!(after, lost);
++        assert_eq!(
++            (
++                after.active_invocations,
++                after.pending_invocations,
++                after.pending_callbacks
++            ),
++            (0, 0, 0)
++        );
++        assert_eq!(calls.load(Ordering::SeqCst), 0);
++        assert_eq!(
++            server.runtime.selected_confirmed_boundary_for_test().await,
++            Some(predecessor)
++        );
++        assert_eq!(server.runtime.history().await?, previous);
++        ensure!(
++            !control.join("result.json").try_exists()?,
++            "lost worker published a successful turn"
++        );
++        println!(
++            "E2D41_EXIT_RESULT={}",
++            json!({
++                "worker_pid":worker, "generation_after":after.generation, "pid_after":after.pid,
++                "legacy_calls":0, "history":previous.len(), "revision":predecessor
++            })
++        );
++        server.shutdown().await;
++        return Ok(());
++    }
+     let bad = route_request(
+         state.clone(),
+         authed_json_request(
+@@ -488,6 +668,9 @@
+     assert!(after.generation == 1 && after.pid == Some(worker) && after.last_failure.is_none());
+     assert_eq!(after.active_invocations, 0);
+     let mut report = json!({"worker_pid":worker,"reader_pid":proof.reader_pid,"history_sha256":storage_value_etag(&serde_json::to_value(&history)?)?, "revision":proof.revision,"facts":proof.facts,"messages":proof.messages,"legacy_calls":0,"generation":1});
++    if named == Some(NamedWitness::Turn) {
++        report["named_sdk_module"] = json!("selected-sqlite");
++    }
+     if progress {
+         report["matched_progress_constructor"] = json!(true);
+     } else if installed_fixture && restart {

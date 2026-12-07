@@ -1,0 +1,211 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+index ab28872f585be1576824614720a1fc32377e37af..86ab595c130726781000978852a0ea0d07699857 100644
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+@@ -1,13 +1,13 @@
+ //! Closed, installation-selected conversation endpoint. It receives an actual
+ //! publication, not coordinates from a caller. No session discovery or grants.
+-use super::{LiveSelectedText, PublishedSelection, wire_owner};
++use super::{LiveSelectedText, PublishedSelection, genesis::FirstLiveSelectedText, wire_owner};
+ use crate::service::handoff::owner_resolution::{
+     BoundOwnerObserver, FencedProgressStock, physical_tip,
+ };
+ use anyhow::{Context, Result, bail, ensure};
+-use proteus_contracts::record_store::conversation as wire;
++use proteus_contracts::{contracts::StorageRevision, record_store::conversation as wire};
+ use record_store::sqlite_conversation::{
+-    AttemptOwner, OwnedTerminalStatus, read_quiescent_terminal,
++    AttemptOwner, AttemptReceipt, FactReceipt, OwnedTerminalStatus, read_quiescent_terminal,
+ };
+ 
+ /// One selected worker generation. An uncertain write cannot be retried here.
+@@ -19,10 +19,42 @@ pub(in crate::service::handoff) struct SelectedConversationWriter {
+ 
+ enum State {
+     Ready,
+-    Active(Box<LiveSelectedText>),
++    Active(Active),
+     Uncertain,
+ }
+ 
++/// The receipt and writes must stay with the handle holding the original leases.
++enum Active {
++    First(Box<FirstLiveSelectedText>),
++    Following(Box<LiveSelectedText>),
++}
++
++impl Active {
++    fn opened(&self) -> Result<(&AttemptReceipt, StorageRevision)> {
++        match self {
++            Self::First(live) => live.opened(),
++            Self::Following(live) => Ok((
++                live.open.as_ref().context("inactive selected attempt")?,
++                live.expected,
++            )),
++        }
++    }
++
++    fn append_fact(&mut self, id: uuid::Uuid, count: u64, body: &[u8]) -> Result<FactReceipt> {
++        match self {
++            Self::First(live) => live.append_fact(id, count, body),
++            Self::Following(live) => live.append_fact(id, count, body),
++        }
++    }
++
++    fn finish(self, count: u64, revision: u64, body: &[u8]) -> Result<wire::TerminalReceipt> {
++        match self {
++            Self::First(live) => live.finish(count, revision, body),
++            Self::Following(live) => live.finish(count, revision, body),
++        }
++    }
++}
++
+ impl PublishedSelection {
+     pub(in crate::service::handoff) fn into_conversation_writer(
+         self,
+@@ -45,7 +77,17 @@ impl PublishedSelection {
+             launch,
+             state: State::Ready,
+         };
+-        drop(endpoint.fence_confirmed()?);
++        match &endpoint.launch.expected_head {
++            wire::ExpectedHead::SealedBase {} => {
++                let observer = BoundOwnerObserver::bind(endpoint.selected.pins.clone())?;
++                let (stock, _, _) = observer.fenced_genesis_base(&endpoint.selected.target)?;
++                ensure!(
++                    stock.expected_v1() == &endpoint.selected.owner,
++                    "sealed launch is not the exact published owner"
++                );
++            }
++            wire::ExpectedHead::Terminal { .. } => drop(endpoint.fence_confirmed()?),
++        }
+         Ok(endpoint)
+     }
+ }
+@@ -103,29 +145,38 @@ impl SelectedConversationWriter {
+                     body,
+                 },
+             ) => {
+-                let (observer, stock) = self.fence_confirmed()?;
+                 ensure!(
+-                    self.head()?.current == *predecessor,
+-                    "Open does not follow this confirmed launch"
++                    self.launch.expected_revision() == *predecessor,
++                    "Open does not follow this selected head"
+                 );
+-                stock.check_next_literal_budget(wire::MAX_BODY_BYTES)?;
+-                let live = self.selected.open_fenced_text(
+-                    observer,
+-                    stock,
+-                    AttemptOwner {
+-                        opened_id: owner.opened_id,
+-                        execution_id: owner.execution_id.into_uuid(),
+-                        terminal_operation_id: owner.terminal_operation_id,
+-                    },
+-                    *predecessor,
+-                    body.as_bytes(),
+-                )?;
+-                let open = live.open.as_ref().context("missing durable Open")?;
++                let owner = AttemptOwner {
++                    opened_id: owner.opened_id,
++                    execution_id: owner.execution_id.into_uuid(),
++                    terminal_operation_id: owner.terminal_operation_id,
++                };
++                let active = match &self.launch.expected_head {
++                    wire::ExpectedHead::SealedBase {} => Active::First(Box::new(
++                        self.selected
++                            .open_first_live_text(*predecessor, owner, body.as_bytes())?,
++                    )),
++                    wire::ExpectedHead::Terminal { .. } => {
++                        let (observer, stock) = self.fence_confirmed()?;
++                        stock.check_next_literal_budget(wire::MAX_BODY_BYTES)?;
++                        Active::Following(Box::new(self.selected.open_fenced_text(
++                            observer,
++                            stock,
++                            owner,
++                            *predecessor,
++                            body.as_bytes(),
++                        )?))
++                    }
++                };
++                let (open, expected) = active.opened()?;
+                 let result = wire::Outcome::Opened {
+                     owner: wire_owner(open.owner),
+-                    predecessor: live.expected,
++                    predecessor: expected,
+                 };
+-                state = State::Active(Box::new(live));
++                state = State::Active(active);
+                 result
+             }
+             (
+@@ -137,7 +188,7 @@ impl SelectedConversationWriter {
+                     body,
+                 },
+             ) => {
+-                let opened = live.open.as_ref().context("inactive selected attempt")?;
++                let (opened, _) = live.opened()?;
+                 ensure!(wire_owner(opened.owner) == *owner, "Fact owner differs");
+                 let fact = live.append_fact(*fact_id, *prior_count, body.as_bytes())?;
+                 wire::Outcome::FactStored {
+@@ -160,15 +211,12 @@ impl SelectedConversationWriter {
+                 let State::Active(live) = state else {
+                     unreachable!()
+                 };
+-                let opened = live.open.as_ref().context("inactive selected attempt")?;
++                let (opened, expected) = live.opened()?;
+                 ensure!(
+-                    wire_owner(opened.owner) == *owner && live.expected == *predecessor,
++                    wire_owner(opened.owner) == *owner && expected == *predecessor,
+                     "Finish owner or predecessor differs"
+                 );
+                 let receipt = live.finish(*fact_count, *next_history_revision, body.as_bytes())?;
+-                self.launch.expected_head = wire::ExpectedHead::Terminal {
+-                    receipt: receipt.clone(),
+-                };
+                 state = State::Ready;
+                 // finish() promoted the independently re-opened exact physical result.
+                 // Preserve its verified original bytes; never reserialize the body.
+@@ -186,17 +234,22 @@ impl SelectedConversationWriter {
+             response: outcome,
+         };
+         response.validate_for(&request)?;
++        if let wire::Outcome::Finished { terminal } = &response.response {
++            self.launch.expected_head = wire::ExpectedHead::Terminal {
++                receipt: terminal.receipt.clone(),
++            };
++        }
+         self.state = state;
+         Ok(response)
+     }
+ 
+     fn status(&self, owner: wire::AttemptOwner) -> Result<wire::Outcome> {
+         if let State::Active(live) = &self.state {
+-            let open = live.open.as_ref().context("inactive selected attempt")?;
++            let (open, expected) = live.opened()?;
+             ensure!(wire_owner(open.owner) == owner, "unknown active attempt");
+             return Ok(wire::Outcome::Unconfirmed {
+                 owner: wire_owner(open.owner),
+-                predecessor: live.expected,
++                predecessor: expected,
+                 fact_count: open.fact_count,
+             });
+         }
+diff --git a/storage/session-storage/src/service/handoff/cutover/selected_write/genesis.rs b/storage/session-storage/src/service/handoff/cutover/selected_write/genesis.rs
+index 959f9df7265ba1e7a896eae89f6fec8329ef666a..0164e193a6a2a381b52332b5baf6e3406473a1fd 100644
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write/genesis.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write/genesis.rs
+@@ -73,6 +73,13 @@ pub(in crate::service::handoff) struct FirstLiveSelectedText {
+ }
+ 
+ impl FirstLiveSelectedText {
++    pub(super) fn opened(&self) -> Result<(&AttemptReceipt, StorageRevision)> {
++        Ok((
++            self.open.as_ref().context("first attempt is not active")?,
++            self.expected,
++        ))
++    }
++
+     pub(in crate::service::handoff) fn append_fact(
+         &mut self,
+         fact_id: Uuid,

@@ -1,0 +1,503 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1502,6 +1502,7 @@
+ dependencies = [
+  "anyhow",
+  "proteus-contracts",
++ "serde",
+ ]
+ 
+ [[package]]
+diff --git a/crates/proteus-conversation/Cargo.toml b/crates/proteus-conversation/Cargo.toml
+--- a/crates/proteus-conversation/Cargo.toml
++++ b/crates/proteus-conversation/Cargo.toml
+@@ -7,3 +7,4 @@
+ [dependencies]
+ anyhow = "1"
+ proteus-contracts = { path = "../proteus-contracts" }
++serde = { version = "1", features = ["derive"] }
+diff --git a/crates/proteus-conversation/src/history_fact.rs b/crates/proteus-conversation/src/history_fact.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/proteus-conversation/src/history_fact.rs
+@@ -0,0 +1,33 @@
++//! A recorded change to conversation history, independent of its storage format.
++
++use proteus_contracts::{
++    domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId},
++    model_standard::CanonicalMessage,
++};
++use serde::{Deserialize, Serialize};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case", deny_unknown_fields)]
++pub enum HistoryMutation {
++    Append,
++    Replace,
++    Checkpoint,
++}
++
++/// The message-only history fact. Its carrier owns format versioning;
++/// producers must not project richer mutations by dropping their side data.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct HistoryFact {
++    pub session_id: SessionId,
++    pub record_id: RecordId,
++    pub session_seq: u64,
++    pub timestamp_ms: i64,
++    pub execution_id: Option<ExecutionId>,
++    pub thread_id: Option<ThreadId>,
++    pub turn_id: Option<TurnId>,
++    pub previous_revision: u64,
++    pub new_revision: u64,
++    pub mutation: HistoryMutation,
++    pub messages: Vec<CanonicalMessage>,
++}
+diff --git a/crates/proteus-conversation/src/history_fold.rs b/crates/proteus-conversation/src/history_fold.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/proteus-conversation/src/history_fold.rs
+@@ -0,0 +1,113 @@
++//! Reconstruct the message-only history stream. The converter/producer must
++//! reject richer records; this is not a replacement for journal validation.
++use std::collections::{HashMap, HashSet};
++
++use anyhow::{Result, ensure};
++use proteus_contracts::{
++    domain::SessionId,
++    model_standard::{CanonicalMessage, PartScope},
++};
++
++use super::{HistoryFact, HistoryMutation};
++
++pub fn fold_history(
++    session_id: SessionId,
++    facts: Vec<HistoryFact>,
++) -> Result<(u64, Vec<CanonicalMessage>)> {
++    let (mut revision, mut seq, mut last_snapshot) = (0_u64, 0_u64, 0);
++    let mut records = HashSet::new();
++    let mut messages = HashSet::new();
++    let mut parts = HashSet::new();
++    let mut known_parts = HashMap::new();
++    let mut active: Vec<&CanonicalMessage> = Vec::new();
++
++    for (index, fact) in facts.iter().enumerate() {
++        ensure!(
++            fact.session_id == session_id,
++            "history fact belongs to another session"
++        );
++        ensure!(
++            fact.session_seq > seq,
++            "history fact source sequence is not increasing"
++        );
++        ensure!(
++            records.insert(fact.record_id),
++            "duplicate history record ID"
++        );
++        ensure!(
++            fact.previous_revision == revision
++                && revision.checked_add(1) == Some(fact.new_revision),
++            "history revision does not advance by one from its predecessor"
++        );
++        ensure!(
++            fact.execution_id.is_none(),
++            "history mutation has an execution owner"
++        );
++        ensure!(
++            fact.turn_id.is_none() || fact.thread_id.is_some(),
++            "history turn has no thread"
++        );
++
++        let suffix = match fact.mutation {
++            HistoryMutation::Append => {
++                ensure!(!fact.messages.is_empty(), "empty history append");
++                &fact.messages[..]
++            }
++            HistoryMutation::Replace => {
++                messages.clear();
++                parts.clear();
++                active.clear();
++                last_snapshot = index;
++                &fact.messages[..]
++            }
++            HistoryMutation::Checkpoint => {
++                ensure!(
++                    fact.turn_id.is_some() && fact.thread_id.is_some(),
++                    "checkpoint has no turn owner"
++                );
++                // With neither result bindings nor compaction, a snapshot
++                // must retain the complete, ordered canonical prefix.
++                ensure!(
++                    fact.messages.len() >= active.len()
++                        && active
++                            .iter()
++                            .copied()
++                            .eq(fact.messages.iter().take(active.len())),
++                    "checkpoint discarded or changed committed history"
++                );
++                last_snapshot = index;
++                &fact.messages[active.len()..]
++            }
++        };
++        for message in suffix {
++            ensure!(
++                messages.insert(message.id),
++                "duplicate active history message ID"
++            );
++            for part in &message.parts {
++                ensure!(
++                    part.scope == PartScope::Conversation,
++                    "non-conversation part in history"
++                );
++                ensure!(
++                    parts.insert(part.part_id),
++                    "duplicate active history part ID"
++                );
++                if let Some(previous) = known_parts.insert(part.part_id, part) {
++                    ensure!(previous == part, "recorded history part changed content");
++                }
++            }
++            active.push(message);
++        }
++        revision = fact.new_revision;
++        seq = fact.session_seq;
++    }
++
++    // Everything after the last snapshot is an append. Move those owned
++    // canonical messages rather than cloning the validated prefix.
++    let mut history = Vec::with_capacity(active.len());
++    for fact in facts.into_iter().skip(last_snapshot) {
++        history.extend(fact.messages);
++    }
++    Ok((revision, history))
++}
+diff --git a/crates/proteus-conversation/src/lib.rs b/crates/proteus-conversation/src/lib.rs
+--- a/crates/proteus-conversation/src/lib.rs
++++ b/crates/proteus-conversation/src/lib.rs
+@@ -4,6 +4,11 @@
+ use std::{borrow::Cow, collections::HashSet};
+ 
+ mod compacted_user;
++mod history_fact;
++mod history_fold;
++
++pub use history_fact::{HistoryFact, HistoryMutation};
++pub use history_fold::fold_history;
+ 
+ pub use compacted_user::current_user_after_compactions;
+ 
+diff --git a/crates/proteus-core/examples/legacy_session_preflight.rs b/crates/proteus-core/examples/legacy_session_preflight.rs
+--- a/crates/proteus-core/examples/legacy_session_preflight.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight.rs
+@@ -2,6 +2,11 @@
+ #[path = "legacy_session_preflight/historic_image_refs.rs"]
+ mod historic_image_refs;
+ use historic_image_refs::each_record_image;
++
++#[path = "legacy_session_preflight/history_archive.rs"]
++mod history_archive;
++#[path = "legacy_session_preflight/legacy_history_map.rs"]
++mod legacy_history_map;
+ 
+ use anyhow::{Result, bail, ensure};
+ use base64::{Engine, engine::general_purpose::STANDARD};
+@@ -65,10 +70,15 @@
+     Ok(json!({"scope":"typed_journal_records","verified":verified}))
+ }
+ 
+-fn scan(service: &StorageService, pin: &StorageSnapshot) -> Result<Value> {
++fn scan(
++    service: &StorageService,
++    pin: &StorageSnapshot,
++    capture_history: bool,
++) -> Result<(Value, Vec<proteus_conversation::HistoryFact>)> {
+     let id = pin.session.session_id;
+     let mut state = JournalValidationState::default();
+     let mut usage = UsageProjection::default();
++    let mut history_facts = Vec::new();
+     let mut expected_images = BTreeMap::<String, String>::new();
+     let mut image_metadata_conflicts = false;
+     let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();
+@@ -98,7 +108,11 @@
+             after = record.session_seq;
+             // Hash all typed fields, including attribution and payloads. No new journal facts.
+             let tag = storage_value_etag(&serde_json::to_value(&record)?)?;
++            let mut history_fact = Ok(None);
+             state.apply_sequenced_for_read(id, record, &mut expected, |r| {
++                if capture_history {
++                    history_fact = legacy_history_map::map_history_fact(r);
++                }
+                 facts.update(tag.as_bytes()); // fixed-size, lowercase 64-byte hex SHA
+                 usage.apply(r);
+                 each_record_image(r, |image| {
+@@ -129,6 +143,9 @@
+                 };
+                 *kinds.entry(kind).or_default() += 1;
+             })?;
++            if let Some(fact) = history_fact? {
++                history_facts.push(fact);
++            }
+             ensure!(
+                 !image_metadata_conflicts,
+                 "conflicting MIME for the same historical image"
+@@ -154,23 +171,35 @@
+         history.update(&history_message_sha256(message)?);
+     }
+     let blob_bytes = verify_images(service, pin, expected_images)?;
+-    Ok(json!({
+-        "format":"proteus-legacy-preflight/v0","session_id":id,"revision":pin.revision,
+-        "record_counts":kinds,"typed_records_sha256":hex(facts.finish()),
+-        "history_messages":state.history().len(),"ordered_history_sha256":hex(history.finish()),
+-        "usage_sha256":storage_value_etag(&serde_json::to_value(usage.into_snapshot(id))?)?,
+-        "interrupted_turns_sha256":storage_value_etag(&serde_json::to_value(state.interrupted_turns())?)?,
+-        "blob_bytes":blob_bytes,"conversion":"not_performed"
+-    }))
++    Ok((
++        json!({
++            "format":"proteus-legacy-preflight/v0","session_id":id,"revision":pin.revision,
++            "record_counts":kinds,"typed_records_sha256":hex(facts.finish()),
++            "history_messages":state.history().len(),"ordered_history_sha256":hex(history.finish()),
++            "usage_sha256":storage_value_etag(&serde_json::to_value(usage.into_snapshot(id))?)?,
++            "interrupted_turns_sha256":storage_value_etag(&serde_json::to_value(state.interrupted_turns())?)?,
++            "blob_bytes":blob_bytes,"conversion":"not_performed"
++        }),
++        history_facts,
++    ))
+ }
+ 
+ #[tokio::main(worker_threads = 2)]
+ async fn main() -> Result<()> {
+     let args: Vec<_> = std::env::args_os().skip(1).collect();
+-    ensure!(
+-        args.len() == 3,
+-        "usage: legacy_session_preflight jsonl|sqlite WORKER EXISTING_SESSION_DIRECTORY"
+-    );
++    if let [mode, file] = args.as_slice()
++        && mode == "read-history-preview"
++    {
++        let report = history_archive::read_history_preview(std::path::Path::new(file))?;
++        println!("{}", serde_json::to_string(&report)?);
++        return Ok(());
++    }
++    ensure!(
++        args.len() == 3 || (args.len() == 5 && args[3] == "--stage-history-preview"),
++        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or read-history-preview FILE"
++    );
++    let output = args.get(4).map(PathBuf::from);
++
+     let backend = args[0].to_str().unwrap_or_default();
+     ensure!(
+         matches!(backend, "jsonl" | "sqlite"),
+@@ -198,16 +227,38 @@
+         bail!("expected snapshot");
+     };
+     let result = if snapshot.session == descriptor.session {
+-        scan(&service, &snapshot)
++        scan(&service, &snapshot, output.is_some())
+     } else {
+         Err(anyhow::anyhow!("wrong session"))
+     };
++    let source_last_seq = snapshot.revision.session_seq;
++    let source_history_revision = snapshot.revision.history_revision;
++    let session_id = snapshot.session.session_id;
+     let release = service.execute_blocking(Req::ReleaseSnapshot { snapshot });
+-    let report = result?;
++    let (report, facts) = result?;
+     ensure!(
+         matches!(release?, Resp::Done),
+         "snapshot release not acknowledged"
+     );
++    if let Some(path) = output {
++        let (revision, messages) = proteus_conversation::fold_history(session_id, facts.clone())?;
++        ensure!(
++            revision == source_history_revision
++                && report["ordered_history_sha256"]
++                    == history_archive::ordered_history_hash(&messages)?,
++            "history-only projection differs from validated source"
++        );
++        history_archive::create_history_preview(
++            &path,
++            &history_archive::Archive {
++                history_projection_version: 1,
++                session_id,
++                source_last_seq,
++                source_history_revision,
++                facts,
++            },
++        )?;
++    }
+     println!("{}", serde_json::to_string(&report)?);
+     Ok(())
+ }
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/history_archive.rs b/crates/proteus-core/examples/legacy_session_preflight/history_archive.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/history_archive.rs
+@@ -0,0 +1,90 @@
++//! Offline history projection proof, explicitly not a complete conversation or RecordStore.
++use anyhow::{Result, ensure};
++use proteus_contracts::domain::SessionId;
++use proteus_conversation::{HistoryFact, fold_history};
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use std::{
++    fs::{File, OpenOptions},
++    io::{BufWriter, Read, Write},
++    path::Path,
++};
++
++const VERSION: u16 = 1;
++// This is a small lab interchange file, not a production session size limit.
++const EXAMPLE_LIMIT: u64 = 16 * 1024 * 1024;
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Archive {
++    pub(super) history_projection_version: u16,
++    pub(super) session_id: SessionId,
++    pub(super) source_last_seq: u64,
++    pub(super) source_history_revision: u64,
++    pub(super) facts: Vec<HistoryFact>,
++}
++
++pub(super) fn create_history_preview(path: &Path, archive: &Archive) -> Result<()> {
++    ensure!(
++        archive.history_projection_version == VERSION,
++        "unsupported history projection version"
++    );
++    let data = serde_json::to_vec(archive)?;
++    ensure!(
++        (data.len() as u64) <= EXAMPLE_LIMIT,
++        "preview fixture exceeds byte budget"
++    );
++    // The caller supplies a fresh path in an isolated lab directory. This never
++    // opens/replaces an existing path and never publishes a runtime session.
++    let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
++    out.write_all(&data)?;
++    out.flush()?;
++    out.get_ref().sync_all()?;
++    Ok(())
++}
++
++pub(super) fn read_history_preview(path: &Path) -> Result<Value> {
++    let mut data = Vec::new();
++    File::open(path)?
++        .take(EXAMPLE_LIMIT + 1)
++        .read_to_end(&mut data)?;
++    ensure!(
++        (data.len() as u64) <= EXAMPLE_LIMIT,
++        "preview fixture exceeds byte budget"
++    );
++    let archive: Archive = serde_json::from_slice(&data)?;
++    ensure!(
++        archive.history_projection_version == VERSION,
++        "unsupported history projection version"
++    );
++    ensure!(
++        archive
++            .facts
++            .last()
++            .is_none_or(|fact| fact.session_seq <= archive.source_last_seq),
++        "history projection exceeds the source boundary"
++    );
++    let count = archive.facts.len();
++    let (revision, messages) = fold_history(archive.session_id, archive.facts)?;
++    ensure!(
++        revision == archive.source_history_revision,
++        "history projection revision differs from the source"
++    );
++    Ok(json!({
++        "format":"history-projection/v1","session_id":archive.session_id,
++        "source_last_seq":archive.source_last_seq,"history_revision":revision,
++        "fact_count":count,"history_messages":messages.len(),
++        "ordered_history_sha256":ordered_history_hash(&messages)?,
++        "complete_session":false
++    }))
++}
++
++pub(super) fn ordered_history_hash(
++    messages: &[proteus_contracts::model_standard::CanonicalMessage],
++) -> Result<String> {
++    let mut history = ring::digest::Context::new(&ring::digest::SHA256);
++    for message in messages {
++        history.update(&proteus_session_semantics::history_message_sha256(message)?);
++    }
++    Ok(super::hex(history.finish()))
++}
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs b/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/legacy_history_map.rs
+@@ -0,0 +1,70 @@
++//! Message-history subset of a validated legacy journal, not a whole-session conversion.
++
++use anyhow::{Result, ensure};
++use proteus_contracts::storage::journal::{
++    HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord,
++};
++use proteus_conversation::{HistoryFact, HistoryMutation};
++
++/// Call from the strict preflight observer only. Non-history entries still belong
++/// to the ordinary preflight; they are not conversation-history mutations.
++pub(super) fn map_history_fact(record: &JournalRecord) -> Result<Option<HistoryFact>> {
++    let JournalRecord {
++        schema_version: _, // Checked by the strict legacy reader; not the new format version.
++        record_id,
++        session_seq,
++        timestamp_ms,
++        session_id,
++        execution_id,
++        thread_id,
++        turn_id,
++        entry,
++    } = record;
++    let HistoryMutated {
++        previous_revision,
++        new_revision,
++        mutation,
++        messages,
++        compaction,
++        tool_results,
++    } = match entry {
++        JournalEntry::HistoryMutated(change) => change,
++        JournalEntry::HookInvoked(_)
++        | JournalEntry::TurnOpened(_)
++        | JournalEntry::ContextRequestRecorded(_)
++        | JournalEntry::ContextResponseRecorded(_)
++        | JournalEntry::ModelRequestRecorded(_)
++        | JournalEntry::ModelMessageRecorded(_)
++        | JournalEntry::ModelResponseRecorded(_)
++        | JournalEntry::ToolCallRecorded(_)
++        | JournalEntry::ToolResultRecorded(_)
++        | JournalEntry::ToolEffectRecorded(_)
++        | JournalEntry::SubagentSessionBoundRecorded(_)
++        | JournalEntry::TurnSettled(_) => return Ok(None),
++    };
++    ensure!(
++        compaction.is_none(),
++        "history record {record_id} at sequence {session_seq} has unsupported compaction data"
++    );
++    ensure!(
++        tool_results.is_empty(),
++        "history record {record_id} at sequence {session_seq} has unsupported tool-result bindings"
++    );
++    Ok(Some(HistoryFact {
++        session_id: *session_id,
++        record_id: *record_id,
++        session_seq: *session_seq,
++        timestamp_ms: *timestamp_ms,
++        execution_id: *execution_id,
++        thread_id: *thread_id,
++        turn_id: *turn_id,
++        previous_revision: *previous_revision,
++        new_revision: *new_revision,
++        mutation: match mutation {
++            HistoryMutationKind::Append => HistoryMutation::Append,
++            HistoryMutationKind::Replace => HistoryMutation::Replace,
++            HistoryMutationKind::Checkpoint => HistoryMutation::Checkpoint,
++        },
++        messages: messages.clone(),
++    }))
++}

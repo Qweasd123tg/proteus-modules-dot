@@ -1,0 +1,271 @@
+diff --git a/crates/proteus-core/src/core/module_catalog/components.rs b/crates/proteus-core/src/core/module_catalog/components.rs
+index 696460f..aba45ef 100644
+--- a/crates/proteus-core/src/core/module_catalog/components.rs
++++ b/crates/proteus-core/src/core/module_catalog/components.rs
+@@ -1,8 +1,12 @@
+-use std::{collections::BTreeSet, sync::Arc};
++use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
+ 
+-use anyhow::{Result, bail};
+-use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+-use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
++use anyhow::{Result, bail, ensure};
++use proteus_contracts::standard_process_authority::{
++    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
++};
++use proteus_module_protocol::{
++    ProcessComponentBinding, ProcessContractAuthority, ProcessExportBinding, UnaryProcessContract,
++};
+ 
+ use crate::{
+     core::AppConfig,
+@@ -13,16 +17,21 @@ use crate::{
+     },
+ };
+ 
+-use super::{ModuleCatalog, ModuleFactory, standard_export_authority};
++use super::{ModuleCatalog, ModuleFactory, export_authority};
+ 
+ impl ModuleCatalog {
+-    pub(super) fn register_process_components(&mut self, config: &AppConfig) -> Result<()> {
++    pub(super) fn register_process_components(
++        &mut self,
++        config: &AppConfig,
++        families: &[&'static UnaryProcessContract],
++    ) -> Result<()> {
+         validate_component_shapes(config)?;
++        let authorities = component_authorities(families)?;
+ 
+         for (component_id, component) in &config.components {
+             let mut bindings = Vec::new();
+             for (slot_name, module_id, _) in component.exports() {
+-                let authority = standard_export_authority(component_id, slot_name, module_id)?;
++                let authority = export_authority(&authorities, component_id, slot_name, module_id)?;
+                 bindings.push(ProcessExportBinding::new(
+                     slot_name,
+                     module_id,
+@@ -31,10 +40,13 @@ impl ModuleCatalog {
+                 )?);
+             }
+ 
+-            let binding =
+-                ProcessComponentBinding::new(component_id, bindings, PROCESS_CONTRACT_AUTHORITIES)?;
++            let binding = ProcessComponentBinding::new(component_id, bindings, &authorities)?;
+             let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
+             for (slot_name, module_id, _) in component.exports() {
++                if !families.is_empty() && current_process_contract_authority(slot_name).is_none() {
++                    // An admitted unary contract lives in this launcher, not in a legacy slot.
++                    continue;
++                }
+                 let export = launcher.export(slot_name, module_id)?;
+                 let description = export.description().map(str::to_owned).or_else(|| {
+                     Some(format!(
+@@ -154,6 +166,28 @@ impl ModuleCatalog {
+     }
+ }
+ 
++fn component_authorities(
++    families: &[&'static UnaryProcessContract],
++) -> Result<Cow<'static, [ProcessContractAuthority]>> {
++    if families.is_empty() {
++        return Ok(Cow::Borrowed(PROCESS_CONTRACT_AUTHORITIES));
++    }
++    let mut authorities = Vec::with_capacity(PROCESS_CONTRACT_AUTHORITIES.len() + families.len());
++    authorities.extend_from_slice(PROCESS_CONTRACT_AUTHORITIES);
++    for family in families {
++        let authority = *family.authority();
++        // The source config selects by alias without a version. Never let one
++        // registration shadow an existing alias, even with a different version.
++        ensure!(
++            !authorities.iter().any(|known| known.slot == authority.slot),
++            "duplicate process family alias {:?}",
++            authority.slot
++        );
++        authorities.push(authority);
++    }
++    Ok(Cow::Owned(authorities))
++}
++
+ fn validate_component_shapes(config: &AppConfig) -> Result<()> {
+     let mut exports = BTreeSet::new();
+     for (component_id, component) in &config.components {
+diff --git a/crates/proteus-core/src/core/module_catalog/families.rs b/crates/proteus-core/src/core/module_catalog/families.rs
+new file mode 100644
+index 0000000..144d101
+--- /dev/null
++++ b/crates/proteus-core/src/core/module_catalog/families.rs
+@@ -0,0 +1,95 @@
++use std::{marker::PhantomData, path::Path, sync::Arc};
++
++use anyhow::{Result, anyhow, ensure};
++use proteus_contracts::standard_process_authority::current_process_contract_authority;
++use proteus_kernel::ExecutionScope;
++use proteus_module_protocol::{UnaryProcessFamily, v3::NoAsyncHostRequests};
++
++use crate::process_adapters::ProcessExportClient;
++
++use super::ModuleCatalog;
++
++/// A fixed provider on the catalog's broker; it owns no execution scope.
++pub(crate) struct UnaryProcessClient<F> {
++    client: ProcessExportClient,
++    family: PhantomData<fn() -> F>,
++}
++
++impl ModuleCatalog {
++    /// Match the full admitted descriptor before connecting. Trusted Rust
++    /// chooses `F`; neither a profile nor a worker chooses its DTOs.
++    pub(crate) fn bind_unary_family<F: UnaryProcessFamily>(
++        &self,
++        component_id: &str,
++        module_id: &str,
++        workspace: &Path,
++        timeout_ms: u64,
++        scope: &ExecutionScope,
++    ) -> Result<UnaryProcessClient<F>> {
++        let expected = F::CONTRACT.authority();
++        ensure!(
++            current_process_contract_authority(expected.slot).is_none(),
++            "built-in process slot {:?} requires its domain adapter",
++            expected.slot
++        );
++        let index = self
++            .components
++            .binary_search_by(|launcher| launcher.component_id().cmp(component_id))
++            .map_err(|_| anyhow!("unknown process component {component_id:?}"))?;
++        let launcher = &self.components[index];
++        let (_, admitted) = launcher
++            .binding()
++            .admitted_exports()
++            .find(|(export, _)| export.slot == expected.slot && export.module_id == module_id)
++            .ok_or_else(|| {
++                anyhow!(
++                    "component {component_id:?} has no export {}/{module_id}",
++                    expected.slot
++                )
++            })?;
++        ensure!(
++            &admitted == expected,
++            "component {component_id:?} export {}/{module_id} has unsupported contract for requested version {:?}",
++            expected.slot,
++            expected.contract_version
++        );
++        ensure!(
++            !scope.cancellation.is_cancelled(),
++            "canceled before process handshake"
++        );
++        let client = ProcessExportClient::connect(
++            expected.slot,
++            expected.contract_version,
++            launcher.export(expected.slot, module_id)?,
++            workspace,
++            timeout_ms,
++        )?;
++        ensure!(
++            !scope.cancellation.is_cancelled(),
++            "canceled during process handshake"
++        );
++        Ok(UnaryProcessClient {
++            client,
++            family: PhantomData,
++        })
++    }
++}
++
++impl<F: UnaryProcessFamily> UnaryProcessClient<F> {
++    /// Borrow the caller's cancellation for this call, never for the shared broker.
++    /// If canceled during a cold synchronous handshake, do not dispatch afterward.
++    pub(crate) async fn call(
++        &self,
++        request: F::Request,
++        scope: &ExecutionScope,
++    ) -> Result<F::Response> {
++        self.client
++            .invoke_with_dispatcher_and_cancellation(
++                F::CONTRACT.method(),
++                request,
++                Arc::new(NoAsyncHostRequests),
++                &scope.cancellation,
++            )
++            .await
++    }
++}
+diff --git a/crates/proteus-core/src/core/module_catalog.rs b/crates/proteus-core/src/core/module_catalog.rs
+index b335e3a..8e23491 100644
+--- a/crates/proteus-core/src/core/module_catalog.rs
++++ b/crates/proteus-core/src/core/module_catalog.rs
+@@ -1,11 +1,11 @@
+ use std::{collections::HashMap, path::Path, sync::Arc};
+ 
+ use anyhow::Result;
+-use proteus_contracts::standard_process_authority::{
+-    ProcessContractAuthority, current_process_contract_authority,
+-};
++use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
++use proteus_module_protocol::{ProcessContractAuthority, UnaryProcessContract};
+ 
+ mod components;
++mod families;
+ mod tools;
+ 
+ use crate::{
+@@ -90,7 +90,18 @@ pub(super) fn standard_export_authority(
+     slot: &str,
+     module_id: &str,
+ ) -> Result<ProcessContractAuthority> {
+-    current_process_contract_authority(slot)
++    export_authority(PROCESS_CONTRACT_AUTHORITIES, component_id, slot, module_id)
++}
++
++fn export_authority(
++    authorities: &[ProcessContractAuthority],
++    component_id: &str,
++    slot: &str,
++    module_id: &str,
++) -> Result<ProcessContractAuthority> {
++    authorities
++        .iter()
++        .find(|authority| authority.slot == slot)
+         .copied()
+         .ok_or_else(|| {
+             anyhow::anyhow!(
+@@ -126,8 +137,16 @@ impl ModuleCatalog {
+     }
+ 
+     pub fn from_config(config: &AppConfig) -> Result<Self> {
++        Self::from_config_with_unary_families(config, &[])
++    }
++
++    /// Enable contracts from a trusted Rust composition root, never config or discovery.
++    pub(crate) fn from_config_with_unary_families(
++        config: &AppConfig,
++        families: &'static [&'static UnaryProcessContract],
++    ) -> Result<Self> {
+         let mut catalog = Self::new();
+-        catalog.register_process_components(config)?;
++        catalog.register_process_components(config, families)?;
+         Ok(catalog)
+     }
+ 
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index ad104e4..b55e451 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -407,12 +407,16 @@ impl ProcessComponentLauncher {
+         self.binding.component_id()
+     }
+ 
++    pub(crate) fn binding(&self) -> &ProcessComponentBinding {
++        &self.binding
++    }
++
+     /// Project already-admitted metadata without starting a broker.
+     pub(crate) fn binding_for(
+         &self,
+         config: &ProcessComponentConfig,
+     ) -> Option<&ProcessComponentBinding> {
+-        (&self.config == config).then_some(&self.binding)
++        (&self.config == config).then_some(self.binding())
+     }
+ 
+     pub(crate) fn releases_when_idle(&self) -> bool {

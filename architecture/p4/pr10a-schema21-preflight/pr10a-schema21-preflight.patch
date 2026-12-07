@@ -1,0 +1,207 @@
+diff --git a/crates/proteus-core/examples/legacy_session_preflight.rs b/crates/proteus-core/examples/legacy_session_preflight.rs
+new file mode 100644
+index 0000000..51b1dc9
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight.rs
+@@ -0,0 +1,201 @@
++//! Read-only PR10 preflight over a synthetic legacy session. No format conversion.
++use anyhow::{Result, bail, ensure};
++use base64::{Engine, engine::general_purpose::STANDARD};
++use proteus_contracts::{
++    contracts::{
++        SessionStorageRequest as Req, SessionStorageResponse as Resp, StorageSnapshot,
++        storage_value_etag,
++    },
++    domain::{MAX_IMAGE_BYTES, image_mime_type},
++    model_standard::CanonicalMessage,
++    storage::journal::{JournalEntry, ToolCallRecordPhase},
++};
++use proteus_core::core::{AppConfig, StorageService, configured_session_storage};
++use proteus_session_semantics::{JournalValidationState, UsageProjection, history_message_sha256};
++use ring::digest::{Context, Digest, SHA256};
++use serde_json::{Value, json};
++use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
++
++fn hex(d: Digest) -> String {
++    let mut s = String::with_capacity(64);
++    for b in d.as_ref() {
++        write!(&mut s, "{b:02x}").unwrap();
++    }
++    s
++}
++
++/// Checks the current folded history only, not every historic model or hook payload.
++/// Never open ImageRef.path: the selected session storage owns blob resolution.
++fn verify_history_images(
++    service: &StorageService,
++    snapshot: &StorageSnapshot,
++    history: &[CanonicalMessage],
++) -> Result<Value> {
++    let mut info = BTreeMap::new();
++    for image in history.iter().flat_map(CanonicalMessage::image_refs) {
++        if !info.contains_key(&image.id) {
++            let request = Req::ReadBlobByHash {
++                session: snapshot.session.clone(),
++                sha256: image.id.clone(),
++                max_bytes: MAX_IMAGE_BYTES as u64,
++            };
++            let Resp::BlobData { blob, data_base64 } = service.execute_blocking(request)? else {
++                bail!("expected image data");
++            };
++            let bytes = STANDARD.decode(data_base64)?;
++            ensure!(
++                bytes.len() <= MAX_IMAGE_BYTES && bytes.len() as u64 == blob.bytes,
++                "image length mismatch"
++            );
++            ensure!(
++                hex(ring::digest::digest(&SHA256, &bytes)) == image.id && blob.sha256 == image.id,
++                "image digest mismatch"
++            );
++            let mime = image_mime_type(&bytes)
++                .ok_or_else(|| anyhow::anyhow!("unsupported image signature"))?;
++            info.insert(image.id.clone(), (blob.bytes, mime));
++        }
++        ensure!(info[&image.id].1 == image.mime_type, "image MIME mismatch");
++    }
++    let checked: Vec<_> = info
++        .into_iter()
++        .map(|(digest, (bytes, mime))| json!({"sha256":digest,"bytes":bytes,"mime_type":mime}))
++        .collect();
++    Ok(
++        json!({"scope":"folded_current_history","verified":checked,"historic_payloads":"not_checked"}),
++    )
++}
++
++fn scan(service: &StorageService, pin: &StorageSnapshot) -> Result<Value> {
++    let id = pin.session.session_id;
++    let mut state = JournalValidationState::default();
++    let mut usage = UsageProjection::default();
++    let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();
++    let mut facts = Context::new(&SHA256);
++    let mut after = 0;
++    let mut expected = 1;
++    const PAGE: u32 = 8;
++    loop {
++        let Resp::Records { page } = service.execute_blocking(Req::ReadRecords {
++            snapshot: pin.clone(),
++            after_seq: after,
++            limit: PAGE,
++        })?
++        else {
++            bail!("expected records");
++        };
++        ensure!(
++            page.snapshot == *pin && page.records.len() <= PAGE as usize,
++            "snapshot/page mismatch"
++        );
++        let before = after;
++        for record in page.records {
++            ensure!(
++                record.session_seq <= pin.revision.session_seq,
++                "record outside snapshot"
++            );
++            after = record.session_seq;
++            // Hash all typed fields, including attribution and payloads. No new journal facts.
++            let tag = storage_value_etag(&serde_json::to_value(&record)?)?;
++            state.apply_sequenced_for_read(id, record, &mut expected, |r| {
++                facts.update(tag.as_bytes()); // fixed-size, lowercase 64-byte hex SHA
++                usage.apply(r);
++                let kind = match &r.entry {
++                    JournalEntry::HookInvoked(_) => "hook_invoked",
++                    JournalEntry::TurnOpened(_) => "turn_opened",
++                    JournalEntry::HistoryMutated(_) => "history_mutated",
++                    JournalEntry::ContextRequestRecorded(_) => "context_request",
++                    JournalEntry::ContextResponseRecorded(_) => "context_response",
++                    JournalEntry::ModelRequestRecorded(_) => "model_request",
++                    JournalEntry::ModelMessageRecorded(_) => "model_message",
++                    JournalEntry::ModelResponseRecorded(_) => "model_response",
++                    JournalEntry::ToolCallRecorded(call) => match &call.phase {
++                        ToolCallRecordPhase::Requested { .. } => "tool_requested",
++                        ToolCallRecordPhase::ApprovalRequested { .. } => "tool_approval_requested",
++                        ToolCallRecordPhase::Resolved { .. } => "tool_resolved",
++                    },
++                    JournalEntry::ToolEffectRecorded(_) => "tool_effect",
++                    JournalEntry::ToolResultRecorded(_) => "tool_result",
++                    JournalEntry::SubagentSessionBoundRecorded(_) => "subagent_bound",
++                    JournalEntry::TurnSettled(_) => "turn_settled",
++                };
++                *kinds.entry(kind).or_default() += 1;
++            })?;
++        }
++        match page.next_after_seq {
++            Some(next) => ensure!(
++                next == after && after > before && after < pin.revision.session_seq,
++                "bad continuation"
++            ),
++            None => {
++                ensure!(after == pin.revision.session_seq, "incomplete prefix");
++                break;
++            }
++        }
++    }
++    ensure!(
++        state.history_revision() == pin.revision.history_revision,
++        "history revision mismatch"
++    );
++    let mut history = Context::new(&SHA256);
++    for message in state.history() {
++        history.update(&history_message_sha256(message)?);
++    }
++    let blob_bytes = verify_history_images(service, pin, state.history())?;
++    Ok(json!({
++        "format":"proteus-legacy-preflight/v0","session_id":id,"revision":pin.revision,
++        "record_counts":kinds,"typed_records_sha256":hex(facts.finish()),
++        "history_messages":state.history().len(),"ordered_history_sha256":hex(history.finish()),
++        "usage_sha256":storage_value_etag(&serde_json::to_value(usage.into_snapshot(id))?)?,
++        "interrupted_turns_sha256":storage_value_etag(&serde_json::to_value(state.interrupted_turns())?)?,
++        "blob_bytes":blob_bytes,"conversion":"not_performed"
++    }))
++}
++
++#[tokio::main(worker_threads = 2)]
++async fn main() -> Result<()> {
++    let args: Vec<_> = std::env::args_os().skip(1).collect();
++    ensure!(
++        args.len() == 3,
++        "usage: legacy_session_preflight jsonl|sqlite WORKER EXISTING_SESSION_DIRECTORY"
++    );
++    let backend = args[0].to_str().unwrap_or_default();
++    ensure!(
++        matches!(backend, "jsonl" | "sqlite"),
++        "unsupported fixture backend"
++    );
++    let worker = std::fs::canonicalize(PathBuf::from(&args[1]))?;
++    let path = std::fs::canonicalize(PathBuf::from(&args[2]))?;
++    let mut config = AppConfig::default();
++    config.modules.session_storage = Some(backend.into());
++    config.components.insert(
++        "preflight-storage".into(),
++        serde_json::from_value(json!({
++            "command":worker,"transport":{"max_frame_bytes":134217728},
++            "exports":{"session_storage":{(backend):{}}}
++        }))?,
++    );
++    let service = configured_session_storage(&config, &std::env::current_dir()?)?;
++    let Resp::Session { descriptor } = service.execute_blocking(Req::Open { path })? else {
++        bail!("expected session");
++    };
++    let Resp::Snapshot { snapshot } = service.execute_blocking(Req::OpenSnapshot {
++        session: descriptor.session.clone(),
++    })?
++    else {
++        bail!("expected snapshot");
++    };
++    let result = if snapshot.session == descriptor.session {
++        scan(&service, &snapshot)
++    } else {
++        Err(anyhow::anyhow!("wrong session"))
++    };
++    let release = service.execute_blocking(Req::ReleaseSnapshot { snapshot });
++    let report = result?;
++    ensure!(
++        matches!(release?, Resp::Done),
++        "snapshot release not acknowledged"
++    );
++    println!("{}", serde_json::to_string(&report)?);
++    Ok(())
++}

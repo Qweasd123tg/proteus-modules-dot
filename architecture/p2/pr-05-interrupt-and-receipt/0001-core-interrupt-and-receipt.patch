@@ -1,0 +1,423 @@
+From 2c65695622ff4acc59f48b9315b1db4ed77e5f98 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:41:22 +0800
+Subject: [PATCH] Respect cancellation, deadline and accepted receipts in the
+ private aggregate lab
+
+---
+ crates/proteus-core/Cargo.toml                |   2 +-
+ .../proteus-core/src/local_aggregate_lab.rs   | 113 +++++++++++++-
+ .../src/local_aggregate_lab/provider.rs       | 143 +++++++++++++++++-
+ .../fixtures/local_aggregate_cancel_worker.py |  58 +++++++
+ 4 files changed, 306 insertions(+), 10 deletions(-)
+ create mode 100644 crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py
+
+diff --git a/crates/proteus-core/Cargo.toml b/crates/proteus-core/Cargo.toml
+index 948fb08..8c0d4ae 100644
+--- a/crates/proteus-core/Cargo.toml
++++ b/crates/proteus-core/Cargo.toml
+@@ -13,7 +13,7 @@ path = "src/bin/local_aggregate.rs"
+ required-features = ["local-aggregate-lab"]
+ 
+ [features]
+-local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab"]
++local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab", "tokio/signal"]
+ # Synthetic memory investigations only; production builds keep probes absent.
+ memory-diagnostics = []
+ 
+diff --git a/crates/proteus-core/src/local_aggregate_lab.rs b/crates/proteus-core/src/local_aggregate_lab.rs
+index 1a50f55..71787ff 100644
+--- a/crates/proteus-core/src/local_aggregate_lab.rs
++++ b/crates/proteus-core/src/local_aggregate_lab.rs
+@@ -207,7 +207,34 @@ async fn read(
+     }
+ }
+ 
+-async fn execute(options: Options) -> Result<Output> {
++async fn accept_or_reconcile(
++    store: RecordStoreClient,
++    worker: &Path,
++    root: &Path,
++    admission: &Admission,
++    request: &AppendAccepted,
++) -> Result<RecordStoreReceipt> {
++    let failed_append = match store.append_accepted(request).await {
++        Ok(receipt) => return Ok(receipt),
++        Err(error) => error,
++    };
++    drop(store);
++    // A dispatched append may have committed. Inspect the exact reserved
++    // event without opening a writer or retrying the operation.
++    match read(worker, root, admission).await {
++        Ok(receipt) if receipt.accepted == request.accepted => Ok(receipt),
++        Ok(_) => Err(failed_append).context("stored result conflicts with this append; no retry"),
++        Err(read_error) => Err(failed_append).context(format!(
++            "event reserved; result commit unconfirmed; use show, do not retry ({read_error:#})"
++        )),
++    }
++}
++
++async fn execute(options: Options, cancellation: CancellationToken) -> Result<Output> {
++    ensure!(
++        !cancellation.is_cancelled(),
++        "canceled before event admission"
++    );
+     check_directory(&options.root)?;
+     ensure!(
+         options.store_worker.is_absolute(),
+@@ -241,7 +268,15 @@ async fn execute(options: Options) -> Result<Output> {
+         None => read(&worker, &event_root, &admission).await?,
+         Some((implementation, batch)) => {
+             let sha256 = input_digest(&batch)?;
++            ensure!(
++                !cancellation.is_cancelled(),
++                "canceled before event reservation"
++            );
+             if reserve(&options.root, &event_root)? {
++                ensure!(
++                    !cancellation.is_cancelled(),
++                    "event reserved; canceled before dispatch; no retry"
++                );
+                 check_directory(&event_root)?;
+                 let store = RecordStoreClient::connect(
+                     &worker,
+@@ -252,7 +287,11 @@ async fn execute(options: Options) -> Result<Output> {
+                 .context(
+                     "event reserved, store initialization unconfirmed; no dispatch or retry",
+                 )?;
+-                let scope = ExecutionScope::new(admission.execution_id, CancellationToken::new());
++                let scope = ExecutionScope::new(admission.execution_id, cancellation);
++                ensure!(
++                    !scope.cancellation.is_cancelled(),
++                    "event reserved; canceled before dispatch; no retry"
++                );
+                 let result = provider::invoke(implementation, batch, &scope, &options.root)
+                     .await
+                     .context("event already reserved; compute outcome unconfirmed; no retry")?;
+@@ -266,10 +305,13 @@ async fn execute(options: Options) -> Result<Output> {
+                         result,
+                     },
+                 };
+-                store
+-                    .append_accepted(&request)
+-                    .await
+-                    .context("event reserved; result commit unconfirmed; use show, do not retry")?
++                ensure!(
++                    !scope.cancellation.is_cancelled(),
++                    "event reserved; canceled before result acceptance; no retry"
++                );
++                // Cancellation is no longer an alternative after this boundary.
++                // Read-only settlement resolves an uncertain response.
++                accept_or_reconcile(store, &worker, &event_root, &admission, &request).await?
+             } else {
+                 let receipt = read(&worker, &event_root, &admission).await?;
+                 ensure!(
+@@ -298,10 +340,65 @@ pub fn main() -> Result<()> {
+         }
+     }
+     let options = Options::parse_from(argv);
+-    let output = tokio::runtime::Builder::new_current_thread()
++    // Handshakes are synchronous. Let the registered SIGINT watcher run
++    // independently while the caller is connecting or syncing an event.
++    let output = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(1)
+         .enable_all()
+         .build()?
+-        .block_on(execute(options))?;
++        .block_on(async {
++            use tokio::signal::unix::{SignalKind, signal};
++            let mut sigint = signal(SignalKind::interrupt()).context("register SIGINT watcher")?;
++            let cancellation = CancellationToken::new();
++            let watcher_token = cancellation.clone();
++            let watcher = tokio::spawn(async move {
++                if sigint.recv().await.is_some() {
++                    watcher_token.cancel();
++                }
++            });
++            let output = execute(options, cancellation).await;
++            watcher.abort();
++            output
++        })?;
+     println!("{}", serde_json::to_string(&output)?);
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn pre_canceled_run_never_reserves_an_event() -> Result<()> {
++        let temporary = tempfile::tempdir()?;
++        let root = temporary.path().canonicalize()?;
++        fs::set_permissions(&root, private_permissions())?;
++        let cancellation = CancellationToken::new();
++        cancellation.cancel();
++        let result = execute(
++            Options {
++                root: root.clone(),
++                store_worker: root.join("not-a-worker"),
++                action: Action::Run {
++                    event: Event {
++                        source: "test".into(),
++                        event: "pre-canceled".into(),
++                    },
++                    implementation: Implementation::Fold,
++                    values: vec![2],
++                },
++            },
++            cancellation,
++        )
++        .await;
++        let Err(error) = result else {
++            panic!("pre-canceled operation returned a result");
++        };
++        assert!(
++            error.to_string().contains("before event admission"),
++            "{error:#}"
++        );
++        assert!(fs::read_dir(root)?.next().is_none());
++        Ok(())
++    }
++}
+diff --git a/crates/proteus-core/src/local_aggregate_lab/provider.rs b/crates/proteus-core/src/local_aggregate_lab/provider.rs
+index 48df3f4..b23417c 100644
+--- a/crates/proteus-core/src/local_aggregate_lab/provider.rs
++++ b/crates/proteus-core/src/local_aggregate_lab/provider.rs
+@@ -106,6 +106,10 @@ pub(super) async fn invoke(
+     scope: &ExecutionScope,
+     store_root: &Path,
+ ) -> Result<AggregateResult> {
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute setup"
++    );
+     let executable = std::env::current_exe()?.canonicalize()?;
+     ensure!(
+         !executable.starts_with(store_root),
+@@ -126,6 +130,19 @@ pub(super) async fn invoke(
+         "handshake_timeout_ms": 3000,
+         "exports": {(SLOT):{(MODULE_ID):{"timeout_ms":3000}}},
+     }))?;
++    invoke_process(config, &cwd, batch, scope).await
++}
++
++async fn invoke_process(
++    config: ProcessComponentConfig,
++    cwd: &Path,
++    batch: AggregateBatch,
++    scope: &ExecutionScope,
++) -> Result<AggregateResult> {
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute handshake"
++    );
+     config.validate_for("local-aggregate", "private aggregate launcher")?;
+     let export = ProcessExportBinding::new(SLOT, MODULE_ID, CONTRACT_VERSION, json!({}))?;
+     let binding = ProcessComponentBinding::new("local-aggregate", [export], &[AUTHORITY])?;
+@@ -134,9 +151,15 @@ pub(super) async fn invoke(
+         SLOT,
+         CONTRACT_VERSION,
+         launcher.export(SLOT, MODULE_ID)?,
+-        &cwd,
++        cwd,
+         3000,
+     )?;
++    // A signal may have arrived during the synchronous handshake. Do not
++    // submit the computation after a cancellation already seen by the owner.
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute dispatch"
++    );
+     let count = batch.values.len() as u32;
+     let result: AggregateResult = client
+         .invoke_with_dispatcher_and_cancellation(
+@@ -152,3 +175,121 @@ pub(super) async fn invoke(
+     );
+     Ok(result)
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::{path::PathBuf, time::Duration};
++
++    use proteus_contracts::domain::ExecutionId;
++    use proteus_kernel::CancellationToken;
++    use uuid::Uuid;
++
++    use super::*;
++    use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
++
++    fn fixture(mode: &str, invocation_timeout_ms: u64) -> ProcessComponentConfig {
++        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
++            .join("tests/fixtures/local_aggregate_cancel_worker.py");
++        serde_json::from_value(json!({
++            "command":"python3",
++            "args":[script,mode],
++            "handshake_timeout_ms":4000,
++            "exports":{(SLOT):{(MODULE_ID):{"timeout_ms":invocation_timeout_ms}}},
++        }))
++        .unwrap()
++    }
++
++    fn scope() -> ExecutionScope {
++        ExecutionScope::new(
++            ExecutionId::from_uuid(Uuid::new_v4()),
++            CancellationToken::new(),
++        )
++    }
++
++    fn batch() -> AggregateBatch {
++        AggregateBatch {
++            values: vec![5, -4, 10, 0],
++        }
++    }
++
++    async fn witness(root: &Path, name: &str) -> Result<String> {
++        let path = root.join(name);
++        tokio::time::timeout(Duration::from_secs(4), async {
++            loop {
++                match std::fs::read_to_string(&path) {
++                    Ok(contents) => return Ok(contents),
++                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                        tokio::time::sleep(Duration::from_millis(4)).await;
++                    }
++                    Err(error) => return Err(error.into()),
++                }
++            }
++        })
++        .await
++        .with_context(|| format!("aggregate worker did not provide witness {name}"))?
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn cancellation_before_and_during_handshake_never_dispatches() -> Result<()> {
++        let workspace = tempfile::tempdir()?;
++        let canceled = scope();
++        canceled.cancellation.cancel();
++        let error = invoke_process(
++            fixture("ordinary", 3000),
++            workspace.path(),
++            batch(),
++            &canceled,
++        )
++        .await
++        .unwrap_err();
++        assert!(
++            error.to_string().contains("before compute handshake"),
++            "{error:#}"
++        );
++        assert!(!workspace.path().join("handshake").exists());
++        let root = workspace.path().to_owned();
++        let pending = scope();
++        let token = pending.cancellation.clone();
++        let call = tokio::spawn(async move {
++            invoke_process(fixture("hold-handshake", 3000), &root, batch(), &pending).await
++        });
++        assert!(!witness(workspace.path(), "handshake").await?.is_empty());
++        token.cancel();
++        std::fs::write(workspace.path().join("release"), b"resume handshake")?;
++        let error = call.await?.unwrap_err();
++        assert!(
++            error.to_string().contains("before compute dispatch"),
++            "{error:#}"
++        );
++        assert!(!workspace.path().join("dispatch").exists());
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn dispatched_aggregate_observes_targeted_cancel_and_deadline() -> Result<()> {
++        for (cause, expected) in [
++            ("user", ProcessInvocationFailure::Canceled),
++            ("timeout", ProcessInvocationFailure::TimedOut),
++        ] {
++            let workspace = tempfile::tempdir()?;
++            let root = workspace.path().to_owned();
++            let pending = scope();
++            let token = pending.cancellation.clone();
++            let call = tokio::spawn(async move {
++                invoke_process(fixture("ordinary", 1500), &root, batch(), &pending).await
++            });
++            let invocation_id = witness(workspace.path(), "dispatch").await?;
++            assert!(!invocation_id.is_empty());
++            if cause == "user" {
++                token.cancel();
++            }
++            assert_eq!(witness(workspace.path(), "cancellation").await?, cause);
++            let error = call.await?.unwrap_err();
++            let terminal = error
++                .downcast_ref::<ProcessInvocationError>()
++                .unwrap_or_else(|| panic!("expected classified terminal for {cause}: {error:#}"));
++            assert_eq!(terminal.failure(), &expected);
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py b/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py
+new file mode 100644
+index 0000000..6df9665
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/local_aggregate_cancel_worker.py
+@@ -0,0 +1,58 @@
++"""Private aggregate/v1 test worker. Write witnesses only in the test cwd."""
++import json
++import sys
++import time
++from pathlib import Path
++
++
++def receive():
++    data = sys.stdin.readline()
++    return json.loads(data) if data else None
++
++
++def reply(request, **payload):
++    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **payload}), flush=True)
++
++
++def witness(name, value):
++    Path(name + ".tmp").write_text(value, encoding="ascii")
++    Path(name + ".tmp").replace(name)
++
++
++initialize = receive()
++assert initialize["method"] == "initialize"
++config = initialize["params"]
++assert config["exports"] == [{
++    "slot": "calculations", "module_id": "fixture", "contract_version": "v1",
++    "composition": "select_one", "module_config": {}, "host_features": ["typed_sums"],
++}]
++witness("handshake", initialize["id"])
++if sys.argv[1] == "hold-handshake":
++    deadline = time.monotonic() + 5
++    while not Path("release").is_file():
++        assert time.monotonic() < deadline, "test did not release handshake"
++        time.sleep(0.002)
++reply(initialize, result={
++    "protocol_version": "v3", "component_id": config["component_id"],
++    "exports": [{
++        "slot": "calculations", "module_id": "fixture", "contract_version": "v1",
++        "composition": "select_one", "module_features": ["typed_sums"], "config_schema": None,
++    }],
++})
++
++call = receive()
++if call is not None:
++    assert call["method"] == "calculation.aggregate"
++    assert call["params"]["params"] == {"values": [5, -4, 10, 0]}
++    witness("dispatch", call["id"])
++    cancellation = receive()
++    if cancellation is not None:
++        assert cancellation["method"] == "$/cancelRequest"
++        assert cancellation["params"]["invocation_id"] == call["id"]
++        cause = cancellation["params"]["cause"]
++        assert cause in ("user", "timeout")
++        witness("cancellation", cause)
++        reply(call, error={"code": -32800, "message": "canceled after dispatch"})
++        # Broker owns normal worker shutdown; don't replace a terminal response
++        # with competing component-exit evidence.
++        sys.stdin.read()
+-- 
+2.56.1
+

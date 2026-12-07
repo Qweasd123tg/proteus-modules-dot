@@ -1,0 +1,214 @@
+diff --git a/crates/proteus-core/src/core/runtime/tests.rs b/crates/proteus-core/src/core/runtime/tests.rs
+index c28ff1469cd82a2be160eb6ff6a370b85add48e1..2ba8a8196ab9aedd1e9b1aa48441af142f5b268b 100644
+--- a/crates/proteus-core/src/core/runtime/tests.rs
++++ b/crates/proteus-core/src/core/runtime/tests.rs
+@@ -23,6 +23,7 @@ mod execution;
+ #[cfg(target_os = "linux")]
+ mod external_context_inspect;
+ mod interruption;
++mod ordered_compaction;
+ mod reasoning_reload;
+ mod resume_cache;
+ mod settlement;
+diff --git a/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs b/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dddfa8c0f8349e78b1c872f7059057e451706fff
+--- /dev/null
++++ b/crates/proteus-core/src/core/runtime/tests/ordered_compaction.rs
+@@ -0,0 +1,196 @@
++//! Ordinary stored-chat control: order matters when the Workflow samples twice.
++use super::*;
++use crate::{
++    contracts::{
++        Model, ModelContextObservation, ModelEventStream, WorkflowHistoryCheckpoint,
++        WorkflowHistoryUpdate, WorkflowInvocationContext,
++    },
++    core::{JournalEntry, SessionStore, workflow_host::WorkflowHostRuntime},
++    domain::ModelRef,
++    model_standard::{
++        CanonicalModelResponse, FinishReason, ModelCapabilities, ModelStreamEvent, TokenUsage,
++    },
++};
++use proteus_contracts::storage::journal::HistoryMutationKind;
++use std::{borrow::Cow, sync::Mutex};
++
++#[derive(Default)]
++struct Probe(Mutex<Vec<Vec<CanonicalMessage>>>);
++
++#[async_trait]
++impl Model for Probe {
++    fn id(&self) -> Cow<'static, str> {
++        Cow::Borrowed("fake")
++    }
++
++    fn capabilities(&self, _: &ModelRef) -> Result<ModelCapabilities> {
++        Ok(ModelCapabilities::empty())
++    }
++
++    async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
++        let mut requests = self.0.lock().unwrap();
++        let (text, usage) = match requests.len() {
++            0 => ("before checkpoint", TokenUsage::new(8, 3)),
++            1 => ("after checkpoint", TokenUsage::new(3, 2)),
++            _ => anyhow::bail!("unexpected third model call"),
++        };
++        requests.push(request.messages);
++        let response = CanonicalModelResponse::new(
++            CanonicalMessage::text(MessageRole::Assistant, text),
++            vec![],
++            FinishReason::Stop,
++        )
++        .with_usage(usage);
++        Ok(Box::pin(futures_util::stream::iter([Ok(
++            ModelStreamEvent::Response { response },
++        )])))
++    }
++}
++
++struct CompactBetweenCalls;
++
++fn expected_context() -> [ModelContextObservation; 3] {
++    use ModelContextObservation::{HistoryCompacted, Usage};
++    [
++        Usage {
++            total_tokens: 11,
++            last_tokens: 11,
++        },
++        HistoryCompacted,
++        Usage {
++            total_tokens: 5,
++            last_tokens: 5,
++        },
++    ]
++}
++
++#[async_trait]
++impl Workflow for CompactBetweenCalls {
++    async fn run(
++        &self,
++        task: AgentTask,
++        history: Vec<CanonicalMessage>,
++        ctx: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        let agent = ctx.agent()?;
++        let model = agent.model_ref.clone().expect("model");
++        let conversation = agent.conversation.clone().expect("root conversation");
++        let host = WorkflowHostRuntime::new(ctx, task.cwd);
++        let retained = vec![history.last().expect("admitted user").clone()];
++        let mut report = HistoryCompactionReport::unchanged(history.len(), None);
++        report.changed = true;
++        report.output_messages = retained.len();
++        let before = host
++            .complete_model(CanonicalModelRequest::new(model.clone(), history))
++            .await?;
++        let ack = host
++            .checkpoint_history(WorkflowHistoryCheckpoint {
++                history: WorkflowHistoryUpdate {
++                    new_messages: before.messages,
++                    history_replacement: Some(retained),
++                    compactions: vec![report],
++                },
++                tool_results: Vec::new(),
++                preparation_target: None,
++            })
++            .await?;
++        let checkpoint_revision = ack.revision.expect("checkpoint was not confirmed");
++        let after = host
++            .complete_model(CanonicalModelRequest::new(model, ack.messages.clone()))
++            .await?;
++        // AgentRuntime drops resident history/context after a persisted turn.
++        // Read during the turn to compare the live observations with cold storage.
++        let live = conversation.read().await?;
++        assert_eq!(live.messages, ack.messages);
++        assert_eq!(live.revision, checkpoint_revision);
++        assert_eq!(live.model_context, expected_context());
++        let mut output = ack.history.new_messages;
++        output.extend(after.messages);
++        Ok(
++            WorkflowOutput::new(AgentOutput::text("typed result"), output)
++                .with_history_replacement(ack.history.history_replacement.expect("replacement"))
++                .with_compactions(ack.history.compactions),
++        )
++    }
++}
++
++#[tokio::test]
++async fn ordinary_chat_samples_again_from_acknowledged_compaction() -> Result<()> {
++    let root = tempfile::tempdir()?;
++    let config_path = root.path().join("config.toml");
++    let config = AppConfig::default();
++    let probe = Arc::new(Probe::default());
++    let mut catalog = crate::test_support::module_catalog_for(&config);
++    catalog.register_test_model("fake", probe.clone());
++    let storage = crate::test_support::storage(root.path());
++    let runtime = AgentRuntime::builder(config, root.path().to_owned())
++        .with_session_storage(storage.clone())
++        .with_config_path(Some(&config_path))
++        .with_module_catalog(catalog)
++        .build()?;
++    replace_workflow_for_test(&runtime, Arc::new(DelayedWorkflow)).await;
++    runtime.run("old input".into()).await?;
++    let seed = runtime.history().await?;
++    assert_eq!(seed.len(), 2);
++    let store = runtime.session.session_store.as_ref().expect("persisted");
++    let confirmed_prefix = store.load_records()?;
++    assert!(!confirmed_prefix.is_empty());
++    replace_workflow_for_test(&runtime, Arc::new(CompactBetweenCalls)).await;
++    runtime.run("new input".into()).await?;
++
++    let snapshot = runtime.conversation_snapshot().await?;
++    let [user, interim, answer] = snapshot.messages.as_slice() else {
++        panic!("wrong transcript")
++    };
++    assert_eq!(message_text_for_test(user), "new input");
++    assert_eq!(message_text_for_test(interim), "before checkpoint");
++    assert_eq!(message_text_for_test(answer), "after checkpoint");
++    {
++        let calls = probe.0.lock().unwrap();
++        let [before, after] = calls.as_slice() else {
++            panic!("expected two actual model requests")
++        };
++        assert_eq!(
++            before.as_slice(),
++            [seed.as_slice(), std::slice::from_ref(user)].concat()
++        );
++        assert_eq!(after.as_slice(), &[user.clone(), interim.clone()]);
++    }
++    assert_eq!(snapshot.model_context, expected_context());
++    let session_dir = store.session_dir().to_owned();
++    let records = store.load_records()?;
++    assert!(records.starts_with(&confirmed_prefix));
++    let mut trace = vec![];
++    let mut exchanges = vec![];
++    for record in &records[confirmed_prefix.len()..] {
++        match &record.entry {
++            JournalEntry::ModelRequestRecorded(r) => {
++                trace.push("request");
++                exchanges.push(r.exchange_id);
++            }
++            JournalEntry::ModelResponseRecorded(r) => {
++                trace.push("response");
++                assert_eq!(exchanges.last(), Some(&r.exchange_id));
++            }
++            JournalEntry::HistoryMutated(h) if h.compaction.as_ref().is_some_and(|r| r.changed) => {
++                assert_eq!(h.mutation, HistoryMutationKind::Checkpoint);
++                assert_eq!(h.messages, [user.clone(), interim.clone()]);
++                trace.push("compacted");
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(
++        trace,
++        ["request", "response", "compacted", "request", "response"]
++    );
++    assert_ne!(exchanges[0], exchanges[1]);
++    let old_storage = Arc::downgrade(&storage);
++    drop(runtime);
++    drop(storage);
++    assert!(old_storage.upgrade().is_none());
++    let reopened = SessionStore::open(crate::test_support::storage(root.path()), session_dir)?;
++    assert_eq!(reopened.conversation_snapshot()?, snapshot);
++    assert_eq!(reopened.load_records()?, records);
++    Ok(())
++}

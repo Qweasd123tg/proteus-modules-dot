@@ -1,0 +1,305 @@
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/compat_attachments.rs b/crates/proteus-core/examples/legacy_session_preflight/compat_attachments.rs
+new file mode 100644
+index 0000000..a30cb69
+--- /dev/null
++++ b/crates/proteus-core/examples/legacy_session_preflight/compat_attachments.rs
+@@ -0,0 +1,194 @@
++//! Cold check over a private compatibility archive and a separate object bundle.
++//! Raw facts stay untouched. No live storage or runtime path is enabled.
++use super::{each_record_image, history_archive::ordered_history_hash, image_bundle};
++use anyhow::{Result, ensure};
++use proteus_contracts::{
++    contracts::storage_value_etag,
++    domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId},
++    model_standard::ContentPart,
++    storage::journal::JournalRecord,
++};
++use proteus_session_semantics::JournalValidationState;
++use ring::digest::{Context, SHA256, digest};
++use serde::Deserialize;
++use serde_json::{Value, json};
++use std::{collections::BTreeMap, path::Path};
++
++const MAX_BYTES: usize = 16 << 20;
++const MAX_ROWS: usize = 4_096;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Export {
++    ordered_projection_version: u16,
++    compatibility_archive_version: u16,
++    manifest: Manifest,
++    rows: Value,
++}
++
++#[derive(Deserialize)]
++struct Manifest {
++    session_id: SessionId,
++    source_last_seq: u64,
++    source_history_revision: u64,
++    typed_records_sha256: String,
++    ordered_history_sha256: String,
++    ordered_rows_sha256: String,
++    row_count: usize,
++    history_messages: usize,
++    images: Vec<image_bundle::Image>,
++    complete_session: bool,
++    legacy_records_included: bool,
++}
++
++#[derive(Deserialize)]
++struct Row {
++    session_id: SessionId,
++    record_id: RecordId,
++    session_seq: u64,
++    timestamp_ms: i64,
++    execution_id: Option<ExecutionId>,
++    thread_id: Option<ThreadId>,
++    turn_id: Option<TurnId>,
++    source_record_sha256: String,
++    legacy_record: Value,
++}
++
++fn match_envelope(row: &Row, record: &JournalRecord) -> Result<()> {
++    ensure!(
++        row.session_id == record.session_id
++            && row.record_id == record.record_id
++            && row.session_seq == record.session_seq
++            && row.timestamp_ms == record.timestamp_ms
++            && row.execution_id == record.execution_id
++            && row.thread_id == record.thread_id
++            && row.turn_id == record.turn_id,
++        "compatibility row identity differs from its typed source"
++    );
++    Ok(())
++}
++
++pub(super) fn read(path: &Path, expected_file_sha256: &str, bundle_root: &Path) -> Result<Value> {
++    let bytes = image_bundle::read_file(path, MAX_BYTES)?;
++    let archive_sha = super::hex(digest(&SHA256, &bytes));
++    ensure!(
++        archive_sha == expected_file_sha256,
++        "compatibility archive differs from externally pinned bytes"
++    );
++    let source: Export = serde_json::from_slice(&bytes)?;
++    drop(bytes);
++    let m = source.manifest;
++    ensure!(
++        source.ordered_projection_version == 1
++            && source.compatibility_archive_version == 1
++            && m.legacy_records_included
++            && !m.complete_session,
++        "expected an offline compatibility archive v1"
++    );
++    let rows = source.rows;
++    ensure!(
++        storage_value_etag(&rows)? == m.ordered_rows_sha256,
++        "archive row checksum mismatch"
++    );
++    let Value::Array(rows) = rows else {
++        anyhow::bail!("expected archive rows");
++    };
++    ensure!(
++        rows.len() <= MAX_ROWS
++            && rows.len() == m.row_count
++            && rows.len() as u64 == m.source_last_seq,
++        "archive rows differ from the source boundary"
++    );
++
++    let mut state = JournalValidationState::default();
++    let mut expected_seq = 1;
++    let mut raw = Context::new(&SHA256);
++    let mut referenced = BTreeMap::<String, String>::new();
++    let mut conflict = false;
++    for value in rows {
++        let mut row: Row = serde_json::from_value(value)?;
++        let sha = storage_value_etag(&row.legacy_record)?;
++        ensure!(
++            sha == row.source_record_sha256,
++            "archive legacy record checksum mismatch"
++        );
++        raw.update(sha.as_bytes());
++        let record: JournalRecord = serde_json::from_value(std::mem::take(&mut row.legacy_record))?;
++        match_envelope(&row, &record)?;
++        state.apply_sequenced_for_read(m.session_id, record, &mut expected_seq, |r| {
++            each_record_image(r, |image| {
++                if let Some(mime) = referenced.get(&image.id) {
++                    conflict |= mime != &image.mime_type;
++                } else {
++                    referenced.insert(image.id.clone(), image.mime_type.clone());
++                }
++            });
++        })?;
++        ensure!(
++            !conflict,
++            "conflicting MIME in legacy typed image references"
++        );
++    }
++    ensure!(
++        super::hex(raw.finish()) == m.typed_records_sha256,
++        "archive typed source checksum differs"
++    );
++    let revision = state.history_revision();
++    let mut history = state.into_history();
++    let original_history_sha = ordered_history_hash(&history)?;
++    ensure!(
++        revision == m.source_history_revision
++            && history.len() == m.history_messages
++            && original_history_sha == m.ordered_history_sha256,
++        "cold folded source history differs from archive witness"
++    );
++
++    // Only after source validation accept the private destination object root.
++    // The old history file inside the bundle is not an authority over these
++    // refs; it is associated by source boundary and checked object inventory.
++    let (root, index, verified) = image_bundle::verify_inventory(bundle_root)?;
++    ensure!(
++        index.session_id == m.session_id
++            && index.source_last_seq == m.source_last_seq
++            && index.source_history_revision == m.source_history_revision,
++        "object bundle belongs to a different source boundary"
++    );
++    ensure!(
++        verified == m.images && verified.len() == referenced.len(),
++        "verified bundle/manifest image inventories differ"
++    );
++    let paths = verified
++        .iter()
++        .map(|i| (i.sha256.as_str(), i))
++        .collect::<BTreeMap<_, _>>();
++    for (id, mime) in referenced {
++        ensure!(
++            paths.get(id.as_str()).is_some_and(|i| i.mime_type == mime),
++            "missing or conflicting historical object binding"
++        );
++    }
++
++    let mut resolved = Vec::new();
++    for m in &mut history {
++        for p in &mut m.parts {
++            if let ContentPart::Image { image } = &mut p.payload {
++                let i = paths
++                    .get(image.id.as_str())
++                    .ok_or_else(|| anyhow::anyhow!("missing verified destination image"))?;
++                ensure!(
++                    i.mime_type == image.mime_type,
++                    "destination image type differs"
++                );
++                image.path = root.join(&i.sha256);
++                resolved.push(json!({"sha256":image.id,"mime_type":image.mime_type,"bytes":i.bytes,"path":image.path}));
++            }
++        }
++    }
++    Ok(json!({
++        "format":"compatibility-attachment-check/v1",
++        "session_id":m.session_id,"source_last_seq":m.source_last_seq,"history_revision":revision,
++        "history_messages":history.len(),"archive_sha256":archive_sha,"typed_records_sha256":m.typed_records_sha256,
++        "ordered_history_sha256":original_history_sha,"resolved_history_sha256":ordered_history_hash(&history)?,
++        "verified_images":verified,"resolved_images":resolved,"complete_session":false
++    }))
++}
+diff --git a/crates/proteus-core/examples/legacy_session_preflight/image_bundle.rs b/crates/proteus-core/examples/legacy_session_preflight/image_bundle.rs
+index 96636b0..d7f5eeb 100644
+--- a/crates/proteus-core/examples/legacy_session_preflight/image_bundle.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight/image_bundle.rs
+@@ -21,12 +21,12 @@ const MAX_FILES: usize = 64;
+ const MAX_BYTES: usize = 16 << 20;
+ const INDEX_LIMIT: usize = 16 << 20;
+ 
+-#[derive(Serialize, Deserialize)]
++#[derive(Serialize, Deserialize, PartialEq, Eq)]
+ #[serde(deny_unknown_fields)]
+-struct Image {
+-    sha256: String,
+-    bytes: usize,
+-    mime_type: String,
++pub(super) struct Image {
++    pub(super) sha256: String,
++    pub(super) bytes: usize,
++    pub(super) mime_type: String,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -108,7 +108,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
++pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+     ensure!(
+         fs::symlink_metadata(path)?.is_file(),
+         "expected regular bundle file"
+@@ -137,7 +137,7 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+     Ok(data)
+ }
+ 
+-pub(super) fn read(root: &Path) -> Result<Value> {
++pub(super) fn verify_inventory(root: &Path) -> Result<(PathBuf, Archive, Vec<Image>)> {
+     ensure!(
+         fs::symlink_metadata(root)?.is_dir(),
+         "expected real bundle directory"
+@@ -179,7 +179,15 @@ pub(super) fn read(root: &Path) -> Result<Value> {
+             "unexpected bundle member"
+         );
+     }
+-    let a = b.history;
++    Ok((root, b.history, b.images))
++}
++
++pub(super) fn read(root: &Path) -> Result<Value> {
++    let (root, a, images) = verify_inventory(root)?;
++    let paths: BTreeMap<_, _> = images
++        .iter()
++        .map(|i| (i.sha256.as_str(), (i, root.join(&i.sha256))))
++        .collect();
+     ensure!(
+         a.facts
+             .last()
+@@ -225,6 +233,6 @@ pub(super) fn read(root: &Path) -> Result<Value> {
+         json!({"format":"history-image-bundle/v1","session_id":a.session_id,"source_last_seq":a.source_last_seq,
+         "history_revision":revision,"history_messages":messages.len(),"fact_count":fact_count,
+         "ordered_history_sha256":raw_hash,"resolved_history_sha256":ordered_history_hash(&messages)?,
+-        "verified_images":b.images,"resolved_images":resolved,"complete_session":false}),
++        "verified_images":images,"resolved_images":resolved,"complete_session":false}),
+     )
+ }
+diff --git a/crates/proteus-core/examples/legacy_session_preflight.rs b/crates/proteus-core/examples/legacy_session_preflight.rs
+index 6e7d48e..89fd79a 100644
+--- a/crates/proteus-core/examples/legacy_session_preflight.rs
++++ b/crates/proteus-core/examples/legacy_session_preflight.rs
+@@ -3,6 +3,8 @@
+ mod historic_image_refs;
+ use historic_image_refs::each_record_image;
+ 
++#[path = "legacy_session_preflight/compat_attachments.rs"]
++mod compat_attachments;
+ #[path = "legacy_session_preflight/history_archive.rs"]
+ mod history_archive;
+ #[path = "legacy_session_preflight/image_bundle.rs"]
+@@ -247,6 +249,17 @@ async fn main() -> Result<()> {
+         println!("{}", serde_json::to_string(&report)?);
+         return Ok(());
+     }
++    if let [mode, path, sha, bundle] = args.as_slice()
++        && mode == "read-compatibility-attachments"
++    {
++        let report = compat_attachments::read(
++            std::path::Path::new(path),
++            sha.to_str().unwrap_or_default(),
++            std::path::Path::new(bundle),
++        )?;
++        println!("{}", serde_json::to_string(&report)?);
++        return Ok(());
++    }
+     let want_compatibility = args
+         .get(3)
+         .is_some_and(|a| a == "--stage-compatibility-archive");
+@@ -265,7 +278,7 @@ async fn main() -> Result<()> {
+                     || want_bundle
+                     || want_tools
+                     || want_ordered)),
+-        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or --stage-tool-facts-preview NEW_FILE, or --stage-ordered-facts-preview NEW_FILE, or --stage-compatibility-archive NEW_FILE, or read-history-preview FILE / read-image-bundle DIR / read-tool-facts-preview FILE"
++        "usage: legacy_session_preflight jsonl|sqlite WORKER SESSION [--stage-history-preview NEW_FILE], or --stage-image-bundle NEW_DIR, or --stage-tool-facts-preview NEW_FILE, or --stage-ordered-facts-preview NEW_FILE, or --stage-compatibility-archive NEW_FILE, or read-history-preview FILE / read-image-bundle DIR / read-tool-facts-preview FILE / read-compatibility-attachments ARCHIVE EXPECTED_SHA256 BUNDLE_DIR"
+     );
+     let output = args.get(4).map(PathBuf::from);
+ 

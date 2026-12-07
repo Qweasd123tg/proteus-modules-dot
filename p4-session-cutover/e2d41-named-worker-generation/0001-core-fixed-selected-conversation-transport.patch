@@ -1,0 +1,239 @@
+--- a/crates/proteus-module-protocol/src/v3/broker.rs
++++ b/crates/proteus-module-protocol/src/v3/broker.rs
+@@ -190,24 +190,31 @@
+         options: ComponentBrokerOptions,
+     ) -> Result<Self> {
+         options.validate()?;
+-        let broker = Self::start_actor(spec, binding, options, ProcessWake::default(), |_| Ok(()))?;
++        let wake = ProcessWake::default();
++        let (broker, ()) = Self::start_actor(Some(spec), binding, options, wake, |_| Ok(()))?;
+         broker.ensure_initialized()?;
+         Ok(broker)
+     }
+ 
+     /// The actor takes ownership of its transport and shares its wake with
+-    /// all channels, including when the stand seeds its initial generation.
+-    fn start_actor(
+-        spec: ProcessSpec,
++    /// all channels, including when the owner seeds a fixed generation.
++    fn start_actor<T>(
++        restart_spec: Option<ProcessSpec>,
+         binding: ProcessComponentBinding,
+         options: ComponentBrokerOptions,
+         wake: ProcessWake,
+-        prepare: impl FnOnce(&mut LoopState) -> Result<()>,
+-    ) -> Result<Self> {
++        prepare: impl FnOnce(&mut LoopState) -> Result<T>,
++    ) -> Result<(Self, T)> {
+         let (root_tx, root_rx) = signal::channel(options.root_command_capacity, &wake);
+         let (control_tx, control_rx) = signal::channel(options.control_command_capacity, &wake);
+-        let mut state = LoopState::new(spec, binding.clone(), options, control_tx.clone(), wake);
+-        prepare(&mut state)?;
++        let mut state = LoopState::new(
++            restart_spec,
++            binding.clone(),
++            options,
++            control_tx.clone(),
++            wake,
++        );
++        let prepared = prepare(&mut state)?;
+         let stopped = Arc::new(AtomicBool::new(false));
+         let thread_stopped = Arc::clone(&stopped);
+         let thread = thread::Builder::new()
+@@ -215,15 +222,74 @@
+             .spawn(move || {
+                 state.run(root_rx, control_rx, &thread_stopped);
+             })?;
+-        Ok(Self {
+-            inner: Arc::new(BrokerInner {
+-                root_tx,
+-                control_tx,
+-                binding,
+-                options,
+-                stopped,
+-                thread: Mutex::new(Some(thread)),
+-            }),
++        Ok((
++            Self {
++                inner: Arc::new(BrokerInner {
++                    root_tx,
++                    control_tx,
++                    binding,
++                    options,
++                    stopped,
++                    thread: Mutex::new(Some(thread)),
++                }),
++            },
++            prepared,
++        ))
++    }
++
++    /// Start exactly one dedicated selected Conversation worker. The owning
++    /// host must already have admitted the installation; neither ProcessSpec
++    /// nor Launch is proof of writer authority. The worker must independently
++    /// hold the matching writer before it acknowledges strict initialization.
++    /// The returned generation belongs to this handshake, not a later probe.
++    #[cfg(all(unix, feature = "private-conversation"))]
++    #[doc(hidden)]
++    pub fn connect_selected_conversation(
++        spec: ProcessSpec,
++        launch: &proteus_contracts::record_store::conversation::Launch,
++        options: ComponentBrokerOptions,
++    ) -> Result<(Self, u64)> {
++        use crate::{
++            ProcessExportBinding, UnaryProcessFamily, private_conversation::ConversationFamily,
++        };
++        use proteus_contracts::record_store::conversation::LaunchMode;
++        use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
++
++        options.validate()?;
++        launch.validate()?;
++        anyhow::ensure!(
++            launch.mode == LaunchMode::ContinueExisting,
++            "selected Conversation requires an existing writable destination"
++        );
++        let authority = ConversationFamily::CONTRACT.authority();
++        let export = ProcessExportBinding::new(
++            authority.slot,
++            "selected-sqlite",
++            authority.contract_version,
++            serde_json::to_value(launch)?,
++        )?;
++        let binding =
++            ProcessComponentBinding::new("private-selected-conversation", [export], &[*authority])?;
++        let wake = ProcessWake::default();
++        let transport = ProcessTransport::spawn_with_wake(
++            &spec,
++            NewlineJsonFraming::new(options.max_inbound_frame_bytes),
++            options.transport_limits(),
++            wake.clone(),
++        )?;
++        Self::start_fixed_actor(binding, options, wake, transport)
++    }
++
++    #[cfg(all(unix, feature = "private-conversation"))]
++    fn start_fixed_actor(
++        binding: ProcessComponentBinding,
++        options: ComponentBrokerOptions,
++        wake: ProcessWake,
++        transport: proteus_process_host::ProcessTransport<proteus_process_host::NewlineJsonFraming>,
++    ) -> Result<(Self, u64)> {
++        Self::start_actor(None, binding, options, wake, move |state| {
++            state.initialize_worker(transport)?;
++            Ok(state.generation)
+         })
+     }
+ 
+@@ -271,10 +337,7 @@
+             [export],
+             &[*authority],
+         )?;
+-        let broker = Self::start_actor(spec, binding, options, wake, move |state| {
+-            state.selected_fixture_no_respawn = true;
+-            state.initialize_worker(transport).map(|_| ())
+-        })?;
++        let (broker, _) = Self::start_fixed_actor(binding, options, wake, transport)?;
+         Ok((broker, launch))
+     }
+ 
+--- a/crates/proteus-module-protocol/src/v3/pending.rs
++++ b/crates/proteus-module-protocol/src/v3/pending.rs
+@@ -99,7 +99,8 @@
+ }
+ 
+ pub(super) struct LoopState {
+-    pub spec: proteus_process_host::ProcessSpec,
++    /// Fixed selected workers carry no restart command.
++    pub restart_spec: Option<proteus_process_host::ProcessSpec>,
+     pub binding: ProcessComponentBinding,
+     pub options: ComponentBrokerOptions,
+     pub control_tx: CommandSender<ControlCommand>,
+@@ -107,8 +108,6 @@
+     pub generation: u64,
+     pub next_host_sequence: u64,
+     pub worker: Option<WorkerGeneration>,
+-    #[cfg(all(unix, feature = "private-conversation-fixture"))]
+-    pub selected_fixture_no_respawn: bool,
+     pub retired_manifest:
+         Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
+     pub pending: HashMap<String, PendingInvocation>,
+@@ -125,14 +124,14 @@
+ 
+ impl LoopState {
+     pub(super) fn new(
+-        spec: proteus_process_host::ProcessSpec,
++        restart_spec: impl Into<Option<proteus_process_host::ProcessSpec>>,
+         binding: ProcessComponentBinding,
+         options: ComponentBrokerOptions,
+         control_tx: CommandSender<ControlCommand>,
+         wake: ProcessWake,
+     ) -> Self {
+         Self {
+-            spec,
++            restart_spec: restart_spec.into(),
+             binding,
+             options,
+             control_tx,
+@@ -140,8 +139,6 @@
+             generation: 1,
+             next_host_sequence: 1,
+             worker: None,
+-            #[cfg(all(unix, feature = "private-conversation-fixture"))]
+-            selected_fixture_no_respawn: false,
+             retired_manifest: None,
+             pending: HashMap::new(),
+             queued_roots: VecDeque::new(),
+--- a/crates/proteus-module-protocol/src/v3/runtime.rs
++++ b/crates/proteus-module-protocol/src/v3/runtime.rs
+@@ -6,7 +6,7 @@
+     time::Instant,
+ };
+ 
+-use anyhow::Result;
++use anyhow::{Context, Result};
+ use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
+ 
+ use super::{
+@@ -189,7 +189,7 @@
+     }
+ 
+     fn release_idle_worker(&mut self) -> Result<bool, ComponentBrokerError> {
+-        if !self.pending.is_empty() || !self.callbacks.is_empty() {
++        if self.restart_spec.is_none() || !self.pending.is_empty() || !self.callbacks.is_empty() {
+             return Ok(false);
+         }
+         let Some(mut worker) = self.worker.take() else {
+@@ -215,14 +215,13 @@
+         if let Some(worker) = &self.worker {
+             return Ok(worker.pid);
+         }
+-        #[cfg(all(unix, feature = "private-conversation-fixture"))]
+-        anyhow::ensure!(
+-            !self.selected_fixture_no_respawn,
+-            "selected fixture's initial generation is no longer available"
+-        );
++        let spec = self
++            .restart_spec
++            .as_ref()
++            .context("fixed worker generation is no longer available; re-admission required")?;
+         self.retired_manifest = None;
+         let transport = match ProcessTransport::spawn_with_wake(
+-            &self.spec,
++            spec,
+             NewlineJsonFraming::new(self.options.max_inbound_frame_bytes),
+             self.options.transport_limits(),
+             self.wake.clone(),
+@@ -369,6 +368,13 @@
+             }
+         };
+ 
++        if self.restart_spec.is_none() && request.expected_generation.is_none() {
++            request.ack.send(Err(ComponentBrokerError::new(
++                ComponentBrokerErrorKind::InvalidInput,
++                "fixed worker invocations require its initial generation",
++            )));
++            return;
++        }
+         if request
+             .expected_generation
+             .is_some_and(|generation| generation != self.generation || self.worker.is_none())

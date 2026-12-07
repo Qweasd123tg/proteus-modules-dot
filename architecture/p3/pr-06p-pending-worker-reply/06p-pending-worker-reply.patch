@@ -1,0 +1,283 @@
+--- a/crates/proteus-core/src/core/module_catalog/family_witness.rs
++++ b/crates/proteus-core/src/core/module_catalog/family_witness.rs
+@@ -756,38 +756,38 @@
+     Ok(())
+ }
+ 
++async fn next_profile_event(
++    events: &mut tokio::sync::broadcast::Receiver<crate::app_server::AppServerEvent>,
++) -> Result<crate::app_server::AppServerEvent> {
++    use crate::app_server::AppServerEvent;
++    use std::time::Duration;
++    tokio::time::timeout(Duration::from_secs(8), async {
++        loop {
++            let event = events.recv().await?;
++            if matches!(
++                event,
++                AppServerEvent::ModulesReloaded { .. } | AppServerEvent::ProfileReloadStatus { .. }
++            ) {
++                return Ok(event);
++            }
++        }
++    })
++    .await
++    .context("timed out waiting for the real profile watcher")?
++}
++fn replace_profile(path: &Path, bytes: &[u8]) -> Result<()> {
++    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
++    staged.write_all(bytes)?;
++    staged.persist(path)?;
++    Ok(())
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ #[ignore = "requires both build-pinned Rust workers for the real profile watcher"]
+ async fn profile_watcher_reloads_a_typed_worker_and_preserves_last_valid_generation() -> Result<()>
+ {
+     use crate::app_server::{AgentAppServer, AppServerEvent};
+-    use std::{sync::Arc, time::Duration};
+-    use tokio::sync::broadcast;
+-
+-    async fn next_profile_event(
+-        events: &mut broadcast::Receiver<AppServerEvent>,
+-    ) -> Result<AppServerEvent> {
+-        tokio::time::timeout(Duration::from_secs(8), async {
+-            loop {
+-                let event = events.recv().await?;
+-                if matches!(
+-                    event,
+-                    AppServerEvent::ModulesReloaded { .. }
+-                        | AppServerEvent::ProfileReloadStatus { .. }
+-                ) {
+-                    return Ok(event);
+-                }
+-            }
+-        })
+-        .await
+-        .context("timed out waiting for the real profile watcher")?
+-    }
+-    fn replace_profile(path: &Path, bytes: &[u8]) -> Result<()> {
+-        let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+-        staged.write_all(bytes)?;
+-        staged.persist(path)?;
+-        Ok(())
+-    }
++    use std::sync::Arc;
+ 
+     let workspace = tempfile::tempdir()?;
+     let root = workspace.path().canonicalize()?;
+@@ -878,3 +878,131 @@
+     server.shutdown().await;
+     Ok(())
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[ignore = "requires both pinned span workers and Unix-domain IPC"]
++async fn pending_reply_survives_a_watched_profile_swap() -> Result<()> {
++    use crate::app_server::{AgentAppServer, AppServerEvent};
++    use std::time::Duration;
++    use tokio::task::JoinSet;
++
++    let workspace = tempfile::tempdir()?;
++    let root = workspace.path().canonicalize()?;
++    let gate = root.join("gate");
++    fs::create_dir(&gate)?;
++    let held_path = gate.join("held");
++    let release_path = gate.join("release");
++    let fold = tempfile::tempdir_in(&root)?;
++    let sorted = tempfile::tempdir_in(&root)?;
++    let a = stage_pinned_worker(fold.path())?;
++    let b_pin = option_env!("PROTEUS_06L_SORTED_SPAN_SHA256");
++    ensure!(
++        b_pin != option_env!("PROTEUS_06H_INTEGER_SPAN_SHA256"),
++        "distinct fixtures required"
++    );
++    let b = stage_worker(sorted.path(), "PROTEUS_06L_SORTED_SPAN_BIN", b_pin)?;
++    let relay = root.join("pause_span_response.py");
++    fs::write(
++        &relay,
++        include_bytes!("../../../tests/fixtures/pause_span_response.py"),
++    )?;
++    let path = root.join("span.json");
++    let b_marker = sorted.path().join("started");
++    let mut ap = fixture_profile(&a, &fold.path().join("unused"))?;
++    ap["module_config"] = json!({(SLOT): {(MODULE_ID): {}}});
++    ap["components"][COMPONENT]["command"] = json!("/usr/bin/python3");
++    ap["components"][COMPONENT]["args"] = json!(["-B", relay, a, gate]);
++    let mut bp = fixture_profile(&b, &b_marker)?;
++    bp["module_config"] = ap["module_config"].clone();
++    let b_bytes = serde_json::to_vec(&bp)?;
++    replace_profile(&path, &serde_json::to_vec(&ap)?)?;
++    let server = Box::pin(AgentAppServer::launch_profile_with_families(
++        &path, root, TRUSTED,
++    ))
++    .await?;
++
++    let result = tokio::time::timeout(Duration::from_secs(12), async {
++        let mut events = server.subscribe();
++        let old = server.snapshot_for_profile_test().await;
++        let old_epoch = old.epoch.as_u64();
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++        let bind_scope = scope.clone();
++        let client = tokio::task::spawn_blocking(move || {
++            old.registry.bind_unary_family::<SpanFamily>(
++                COMPONENT,
++                MODULE_ID,
++                TIMEOUT_MS,
++                &bind_scope,
++            )
++        })
++        .await??;
++        // Drop aborts any outstanding test task, even on error/timeout.
++        let mut calls = JoinSet::new();
++        let pending = calls.spawn(async move {
++            client
++                .call(
++                    SpanRequest {
++                        values: vec![12, -17, 4],
++                    },
++                    &scope,
++                )
++                .await
++        });
++        // Poll a private test marker, not the passage of a given delay. The
++        // relay publishes it only after reading A's original validated response.
++        loop {
++            match fs::read(&held_path) {
++                Ok(held) => {
++                    ensure!(held == b"held\n", "invalid held-response marker");
++                    break;
++                }
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++                    ensure!(!pending.is_finished(), "A finished before the held marker");
++                    tokio::time::sleep(Duration::from_millis(5)).await;
++                }
++                Err(e) => return Err(e.into()),
++            }
++        }
++        ensure!(!pending.is_finished(), "A completed before release");
++
++        replace_profile(&path, &b_bytes)?;
++        let AppServerEvent::ModulesReloaded {
++            old_epoch: from,
++            new_epoch: to,
++            ..
++        } = next_profile_event(&mut events).await?
++        else {
++            anyhow::bail!("watcher failed to publish B");
++        };
++        let current = server.snapshot_for_profile_test().await;
++        ensure!(
++            (from, to) == (old_epoch, current.epoch.as_u64()) && to > from,
++            "unexpected publication"
++        );
++        assert_worker(&current, "sorted span expects between 1 and 64 integers").await?;
++        ensure!(
++            !pending.is_finished(),
++            "A was lost or completed while B ran"
++        );
++
++        replace_profile(&release_path, b"release\n")?;
++        let got = calls
++            .join_next()
++            .await
++            .context("pending A task disappeared")???;
++        assert_eq!(
++            got,
++            SpanResponse {
++                min: -17,
++                max: 12,
++                count: 3
++            }
++        );
++        assert!(calls.is_empty());
++        assert_eq!(fs::read(&b_marker)?, b"started\n");
++        Ok::<(), anyhow::Error>(())
++    })
++    .await;
++    server.shutdown().await;
++    result.context("timed out waiting for the pending-response handoff")?
++}
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/pause_span_response.py
+@@ -0,0 +1,80 @@
++"""Test-only 06p gate for one successful reply from the staged integer-span worker."""
++import json
++import os
++import time
++import subprocess
++import sys
++from pathlib import Path
++
++
++def frame(stream):
++    line = stream.readline(16_385)
++    if line and (len(line) > 16_384 or not line.endswith(b"\n")):
++        raise ValueError("expected a complete span-fixture JSON line")
++    return line
++
++
++def relay(worker, gate):
++    # Rust stage_worker verifies the build-pinned ELF before this fixture starts.
++    if worker.name != "span-worker" or not worker.is_absolute() or worker.is_symlink() or not worker.is_file():
++        raise ValueError("expected the staged span-worker")
++    if not gate.is_absolute() or not gate.is_dir():
++        raise ValueError("expected a private gate directory")
++    ready, release = gate / "held", gate / "release"
++    if ready.exists() or release.exists():
++        raise ValueError("gate directory has a stale signal")
++    child = subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++    held = False
++    try:
++        while line := frame(sys.stdin.buffer):
++            request = json.loads(line)
++            method = request.get("method")
++            if method not in ("initialize", "integer_span.measure") or "id" not in request:
++                raise ValueError("unexpected span-fixture request")
++            child.stdin.write(line)
++            child.stdin.flush()
++            answer = frame(child.stdout)
++            if not answer:
++                raise EOFError("span worker exited before a reply")
++            reply = json.loads(answer)
++            if reply.get("id") != request["id"] or reply.get("jsonrpc") != "2.0":
++                raise ValueError("unexpected span-fixture reply")
++            if not held and method == "integer_span.measure" and "result" in reply:
++                values = request["params"]["params"]["values"]
++                if reply["result"] != {"min": min(values), "max": max(values), "count": len(values)}:
++                    raise ValueError("unexpected typed result from the real worker")
++                # A has already answered; withholding this exact line keeps the host call pending.
++                partial = gate / "held.partial"
++                with partial.open("xb") as marker:
++                    marker.write(b"held\n")
++                os.rename(partial, ready)
++                deadline = time.monotonic() + 8
++                while True:
++                    try:
++                        signal = release.read_bytes()
++                    except FileNotFoundError:
++                        signal = b""
++                    if signal == b"release\n":
++                        break
++                    if signal or time.monotonic() >= deadline:
++                        raise ValueError("missing or invalid explicit release")
++                    time.sleep(0.005)  # observe the signal; elapsed time never opens the gate
++                held = True
++            sys.stdout.buffer.write(answer)
++            sys.stdout.buffer.flush()
++    finally:
++        try:
++            child.stdin.close()
++            child.wait(timeout=3)
++        finally:
++            if child.poll() is None:
++                child.kill()
++                child.wait()
++            child.stdout.close()
++    return child.returncode
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 3:
++        raise SystemExit("expected: pause_span_response.py STAGED_SPAN_WORKER PRIVATE_GATE_DIRECTORY")
++    sys.exit(relay(Path(sys.argv[1]), Path(sys.argv[2])))

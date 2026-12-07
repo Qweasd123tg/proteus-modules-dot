@@ -1,0 +1,260 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/selected_write.rs b/storage/session-storage/src/service/handoff/cutover/selected_write.rs
+index a0cdc73..1009a34 100644
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write.rs
+@@ -1,5 +1,6 @@
+ //! Private storage completion, not a model/tool dispatch path. An error is
+ //! never permission to rerun Finish, use the donor, or report success.
++pub(super) mod dispatch;
+ use super::super::{
+     advanced_projection::{AdmittedText, admit_live_text, prepare_text, validate_live_terminal},
+     owner_resolution::{BoundOwnerObserver, FencedProgressStock, physical_tip},
+@@ -109,6 +110,17 @@ impl PublishedSelection {
+     ) -> Result<LiveSelectedText> {
+         let observer = BoundOwnerObserver::bind(self.pins.clone())?;
+         let stock = self.fence_text(&observer, expected)?;
++        self.open_fenced_text(observer, stock, owner, expected, payload)
++    }
++
++    fn open_fenced_text(
++        &self,
++        observer: BoundOwnerObserver,
++        stock: FencedProgressStock,
++        owner: AttemptOwner,
++        expected: StorageRevision,
++        payload: &[u8],
++    ) -> Result<LiveSelectedText> {
+         let next = next_revision(expected)?;
+         let admitted = admit_live_text(&stock, wire_owner(owner), expected, payload)?;
+         let (writer, open) = self.open_physical(&stock, owner, payload)?;
+diff --git a/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+new file mode 100644
+index 0000000..ab28872
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+@@ -0,0 +1,225 @@
++//! Closed, installation-selected conversation endpoint. It receives an actual
++//! publication, not coordinates from a caller. No session discovery or grants.
++use super::{LiveSelectedText, PublishedSelection, wire_owner};
++use crate::service::handoff::owner_resolution::{
++    BoundOwnerObserver, FencedProgressStock, physical_tip,
++};
++use anyhow::{Context, Result, bail, ensure};
++use proteus_contracts::record_store::conversation as wire;
++use record_store::sqlite_conversation::{
++    AttemptOwner, OwnedTerminalStatus, read_quiescent_terminal,
++};
++
++/// One selected worker generation. An uncertain write cannot be retried here.
++pub(in crate::service::handoff) struct SelectedConversationWriter {
++    selected: PublishedSelection,
++    launch: wire::Launch,
++    state: State,
++}
++
++enum State {
++    Ready,
++    Active(Box<LiveSelectedText>),
++    Uncertain,
++}
++
++impl PublishedSelection {
++    pub(in crate::service::handoff) fn into_conversation_writer(
++        self,
++        launch: wire::Launch,
++    ) -> Result<SelectedConversationWriter> {
++        launch.validate()?;
++        let owner = &self.owner;
++        ensure!(
++            launch.mode == wire::LaunchMode::ContinueExisting
++                && launch.binding.scope == owner.receiver_scope
++                && launch.binding.log_id.into_uuid() == owner.receiver_log
++                && launch.binding.session_id == owner.donor.session_id
++                && launch.binding.incarnation == owner.receiver_generation
++                && launch.base_history_revision == owner.receiver_base_revision
++                && launch.base_seal_sha256.as_str() == owner.receiver_base_sha256,
++            "private Conversation launch differs from published selection"
++        );
++        let endpoint = SelectedConversationWriter {
++            selected: self,
++            launch,
++            state: State::Ready,
++        };
++        drop(endpoint.fence_confirmed()?);
++        Ok(endpoint)
++    }
++}
++
++impl SelectedConversationWriter {
++    fn head(&self) -> Result<&wire::TerminalReceipt> {
++        match &self.launch.expected_head {
++            wire::ExpectedHead::Terminal { receipt } => Ok(receipt),
++            wire::ExpectedHead::SealedBase {} => {
++                bail!("a confirmed post-genesis receipt is required")
++            }
++        }
++    }
++
++    fn fence_confirmed(&self) -> Result<(BoundOwnerObserver, FencedProgressStock)> {
++        let head = self.head()?;
++        let observer = BoundOwnerObserver::bind(self.selected.pins.clone())?;
++        let stock = observer.fence_progress(&self.selected.target)?;
++        ensure!(
++            stock.lineage().anchor().owner == self.selected.owner
++                && stock.lineage().pending().is_none()
++                && stock.lineage().confirmed() == head
++                && stock.state().conversation.revision == head.current,
++            "selected writer no longer owns this exact confirmed head"
++        );
++        Ok((observer, stock))
++    }
++
++    pub(in crate::service::handoff) fn exchange(
++        &mut self,
++        request: wire::Request,
++    ) -> Result<wire::Response> {
++        self.launch.validate_request(&request)?;
++        ensure!(
++            !matches!(self.state, State::Uncertain),
++            "selected writer requires independent recovery"
++        );
++        // Read replies never mint an authorization to write. In-flight reads
++        // use the leased receipt, not a second acquisition of the same fence.
++        if let wire::Operation::TerminalStatus { owner } = &request.request {
++            let response = wire::Response {
++                binding: self.launch.binding,
++                response: self.status(*owner)?,
++            };
++            response.validate_for(&request)?;
++            return Ok(response);
++        }
++        let mut state = std::mem::replace(&mut self.state, State::Uncertain);
++        let outcome = match (&mut state, &request.request) {
++            (
++                State::Ready,
++                wire::Operation::Open {
++                    owner,
++                    predecessor,
++                    body,
++                },
++            ) => {
++                let (observer, stock) = self.fence_confirmed()?;
++                ensure!(
++                    self.head()?.current == *predecessor,
++                    "Open does not follow this confirmed launch"
++                );
++                stock.check_next_literal_budget(wire::MAX_BODY_BYTES)?;
++                let live = self.selected.open_fenced_text(
++                    observer,
++                    stock,
++                    AttemptOwner {
++                        opened_id: owner.opened_id,
++                        execution_id: owner.execution_id.into_uuid(),
++                        terminal_operation_id: owner.terminal_operation_id,
++                    },
++                    *predecessor,
++                    body.as_bytes(),
++                )?;
++                let open = live.open.as_ref().context("missing durable Open")?;
++                let result = wire::Outcome::Opened {
++                    owner: wire_owner(open.owner),
++                    predecessor: live.expected,
++                };
++                state = State::Active(Box::new(live));
++                result
++            }
++            (
++                State::Active(live),
++                wire::Operation::Fact {
++                    owner,
++                    fact_id,
++                    prior_count,
++                    body,
++                },
++            ) => {
++                let opened = live.open.as_ref().context("inactive selected attempt")?;
++                ensure!(wire_owner(opened.owner) == *owner, "Fact owner differs");
++                let fact = live.append_fact(*fact_id, *prior_count, body.as_bytes())?;
++                wire::Outcome::FactStored {
++                    owner: wire_owner(fact.owner),
++                    fact_id: fact.fact_id,
++                    fact_count: fact.fact_count,
++                    record_sha256: wire::Sha256::new(fact.record_sha256)?,
++                }
++            }
++            (
++                State::Active(_),
++                wire::Operation::Finish {
++                    owner,
++                    predecessor,
++                    fact_count,
++                    next_history_revision,
++                    body,
++                },
++            ) => {
++                let State::Active(live) = state else {
++                    unreachable!()
++                };
++                let opened = live.open.as_ref().context("inactive selected attempt")?;
++                ensure!(
++                    wire_owner(opened.owner) == *owner && live.expected == *predecessor,
++                    "Finish owner or predecessor differs"
++                );
++                let receipt = live.finish(*fact_count, *next_history_revision, body.as_bytes())?;
++                self.launch.expected_head = wire::ExpectedHead::Terminal {
++                    receipt: receipt.clone(),
++                };
++                state = State::Ready;
++                // finish() promoted the independently re-opened exact physical result.
++                // Preserve its verified original bytes; never reserialize the body.
++                wire::Outcome::Finished {
++                    terminal: wire::Terminal {
++                        receipt,
++                        body: body.clone(),
++                    },
++                }
++            }
++            _ => bail!("operation does not match selected writer lifecycle"),
++        };
++        let response = wire::Response {
++            binding: self.launch.binding,
++            response: outcome,
++        };
++        response.validate_for(&request)?;
++        self.state = state;
++        Ok(response)
++    }
++
++    fn status(&self, owner: wire::AttemptOwner) -> Result<wire::Outcome> {
++        if let State::Active(live) = &self.state {
++            let open = live.open.as_ref().context("inactive selected attempt")?;
++            ensure!(wire_owner(open.owner) == owner, "unknown active attempt");
++            return Ok(wire::Outcome::Unconfirmed {
++                owner: wire_owner(open.owner),
++                predecessor: live.expected,
++                fact_count: open.fact_count,
++            });
++        }
++        let confirmed = self.head()?;
++        ensure!(
++            confirmed.owner == owner,
++            "status is limited to this exact confirmed head"
++        );
++        let (_observer, stock) = self.fence_confirmed()?;
++        let (boundary, pin) = physical_tip(confirmed);
++        let bytes = match read_quiescent_terminal(
++            &self.selected.pins.receiver_root,
++            &stock.receiver_binding(),
++            boundary,
++            pin,
++        )? {
++            OwnedTerminalStatus::Committed { body, .. } => body,
++            _ => bail!("selected head has no verified terminal"),
++        };
++        let terminal = wire::Terminal {
++            receipt: confirmed.clone(),
++            body: wire::BoundedBody::from_bytes(bytes)?,
++        };
++        Ok(wire::Outcome::Committed { terminal })
++    }
++}

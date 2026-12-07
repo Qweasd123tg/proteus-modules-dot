@@ -1,0 +1,463 @@
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index 69c0739..b460a35 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -300,6 +300,28 @@ async fn resume_session(
+     let launch = &state.launch;
+     let config = current_launch_config(state).await?;
+     ensure_storage_binding(state, &config)?;
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    if let Some(mixed) = &state.mixed_saved_reads {
++        anyhow::ensure!(
++            preview.is_none(),
++            "confirmed workspace requires non-stream /resume"
++        );
++        let id = expected_session_id.context("confirmed attach requires a saved session ID")?;
++        let path = launch
++            .config_path
++            .as_deref()
++            .context("confirmed attach requires a profile")?;
++        if let Some(opened) = mixed
++            .attach(&config, &launch.cwd, path, &session_dir, id)
++            .await?
++        {
++            return Ok(opened);
++        }
++    }
+     let next = AgentAppServer::launch_resumed_with_preview(
+         config,
+         launch.cwd.clone(),
+diff --git a/crates/proteus-core/src/app_server/http/mixed_saved_read.rs b/crates/proteus-core/src/app_server/http/mixed_saved_read.rs
+new file mode 100644
+index 0000000..d6f1e92
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/http/mixed_saved_read.rs
+@@ -0,0 +1,182 @@
++//! Opt-in confirmed snapshots for one neutral listener. The registry never
++//! owns an AppServerHandle, calls a writer, or supplies a stock locator.
++use std::{
++    collections::HashMap,
++    path::{Path, PathBuf},
++    sync::Arc,
++};
++
++use anyhow::{Context, Result, ensure};
++use hyper::StatusCode;
++use proteus_contracts::app_protocol::http::SessionOpened;
++use tokio::sync::{Mutex, Semaphore};
++
++use crate::{
++    app_server::{
++        FullTranscript,
++        startup::{PinnedSavedAttach, launch_selected_http, prepare_pinned_saved_attach},
++    },
++    contracts::ConversationView,
++    core::AppConfig,
++    domain::SessionId,
++};
++
++use super::{HttpResponse, responses::json_response};
++
++const MAX_SNAPSHOTS: usize = 8;
++
++pub(super) struct MixedSavedReads {
++    attached: Mutex<HashMap<PathBuf, Arc<Snapshot>>>,
++    in_flight: Arc<Semaphore>,
++}
++
++pub(super) struct Snapshot {
++    id: SessionId,
++    opened: SessionOpened,
++    history: FullTranscript,
++    conversation: ConversationView,
++}
++
++impl MixedSavedReads {
++    pub(super) fn new() -> Self {
++        Self {
++            attached: Mutex::new(HashMap::new()),
++            in_flight: Arc::new(Semaphore::new(2)),
++        }
++    }
++
++    pub(super) async fn snapshot(&self, alias: &Path) -> Result<Option<Arc<Snapshot>>> {
++        let views = self.attached.lock().await;
++        let Some((stored, snapshot)) = views.get_key_value(alias) else {
++            return Ok(None);
++        };
++        ensure!(
++            stored.as_os_str() == alias.as_os_str(),
++            "confirmed snapshot requires its exact saved directory"
++        );
++        Ok(Some(snapshot.clone()))
++    }
++
++    // The common stock resolver calls this before Open. Descendants include
++    // old journal aliases, which must not be another spelling of a read tab.
++    pub(super) async fn check_stock_address(&self, dir: &Path) -> Result<()> {
++        let views = self.attached.lock().await;
++        ensure!(
++            dir.ancestors().all(|path| !views.contains_key(path)),
++            "selected chat is a confirmed read-only snapshot"
++        );
++        Ok(())
++    }
++
++    /// Caller owns the same per-directory lifecycle gate used by stock
++    /// resume. The existing stock launch must still confirm ownership and
++    /// UUID after an Ordinary observation; it may not rely on that response.
++    pub(super) async fn attach(
++        &self,
++        config: &AppConfig,
++        cwd: &Path,
++        config_path: &Path,
++        alias: &Path,
++        id: SessionId,
++    ) -> Result<Option<serde_json::Value>> {
++        let previously_bound = self.snapshot(alias).await?;
++        if let Some(existing) = &previously_bound {
++            ensure!(
++                id == existing.id,
++                "saved chat no longer matches the selected session ID"
++            );
++        }
++        let permit = self
++            .in_flight
++            .clone()
++            .try_acquire_owned()
++            .context("too many installed saved attaches in progress")?;
++        let config = config.clone();
++        let alias = alias.to_owned();
++        let snapshot_alias = alias.clone();
++        let snapshot_workspace = cwd.to_owned();
++        let config_path = config_path.to_owned();
++        // The task keeps the concurrency permit and settles the temporary
++        // read owner even when the HTTP waiter disconnects. Only the caller
++        // can register its immutable result.
++        let snapshot = tokio::spawn(async move {
++            let _permit = permit;
++            let plan = match prepare_pinned_saved_attach(
++                config,
++                snapshot_workspace.clone(),
++                config_path,
++                snapshot_alias.clone(),
++                id,
++            )
++            .await?
++            {
++                PinnedSavedAttach::OrdinaryObserved => return Ok(None),
++                PinnedSavedAttach::SelectedRead(plan) => plan,
++            };
++            let ready = launch_selected_http(*plan).await?;
++            let server = ready.server;
++            let snapshot = async {
++                ensure!(
++                    ready.verified_saved_alias.as_ref().is_some_and(|expected| {
++                        expected.as_os_str() == snapshot_alias.as_os_str()
++                    }) && server.session_id() == id
++                        && server.cwd_path().as_os_str() == snapshot_workspace.as_os_str()
++                        && server.runtime.is_verified_saved_read(),
++                    "invalid confirmed read projection"
++                );
++                let history = server.read_transcript().await?;
++                let conversation = server.conversation_view().await?;
++                let opened = SessionOpened {
++                    session_dir: snapshot_alias,
++                    workspace_path: snapshot_workspace,
++                    activity: server.session_activity(Vec::new()).await,
++                };
++                Ok::<_, anyhow::Error>(Snapshot {
++                    id,
++                    opened,
++                    history,
++                    conversation,
++                })
++            }
++            .await;
++            server.shutdown().await;
++            snapshot.map(Some)
++        })
++        .await
++        .context("confirmed snapshot task failed")??;
++        let Some(snapshot) = snapshot else {
++            ensure!(
++                previously_bound.is_none(),
++                "selected chat is no longer confirmed"
++            );
++            return Ok(None);
++        };
++        let output = serde_json::to_value(&snapshot.opened)?;
++        let mut views = self.attached.lock().await;
++        if let Some(existing) = views.get(&alias) {
++            ensure!(
++                existing.id == snapshot.id
++                    && existing.conversation.source.revision
++                        <= snapshot.conversation.source.revision,
++                "confirmed snapshot binding changed"
++            );
++        } else {
++            ensure!(
++                views.len() < MAX_SNAPSHOTS,
++                "confirmed snapshot capacity reached"
++            );
++        }
++        views.insert(alias, Arc::new(snapshot));
++        Ok(Some(output))
++    }
++}
++
++impl Snapshot {
++    pub(super) fn history_response(&self) -> HttpResponse {
++        json_response(StatusCode::OK, &self.history)
++    }
++
++    pub(super) fn conversation_response(&self) -> HttpResponse {
++        json_response(StatusCode::OK, &self.conversation)
++    }
++}
+diff --git a/crates/proteus-core/src/app_server/http/reads.rs b/crates/proteus-core/src/app_server/http/reads.rs
+index 1ff1ea5..fd6727b 100644
+--- a/crates/proteus-core/src/app_server/http/reads.rs
++++ b/crates/proteus-core/src/app_server/http/reads.rs
+@@ -7,8 +7,8 @@ use super::{
+     lifecycle::{bootstrap, config_summary_with_activity},
+     responses::{error_response, json_response, text_response},
+     sessions::{
+-        context_map_json, conversation_json, history_response, latest_usage_json, server_for_query,
+-        session_summaries, usage_json,
++        context_map_json, conversation_response, history_response, latest_usage_json,
++        server_for_query, session_summaries, usage_json,
+     },
+     sse::sse_response,
+     state::HttpAppState,
+@@ -100,7 +100,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
+             StatusCode::OK,
+             &super::sessions::tool_state_json(state, query).await?,
+         ),
+-        "/conversation" => json_response(StatusCode::OK, &conversation_json(state, query).await?),
++        "/conversation" => conversation_response(state, query).await?,
+         "/context" => json_response(StatusCode::OK, &context_map_json(state, query).await?),
+         "/usage" => json_response(StatusCode::OK, &usage_json(state, query).await?),
+         "/usage/latest" => json_response(StatusCode::OK, &latest_usage_json(state, query).await?),
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index b3a6d4d..0888bea 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -114,6 +114,16 @@ pub(super) async fn history_response(
+     query: Option<&str>,
+ ) -> Result<HttpResponse> {
+     let session_dir = required_session_query(query)?;
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    if let Some(mixed) = &state.mixed_saved_reads
++        && let Some(snapshot) = mixed.snapshot(&session_dir).await?
++    {
++        return Ok(snapshot.history_response());
++    }
+     #[cfg(any(test, feature = "private-conversation"))]
+     if let Some(fixture) = &state.migrated_text_fixture {
+         let (server, _admission) = fixture.settled_server(&session_dir).await?;
+@@ -185,7 +195,27 @@ pub(super) async fn context_map_json(
+     .map_err(|error| anyhow!("cold context task failed: {error}"))?
+ }
+ 
+-pub(super) async fn conversation_json(
++pub(super) async fn conversation_response(
++    state: &HttpAppState,
++    query: Option<&str>,
++) -> Result<HttpResponse> {
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    if let Some(mixed) = &state.mixed_saved_reads
++        && let Some(snapshot) = mixed.snapshot(&required_session_query(query)?).await?
++    {
++        return Ok(snapshot.conversation_response());
++    }
++    Ok(json_response(
++        StatusCode::OK,
++        &conversation_json(state, query).await?,
++    ))
++}
++
++async fn conversation_json(
+     state: &HttpAppState,
+     query: Option<&str>,
+ ) -> Result<crate::contracts::ConversationView> {
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index ea46bd3..45c37b5 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -39,6 +39,12 @@ pub(super) struct HttpAppState {
+     pub(super) security: HttpSecurity,
+     #[cfg(any(test, feature = "private-conversation"))]
+     pub(super) migrated_text_fixture: Option<MigratedTextFixture>,
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    pub(super) mixed_saved_reads: Option<Arc<super::mixed_saved_read::MixedSavedReads>>,
+ }
+ 
+ #[cfg(any(test, feature = "private-conversation"))]
+@@ -406,6 +412,12 @@ impl HttpAppState {
+             security,
+             #[cfg(any(test, feature = "private-conversation"))]
+             migrated_text_fixture: None,
++            #[cfg(all(
++                target_os = "linux",
++                feature = "private-neutral-workspace",
++                feature = "private-pinned-installed-reader"
++            ))]
++            mixed_saved_reads: None,
+         };
+         if let Some((key, server)) = initial {
+             state.watch_server(&server, key);
+@@ -445,6 +457,14 @@ impl HttpAppState {
+     /// before an admitted session has materialized its storage directory.
+     pub(super) async fn resolve_session_dir(&self, path: PathBuf) -> anyhow::Result<PathBuf> {
+         let key = session_key(path.clone());
++        #[cfg(all(
++            target_os = "linux",
++            feature = "private-neutral-workspace",
++            feature = "private-pinned-installed-reader"
++        ))]
++        if let Some(mixed) = &self.mixed_saved_reads {
++            mixed.check_stock_address(&key).await?;
++        }
+         {
+             let servers = self.session_servers.lock().await;
+             if servers.contains_key(&key) {
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index d27be11..2828989 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -28,6 +28,12 @@ mod analysis;
+ mod commands;
+ mod config;
+ mod lifecycle;
++#[cfg(all(
++    target_os = "linux",
++    feature = "private-neutral-workspace",
++    feature = "private-pinned-installed-reader"
++))]
++mod mixed_saved_read;
+ mod query;
+ mod queued_messages;
+ mod reads;
+@@ -452,6 +458,36 @@ pub async fn run_neutral_workspace_http(
+ ) -> Result<()> {
+     let (listener, state, shutdown) =
+         bind_neutral_workspace_http(config, cwd, config_path, &http_config).await?;
++    serve_neutral_workspace(listener, state, shutdown, http_config).await
++}
++
++/// Explicit installed-package experiment. No chat is chosen before the host
++/// sends a stamped /resume; the existing listener keeps stock ownership.
++#[doc(hidden)]
++#[cfg(all(
++    target_os = "linux",
++    feature = "private-neutral-workspace",
++    feature = "private-pinned-installed-reader"
++))]
++pub async fn run_neutral_confirmed_workspace_http(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: PathBuf,
++    http_config: HttpServerConfig,
++) -> Result<()> {
++    let (listener, mut state, shutdown) =
++        bind_neutral_workspace_http(config, cwd, config_path, &http_config).await?;
++    state.mixed_saved_reads = Some(std::sync::Arc::new(mixed_saved_read::MixedSavedReads::new()));
++    serve_neutral_workspace(listener, state, shutdown, http_config).await
++}
++
++#[cfg(feature = "private-neutral-workspace")]
++async fn serve_neutral_workspace(
++    listener: TcpListener,
++    state: HttpAppState,
++    shutdown: broadcast::Receiver<()>,
++    http_config: HttpServerConfig,
++) -> Result<()> {
+     announce_http_listener(&listener, &http_config)?;
+     let owner_stop = crate::contracts::CancellationToken::new();
+     let result = serve_selected_http_listener(listener, state.clone(), shutdown, &owner_stop).await;
+@@ -730,6 +766,28 @@ where
+         return Ok(response);
+     }
+ 
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    if state.mixed_saved_reads.is_some()
++        && !matches!(
++            (&method, path.as_str()),
++            (
++                &Method::GET,
++                "/health" | "/bootstrap" | "/sessions" | "/history" | "/conversation"
++            ) | (&Method::POST, "/resume" | "/send" | "/shutdown")
++        )
++    {
++        let mut response = error_response(
++            StatusCode::NOT_FOUND,
++            "unsupported confirmed workspace route",
++        );
++        add_cors_headers(&mut response, cors_origin.as_ref());
++        return Ok(response);
++    }
++
+     #[cfg(any(test, feature = "private-conversation"))]
+     if let Some(fixture) = &state.migrated_text_fixture {
+         // These names also exist in the stock router. Never delegate either
+diff --git a/crates/proteus-core/src/main.rs b/crates/proteus-core/src/main.rs
+index aeec8cb..c43eb8b 100644
+--- a/crates/proteus-core/src/main.rs
++++ b/crates/proteus-core/src/main.rs
+@@ -104,6 +104,14 @@ struct Cli {
+         ]
+     )]
+     workspace_only: bool,
++    /// Opt in to exact installed confirmed read-only attachments on the neutral listener.
++    #[cfg(all(
++        target_os = "linux",
++        feature = "private-neutral-workspace",
++        feature = "private-pinned-installed-reader"
++    ))]
++    #[arg(long, requires = "workspace_only")]
++    workspace_confirmed_reads: bool,
+     /// Всегда стартовать свежую session вместо resume последней workspace
+     /// session (используется subagent process runner-ом для детей).
+     #[arg(long)]
+@@ -198,6 +206,20 @@ async fn run_cli() -> Result<()> {
+             Some(cwd) => cwd,
+             None => std::env::current_dir()?,
+         };
++        #[cfg(all(
++            target_os = "linux",
++            feature = "private-neutral-workspace",
++            feature = "private-pinned-installed-reader"
++        ))]
++        if cli.workspace_confirmed_reads {
++            return proteus_core::app_server::http::run_neutral_confirmed_workspace_http(
++                config,
++                cwd,
++                config_path,
++                http_config,
++            )
++            .await;
++        }
+         return proteus_core::app_server::http::run_neutral_workspace_http(
+             config,
+             cwd,

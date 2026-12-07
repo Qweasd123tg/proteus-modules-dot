@@ -1,0 +1,311 @@
+--- a/storage/session-storage/src/service/handoff/cutover/pilot.rs
++++ b/storage/session-storage/src/service/handoff/cutover/pilot.rs
+@@ -1,10 +1,18 @@
+ //! Nonshipping native pilot, compiled for exactly one disposable fixture.
+ use super::{
+-    AdmittedConversation, Init, ReadSeed,
+-    enrollment::{ReopenedSelection, SelectedEnrollment},
++    super::owner_resolution::VerifiedSelection, AdmittedConversation, Init, ReadSeed, Sha256,
++    enrollment::SelectedEnrollment,
+ };
+ use anyhow::{Context, Result, ensure};
+-use std::path::{Path, PathBuf};
++use proteus_contracts::record_store::owner_resolution::MAX_SEED_REPLY_BYTES;
++use serde::Serialize;
++use std::{
++    io::{self, Write},
++    path::{Path, PathBuf},
++};
++
++const HEAD_EXPECTATION: &str = "PROTEUS_INTERNAL_PILOT_EXPECTED_HEAD_SHA256";
++const MAX_INSPECTION_BYTES: usize = MAX_SEED_REPLY_BYTES + 128;
+ 
+ #[derive(serde::Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -15,11 +23,7 @@
+     custody: PathBuf,
+ }
+ 
+-/// This feature is not part of the installed product or the normal module
+-/// mode table. The build pin selects a fixture; the physical ownership and
+-/// selected writer are always revalidated under the normal local locks.
+-#[doc(hidden)]
+-pub fn reopen_build_pinned_pilot() -> Result<AdmittedConversation> {
++fn build_pinned_scope() -> Result<SelectedEnrollment> {
+     const MANIFEST: &[u8] = include_bytes!(env!("PROTEUS_INSTALLED_PILOT_MANIFEST"));
+     ensure!(MANIFEST.len() <= 16 * 1024, "pilot manifest exceeds limit");
+     let pinned: Pilot = serde_json::from_slice(MANIFEST)?;
+@@ -48,15 +52,83 @@
+             "pilot destination must be an exact canonical path in the synthetic scope"
+         );
+     }
+-    let selection =
+-        SelectedEnrollment::from_installation(pinned.init, pinned.target, pinned.custody)?;
+-    match selection
+-        .reopen()
+-        .context("verify build-pinned pilot publication")?
+-    {
+-        ReopenedSelection::Genesis(writer, _) => Ok(writer),
+-        ReopenedSelection::Continued(..) => {
+-            anyhow::bail!("build-pinned pilot supports sealed genesis only")
+-        }
++    SelectedEnrollment::from_installation(pinned.init, pinned.target, pinned.custody)
++}
++
++#[derive(Serialize)]
++struct Inspection<T> {
++    phase: &'static str,
++    head_sha256: Sha256,
++    seed: T,
++}
++
++/// Closed read of the same build-pinned slot with no stdin/request. The seed
++/// is an existing bounded verified reply, not worker launch authority.
++#[doc(hidden)]
++pub fn inspect_build_pinned_pilot(output: impl Write) -> Result<()> {
++    let view = build_pinned_scope()?.inspect()?;
++    let head_sha256 = view.head().pilot_digest()?;
++    let mut out = BoundedOutput {
++        inner: output,
++        left: MAX_INSPECTION_BYTES,
++    };
++    fn send<T: Serialize>(
++        out: &mut impl Write,
++        phase: &'static str,
++        head_sha256: Sha256,
++        seed: T,
++    ) -> Result<()> {
++        serde_json::to_writer(
++            &mut *out,
++            &Inspection {
++                phase,
++                head_sha256,
++                seed,
++            },
++        )?;
++        out.write_all(b"\n")?;
++        out.flush()?;
++        Ok(())
++    }
++    match view {
++        VerifiedSelection::Genesis(seed) => send(&mut out, "genesis", head_sha256, seed),
++        VerifiedSelection::Anchored(seed) => send(&mut out, "anchored", head_sha256, seed),
++        VerifiedSelection::Progress(seed) => send(&mut out, "progress", head_sha256, seed),
+     }
+ }
++
++/// One separately scoped writer. The environment pin is an expectation from
++/// the matched prior read, never a locator, mode escalation or a write grant.
++/// Fresh checks derive the entire current pin from the physical phase. The
++/// existing SDK initialize still checks the exact Launch before any request.
++#[doc(hidden)]
++pub fn reopen_build_pinned_pilot() -> Result<AdmittedConversation> {
++    let scope = build_pinned_scope()?;
++    let expected =
++        Sha256::new(std::env::var(HEAD_EXPECTATION).context("missing matched pilot head")?)?;
++    scope
++        .reopen_matching_digest(&expected)
++        .context("verify build-pinned pilot publication")
++}
++
++struct BoundedOutput<W> {
++    inner: W,
++    left: usize,
++}
++
++impl<W: Write> Write for BoundedOutput<W> {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        if bytes.len() > self.left {
++            return Err(io::Error::other(
++                "selected pilot inspection exceeds byte budget",
++            ));
++        }
++        let n = self.inner.write(bytes)?;
++        self.left -= n;
++        Ok(n)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        self.inner.flush()
++    }
++}
+--- a/storage/session-storage/src/service/handoff/cutover/enrollment.rs
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment.rs
+@@ -57,6 +57,27 @@
+     launch: wire::Launch,
+     selection: Sha256,
+     confirmed_prefix: Option<Sha256>,
++}
++
++#[cfg(any(test, feature = "private-installed-pilot"))]
++impl VerifiedHeadPin {
++    /// Do not hash/sort the full history again: the authenticated physical
++    /// base, selection, typed terminal and V3 ordered prefix already pin it.
++    pub(super) fn pilot_digest(&self) -> Result<Sha256> {
++        let phase = match self.phase {
++            PhysicalPhase::Genesis => "genesis",
++            PhysicalPhase::Anchored => "anchored",
++            PhysicalPhase::Progress => "progress",
++        };
++        let value = serde_json::to_value((
++            "proteus-package-selected-sqlite-pilot-head/v1",
++            phase,
++            &self.launch,
++            &self.selection,
++            &self.confirmed_prefix,
++        ))?;
++        Sha256::new(proteus_contracts::contracts::storage_value_etag(&value)?)
++    }
+ }
+ 
+ impl VerifiedSelection {
+@@ -195,12 +216,36 @@
+         &self,
+         expected: &VerifiedHeadPin,
+     ) -> Result<SelectedConversationWriter> {
++        self.reopen_checked(|head| {
++            ensure!(
++                head == expected,
++                "selected writer head changed after read-only matching"
++            );
++            Ok(())
++        })
++    }
++
++    #[cfg(any(test, feature = "private-installed-pilot"))]
++    pub(super) fn reopen_matching_digest(
++        &self,
++        expected: &Sha256,
++    ) -> Result<SelectedConversationWriter> {
++        self.reopen_checked(|head| {
++            ensure!(
++                &head.pilot_digest()? == expected,
++                "selected pilot head changed after read-only matching"
++            );
++            Ok(())
++        })
++    }
++
++    fn reopen_checked(
++        &self,
++        check: impl FnOnce(&VerifiedHeadPin) -> Result<()>,
++    ) -> Result<SelectedConversationWriter> {
+         let (selected, view) = self.inspect_and_owner()?;
+         let head = view.head();
+-        ensure!(
+-            &head == expected,
+-            "selected writer head changed after read-only matching"
+-        );
++        check(&head)?;
+         selected.bound_endpoint(head.launch)
+     }
+ 
+--- a/storage/session-storage/src/lib.rs
++++ b/storage/session-storage/src/lib.rs
+@@ -26,7 +26,7 @@
+ pub use service::StorageService;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ #[doc(hidden)]
+-pub use service::reopen_build_pinned_pilot;
++pub use service::{inspect_build_pinned_pilot, reopen_build_pinned_pilot};
+ 
+ #[cfg(test)]
+ mod tests;
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -41,7 +41,7 @@
+ pub use handoff::owner_resolution::BoundOwnerObserver;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ #[doc(hidden)]
+-pub use handoff::reopen_build_pinned_pilot;
++pub use handoff::{inspect_build_pinned_pilot, reopen_build_pinned_pilot};
+ mod locator;
+ mod objects;
+ mod sessions;
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -16,7 +16,7 @@
+ pub use cutover::AdmittedConversation;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ #[doc(hidden)]
+-pub use cutover::reopen_build_pinned_pilot;
++pub use cutover::{inspect_build_pinned_pilot, reopen_build_pinned_pilot};
+ #[cfg(unix)]
+ pub(crate) mod owner_resolution;
+ mod receipt;
+--- a/storage/session-storage/src/service/handoff/cutover.rs
++++ b/storage/session-storage/src/service/handoff/cutover.rs
+@@ -8,7 +8,7 @@
+ mod pilot;
+ #[cfg(all(unix, feature = "private-installed-pilot"))]
+ #[doc(hidden)]
+-pub use pilot::reopen_build_pinned_pilot;
++pub use pilot::{inspect_build_pinned_pilot, reopen_build_pinned_pilot};
+ #[cfg(test)]
+ mod fixture_custody;
+ #[cfg(test)]
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -193,16 +193,25 @@
+ 
+ fn main() {
+     #[cfg(all(unix, feature = "private-installed-pilot"))]
+-    if std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV).as_deref()
+-        == Some(std::ffi::OsStr::new("package-selected-sqlite-pilot-v1"))
+-    {
+-        let result = session_storage::reopen_build_pinned_pilot()
+-            .and_then(private_conversation::run_selected);
+-        if let Err(error) = result {
+-            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
+-            std::process::exit(1);
+-        }
+-        return;
++    {
++        let mode = std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV);
++        let result = match mode.as_deref().and_then(std::ffi::OsStr::to_str) {
++            Some("package-selected-sqlite-pilot-inspect-v1") => Some(
++                session_storage::inspect_build_pinned_pilot(std::io::stdout().lock()),
++            ),
++            Some("package-selected-sqlite-pilot-v1") => Some(
++                session_storage::reopen_build_pinned_pilot()
++                    .and_then(private_conversation::run_selected),
++            ),
++            _ => None,
++        };
++        if let Some(result) = result {
++            if let Err(error) = result {
++                eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
++                std::process::exit(1);
++            }
++            return;
++        }
+     }
+     #[cfg(feature = "private-owner-resolution")]
+     {
+--- a/storage/session-storage/src/service/handoff/cutover/enrollment/tests.rs
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment/tests.rs
+@@ -136,6 +136,24 @@
+         ensure!(scope.reopen_matching(&wrong).is_err());
+         let reopened = scope.reopen_matching(&matched)?;
+         ensure!(reopened.launch() == &launch);
++        ensure!(
++            scope
++                .reopen_matching_digest(&wrong.pilot_digest()?)
++                .is_err()
++        );
++        let mut wrong_phase = matched.clone();
++        wrong_phase.phase = PhysicalPhase::Anchored;
++        ensure!(
++            scope
++                .reopen_matching_digest(&wrong_phase.pilot_digest()?)
++                .is_err()
++        );
++        ensure!(
++            scope
++                .reopen_matching_digest(&matched.pilot_digest()?)?
++                .launch()
++                == &launch
++        );
+         let ReopenedSelection::Genesis(writer, fresh) = package.admit()?.reopen()? else {
+             anyhow::bail!(
+                 "fresh crate-local installation scope did not reopen the published genesis"

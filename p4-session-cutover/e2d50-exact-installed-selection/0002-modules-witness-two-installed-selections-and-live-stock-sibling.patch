@@ -1,0 +1,329 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed.rs b/storage/session-storage/src/service/handoff/cutover/installed.rs
+index 4dea6bf2239e0783596d1fff6c1d9d9dbc4e369a..552b7bb19488ee933518629bd30676c23d2c3489 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed.rs
+@@ -119,3 +119,6 @@ impl InstalledSelection {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests;
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed/tests.rs b/storage/session-storage/src/service/handoff/cutover/installed/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64d885fd52ef5d91957ae9c87407c201b1474874
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/cutover/installed/tests.rs
+@@ -0,0 +1,312 @@
++use super::{InstalledDecision, InstalledSelection, selection_leaf};
++use crate::{
++    BackendKind, StorageService,
++    service::handoff::{
++        cutover::{enrollment::SelectedEnrollment, publication_record},
++        owner_resolution::VerifiedSelection,
++    },
++    tests::{Fixture, backends, text},
++};
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::{
++    contracts::session_storage::{
++        SessionStorageRequest as Req, SessionStorageResponse as Res, StorageCommit,
++        StorageRevision, StorageSessionDescriptor, StorageWriterLease,
++    },
++    domain::{PermissionMode, new_record_id, new_session_id, new_thread_id},
++    model_standard::CanonicalMessage,
++    record_store::owner_resolution::{Backend, Init, Profile, ReadSeed, Sha256},
++    storage::journal::JournalEntry,
++};
++use std::{
++    fs,
++    os::unix::fs::{DirBuilderExt, PermissionsExt},
++    path::{Path, PathBuf},
++};
++
++fn private(path: &Path) -> Result<()> {
++    fs::DirBuilder::new().mode(0o700).create(path)?;
++    Ok(())
++}
++
++struct Chat {
++    descriptor: StorageSessionDescriptor,
++    lease: StorageWriterLease,
++    revision: StorageRevision,
++}
++
++fn acquire(service: &StorageService, descriptor: &StorageSessionDescriptor) -> Result<Chat> {
++    let Res::Writer { lease, revision } = service.execute(Req::AcquireWriter {
++        session: descriptor.session.clone(),
++    })?
++    else {
++        anyhow::bail!("missing real stock writer");
++    };
++    Ok(Chat {
++        descriptor: descriptor.clone(),
++        lease,
++        revision,
++    })
++}
++
++impl Chat {
++    fn sibling(home: &Fixture) -> Result<Self> {
++        let Res::Session { descriptor } = home.service.execute(Req::Create {
++            config_root: home.root.path().to_owned(),
++            workspace_path: home.workspace.path().to_owned(),
++            session_id: new_session_id(),
++            parent_session_id: None,
++        })?
++        else {
++            anyhow::bail!("missing stock sibling descriptor");
++        };
++        acquire(&home.service, &descriptor)
++    }
++
++    fn append(
++        &mut self,
++        service: &StorageService,
++        original_shape: &StorageCommit,
++        messages: Vec<CanonicalMessage>,
++    ) -> Result<()> {
++        let mut commit = original_shape.clone();
++        commit.lease = self.lease.clone();
++        commit.operation_id = new_record_id();
++        commit.expected = self.revision;
++        commit.attribution.thread_id = Some(new_thread_id());
++        let JournalEntry::HistoryMutated(mutation) = &mut commit.entry else {
++            anyhow::bail!("expected stock append shape");
++        };
++        mutation.previous_revision = self.revision.history_revision;
++        mutation.new_revision = self.revision.history_revision + 1;
++        mutation.messages = messages;
++        let Res::Committed { ack } = service.execute(Req::Commit { commit })? else {
++            anyhow::bail!("real stock sibling append did not commit");
++        };
++        self.revision = ack.revision;
++        Ok(())
++    }
++
++    fn release(&self, service: &StorageService) -> Result<()> {
++        ensure!(
++            service.execute(Req::ReleaseWriter {
++                lease: self.lease.clone()
++            })? == Res::Done
++        );
++        Ok(())
++    }
++}
++
++struct Scope {
++    leaf: PathBuf,
++    pins: Init,
++    target: ReadSeed,
++}
++
++impl Scope {
++    fn new(
++        root: &Path,
++        home: &Fixture,
++        kind: BackendKind,
++        profile: Profile,
++        descriptor: &StorageSessionDescriptor,
++    ) -> Result<Self> {
++        let config = home.root.path().canonicalize()?;
++        let workspace = home.workspace.path().canonicalize()?;
++        let path = descriptor
++            .local_path
++            .as_ref()
++            .context("missing saved path")?;
++        let basename = path
++            .file_name()
++            .and_then(|p| p.to_str())
++            .context("invalid saved basename")?;
++        let id = descriptor.session.session_id;
++        let target = ReadSeed::new(basename, id)?;
++        let leaf = selection_leaf(root, &config, &workspace, target.saved_basename.as_str());
++        Ok(Self {
++            pins: Init {
++                backend: match kind {
++                    BackendKind::Jsonl => Backend::Jsonl,
++                    BackendKind::Sqlite => Backend::Sqlite,
++                },
++                config_root: config,
++                workspace,
++                prepared_root: leaf.join("prepared"),
++                receiver_root: leaf.join("receiver"),
++                profile,
++            },
++            leaf,
++            target,
++        })
++    }
++
++    fn selection(&self, root: &Path) -> Result<InstalledSelection> {
++        InstalledSelection::from_installation(
++            root.to_owned(),
++            self.pins.clone(),
++            self.target.clone(),
++        )
++    }
++
++    fn publish(
++        &self,
++        service: &StorageService,
++        lease: StorageWriterLease,
++        expected: &[CanonicalMessage],
++    ) -> Result<()> {
++        private(&self.leaf)?;
++        for name in ["prepared", "receiver", "custody"] {
++            private(&self.leaf.join(name))?;
++        }
++        let (writer, proof) = SelectedEnrollment::from_installation(
++            self.pins.clone(),
++            self.target.clone(),
++            self.leaf.join("custody"),
++        )?
++        .release_ordinary(service, lease)?
++        .publish()?;
++        ensure!(proof.seed.conversation.messages == expected);
++        drop(writer);
++        Ok(())
++    }
++
++    fn read_genesis(
++        &self,
++        root: &Path,
++    ) -> Result<proteus_contracts::record_store::owner_resolution::VerifiedSeed> {
++        let InstalledDecision::Published(VerifiedSelection::Genesis(proof)) =
++            self.selection(root)?.inspect()?
++        else {
++            anyhow::bail!("expected exact verified published genesis");
++        };
++        ensure!(proof.binding.session_id == self.target.expected_session_id);
++        Ok(proof)
++    }
++}
++
++#[test]
++fn installed_selection_matches_two_real_publications_and_one_live_ordinary() -> Result<()> {
++    for kind in backends() {
++        let mut home = Fixture::new(kind);
++        let a_rows = vec![text("installed A first")];
++        let b_rows = vec![text("installed B first")];
++        let c_rows = vec![text("unregistered C first")];
++        let shape = home.append(a_rows.clone());
++        let mut b = Chat::sibling(&home)?;
++        let mut c = Chat::sibling(&home)?;
++        b.append(&home.service, &shape, b_rows.clone())?;
++        c.append(&home.service, &shape, c_rows.clone())?;
++        c.release(&home.service)?;
++        let installation = tempfile::Builder::new()
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir()?;
++        let root = installation.path().canonicalize()?;
++        let path = home.root.path().canonicalize()?.join("pinned.json");
++        let profile_bytes = b"one independent local package profile";
++        fs::write(&path, profile_bytes)?;
++        let profile = Profile {
++            path,
++            file_sha256: Sha256::of_bytes(profile_bytes),
++            effective_sha256: Sha256::of_bytes(b"one unchanged package configuration digest"),
++            role_path: vec![],
++            permission: PermissionMode::Normal,
++        };
++        let a_scope = Scope::new(&root, &home, kind, profile.clone(), &home.descriptor)?;
++        let b_scope = Scope::new(&root, &home, kind, profile.clone(), &b.descriptor)?;
++        let c_scope = Scope::new(&root, &home, kind, profile, &c.descriptor)?;
++        ensure!(
++            a_scope.leaf != b_scope.leaf
++                && a_scope.leaf != c_scope.leaf
++                && b_scope.leaf != c_scope.leaf
++        );
++        ensure!(a_scope.target.expected_session_id != b_scope.target.expected_session_id);
++        a_scope.publish(&home.service, home.lease.clone(), &a_rows)?;
++        b_scope.publish(&home.service, b.lease.clone(), &b_rows)?;
++        let first_a = a_scope.read_genesis(&root)?;
++        let first_b = b_scope.read_genesis(&root)?;
++        ensure!(first_a.seed.conversation.messages == a_rows);
++        ensure!(first_b.seed.conversation.messages == b_rows);
++        ensure!(first_a.binding != first_b.binding);
++        ensure!(matches!(
++            c_scope.selection(&root)?.inspect()?,
++            InstalledDecision::Ordinary
++        ));
++        ensure!(
++            !c_scope.leaf.exists(),
++            "read-only selection created an installation leaf"
++        );
++
++        // Pins match the physical slot, but the requested UUID belongs to
++        // another sibling. This must refuse both published and stock slots.
++        for (address, sibling) in [(&a_scope, &b_scope), (&c_scope, &a_scope)] {
++            let wrong_target = ReadSeed::new(
++                address.target.saved_basename.as_str(),
++                sibling.target.expected_session_id,
++            )?;
++            let selection = InstalledSelection::from_installation(
++                root.clone(),
++                address.pins.clone(),
++                wrong_target,
++            )?;
++            ensure!(
++                selection.inspect().is_err(),
++                "foreign UUID selected a valid sibling"
++            );
++        }
++
++        // An interrupted installation may have made only this exact
++        // preparation directory. Physical C is still a live stock session.
++        private(&c_scope.leaf)?;
++        private(&c_scope.pins.prepared_root)?;
++        let residue = c_scope.pins.prepared_root.join("synthetic-incomplete");
++        fs::write(&residue, b"fixture")?;
++        ensure!(c_scope.selection(&root).and_then(|s| s.inspect()).is_err());
++        ensure!(fs::read(&residue)? == b"fixture");
++        ensure!(!c_scope.pins.receiver_root.exists() && !c_scope.leaf.join("custody").exists());
++        let displaced = tempfile::Builder::new()
++            .prefix("proteus-keep-partial-")
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir()?;
++        fs::rename(&c_scope.leaf, displaced.path().join("incomplete-fixture"))?;
++        ensure!(matches!(
++            c_scope.selection(&root)?.inspect()?,
++            InstalledDecision::Ordinary
++        ));
++
++        // The stock ledger says A is published, but exact custody has gone
++        // missing. It must not be reclassified as an ordinary session.
++        let custody = a_scope.leaf.join("custody");
++        let record = publication_record::record_path(&custody, &a_scope.pins, &a_scope.target)?;
++        let record_bytes = fs::read(&record)?;
++        let moved = custody.join("missing-fixture");
++        fs::rename(&record, &moved)?;
++        ensure!(a_scope.selection(&root).and_then(|s| s.inspect()).is_err());
++        ensure!(!record.exists() && fs::read(&moved)? == record_bytes);
++        ensure!(
++            acquire(&home.service, &home.descriptor).is_err(),
++            "published A reopened stock"
++        );
++
++        // C still acquires and writes through the ordinary stock API. B is
++        // unaffected by failures involving either neighboring chat.
++        c = acquire(&home.service, &c.descriptor)?;
++        let c_next = vec![text("unregistered C follow-up")];
++        c.append(&home.service, &shape, c_next.clone())?;
++        let Res::Resumed { state } = home.service.execute(Req::Resume {
++            lease: c.lease.clone(),
++        })?
++        else {
++            anyhow::bail!("failed to resume ordinary C");
++        };
++        ensure!(state.conversation.messages == [c_rows, c_next].concat());
++        c.release(&home.service)?;
++        ensure!(matches!(
++            c_scope.selection(&root)?.inspect()?,
++            InstalledDecision::Ordinary
++        ));
++        let after_b = b_scope.read_genesis(&root)?;
++        ensure!(serde_json::to_value(after_b)? == serde_json::to_value(first_b)?);
++    }
++    Ok(())
++}

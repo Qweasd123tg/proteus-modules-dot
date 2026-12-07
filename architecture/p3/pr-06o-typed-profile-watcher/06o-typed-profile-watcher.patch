@@ -1,0 +1,456 @@
+--- a/crates/proteus-core/src/app_server/handle.rs
++++ b/crates/proteus-core/src/app_server/handle.rs
+@@ -18,6 +18,7 @@
+ #[doc(hidden)]
+ pub struct AppServerState {
+     pub(super) runtime: Arc<AgentRuntime>,
++    pub(super) unary_families: &'static [&'static proteus_module_protocol::UnaryProcessContract],
+     pub(super) storage: Option<crate::core::StorageService>,
+     pub(super) config: RwLock<Arc<AppConfig>>,
+     pub(super) config_path: Option<PathBuf>,
+--- a/crates/proteus-core/src/app_server/profile.rs
++++ b/crates/proteus-core/src/app_server/profile.rs
+@@ -1,5 +1,5 @@
+ //! Profile publication shared by UI saves, explicit reload and file refresh.
+-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
++use super::{AppServerEvent, AppServerHandle};
+ use crate::{
+     core::{PreparedAssembly, RuntimeReloadReport, SessionConfigSnapshot},
+     domain::PermissionMode,
+@@ -24,11 +24,9 @@
+         let behavior = super::session_behavior::resolved(prior_behavior.clone(), &config);
+         let behavior_active = behavior != Default::default();
+         let assembly = if behavior_active {
+-            Box::pin(prepare_assembly(
+-                super::session_behavior::overlay(&config, &behavior).into(),
+-                &self.cwd,
+-                self.config_path.as_deref(),
+-            ))
++            Box::pin(
++                self.prepare_profile(super::session_behavior::overlay(&config, &behavior).into()),
++            )
+             .await?
+         } else {
+             assembly
+@@ -142,8 +140,14 @@
+             Some(lock) => Some(lock.lock_owned().await),
+             None => None,
+         };
+-        let config = super::reload_tools_config(self.config_path.as_deref(), &self.config).await?;
+-        let assembly = prepare_assembly(config, &self.cwd, self.config_path.as_deref()).await?;
++        let mut config = self.config.read().await.clone();
++        if let Some(path) = self.config_path.as_deref() {
++            let loaded = self
++                .load_profile(path, &mut crate::core::ConfigInputs::default())
++                .await?;
++            std::sync::Arc::make_mut(&mut config).tools = loaded.tools;
++        }
++        let assembly = self.prepare_profile(config).await?;
+         self.publish_profile(assembly, None, || async { Ok(()) })
+             .await
+     }
+--- a/crates/proteus-core/src/app_server/profile_watch.rs
++++ b/crates/proteus-core/src/app_server/profile_watch.rs
+@@ -1,5 +1,5 @@
+ //! Cheap metadata polling with bounded-age semantic revalidation.
+-use super::{AppServerHandle, prepare_assembly};
++use super::{AppServerHandle, prepare_assembly_with_families};
+ use crate::core::{AppConfig, ConfigInputs};
+ use anyhow::Result;
+ use ring::digest::{Context as Digest, SHA256, digest};
+@@ -116,7 +116,7 @@
+             last_scan_started = Some(poll.now);
+             poll.record_scan();
+             let mut observed = ConfigInputs::watching();
+-            let input = match AppConfig::load_observed(Some(&path), &mut observed).await {
++            let input = match handle.load_profile(&path, &mut observed).await {
+                 Ok(config) => {
+                     observed.observe_plugins(&config.addons, &handle.cwd);
+                     let fingerprint = Fingerprint::new(&config, &handle.cwd);
+@@ -190,12 +190,22 @@
+ async fn refresh(handle: &AppServerHandle, path: &Path, expected: &Fingerprint) -> Result<bool> {
+     let lock = super::config_builder::path_lock(path)?;
+     let _guard = lock.lock_owned().await;
+-    let config = AppConfig::load(Some(path)).await?;
++    let config = handle
++        .load_profile(path, &mut ConfigInputs::default())
++        .await?;
+     if &Fingerprint::new(&config, &handle.cwd)? != expected {
+         return Ok(false);
+     };
+-    let assembly = prepare_assembly(config.into(), &handle.cwd, Some(path)).await?;
+-    let current = AppConfig::load(Some(path)).await?;
++    let assembly = prepare_assembly_with_families(
++        config.into(),
++        &handle.cwd,
++        Some(path),
++        handle.unary_families,
++    )
++    .await?;
++    let current = handle
++        .load_profile(path, &mut ConfigInputs::default())
++        .await?;
+     if &Fingerprint::new(&current, &handle.cwd)? != expected {
+         return Ok(false);
+     };
+--- a/crates/proteus-core/src/app_server/session_behavior.rs
++++ b/crates/proteus-core/src/app_server/session_behavior.rs
+@@ -4,7 +4,9 @@
+ use serde::{Deserialize, Serialize};
+ use std::sync::Arc;
+ 
+-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
++#[cfg(test)]
++use super::prepare_assembly;
++use super::{AppServerEvent, AppServerHandle};
+ use crate::{
+     core::{AppConfig, InstructionSourceConfig, PreparedAssembly, SessionConfigSnapshot},
+     domain::PermissionMode,
+@@ -100,12 +102,12 @@
+     } else {
+         Arc::new(overlay(config, selected))
+     };
+-    effective.validate_semantics()?;
++    effective.validate_semantics_with_unary_families(server.unary_families)?;
+     match super::session_model::stored(server, config).await? {
+         super::session_model::Stored::Current(model) => {
+             super::session_model::prepare(server, &effective, &model).await
+         }
+-        _ => prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await,
++        _ => server.prepare_profile(effective).await,
+     }
+ }
+ 
+--- a/crates/proteus-core/src/app_server/session_model.rs
++++ b/crates/proteus-core/src/app_server/session_model.rs
+@@ -5,7 +5,9 @@
+ use serde::{Deserialize, Serialize};
+ use std::sync::Arc;
+ 
+-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
++#[cfg(test)]
++use super::prepare_assembly;
++use super::{AppServerEvent, AppServerHandle};
+ use crate::{
+     contracts::PROCESS_MODEL_DESCRIBE_METHOD,
+     core::{AppConfig, ModelConfig, PreparedAssembly, RuntimeRegistry, SessionConfigSnapshot},
+@@ -141,8 +143,7 @@
+         stream: selected.stream,
+         reasoning: selected.reasoning.clone(),
+     });
+-    let assembly =
+-        prepare_assembly(effective.into(), &server.cwd, server.config_path.as_deref()).await?;
++    let assembly = server.prepare_profile(effective.into()).await?;
+     validate(assembly.registry(), baseline, selected, admission).await?;
+     Ok(assembly)
+ }
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -701,7 +701,21 @@
+         .await
+     }
+ 
+-    #[cfg(test)]
++    /// Opt in at the Rust host boundary. Files can select implementations, never new families.
++    pub(crate) async fn launch_profile_with_families(
++        path: &Path,
++        cwd: PathBuf,
++        families: &'static [&'static proteus_module_protocol::UnaryProcessContract],
++    ) -> Result<AppServerHandle> {
++        let (config, catalog) = ModuleCatalog::load_with_unary_families(
++            Some(path),
++            &mut crate::core::ConfigInputs::default(),
++            families,
++        )
++        .await?;
++        Self::launch_with_module_catalog(config, cwd, Some(path), catalog).await
++    }
++
+     pub(crate) async fn launch_with_module_catalog(
+         config: AppConfig,
+         cwd: PathBuf,
+@@ -802,6 +816,10 @@
+         } else {
+             None
+         };
++        let unary_families = module_catalog
++            .as_ref()
++            .map(ModuleCatalog::unary_families)
++            .unwrap_or_default();
+         if let Some(module_catalog) = module_catalog {
+             builder = builder.with_module_catalog(module_catalog);
+         }
+@@ -844,6 +862,7 @@
+         let storage = runtime.session_storage();
+         let handle = AppServerHandle {
+             inner: Arc::new(AppServerState {
++                unary_families,
+                 runtime,
+                 storage,
+                 // The assembly can share this immutable profile until a settings overlay is applied.
+@@ -900,16 +919,29 @@
+     .map_err(|error| anyhow!("transcript projection task failed: {error}"))?
+ }
+ 
+-async fn reload_tools_config(
+-    config_path: Option<&Path>,
+-    current: &RwLock<Arc<AppConfig>>,
+-) -> Result<Arc<AppConfig>> {
+-    let mut config = current.read().await.clone();
+-    if let Some(path) = config_path {
+-        let loaded = AppConfig::load(Some(path)).await?;
+-        Arc::make_mut(&mut config).tools = loaded.tools;
+-    }
+-    Ok(config)
++impl AppServerHandle {
++    async fn load_profile(
++        &self,
++        path: &Path,
++        inputs: &mut crate::core::ConfigInputs,
++    ) -> Result<AppConfig> {
++        AppConfig::load_observed_with_unary_families(Some(path), inputs, self.unary_families).await
++    }
++
++    async fn prepare_profile(&self, config: Arc<AppConfig>) -> Result<PreparedAssembly> {
++        prepare_assembly_with_families(
++            config,
++            &self.cwd,
++            self.config_path.as_deref(),
++            self.unary_families,
++        )
++        .await
++    }
++
++    #[cfg(test)]
++    pub(crate) async fn snapshot_for_profile_test(&self) -> Arc<crate::core::RuntimeSnapshot> {
++        self.runtime.snapshot().await
++    }
+ }
+ 
+ async fn prepare_assembly(
+@@ -917,10 +949,26 @@
+     cwd: &Path,
+     config_path: Option<&Path>,
+ ) -> Result<PreparedAssembly> {
++    prepare_assembly_with_families(config, cwd, config_path, &[]).await
++}
++
++async fn prepare_assembly_with_families(
++    config: Arc<AppConfig>,
++    cwd: &Path,
++    config_path: Option<&Path>,
++    families: &'static [&'static proteus_module_protocol::UnaryProcessContract],
++) -> Result<PreparedAssembly> {
+     let cwd = cwd.to_path_buf();
+     let config_path = config_path.map(Path::to_path_buf);
+     tokio::task::spawn_blocking(move || {
+-        PreparedAssembly::from_catalog_with_storage(config, cwd, config_path.as_deref(), None, None)
++        let catalog = ModuleCatalog::from_config_with_unary_families(&config, families)?;
++        PreparedAssembly::from_catalog_with_storage(
++            config,
++            cwd,
++            config_path.as_deref(),
++            Some(catalog),
++            None,
++        )
+     })
+     .await
+     .map_err(|error| anyhow!("assembly builder blocking task failed: {error}"))?
+--- a/crates/proteus-core/src/core/config/validation.rs
++++ b/crates/proteus-core/src/core/config/validation.rs
+@@ -14,7 +14,7 @@
+         self.validate_semantics_with_unary_families(&[])
+     }
+ 
+-    pub(super) fn validate_semantics_with_unary_families(
++    pub(crate) fn validate_semantics_with_unary_families(
+         &self,
+         families: &[&UnaryProcessContract],
+     ) -> Result<()> {
+--- a/crates/proteus-core/src/core/module_catalog/family_witness.rs
++++ b/crates/proteus-core/src/core/module_catalog/family_witness.rs
+@@ -755,3 +755,126 @@
+     }
+     Ok(())
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[ignore = "requires both build-pinned Rust workers for the real profile watcher"]
++async fn profile_watcher_reloads_a_typed_worker_and_preserves_last_valid_generation() -> Result<()>
++{
++    use crate::app_server::{AgentAppServer, AppServerEvent};
++    use std::{sync::Arc, time::Duration};
++    use tokio::sync::broadcast;
++
++    async fn next_profile_event(
++        events: &mut broadcast::Receiver<AppServerEvent>,
++    ) -> Result<AppServerEvent> {
++        tokio::time::timeout(Duration::from_secs(8), async {
++            loop {
++                let event = events.recv().await?;
++                if matches!(
++                    event,
++                    AppServerEvent::ModulesReloaded { .. }
++                        | AppServerEvent::ProfileReloadStatus { .. }
++                ) {
++                    return Ok(event);
++                }
++            }
++        })
++        .await
++        .context("timed out waiting for the real profile watcher")?
++    }
++    fn replace_profile(path: &Path, bytes: &[u8]) -> Result<()> {
++        let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
++        staged.write_all(bytes)?;
++        staged.persist(path)?;
++        Ok(())
++    }
++
++    let workspace = tempfile::tempdir()?;
++    let root = workspace.path().canonicalize()?;
++    let path = root.join("span.json");
++    let a_dir = root.join("fold");
++    let b_dir = root.join("sorted");
++    fs::create_dir(&a_dir)?;
++    fs::create_dir(&b_dir)?;
++    let a = stage_pinned_worker(&a_dir)?;
++    let b_pin = option_env!("PROTEUS_06L_SORTED_SPAN_SHA256");
++    ensure!(
++        b_pin != option_env!("PROTEUS_06H_INTEGER_SPAN_SHA256"),
++        "distinct fixtures required"
++    );
++    let b = stage_worker(&b_dir, "PROTEUS_06L_SORTED_SPAN_BIN", b_pin)?;
++    let a_marker = a_dir.join("started");
++    let b_marker = b_dir.join("started");
++    let profile = |worker: &Path, marker: &Path| -> Result<Value> {
++        let mut value = fixture_profile(worker, marker)?;
++        value["module_config"] = json!({(SLOT): {(MODULE_ID): {}}});
++        Ok(value)
++    };
++    replace_profile(&path, &serde_json::to_vec(&profile(&a, &a_marker)?)?)?;
++    let b_profile = profile(&b, &b_marker)?;
++    let b_bytes = serde_json::to_vec(&b_profile)?;
++    let server = Box::pin(AgentAppServer::launch_profile_with_families(
++        &path, root, TRUSTED,
++    ))
++    .await?;
++    let mut events = server.subscribe();
++    let old = server.snapshot_for_profile_test().await;
++    const FOLD: &str = "integer_span expects 1..=64 values";
++    const SORTED: &str = "sorted span expects between 1 and 64 integers";
++    assert_worker(&old, FOLD).await?;
++    assert!(!b_marker.exists());
++
++    // No explicit reload or second watcher: this edit alone must publish B.
++    replace_profile(&path, &b_bytes)?;
++    let AppServerEvent::ModulesReloaded {
++        old_epoch,
++        new_epoch,
++        ..
++    } = next_profile_event(&mut events).await?
++    else {
++        anyhow::bail!("expected the watcher to publish B");
++    };
++    let current = server.snapshot_for_profile_test().await;
++    assert_eq!(
++        (old_epoch, new_epoch),
++        (old.epoch.as_u64(), current.epoch.as_u64())
++    );
++    assert!(new_epoch > old_epoch);
++    assert_worker(&current, SORTED).await?;
++    assert_worker(&old, FOLD).await?;
++
++    // A profile cannot add a family to the host's table. The invalid external
++    // edit remains on disk; rejection keeps the previous live generation.
++    let mut invalid = b_profile;
++    invalid["module_config"]["misspelled_family"] = json!({"fixture": {}});
++    let rejected = serde_json::to_vec(&invalid)?;
++    replace_profile(&path, &rejected)?;
++    let AppServerEvent::ProfileReloadStatus { error: Some(error) } =
++        next_profile_event(&mut events).await?
++    else {
++        anyhow::bail!("invalid profile must report an error without publishing a generation");
++    };
++    assert!(
++        error.contains("unknown module_config slot \"misspelled_family\""),
++        "{error}"
++    );
++    assert_eq!(fs::read(&path)?, rejected);
++    let still_current = server.snapshot_for_profile_test().await;
++    assert!(Arc::ptr_eq(&current, &still_current));
++    assert_worker(&still_current, SORTED).await?;
++
++    replace_profile(&path, &b_bytes)?;
++    assert!(matches!(
++        next_profile_event(&mut events).await?,
++        AppServerEvent::ProfileReloadStatus { error: None }
++    ));
++    assert!(Arc::ptr_eq(
++        &current,
++        &server.snapshot_for_profile_test().await
++    ));
++    assert_eq!(fs::read(&path)?, b_bytes);
++    assert_eq!(fs::read(a_marker)?, b"started\n");
++    assert_eq!(fs::read(b_marker)?, b"started\n");
++    server.shutdown().await;
++    Ok(())
++}
+--- a/crates/proteus-core/src/core/module_catalog.rs
++++ b/crates/proteus-core/src/core/module_catalog.rs
+@@ -79,6 +79,8 @@
+ /// Единый каталог реализаций модулей. Все host-defined slot'ы хранятся в
+ /// одной карте, ключ — `(SlotId, module_id)`.
+ pub struct ModuleCatalog {
++    // Immutable host registrations, not config data or live component instances.
++    unary_families: &'static [&'static UnaryProcessContract],
+     entries: HashMap<(SlotId, String), ModuleEntry>,
+     process_tools: Vec<ProcessExportConfig>,
+     process_context_providers: Vec<ProcessExportConfig>,
+@@ -114,6 +116,7 @@
+ impl ModuleCatalog {
+     pub fn new() -> Self {
+         Self {
++            unary_families: &[],
+             entries: HashMap::new(),
+             process_tools: Vec::new(),
+             process_context_providers: Vec::new(),
+@@ -143,14 +146,17 @@
+ 
+     /// Load declarations and construct their catalog from one host-owned contract table.
+     /// The profile can select a declared implementation, not methods or capabilities.
+-    pub(super) async fn load_with_unary_families(
++    pub(crate) async fn load_with_unary_families(
+         path: Option<&Path>,
+         inputs: &mut ConfigInputs,
+         families: &'static [&'static UnaryProcessContract],
+     ) -> Result<(AppConfig, Self)> {
+         let config = AppConfig::load_observed_with_unary_families(path, inputs, families).await?;
+-        let catalog = Self::from_config_with_unary_families(&config, families)?;
+-        Ok((config, catalog))
++        tokio::task::spawn_blocking(move || {
++            let catalog = Self::from_config_with_unary_families(&config, families)?;
++            Ok((config, catalog))
++        })
++        .await?
+     }
+ 
+     /// Enable contracts from a trusted Rust composition root, never config or discovery.
+@@ -158,9 +164,16 @@
+         config: &AppConfig,
+         families: &'static [&'static UnaryProcessContract],
+     ) -> Result<Self> {
+-        let mut catalog = Self::new();
++        let mut catalog = Self {
++            unary_families: families,
++            ..Self::new()
++        };
+         catalog.register_process_components(config, families)?;
+         Ok(catalog)
++    }
++
++    pub(crate) fn unary_families(&self) -> &'static [&'static UnaryProcessContract] {
++        self.unary_families
+     }
+ 
+     fn insert_entry(&mut self, module_id: &str, manifest: ModuleManifest, factory: ModuleFactory) {

@@ -1,0 +1,1082 @@
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index 140e156..58dc34f 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -1,4 +1,8 @@
+ mod bd_legacy;
++#[cfg(feature = "private-owner-resolution")]
++mod e2d4_anchor;
++#[cfg(feature = "private-owner-resolution")]
++mod e2d8_cutoff;
+ 
+ use crate::{
+     BackendKind, StorageService,
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs
+new file mode 100644
+index 0000000..542e7b8
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor.rs
+@@ -0,0 +1,884 @@
++//! Positive exact durable expectation and first SQLite commit on synthetic data.
++use super::{BackendKind, Fixture, Req, Res, StorageService, backends, fs};
++use crate::service::{
++    control::{exact_anchored_record, prepare_bound_first_terminal},
++    handoff::{
++        cutover::publish_exact_cutover,
++        owner_resolution::{BoundOwnerObserver, fence_exact_committed_stock},
++    },
++};
++use anyhow::ensure;
++use proteus_contracts::record_store::conversation as conversation_wire;
++use proteus_contracts::{
++    contracts::{ExecutionAttribution, StorageRevision, storage_value_etag},
++    domain::{
++        AgentOutput, ExecutionId, PermissionMode, TurnId, new_session_id, new_thread_id,
++        new_turn_id,
++    },
++    model_standard::{CanonicalMessage, MessageRole},
++    record_store::owner_resolution::{
++        Backend, Init, Profile, ReadSeed, Request, Response, SavedBasename, Sha256,
++    },
++};
++use record_store::sqlite_conversation::{
++    AttemptOwner, AttemptReceipt, Boundary, ConversationBinding, ExpectedTip, OpenOutcome,
++    OwnedTerminalStatus, SqliteConversationWriter, TerminalPin, TurnAppend, TurnReceipt,
++    prefix_seal::AcceptedPrefixSeal, read_conversation_status, read_quiescent_terminal,
++};
++use std::os::unix::fs::PermissionsExt;
++use uuid::Uuid;
++
++fn private_dir() -> tempfile::TempDir {
++    tempfile::Builder::new()
++        .permissions(fs::Permissions::from_mode(0o700))
++        .tempdir()
++        .unwrap()
++}
++
++#[test]
++fn anchor_is_visible_before_first_finish_and_verified_after_close() -> anyhow::Result<()> {
++    exercise_anchor(Projection::None, None)
++}
++
++#[test]
++fn anchored_read_reconstructs_the_canonical_first_append_without_terminal_input()
++-> anyhow::Result<()> {
++    exercise_anchor(Projection::First, None)
++}
++
++#[test]
++fn two_native_appends_from_jsonl_donor_reopen_at_the_exact_tip() -> anyhow::Result<()> {
++    exercise_anchor(Projection::Two(BackendKind::Jsonl), None)
++}
++
++#[test]
++fn two_native_appends_from_sqlite_donor_reopen_at_the_exact_tip() -> anyhow::Result<()> {
++    exercise_anchor(Projection::Two(BackendKind::Sqlite), None)
++}
++
++#[test]
++fn retained_progress_from_jsonl_donor_reopens_on_persisted_seal() -> anyhow::Result<()> {
++    exercise_anchor(Projection::Retained(BackendKind::Jsonl), None)
++}
++
++#[test]
++fn retained_progress_from_sqlite_donor_reopens_on_persisted_seal() -> anyhow::Result<()> {
++    exercise_anchor(Projection::Retained(BackendKind::Sqlite), None)
++}
++
++/// Stand-only: no profile, worker or path is admitted from a saved session.
++/// Inputs are supplied by an independent controller; the producer never
++/// launches the executable or consumes state returned by a matched worker.
++#[test]
++#[ignore = "requires an isolated controller-owned root and pinned synthetic flat profile"]
++fn export_profile_bound_anchored_first_for_native_read() -> anyhow::Result<()> {
++    let pins = NativeProducer::load()?;
++    exercise_anchor(Projection::First, Some(&pins))
++}
++
++struct NativeProducer {
++    tmp: std::path::PathBuf,
++    bytes: Vec<u8>,
++    effective: Sha256,
++}
++
++impl NativeProducer {
++    fn load() -> anyhow::Result<Self> {
++        use std::{env, io::Read, path::PathBuf};
++        let backend = env::var("PROTEUS_TEST_E2D4_BACKEND")?;
++        ensure!(
++            matches!(backend.as_str(), "jsonl" | "sqlite")
++                && env::var_os("PROTEUS_TEST_E2D4_EXPORT").is_none()
++        );
++        let tmp = PathBuf::from(env::var("TMPDIR")?);
++        ensure!(
++            tmp.canonicalize()? == tmp
++                && tmp.is_dir()
++                && fs::metadata(&tmp)?.permissions().mode() & 0o777 == 0o700
++        );
++        let bytes = env::var("PROTEUS_TEST_E2D6_PROFILE_JSON")?.into_bytes();
++        ensure!(!bytes.is_empty() && bytes.len() <= 64 * 1024);
++        let file_pin = Sha256::new(env::var("PROTEUS_TEST_E2D6_PROFILE_SHA256")?)?;
++        let effective = Sha256::new(env::var("PROTEUS_TEST_E2D6_EFFECTIVE_SHA256")?)?;
++        ensure!(Sha256::of_bytes(&bytes) == file_pin && file_pin != effective);
++        let worker = env::var("PROTEUS_TEST_E2D6_WORKER")?;
++        let worker_path = PathBuf::from(&worker);
++        ensure!(worker_path.canonicalize()? == worker_path && worker_path.is_file());
++        let worker_pin = Sha256::new(env::var("PROTEUS_TEST_E2D6_WORKER_SHA256")?)?;
++        let mut f = fs::File::open(&worker_path)?;
++        ensure!(
++            f.metadata()?.permissions().mode() & 0o111 != 0
++                && f.metadata()?.len() <= 256 * 1024 * 1024
++        );
++        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
++        let mut buf = [0u8; 8192];
++        loop {
++            let n = f.read(&mut buf)?;
++            if n == 0 {
++                break;
++            }
++            digest.update(&buf[..n]);
++        }
++        ensure!(crate::io::digest_hex(digest.finish()) == worker_pin.as_str());
++        let profile: serde_json::Value = serde_json::from_slice(&bytes)?;
++        ensure!(
++            profile["components"]
++                .as_object()
++                .is_some_and(|components| components.len() == 1)
++                && profile["components"]["stock-e2b-fixture"]["command"].as_str()
++                    == Some(worker.as_str())
++                && profile["modules"]["session_storage"].as_str() == Some(backend.as_str())
++                && profile["permissions"]["mode"].as_str() == Some("normal")
++                && profile["agent_control"]["surface"].as_str() == Some("none")
++        );
++        Ok(Self {
++            tmp,
++            bytes,
++            effective,
++        })
++    }
++}
++
++#[derive(Clone, Copy)]
++enum Projection {
++    None,
++    First,
++    Two(BackendKind),
++    Retained(BackendKind),
++}
++
++fn exercise_anchor(
++    projection: Projection,
++    producer: Option<&NativeProducer>,
++) -> anyhow::Result<()> {
++    let requested = match projection {
++        Projection::Two(BackendKind::Jsonl) | Projection::Retained(BackendKind::Jsonl) => {
++            Some(String::from("jsonl"))
++        }
++        Projection::Two(BackendKind::Sqlite) | Projection::Retained(BackendKind::Sqlite) => {
++            Some(String::from("sqlite"))
++        }
++        _ => std::env::var("PROTEUS_TEST_E2D4_BACKEND").ok(),
++    };
++    ensure!(matches!(
++        requested.as_deref(),
++        None | Some("jsonl" | "sqlite")
++    ));
++    for kind in backends() {
++        if requested.as_deref().is_some_and(|backend| {
++            backend
++                != match kind {
++                    BackendKind::Jsonl => "jsonl",
++                    BackendKind::Sqlite => "sqlite",
++                }
++        }) {
++            continue;
++        }
++        let staged = private_dir();
++        let receiver = private_dir();
++        let mut donor = Fixture::new(kind);
++        let messages = [
++            crate::tests::text("first synthetic entry"),
++            crate::tests::text("second synthetic entry\ncontinued"),
++        ];
++        for message in &messages {
++            donor.append(vec![message.clone()]);
++        }
++        // Record the expectations through stock operations before the new
++        // history or the authority marker exists.
++        let Res::Resumed { state: stock_seed } = donor
++            .service
++            .execute(Req::Resume {
++                lease: donor.lease.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock resume missing");
++        };
++        assert_eq!(stock_seed.conversation.messages.as_slice(), &messages);
++        let session = donor.descriptor.session.clone();
++        let Res::Snapshot { snapshot } = donor
++            .service
++            .execute(Req::OpenSnapshot {
++                session: session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock snapshot missing");
++        };
++        assert_eq!(snapshot.revision.history_revision, 2);
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseSnapshot {
++                    snapshot: snapshot.clone()
++                })
++                .unwrap(),
++            Res::Done
++        );
++        let generation = donor.lease.generation;
++        assert_eq!(
++            donor
++                .service
++                .execute(Req::ReleaseWriter { lease: donor.lease })
++                .unwrap(),
++            Res::Done
++        );
++
++        let config_root = donor.root.path().canonicalize().unwrap();
++        let workspace = donor.workspace.path().canonicalize().unwrap();
++        let Res::Session {
++            descriptor: sibling,
++        } = donor
++            .service
++            .execute(Req::Create {
++                config_root: config_root.clone(),
++                workspace_path: workspace.clone(),
++                session_id: new_session_id(),
++                parent_session_id: None,
++            })
++            .unwrap()
++        else {
++            panic!("missing independent stock sibling");
++        };
++        let Res::Writer { lease, revision } = donor
++            .service
++            .execute(Req::AcquireWriter {
++                session: sibling.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("stock sibling not materialized");
++        };
++        let _sibling_before = (lease.generation, revision);
++        assert_eq!(
++            donor.service.execute(Req::ReleaseWriter { lease }).unwrap(),
++            Res::Done
++        );
++        drop(donor.service);
++
++        let slot = donor.descriptor.local_path.as_deref().unwrap();
++        let sibling_slot = sibling.local_path.as_deref().unwrap();
++        assert_eq!(slot.parent(), sibling_slot.parent());
++        assert_ne!(slot, sibling_slot);
++        let basename = slot.file_name().unwrap().to_str().unwrap();
++        let saved = SavedBasename::try_from(basename.to_owned()).unwrap();
++        let journal_path = kind.description_path(slot);
++        let journal_before = fs::read(&journal_path).unwrap();
++        let profile_path = config_root.join("synthetic-profile.json");
++        let (profile, effective) = match producer {
++            Some(p) => {
++                let a = [
++                    config_root.as_path(),
++                    workspace.as_path(),
++                    staged.path(),
++                    receiver.path(),
++                ];
++                for (i, path) in a.iter().enumerate() {
++                    ensure!(
++                        path.parent() == Some(p.tmp.as_path())
++                            && path.canonicalize()? == *path
++                            && !a[..i].contains(path)
++                            && fs::metadata(path)?.permissions().mode() & 0o077 == 0
++                    );
++                }
++                (p.bytes.as_slice(), p.effective.clone())
++            }
++            None => (
++                &br#"{"profile":{"name":"synthetic-e2c2"}}"#[..],
++                Sha256::of_bytes(b"independent synthetic effective profile"),
++            ),
++        };
++        fs::write(&profile_path, profile)?;
++        ensure!(fs::read(&profile_path)?.as_slice() == profile);
++        let init = Init {
++            backend: match kind {
++                BackendKind::Jsonl => Backend::Jsonl,
++                BackendKind::Sqlite => Backend::Sqlite,
++            },
++            config_root,
++            workspace,
++            prepared_root: staged.path().canonicalize().unwrap(),
++            receiver_root: receiver.path().canonicalize().unwrap(),
++            profile: Profile {
++                path: profile_path,
++                file_sha256: Sha256::of_bytes(profile),
++                effective_sha256: effective,
++                role_path: vec![],
++                permission: PermissionMode::Normal,
++            },
++        };
++        let receipt = {
++            let service = StorageService::new(kind);
++            let source = service
++                .fence_legacy_source_for_audit(generation, &snapshot)
++                .unwrap();
++            let pin = source
++                .stage_session_bundle(&init.prepared_root)
++                .unwrap()
++                .save_prepared_receipt(&source, &init.prepared_root)
++                .unwrap();
++            Sha256::new(pin).unwrap()
++        };
++
++        let uuid = session.session_id;
++        publish_exact_cutover(&init, &saved, uuid, &snapshot, generation, &receipt)?;
++        let read = ReadSeed::new(basename, uuid)?;
++        let stock = fence_exact_committed_stock(&init, &read)?;
++        let selected = stock.expected_v1();
++        let binding = ConversationBinding {
++            scope: selected.receiver_scope,
++            log_id: selected.receiver_log,
++            session_id: selected.donor.session_id,
++            generation: selected.receiver_generation,
++            base_history_revision: selected.receiver_base_revision,
++            base_seal_sha256: selected.receiver_base_sha256.clone(),
++        };
++        let predecessor = Boundary {
++            sequence: 0,
++            history_revision: binding.base_history_revision,
++        };
++        let successor = Boundary {
++            sequence: 1,
++            history_revision: binding.base_history_revision + 1,
++        };
++        let mut writer = SqliteConversationWriter::open_quiescent(
++            &init.receiver_root,
++            &binding,
++            ExpectedTip {
++                boundary: predecessor,
++                terminal: None,
++            },
++        )?;
++        let agent = AttemptOwner {
++            opened_id: Uuid::new_v4(),
++            execution_id: Uuid::new_v4(),
++            terminal_operation_id: Uuid::new_v4(),
++        };
++        let OpenOutcome::Opened(first_open) =
++            writer.open_attempt(agent, predecessor, b"synthetic admitted input")?
++        else {
++            anyhow::bail!("synthetic first admission was not fresh");
++        };
++        let canonical = if !matches!(projection, Projection::None) {
++            let turn = new_turn_id();
++            let suffix = [
++                CanonicalMessage::text(MessageRole::User, "known first input"),
++                CanonicalMessage::text(
++                    MessageRole::Assistant,
++                    "known stored reply
++continued",
++                ),
++            ];
++            let bytes = canonical_append_bytes(&binding, agent, predecessor, turn, &suffix)?;
++            Some((suffix, turn, bytes))
++        } else {
++            None
++        };
++        let body = canonical
++            .as_ref()
++            .map(|(_, _, bytes)| bytes.as_slice())
++            .unwrap_or(b"literal synthetic first Finish");
++        let literal_sha = producer.map(|_| Sha256::of_bytes(body));
++        let committed = writer.finish_first_append_with_expectation(
++            stock.lease(),
++            agent,
++            0,
++            TurnAppend {
++                operation_id: agent.terminal_operation_id,
++                expected: predecessor,
++                history_revision: successor.history_revision,
++                body,
++            },
++            |pin| {
++                prepare_bound_first_terminal(&stock, pin)?;
++                let (_, persistent) = exact_anchored_record(slot)?;
++                ensure!(
++                    persistent.owner == *selected
++                        && persistent.expected_first_terminal.body_sha256.as_str()
++                            == pin.literal_body_sha256()
++                        && read_conversation_status(
++                            &init.receiver_root,
++                            &binding,
++                            agent.terminal_operation_id
++                        )?
++                        .is_none(),
++                    "expectation was not durable before the receiving commit"
++                );
++                Ok(())
++            },
++        )?;
++        ensure!(committed.current == successor);
++        drop(writer);
++        drop(stock);
++
++        // Independently reopen the same exact stored expectation and terminal.
++        let stock_read = record_store::SlotWriterLease::acquire_slot(slot)?;
++        let (_, anchored) = exact_anchored_record(slot)?;
++        let terminal = &anchored.expected_first_terminal;
++        ensure!(terminal.record_sha256.as_str() == committed.record_sha256);
++        for _ in 0..2 {
++            ensure!(
++                matches!(read_quiescent_terminal(&init.receiver_root, &binding, successor, TerminalPin {
++                owner: agent, record_sha256: terminal.record_sha256.as_str(),
++            })?, OwnedTerminalStatus::Committed { receipt, body: observed, .. }
++                if receipt == committed && observed.as_slice() == body)
++            );
++        }
++        drop(stock_read);
++        let mut golden_state = None;
++        if let Some((suffix, turn, _)) = canonical {
++            let mut expected = stock_seed;
++            expected.conversation.messages.extend(suffix);
++            expected.conversation.revision = StorageRevision {
++                session_seq: successor.sequence,
++                history_revision: successor.history_revision,
++            };
++            expected.last_history_turn = Some(turn);
++            if producer.is_some() {
++                // Independent: pre-cutover stock data plus the two local
++                // canonical inputs. No projected/transported response here.
++                golden_state = Some(serde_json::to_value(&expected)?);
++            }
++
++            // Unlike the physical check just above, the advanced observer
++            // receives only the original basename+full UUID. It must discover
++            // the expectation on the exact V2 Control, not from this test.
++            for _ in 0..2 {
++                let observer = BoundOwnerObserver::bind(init.clone())?;
++                let opened = observer.read_anchored_first(&read)?;
++                ensure!(
++                    opened == expected,
++                    "anchored read changed the exact canonical history, usage, context or attribution"
++                );
++                ensure!(
++                    observer.read_seed(read.clone()).is_err(),
++                    "genesis-only reader unexpectedly accepted a V2 owner"
++                );
++            }
++            let sibling_basename = sibling_slot.file_name().unwrap().to_str().unwrap();
++            let sibling_read = ReadSeed::new(sibling_basename, sibling.session.session_id)?;
++            let observer = BoundOwnerObserver::bind(init.clone())?;
++            ensure!(
++                observer.read_anchored_first(&sibling_read).is_err()
++                    && observer.observe(Request::saved_basename(
++                        sibling_basename,
++                        Some(sibling.session.session_id),
++                    )?)? == Response::LegacyExact,
++                "the ordinary sibling was confused with the anchored donor"
++            );
++            if matches!(projection, Projection::Two(_) | Projection::Retained(_)) {
++                exercise_second_append(
++                    &init,
++                    slot,
++                    &read,
++                    &binding,
++                    terminal,
++                    (&first_open, &committed),
++                    expected,
++                    projection,
++                )?;
++            }
++        }
++        let service = StorageService::new(kind);
++        ensure!(
++            service
++                .execute(Req::Open {
++                    path: slot.to_owned()
++                })
++                .is_err()
++        );
++        ensure!(matches!(
++            service.execute(Req::Open { path: sibling.local_path.clone().unwrap() })?,
++            Res::Session { descriptor } if descriptor.session == sibling.session
++        ));
++        ensure!(fs::read(journal_path)? == journal_before);
++        if producer.is_some() {
++            let control_path = slot
++                .parent()
++                .unwrap()
++                .join(format!(".{basename}.storage-control.json"));
++            let physical_ledger = fs::read(control_path)?;
++            let case = serde_json::to_string(&serde_json::json!({
++                "schema": 1, "init": init, "retired":retired_fixture(&donor.descriptor), "sibling":retired_fixture(&sibling),
++            }))?;
++            let golden = serde_json::to_string(&serde_json::json!({
++                "schema": 1, "state": golden_state.unwrap(), "terminal": terminal,
++                "source_file_sha256":Sha256::of_bytes(&journal_before),
++                "control_sha256":Sha256::of_bytes(&physical_ledger), "body_sha256":literal_sha.unwrap(),
++            }))?;
++            ensure!(case.len() <= 64 * 1024 && golden.len() <= 1024 * 1024);
++            donor.root.keep();
++            donor.workspace.keep();
++            staged.keep();
++            receiver.keep();
++            println!("\nE2D6_CASE={case}\nE2D6_GOLDEN={golden}");
++        } else if !matches!(projection, Projection::Two(_) | Projection::Retained(_))
++            && std::env::var_os("PROTEUS_TEST_E2D4_EXPORT").as_deref()
++                == Some(std::ffi::OsStr::new("1"))
++        {
++            println!(
++                "\nE2D4_ANCHOR_CASE={}",
++                serde_json::json!({
++                    "backend": init.backend, "retired": retired_fixture(&donor.descriptor), "sibling": retired_fixture(&sibling),
++                    "control_path": slot.parent().unwrap().join(format!(".{basename}.storage-control.json")),
++                    "expected_first_terminal": terminal,
++                })
++            );
++            donor.root.keep();
++            donor.workspace.keep();
++            staged.keep();
++            receiver.keep();
++        }
++    }
++    Ok(())
++}
++
++// This synthetic receiver writer is intentionally not an ordinary chat writer.
++// Capture the acknowledged second receipt here, independently of the reader.
++// Neither the donor nor a read request provides authority to write a turn.
++fn exercise_second_append(
++    init: &Init,
++    slot: &std::path::Path,
++    read: &ReadSeed,
++    binding: &ConversationBinding,
++    first: &conversation_wire::TerminalReceipt,
++    first_write: (&AttemptReceipt, &TurnReceipt),
++    mut expected: proteus_contracts::contracts::StorageResumeState,
++    projection: Projection,
++) -> anyhow::Result<()> {
++    let previous = Boundary {
++        sequence: first.current.session_seq,
++        history_revision: first.current.history_revision,
++    };
++    let suffix = [
++        CanonicalMessage::text(MessageRole::User, "known next input"),
++        CanonicalMessage::text(MessageRole::Assistant, "known distinct stored next reply"),
++    ];
++    let turn = new_turn_id();
++    let owner = AttemptOwner {
++        opened_id: Uuid::new_v4(),
++        execution_id: Uuid::new_v4(),
++        terminal_operation_id: Uuid::new_v4(),
++    };
++    let body = canonical_append_bytes(binding, owner, previous, turn, &suffix)?;
++    let next = Boundary {
++        sequence: previous.sequence + 1,
++        history_revision: previous.history_revision + 1,
++    };
++    let revision = |b: Boundary| StorageRevision {
++        session_seq: b.sequence,
++        history_revision: b.history_revision,
++    };
++    // Only the source's ordered messages plus our two authored pairs are in the
++    // oracle: projection code, renderer output and receiver rows never seed it.
++    expected.conversation.messages.extend(suffix);
++    expected.conversation.revision = revision(next);
++    expected.last_history_turn = Some(turn);
++    ensure!(
++        expected.usage.session_id == read.expected_session_id
++            && expected.conversation.messages.len() == 6
++    );
++    if matches!(projection, Projection::Retained(_)) {
++        return exercise_retained_progress(
++            init,
++            slot,
++            read,
++            binding,
++            owner,
++            TurnAppend {
++                operation_id: owner.terminal_operation_id,
++                expected: previous,
++                history_revision: next.history_revision,
++                body: &body,
++            },
++            &expected,
++        );
++    }
++    let first_seal =
++        AcceptedPrefixSeal::from_base(binding)?.advance(first_write.0, first_write.1)?;
++    let (tip, second_seal) = {
++        let _stock = record_store::SlotWriterLease::acquire_slot(slot)?;
++        let (_, anchored) = exact_anchored_record(slot)?;
++        ensure!(anchored.expected_first_terminal == *first);
++        let mut writer = SqliteConversationWriter::open_quiescent(
++            &init.receiver_root,
++            binding,
++            ExpectedTip {
++                boundary: previous,
++                terminal: Some(TerminalPin {
++                    owner: AttemptOwner {
++                        opened_id: first.owner.opened_id,
++                        execution_id: first.owner.execution_id.into_uuid(),
++                        terminal_operation_id: first.owner.terminal_operation_id,
++                    },
++                    record_sha256: first.record_sha256.as_str(),
++                }),
++            },
++        )?;
++        let OpenOutcome::Opened(open) =
++            writer.open_attempt(owner, previous, b"distinct next synthetic admission")?
++        else {
++            anyhow::bail!("synthetic second admission was not fresh");
++        };
++        ensure!(open.owner == owner && open.previous == previous);
++        let receipt = writer.finish_attempt(
++            owner,
++            0,
++            TurnAppend {
++                operation_id: owner.terminal_operation_id,
++                expected: previous,
++                history_revision: next.history_revision,
++                body: &body,
++            },
++        )?;
++        ensure!(
++            receipt.previous == previous
++                && receipt.current == next
++                && receipt.operation_id == owner.terminal_operation_id
++                && receipt.generation == binding.generation
++        );
++        let second_seal = first_seal.advance(&open, &receipt)?;
++        (
++            conversation_wire::TerminalReceipt {
++                owner: conversation_wire::AttemptOwner {
++                    opened_id: owner.opened_id,
++                    execution_id: ExecutionId::from_uuid(owner.execution_id),
++                    terminal_operation_id: receipt.operation_id,
++                },
++                predecessor: revision(receipt.previous),
++                current: revision(receipt.current),
++                record_sha256: Sha256::new(receipt.record_sha256)?,
++                body_sha256: Sha256::of_bytes(&body),
++            },
++            second_seal,
++        )
++    };
++    for _ in 0..2 {
++        let observer = BoundOwnerObserver::bind(init.clone())?;
++        ensure!(
++            observer.read_anchored_first(read).is_err(),
++            "the previous reader must not follow a newer head"
++        );
++        ensure!(
++            observer.read_anchored_span(read, &tip)? == expected,
++            "exact reopen differs from both ordered pairs or the original session state"
++        );
++    }
++    // Reopening cannot move the original first-append expectation.
++    let _stock = record_store::SlotWriterLease::acquire_slot(slot)?;
++    let anchored = exact_anchored_record(slot)?.1;
++    ensure!(anchored.expected_first_terminal == *first);
++
++    // The expected seals came from writer receipts, not from the reopened
++    // database. Replay the actual two accepted rows without altering V2.
++    let seal_rows = record_store::sqlite_conversation::read_quiescent_terminal_prefix(
++        &init.receiver_root,
++        binding,
++        previous,
++        terminal_pin(first),
++        next,
++        terminal_pin(&tip),
++        2,
++        proteus_contracts::record_store::owner_resolution::MAX_SEED_REPLY_BYTES,
++    )?;
++    ensure!(seal_rows.len() == 2);
++    let mut replay = AcceptedPrefixSeal::from_base(binding)?;
++    for ((open, receipt, literal), (want_seal, want_terminal)) in seal_rows
++        .iter()
++        .zip([(&first_seal, first), (&second_seal, &tip)])
++    {
++        replay = replay.advance(open, receipt)?;
++        ensure!(
++            replay.sha256() == want_seal.sha256()
++                && replay.boundary() == want_seal.boundary()
++                && Sha256::of_bytes(literal) == want_terminal.body_sha256
++        );
++    }
++
++    // Persist and reload only codec samples under an unrelated temporary
++    // directory. Producing a sample is neither issuing V3 nor confirming an
++    // operation to the live control. The actual donor remains V2 throughout.
++    use crate::service::control::Control;
++    use serde_json::{Value, json};
++    let name = slot.file_name().unwrap().to_str().unwrap();
++    let ledger = slot.with_file_name(format!(".{name}.storage-control.json"));
++    let original = fs::read(&ledger)?;
++    let mut sample: Value = serde_json::from_slice(&original)?;
++    ensure!(sample["ownership"]["kind"] == "conversation_committed_v2");
++    let mark = |t: &conversation_wire::TerminalReceipt, seal: &AcceptedPrefixSeal| json!({"terminal":t,"prefix_sha256":seal.sha256()});
++    let one = mark(first, &first_seal);
++    let two = mark(&tip, &second_seal);
++    let samples = private_dir();
++    for (file, progress) in [
++        (
++            "pending.json",
++            json!({"kind":"conversation_committed_v3","anchor":anchored,
++            "confirmed":one,"pending":two}),
++        ),
++        (
++            "confirmed.json",
++            json!({"kind":"conversation_committed_v3","anchor":anchored,
++            "confirmed":two}),
++        ),
++    ] {
++        sample["ownership"] = progress;
++        let typed: Control = serde_json::from_value(sample.clone())?;
++        let path = samples.path().join(file);
++        fs::write(&path, serde_json::to_vec(&typed)?)?;
++        let reloaded: Control = serde_json::from_slice(&fs::read(path)?)?;
++        ensure!(serde_json::to_value(reloaded)? == sample);
++    }
++    ensure!(fs::read(ledger)? == original && exact_anchored_record(slot)?.1 == anchored);
++    Ok(())
++}
++
++// A separate opt-in witness for a retained successor. V2 still follows its
++// original stand path above. No expected receipt/digest is passed to a reader:
++// the sole oracle is the six independent, ordered synthetic messages and state.
++fn exercise_retained_progress(
++    init: &Init,
++    slot: &std::path::Path,
++    read: &ReadSeed,
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++    append: TurnAppend<'_>,
++    expected: &proteus_contracts::contracts::StorageResumeState,
++) -> anyhow::Result<()> {
++    use crate::service::control::{
++        exact_progress_record, prepare_bound_next, promote_bound_pending,
++    };
++    // 1. V2 first terminal → V3 pending. Precommit runs inside Finish, before
++    // its transaction is visible to an independent reader of the receiver.
++    {
++        let observer = BoundOwnerObserver::bind(init.clone())?;
++        let stock = observer.fence_progress(read)?;
++        let first = stock.lineage().confirmed();
++        ensure!(
++            stock.lineage().pending().is_none()
++                && first.current.session_seq == 1
++                && append.expected == stock.confirmed_seal().boundary()
++        );
++        let mut writer = SqliteConversationWriter::open_quiescent(
++            &init.receiver_root,
++            binding,
++            ExpectedTip {
++                boundary: append.expected,
++                terminal: Some(terminal_pin(first)),
++            },
++        )?;
++        let OpenOutcome::Opened(open) =
++            writer.open_attempt(owner, append.expected, b"distinct next synthetic admission")?
++        else {
++            anyhow::bail!("expected a fresh retained admission");
++        };
++        ensure!(
++            read_conversation_status(&init.receiver_root, binding, owner.terminal_operation_id)?
++                .is_none()
++        );
++        let receipt = writer.finish_progress_append_with_expectation(
++            stock.lease(),
++            owner,
++            0,
++            append,
++            |pin| {
++                ensure!(pin.attempt() == &open);
++                prepare_bound_next(&stock, pin)?;
++                let persisted = exact_progress_record(slot)?.1;
++                let (pending, hash) = persisted
++                    .pending()
++                    .ok_or_else(|| anyhow::anyhow!("missing retained expectation"))?;
++                let calculated = stock.confirmed_seal().advance(&open, pin.receipt())?;
++                ensure!(
++                    persisted.confirmed() == first
++                        && persisted.confirmed_sha256() == Some(stock.confirmed_seal().sha256())
++                        && pending.owner.terminal_operation_id == owner.terminal_operation_id
++                        && pending.body_sha256.as_str() == pin.literal_body_sha256()
++                        && hash == calculated.sha256()
++                );
++                Ok(())
++            },
++        )?;
++        ensure!(
++            receipt.operation_id == owner.terminal_operation_id
++                && receipt.current.history_revision
++                    == expected.conversation.revision.history_revision
++                && exact_progress_record(slot)?.1.pending().is_some()
++        );
++    }
++    // 2. Original handles are gone. A new stock→receiver pair proves the
++    // exact physical pending head and holds it through the Control promotion.
++    {
++        let observer = BoundOwnerObserver::bind(init.clone())?;
++        let pending = observer.fence_progress(read)?;
++        ensure!(pending.lineage().pending().is_some());
++        promote_bound_pending(&pending)?;
++    }
++    // 3. Only the selected basename and UUID enter these fresh reads. Neither
++    // the callback's receipt, the writer's seal, nor a retained guard survives.
++    for _ in 0..2 {
++        let observer = BoundOwnerObserver::bind(init.clone())?;
++        let fresh = observer.fence_progress(read)?;
++        ensure!(
++            fresh.lineage().pending().is_none()
++                && fresh.lineage().confirmed().current == expected.conversation.revision
++                && fresh.lineage().confirmed_sha256() == Some(fresh.observed_seal().sha256())
++                && fresh.state() == expected
++        );
++    }
++    Ok(())
++}
++
++fn terminal_pin(t: &conversation_wire::TerminalReceipt) -> TerminalPin<'_> {
++    TerminalPin {
++        owner: AttemptOwner {
++            opened_id: t.owner.opened_id,
++            execution_id: t.owner.execution_id.into_uuid(),
++            terminal_operation_id: t.owner.terminal_operation_id,
++        },
++        record_sha256: t.record_sha256.as_str(),
++    }
++}
++
++// Build an independent native V1 fixture envelope, not a projected response.
++// The literal bytes are what actually pass through the selected writer.
++fn canonical_append_bytes(
++    binding: &ConversationBinding,
++    owner: AttemptOwner,
++    predecessor: Boundary,
++    turn: TurnId,
++    suffix: &[CanonicalMessage; 2],
++) -> anyhow::Result<Vec<u8>> {
++    use serde_json::json;
++    let attribution = ExecutionAttribution::for_turn(
++        ExecutionId::from_uuid(owner.execution_id),
++        binding.session_id,
++        new_thread_id(),
++        turn,
++    );
++    let mut body = json!({
++        "version": 1,
++        "binding": {
++            "operation_id": owner.terminal_operation_id,
++            "opened_record_id": owner.opened_id,
++            "attribution": attribution,
++        },
++        "expected": StorageRevision {
++            session_seq: predecessor.sequence,
++            history_revision: predecessor.history_revision,
++        },
++        "history": {"kind": "append", "messages": suffix},
++        "output": AgentOutput::text("typed fixture result, not rendered history"),
++    });
++    body.sort_all_objects();
++    let body_sha256 = storage_value_etag(&body)?;
++    Ok(serde_json::to_vec(
++        &json!({"body": body, "body_sha256": body_sha256}),
++    )?)
++}
++
++fn retired_fixture(
++    d: &proteus_contracts::contracts::session_storage::StorageSessionDescriptor,
++) -> serde_json::Value {
++    serde_json::json!({"session": d.session, "session_dir": d.local_path})
++}
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/e2d8_cutoff.rs b/storage/session-storage/src/service/handoff/audit/tests/e2d8_cutoff.rs
+new file mode 100644
+index 0000000..4832de8
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d8_cutoff.rs
+@@ -0,0 +1,173 @@
++//! A valid stock history can fit a genesis reply without room for the permitted
++//! first append. Reject at the offline decision, not after switching owners.
++use super::{BackendKind, Fixture, Req, Res, StorageService, fs};
++use crate::service::handoff::cutover::publish_exact_cutover;
++use anyhow::{Result, ensure};
++use proteus_contracts::{
++    domain::PermissionMode,
++    record_store::{
++        LogId,
++        conversation::{Binding, MAX_BODY_BYTES},
++        owner_resolution::{
++            Backend, Init, MAX_SEED_REPLY_BYTES, Profile, SavedBasename, Sha256, VerifiedSeed,
++        },
++    },
++};
++use std::os::unix::fs::PermissionsExt;
++
++#[test]
++#[ignore = "exact offline cutover fixture; synthetic 3.4 MiB JSONL donor"]
++fn oversize_jsonl_donor_remains_stock() -> Result<()> {
++    exercise(BackendKind::Jsonl)
++}
++
++#[test]
++#[ignore = "exact offline cutover fixture; synthetic 3.4 MiB SQLite donor"]
++fn oversize_sqlite_donor_remains_stock() -> Result<()> {
++    exercise(BackendKind::Sqlite)
++}
++
++fn exercise(kind: BackendKind) -> Result<()> {
++    let mut donor = Fixture::new(kind);
++    let session = donor.descriptor.session.clone();
++    let slot = donor.descriptor.local_path.as_ref().unwrap().clone();
++    let generation = donor.lease.generation;
++    let text = "a".repeat(64 * 1024);
++    for n in 0..54 {
++        donor.append(vec![crate::tests::text(&format!("{n}:{text}"))]);
++    }
++    let Res::Resumed { state } = donor.service.execute(Req::Resume {
++        lease: donor.lease.clone(),
++    })?
++    else {
++        anyhow::bail!("ordinary resume missing")
++    };
++    let Res::Snapshot { snapshot } = donor.service.execute(Req::OpenSnapshot {
++        session: session.clone(),
++    })?
++    else {
++        anyhow::bail!("ordinary snapshot missing")
++    };
++    ensure!(
++        state.conversation.messages.len() == 54 && state.conversation.revision == snapshot.revision
++    );
++    ensure!(matches!(
++        donor.service.execute(Req::ReleaseSnapshot {
++            snapshot: snapshot.clone()
++        })?,
++        Res::Done
++    ));
++    ensure!(matches!(
++        donor
++            .service
++            .execute(Req::ReleaseWriter { lease: donor.lease })?,
++        Res::Done
++    ));
++    drop(donor.service);
++    let bytes = serde_json::to_vec(&state)?.len();
++    ensure!(
++        (3_460_300..=3_670_016).contains(&bytes),
++        "unexpected compact donor size: {bytes}"
++    );
++    ensure!(bytes + MAX_BODY_BYTES > MAX_SEED_REPLY_BYTES);
++
++    // Measure the full V1 shape with fixed-width stand-in identifiers/pins.
++    // This is a size witness, NOT an owner record or a receiver read.
++    let id = session.session_id;
++    let pin = Sha256::of_bytes(b"synthetic width witness");
++    let genesis = VerifiedSeed {
++        owner_selection_sha256: pin.clone(),
++        binding: Binding {
++            scope: id,
++            log_id: LogId::from_uuid(id),
++            session_id: id,
++            incarnation: id,
++        },
++        source_cutoff: snapshot.revision,
++        base_seal_sha256: pin.clone(),
++        canonical_seed_sha256: pin,
++        seed: state,
++    };
++    let genesis_bytes = serde_json::to_vec(&genesis)?.len();
++    ensure!(genesis_bytes <= MAX_SEED_REPLY_BYTES);
++    let dir = || {
++        tempfile::Builder::new()
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir()
++    };
++    let prepared = dir()?;
++    let receiver = dir()?;
++    let root = donor.root.path().canonicalize()?;
++    let path = root.join("synthetic-profile.json");
++    let profile = br#"{"profile":{"name":"synthetic-e2d8"}}"#;
++    fs::write(&path, profile)?;
++    let init = Init {
++        backend: match kind {
++            BackendKind::Jsonl => Backend::Jsonl,
++            BackendKind::Sqlite => Backend::Sqlite,
++        },
++        config_root: root,
++        workspace: donor.workspace.path().canonicalize()?,
++        prepared_root: prepared.path().canonicalize()?,
++        receiver_root: receiver.path().canonicalize()?,
++        profile: Profile {
++            path,
++            file_sha256: Sha256::of_bytes(profile),
++            effective_sha256: Sha256::of_bytes(b"synthetic effective profile"),
++            role_path: vec![],
++            permission: PermissionMode::Normal,
++        },
++    };
++    let receipt = {
++        let service = StorageService::new(kind);
++        let source = service.fence_legacy_source_for_audit(generation, &snapshot)?;
++        let pin = source
++            .stage_session_bundle(&init.prepared_root)?
++            .save_prepared_receipt(&source, &init.prepared_root)?;
++        Sha256::new(pin)?
++    };
++    let basename = slot.file_name().unwrap().to_str().unwrap();
++    let saved = SavedBasename::try_from(basename.to_owned())?;
++    let control = slot
++        .parent()
++        .unwrap()
++        .join(format!(".{basename}.storage-control.json"));
++    let control_before = fs::read(&control)?;
++    let journal = kind.description_path(&slot);
++    let journal_pin = Sha256::of_bytes(&fs::read(&journal)?);
++    ensure!(fs::read_dir(&init.receiver_root)?.next().is_none());
++    let err = publish_exact_cutover(&init, &saved, id, &snapshot, generation, &receipt)
++        .expect_err("oversize first-append reserve must deny offline publication");
++    ensure!(
++        err.chain()
++            .any(|e| e.to_string() == "private anchored cutover exceeds reply budget"),
++        "unexpected cutoff: {err:#}"
++    );
++    ensure!(fs::read(&control)? == control_before);
++    ensure!(fs::read_dir(&init.receiver_root)?.next().is_none());
++    ensure!(Sha256::of_bytes(&fs::read(&journal)?) == journal_pin);
++    let ordinary = StorageService::new(kind);
++    let Res::Session { descriptor } = ordinary.execute(Req::Open { path: slot.clone() })? else {
++        anyhow::bail!("ordinary open missing after refusal")
++    };
++    ensure!(descriptor.local_path.as_ref() == Some(&slot) && descriptor.session == session);
++    let Res::Writer { lease, revision } = ordinary.execute(Req::AcquireWriter { session })? else {
++        anyhow::bail!("ordinary writer unavailable after refusal")
++    };
++    ensure!(lease.generation == generation && revision == snapshot.revision);
++    let Res::Resumed { state: resumed } = ordinary.execute(Req::Resume {
++        lease: lease.clone(),
++    })?
++    else {
++        anyhow::bail!("ordinary resume missing after refusal")
++    };
++    ensure!(resumed == genesis.seed, "stock donor contents changed");
++    ensure!(matches!(
++        ordinary.execute(Req::ReleaseWriter { lease })?,
++        Res::Done
++    ));
++    println!(
++        "donor_bytes={bytes} genesis_bytes={genesis_bytes} ordinary_rows=54; control, journal and receiver unchanged"
++    );
++    Ok(())
++}

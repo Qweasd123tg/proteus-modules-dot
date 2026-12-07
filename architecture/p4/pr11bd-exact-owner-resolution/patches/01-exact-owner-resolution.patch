@@ -1,0 +1,789 @@
+diff --git a/storage/session-storage/src/identity.rs b/storage/session-storage/src/identity.rs
+index 2c6d20f..afdb5b9 100644
+--- a/storage/session-storage/src/identity.rs
++++ b/storage/session-storage/src/identity.rs
+@@ -101,6 +101,23 @@ pub(crate) fn resolve_session_identity(session_dir: &Path) -> Result<ResolvedSes
+     })
+ }
+ 
++// Strict read-only variant for exact selection, including the workspace in
++// the physical identity (not merely the workspace encoded in the path).
++#[cfg(unix)]
++pub(crate) fn matches_saved_identity(
++    dir: &Path,
++    id: SessionId,
++    parent: Option<SessionId>,
++    workspace: &Path,
++) -> Result<bool> {
++    let path = metadata_path(dir);
++    let bytes = crate::io::bounded_read(&path, 256 * 1024)?;
++    let metadata = parse_read_metadata(&path, std::str::from_utf8(&bytes)?)?;
++    Ok(metadata.session_id == id
++        && metadata.parent_session_id == parent
++        && metadata.workspace_path == workspace)
++}
++
+ pub(crate) fn ensure_writable_identity(
+     session_dir: &Path,
+     session_id: SessionId,
+diff --git a/storage/session-storage/src/service/control.rs b/storage/session-storage/src/service/control.rs
+index 6f0070d..41e0ed6 100644
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
+ 
+ mod committed;
+ pub(super) use committed::LegacyOwnershipTransferred;
++#[cfg(unix)]
++pub(super) use committed::{CommittedOwner, exact_record};
+ #[cfg(all(test, unix))]
+-pub(super) use committed::{CommittedOwner, commit_owner, read_committed};
++pub(super) use committed::{commit_owner, read_committed};
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+diff --git a/storage/session-storage/src/service/control/committed.rs b/storage/session-storage/src/service/control/committed.rs
+index 0b1c038..092b5b9 100644
+--- a/storage/session-storage/src/service/control/committed.rs
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -44,6 +44,10 @@ pub(in crate::service) struct CommittedOwner {
+     pub receiver_base_sha256: String,
+     pub profile_path: PathBuf,
+     pub profile_sha256: String,
++    // Absent on pre-resolver test markers. A raw file hash is not a
++    // fingerprint of the effective profile after inheritance/defaults.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub effective_profile_sha256: Option<String>,
+     pub role_path: Vec<String>,
+     pub permission: PermissionMode,
+     pub workspace: PathBuf,
+@@ -61,7 +65,33 @@ pub(in crate::service) fn read_committed(dir: &Path) -> Result<Option<CommittedO
+     Ok(control.ownership.map(|Ownership::Committed(owner)| owner))
+ }
+ 
+-#[cfg(all(test, unix))]
++// Caller holds the normal physical slot lock. No create-on-read defaults.
++#[cfg(unix)]
++pub(in crate::service) fn exact_record(
++    dir: &Path,
++    incarnation: Option<Uuid>,
++) -> Result<Option<CommittedOwner>> {
++    use std::os::unix::fs::MetadataExt;
++    let ledger = std::fs::symlink_metadata(path(dir)?)?;
++    ensure!(
++        ledger.is_file() && ledger.nlink() == 1,
++        "stock control is not a single-link regular file"
++    );
++    let control = read_physical(dir)?;
++    ensure!(
++        !control.generation.is_nil()
++            && !control.deleted
++            && control.incarnation == incarnation
++            && control.deletes.is_empty(),
++        "stock control is not the selected live incarnation"
++    );
++    if let Some(Ownership::Committed(owner)) = &control.ownership {
++        check_source(dir, &control, owner)?;
++    }
++    Ok(control.ownership.map(|Ownership::Committed(owner)| owner))
++}
++
++#[cfg(unix)]
+ fn check_source(dir: &Path, control: &Control, owner: &CommittedOwner) -> Result<()> {
+     let key = locator::parse(&owner.donor)?;
+     ensure!(
+diff --git a/storage/session-storage/src/service/handoff.rs b/storage/session-storage/src/service/handoff.rs
+index 2a35bf7..c71b76c 100644
+--- a/storage/session-storage/src/service/handoff.rs
++++ b/storage/session-storage/src/service/handoff.rs
+@@ -8,6 +8,8 @@ mod audit;
+ mod base;
+ #[cfg(unix)]
+ mod bundle;
++#[cfg(unix)]
++pub(crate) mod owner_resolution;
+ mod receipt;
+ 
+ /// Stable coordinates observed while acquiring this exact slot. A temporary
+diff --git a/storage/session-storage/src/service/handoff/audit/tests.rs b/storage/session-storage/src/service/handoff/audit/tests.rs
+index bfc2485..140e156 100644
+--- a/storage/session-storage/src/service/handoff/audit/tests.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests.rs
+@@ -1,3 +1,5 @@
++mod bd_legacy;
++
+ use crate::{
+     BackendKind, StorageService,
+     service::handoff::{
+@@ -764,12 +766,24 @@ fn stock_metadata_cas_invalidates_prepared_handoff_even_when_journal_and_value_m
+ 
+ #[test]
+ fn prepared_handoff_holds_stock_and_new_writer_then_reopens_unchanged_zero_tip() {
+-    check_writer_handoff(false);
++    check_writer_handoff(HandoffCase::Prepared);
+ }
+ 
+ #[test]
+ fn committed_handoff_reopens_exact_receiving_tip_and_retires_only_source_writer() {
+-    check_writer_handoff(true);
++    check_writer_handoff(HandoffCase::CommittedFileOnly);
++}
++
++#[test]
++fn exact_owner_resolution_matches_selected_profile_and_leaves_sibling_legacy() {
++    check_writer_handoff(HandoffCase::CommittedWithProfile);
++}
++
++#[derive(Clone, Copy)]
++enum HandoffCase {
++    Prepared,
++    CommittedFileOnly,
++    CommittedWithProfile,
+ }
+ 
+ // Local strict deserialization of the old wire shape, not a run of an old binary.
+@@ -788,8 +802,9 @@ fn pre_handoff_control_read(bytes: &[u8]) -> serde_json::Result<()> {
+     serde_json::from_slice::<LegacyControl>(bytes).map(drop)
+ }
+ 
+-fn check_writer_handoff(commit: bool) {
++fn check_writer_handoff(case: HandoffCase) {
+     use crate::service::control::{self, LegacyOwnershipTransferred};
++    use crate::service::handoff::owner_resolution::{ExactOwner, OwnerProfile};
+     use proteus_contracts::domain::{PermissionMode, new_session_id};
+     use record_store::sqlite_conversation::{Boundary, ExpectedTip, SqliteConversationWriter};
+     use std::fs::TryLockError;
+@@ -900,18 +915,40 @@ fn check_writer_handoff(commit: bool) {
+         let journal_before = fs::read(&journal).unwrap();
+         assert!(!journal_before.is_empty());
+ 
+-        // A private fixture for the previously loaded profile, not a Core loader.
+-        let bytes = br#"{"permission_mode":"normal","role_path":["primary"]}"#;
+-        let profile = donor
+-            .root
+-            .path()
+-            .canonicalize()
+-            .unwrap()
+-            .join("synthetic-profile.json");
++        // Private fixture inputs. All selection evidence is supplied independently
++        // of the handoff record; this is not the application profile loader.
++        let config_root = donor.root.path().canonicalize().unwrap();
++        let bytes = br#"{"permission_mode":"normal","role_path":["primary","assistant"]}"#;
++        let profile = config_root.join("synthetic-profile.json");
+         fs::write(&profile, bytes).unwrap();
+         let sha = crate::io::sha256_hex(bytes);
+-        let role = vec![String::from("primary")];
++        let role = vec![String::from("primary"), String::from("assistant")];
++        let effective_sha = crate::io::sha256_hex(b"fixture: effective selected configuration");
++        let selected = OwnerProfile {
++            path: &profile,
++            file_sha256: &sha,
++            effective_sha256: &effective_sha,
++            role_path: &role,
++            permission: PermissionMode::Normal,
++        };
+         let workspace = donor.descriptor.workspace_path.canonicalize().unwrap();
++        let lookup = |locator: &_, selection: &OwnerProfile<'_>| {
++            StorageService::new(kind).resolve_exact_owner(
++                &config_root,
++                &workspace,
++                locator,
++                selection,
++                &dir,
++                &root,
++            )
++        };
++        // An exact stock slot with no marker stays stock even before there
++        // are prepared files. Looking it up must not create or modify a ledger.
++        assert!(matches!(
++            lookup(&session, &selected).unwrap(),
++            ExactOwner::Legacy
++        ));
++        assert_eq!(fs::read(ledger(slot)).unwrap(), old_before);
+ 
+         let (pin, base, audit) = {
+             let source = StorageService::new(kind)
+@@ -948,15 +985,27 @@ fn check_writer_handoff(commit: bool) {
+                     .join(binding.scope.to_string())
+                     .join(binding.log_id.to_string()),
+             );
+-            if commit {
+-                armed
++            match case {
++                HandoffCase::Prepared => (),
++                HandoffCase::CommittedFileOnly => armed
+                     .commit_test_owner(&profile, &workspace, &role, PermissionMode::Normal, &sha)
+-                    .unwrap();
++                    .unwrap(),
++                HandoffCase::CommittedWithProfile => armed
++                    .commit_test_owner_with_profile(
++                        &profile,
++                        &workspace,
++                        &role,
++                        PermissionMode::Normal,
++                        &sha,
++                        &effective_sha,
++                    )
++                    .unwrap(),
+             }
+             binding
+         };
+         // Reopen from the persisted owner, checked first against the independent
+         // fixture expectations. No live producer/guard/writer is retained.
++        let commit = !matches!(case, HandoffCase::Prepared);
+         let (open_root, open_binding) = if commit {
+             let owner = control::read_committed(slot)
+                 .unwrap()
+@@ -983,6 +1032,46 @@ fn check_writer_handoff(commit: bool) {
+             assert_eq!(from_owner, binding);
+             assert_eq!(owner.receiver_root, root);
+             let marked = fs::read(ledger(slot)).unwrap();
++            if matches!(case, HandoffCase::CommittedWithProfile) {
++                assert!(matches!(
++                    lookup(&session, &selected).unwrap(),
++                    ExactOwner::CommittedGenesis
++                ));
++                // A second legitimate selection, deliberately byte-identical:
++                // matching content alone must not authorize a different profile.
++                let other_path = config_root.join("second-synthetic-profile.json");
++                fs::write(&other_path, bytes).unwrap();
++                let other_profile = OwnerProfile {
++                    path: &other_path,
++                    ..selected
++                };
++                assert!(lookup(&session, &other_profile).is_err());
++                // Same original profile on disk, different effective configuration.
++                let other_sha =
++                    crate::io::sha256_hex(b"fixture: alternate effective configuration");
++                let other_effective = OwnerProfile {
++                    effective_sha256: &other_sha,
++                    ..selected
++                };
++                assert!(lookup(&session, &other_effective).is_err());
++                // A parent role is not the selected child; a normal selection
++                // likewise says nothing about an independently selected plan mode.
++                let parent_role = OwnerProfile {
++                    role_path: &role[..1],
++                    ..selected
++                };
++                assert!(lookup(&session, &parent_role).is_err());
++                let plan_mode = OwnerProfile {
++                    permission: PermissionMode::Plan,
++                    ..selected
++                };
++                assert!(lookup(&session, &plan_mode).is_err());
++            } else {
++                // BC's original record has no evidence for the effective
++                // configuration. It stays retired, never an ordinary fallback.
++                assert!(lookup(&session, &selected).is_err());
++            }
++            assert_eq!(fs::read(ledger(slot)).unwrap(), marked);
+             assert!(
+                 pre_handoff_control_read(&marked)
+                     .unwrap_err()
+@@ -999,7 +1088,11 @@ fn check_writer_handoff(commit: bool) {
+         } else {
+             assert_eq!(fs::read(ledger(slot)).unwrap(), old_before);
+             assert!(control::read_committed(slot).unwrap().is_none());
+-            (root, binding)
++            assert!(matches!(
++                lookup(&session, &selected).unwrap(),
++                ExactOwner::Legacy
++            ));
++            (root.clone(), binding)
+         };
+         let new_writer = SqliteConversationWriter::open_quiescent(
+             &open_root,
+@@ -1012,6 +1105,10 @@ fn check_writer_handoff(commit: bool) {
+         .unwrap();
+         drop(new_writer);
+         let stock = StorageService::new(kind);
++        assert!(matches!(
++            lookup(&sibling.session, &selected).unwrap(),
++            ExactOwner::Legacy
++        ));
+         assert_eq!(fs::read(ledger(sibling_slot)).unwrap(), sibling_before);
+         assert!(control::read_committed(sibling_slot).unwrap().is_none());
+         let Res::Writer {
+diff --git a/storage/session-storage/src/service/handoff/audit/tests/bd_legacy.rs b/storage/session-storage/src/service/handoff/audit/tests/bd_legacy.rs
+new file mode 100644
+index 0000000..ba25565
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/audit/tests/bd_legacy.rs
+@@ -0,0 +1,184 @@
++//! Export a synthetic pair to the pinned, independently built stock worker.
++//! No locator or destination is accepted from the caller. The controller owns
++//! the private TMPDIR and removes the entire fixture after its probes.
++use super::{BackendKind, Fixture, Req, Res, StorageService, fs};
++use proteus_contracts::{
++    contracts::session_storage::{SessionLocator, StorageSessionDescriptor},
++    domain::{PermissionMode, new_session_id},
++};
++use serde::Serialize;
++use std::{env, os::unix::fs::PermissionsExt, path::PathBuf};
++
++#[derive(Serialize)]
++struct Slot {
++    session: SessionLocator,
++    session_dir: PathBuf,
++}
++
++impl From<&StorageSessionDescriptor> for Slot {
++    fn from(row: &StorageSessionDescriptor) -> Self {
++        Self {
++            session: row.session.clone(),
++            session_dir: row.local_path.as_ref().unwrap().canonicalize().unwrap(),
++        }
++    }
++}
++
++#[derive(Serialize)]
++struct StockFixture {
++    schema: u8,
++    backend: BackendKind,
++    config_root: PathBuf,
++    workspace_path: PathBuf,
++    role_path: Vec<String>,
++    retired: Slot,
++    sibling: Slot,
++}
++
++#[test]
++#[ignore = "private fixture producer for the separate stock binary compatibility test"]
++fn committed_stock_rows_for_old_worker() {
++    assert_eq!(env::var("PROTEUS_BD_EXPORT").as_deref(), Ok("1"));
++    let kind = match env::var("PROTEUS_BD_BACKEND").as_deref() {
++        Ok("jsonl") => BackendKind::Jsonl,
++        Ok("sqlite") => BackendKind::Sqlite,
++        _ => panic!("an explicit synthetic backend is required"),
++    };
++    let temp = PathBuf::from(env::var_os("TMPDIR").expect("dedicated private TMPDIR required"));
++    assert_eq!(temp.canonicalize().unwrap(), temp);
++    assert!(fs::symlink_metadata(&temp).unwrap().is_dir());
++    assert_eq!(
++        fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
++        0o700
++    );
++
++    let mut donor = Fixture::new(kind);
++    let workspace = donor.workspace.path().canonicalize().unwrap();
++    let config = donor.root.path().canonicalize().unwrap();
++    assert_eq!(workspace.parent(), Some(temp.as_path()));
++    assert_eq!(config.parent(), Some(temp.as_path()));
++    assert_eq!(donor.descriptor.workspace_path, workspace);
++    donor.append(vec![crate::tests::text("synthetic legacy history")]);
++    let Res::Snapshot { snapshot } = donor
++        .service
++        .execute(Req::OpenSnapshot {
++            session: donor.descriptor.session.clone(),
++        })
++        .unwrap()
++    else {
++        panic!("stock snapshot missing")
++    };
++    assert_eq!(snapshot.revision.history_revision, 1);
++    assert_eq!(
++        donor
++            .service
++            .execute(Req::ReleaseSnapshot {
++                snapshot: snapshot.clone()
++            })
++            .unwrap(),
++        Res::Done
++    );
++    let generation = donor.lease.generation;
++    assert_eq!(
++        donor
++            .service
++            .execute(Req::ReleaseWriter { lease: donor.lease })
++            .unwrap(),
++        Res::Done
++    );
++
++    let Res::Session {
++        descriptor: sibling,
++    } = donor
++        .service
++        .execute(Req::Create {
++            config_root: config.clone(),
++            workspace_path: workspace.clone(),
++            session_id: new_session_id(),
++            parent_session_id: None,
++        })
++        .unwrap()
++    else {
++        panic!("stock sibling missing")
++    };
++    let Res::Writer { lease, .. } = donor
++        .service
++        .execute(Req::AcquireWriter {
++            session: sibling.session.clone(),
++        })
++        .unwrap()
++    else {
++        panic!("stock sibling not materialized")
++    };
++    assert_eq!(
++        donor.service.execute(Req::ReleaseWriter { lease }).unwrap(),
++        Res::Done
++    );
++    drop(donor.service);
++
++    // Capture the independent oracle BEFORE the marker exists, from the
++    // returned stock descriptors, never from the receiving writer or ledger.
++    let oracle = StockFixture {
++        schema: 1,
++        backend: kind,
++        config_root: config,
++        workspace_path: workspace,
++        role_path: vec!["primary".into()],
++        retired: Slot::from(&donor.descriptor),
++        sibling: Slot::from(&sibling),
++    };
++    assert_ne!(
++        oracle.retired.session.session_id,
++        oracle.sibling.session.session_id
++    );
++    assert_ne!(oracle.retired.session_dir, oracle.sibling.session_dir);
++    assert_eq!(
++        oracle.retired.session_dir.parent(),
++        oracle.sibling.session_dir.parent()
++    );
++    let encoded = serde_json::to_string(&oracle).unwrap();
++    let oracle_pin = crate::io::sha256_hex(encoded.as_bytes());
++
++    let private = || {
++        tempfile::Builder::new()
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir_in(&temp)
++            .unwrap()
++    };
++    let prepared = private();
++    let receiver = private();
++    let receipt = {
++        let source = StorageService::new(kind)
++            .fence_legacy_source_for_audit(generation, &snapshot)
++            .unwrap();
++        source
++            .stage_session_bundle(prepared.path())
++            .unwrap()
++            .save_prepared_receipt(&source, prepared.path())
++            .unwrap()
++    };
++    let profile = oracle.config_root.join("synthetic-profile.json");
++    let bytes = br#"{"permission_mode":"normal","role_path":["primary"]}"#;
++    fs::write(&profile, bytes).unwrap();
++    {
++        let source = StorageService::new(kind)
++            .fence_legacy_source(generation, &snapshot)
++            .unwrap();
++        let verified = source
++            .verify_prepared_handoff(prepared.path(), &receipt)
++            .unwrap();
++        let armed = verified.stage_receiving_writer(receiver.path()).unwrap();
++        armed
++            .commit_test_owner(
++                &profile,
++                &oracle.workspace_path,
++                &oracle.role_path,
++                PermissionMode::Normal,
++                &crate::io::sha256_hex(bytes),
++            )
++            .unwrap();
++    }
++    // The controller, not this process, will exercise both locators after exit.
++    let _kept = (donor.root.keep(), donor.workspace.keep(), receiver.keep());
++    println!("\nBD_OLD_FIXTURE_JSON={encoded}\nBD_OLD_FIXTURE_SHA256={oracle_pin}");
++}
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt.rs b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+index 2ad85c4..98ff5f6 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt.rs
+@@ -107,6 +107,27 @@ impl PreparedSessionBundle {
+         Self::read_prepared_pins(destination, expected_sha256)?.open(destination)
+     }
+ 
++    /// The recorded pin comes from the live stock Control, not from the directory.
++    pub(in super::super) fn verify_owner_parts(
++        dir: &Path,
++        owner: &crate::service::control::CommittedOwner,
++    ) -> Result<()> {
++        let pins = Self::read_prepared_pins(dir, &owner.receipt_sha256)?;
++        let origin = FencedOrigin {
++            session: owner.donor.clone(),
++            generation: owner.donor_generation,
++            revision: owner.donor_revision,
++            content_sha256: owner.donor_content_sha256.clone(),
++        };
++        ensure!(
++            pins.base.seal_for_origin(&origin)? == owner.receiver_base_sha256
++                && pins.audit.seal_for_origin(&origin)? == owner.ordered_audit_sha256,
++            "prepared files are not the recorded donor and base"
++        );
++        drop(pins.base.open(dir)?);
++        pins.audit.verify(dir)
++    }
++
+     // Parse only after validating the independent digest. Both the cold reader
+     // and the fenced recheck derive identical role-specific pins.
+     fn read_prepared_pins(destination: &Path, expected_sha256: &str) -> Result<Self> {
+diff --git a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+index 460333e..80059df 100644
+--- a/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
++++ b/storage/session-storage/src/service/handoff/bundle/receipt/fenced/receiver/commit.rs
+@@ -26,6 +26,43 @@ impl FencedReceivingWriter<'_> {
+         role_path: &[String],
+         mode: PermissionMode,
+         profile_sha256: &str,
++    ) -> Result<()> {
++        self.commit_selected(profile, workspace, role_path, mode, profile_sha256, None)
++    }
++
++    // The effective selection digest is supplied independently by the trusted
++    // selector; this module cannot compute an AppConfig fingerprint.
++    pub(in crate::service::handoff) fn commit_test_owner_with_profile(
++        &self,
++        profile: &Path,
++        workspace: &Path,
++        role_path: &[String],
++        mode: PermissionMode,
++        profile_sha256: &str,
++        effective_sha256: &str,
++    ) -> Result<()> {
++        ensure!(
++            super::super::super::is_digest(effective_sha256),
++            "invalid effective profile digest"
++        );
++        self.commit_selected(
++            profile,
++            workspace,
++            role_path,
++            mode,
++            profile_sha256,
++            Some(effective_sha256),
++        )
++    }
++
++    fn commit_selected(
++        &self,
++        profile: &Path,
++        workspace: &Path,
++        role_path: &[String],
++        mode: PermissionMode,
++        profile_sha256: &str,
++        effective_sha256: Option<&str>,
+     ) -> Result<()> {
+         let donor = &self._prepared;
+         let key = locator::parse(donor.session())?;
+@@ -84,6 +121,7 @@ impl FencedReceivingWriter<'_> {
+             receiver_base_sha256: binding.base_seal_sha256.clone(),
+             profile_path: profile.to_path_buf(),
+             profile_sha256: profile_sha256.to_owned(),
++            effective_profile_sha256: effective_sha256.map(str::to_owned),
+             role_path: observed.role_path,
+             permission: observed.permission_mode,
+             workspace: key.workspace,
+diff --git a/storage/session-storage/src/service/handoff/owner_resolution.rs b/storage/session-storage/src/service/handoff/owner_resolution.rs
+new file mode 100644
+index 0000000..fc0ede5
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/owner_resolution.rs
+@@ -0,0 +1,185 @@
++//! Private observation for an already selected stock session. Not a route,
++//! write grant, or proof that either writer remains quiescent after return.
++use super::{bundle::PreparedSessionBundle, *};
++use proteus_contracts::domain::PermissionMode;
++use record_store::sqlite_conversation::{
++    Boundary, ConversationBinding, ExpectedTip, SqliteConversationWriter,
++};
++use std::{
++    fs,
++    os::unix::fs::{MetadataExt, PermissionsExt},
++};
++
++pub(crate) struct OwnerProfile<'a> {
++    pub path: &'a Path,
++    pub file_sha256: &'a str,
++    pub effective_sha256: &'a str,
++    pub role_path: &'a [String],
++    pub permission: PermissionMode,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum ExactOwner {
++    Legacy,
++    CommittedGenesis,
++}
++
++fn canonical_dir(path: &Path) -> Result<()> {
++    ensure!(
++        path.is_absolute() && fs::symlink_metadata(path)?.is_dir() && path.canonicalize()? == path,
++        "selected directory is not canonical"
++    );
++    Ok(())
++}
++fn private_dir(path: &Path) -> Result<()> {
++    canonical_dir(path)?;
++    ensure!(
++        fs::symlink_metadata(path)?.permissions().mode() & 0o077 == 0,
++        "selected component root is not private"
++    );
++    Ok(())
++}
++fn regular(path: &Path) -> Result<()> {
++    let m = fs::symlink_metadata(path)?;
++    ensure!(
++        m.is_file() && m.nlink() == 1,
++        "selected file is not single-link regular"
++    );
++    Ok(())
++}
++
++impl StorageService {
++    /// All coordinates are supplied by the trusted component configuration:
++    /// never forward request paths or search the catalog for a replacement.
++    pub(crate) fn resolve_exact_owner(
++        &self,
++        config_root: &Path,
++        workspace: &Path,
++        session: &SessionLocator,
++        profile: &OwnerProfile<'_>,
++        prepared_root: &Path,
++        receiver_root: &Path,
++    ) -> Result<ExactOwner> {
++        canonical_dir(config_root)?;
++        canonical_dir(workspace)?;
++        let slot = config_root
++            .join("sessions")
++            .join(workspace_dir::encode_workspace_path(workspace)?)
++            .join(identity::short_session_directory_name(session.session_id));
++        canonical_dir(&slot)?;
++        let key = locator::parse(session)?;
++        ensure!(
++            key.workspace == workspace && key.path == slot,
++            "locator is outside the configured stock slot"
++        );
++        ensure!(
++            locator::make(
++                &slot,
++                workspace,
++                session.session_id,
++                key.parent_session_id,
++                key.incarnation
++            )? == *session,
++            "noncanonical exact locator"
++        );
++
++        regular(&record_store::ownership_path(&slot)?)?;
++        let _stock_lock = SessionWriteOwnership::acquire_slot(&slot)?;
++        regular(&slot.join("session.json"))?;
++        super::super::sessions::check_selected_format(self.kind, &slot)?;
++        ensure!(
++            identity::matches_saved_identity(
++                &slot,
++                session.session_id,
++                key.parent_session_id,
++                workspace
++            )?,
++            "stock physical identity differs from the exact locator"
++        );
++        let journal = self.kind.description_path(&slot);
++        let Some(owner) = control::exact_record(&slot, key.incarnation)? else {
++            // Stock slots can exist with session metadata and no journal
++            // until their first append. Preserve that ordinary exact case.
++            match fs::symlink_metadata(&journal) {
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++                Err(e) => return Err(e.into()),
++                Ok(_) => regular(&journal)?,
++            }
++            return Ok(ExactOwner::Legacy);
++        };
++        regular(&journal)?;
++        ensure!(
++            owner.donor == *session
++                && owner.workspace == workspace
++                && owner.profile_path == profile.path
++                && owner.profile_sha256 == profile.file_sha256
++                && owner.effective_profile_sha256.as_deref() == Some(profile.effective_sha256)
++                && owner.role_path == profile.role_path
++                && !profile.role_path.is_empty()
++                && profile.role_path.iter().all(|role| !role.is_empty())
++                && owner.permission == profile.permission,
++            "owner does not match effective selected profile, roles or mode"
++        );
++        ensure!(
++            profile.effective_sha256.len() == 64
++                && profile
++                    .effective_sha256
++                    .bytes()
++                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
++            "invalid effective profile fingerprint"
++        );
++        ensure!(
++            profile.path.is_absolute() && profile.path.canonicalize()? == profile.path,
++            "noncanonical profile path"
++        );
++        regular(profile.path)?;
++        ensure!(
++            crate::io::sha256_matches(
++                &crate::io::bounded_read(profile.path, 64 * 1024)?,
++                profile.file_sha256
++            ),
++            "selected profile file changed"
++        );
++        ensure!(
++            owner.receiver_root == receiver_root,
++            "foreign receiving directory"
++        );
++        private_dir(prepared_root)?;
++        private_dir(receiver_root)?;
++        for (a, b) in [
++            (&*slot, prepared_root),
++            (&*slot, receiver_root),
++            (prepared_root, receiver_root),
++        ] {
++            ensure!(
++                !a.starts_with(b) && !b.starts_with(a),
++                "ownership directories overlap"
++            );
++        }
++        PreparedSessionBundle::verify_owner_parts(prepared_root, &owner)?;
++        ensure!(
++            owner.receiver_base_revision == owner.donor_revision.history_revision,
++            "receiver revision differs from donor"
++        );
++        let binding = ConversationBinding {
++            scope: owner.receiver_scope,
++            log_id: owner.receiver_log,
++            generation: owner.receiver_generation,
++            session_id: session.session_id,
++            base_history_revision: owner.receiver_base_revision,
++            base_seal_sha256: owner.receiver_base_sha256,
++        };
++        // This version proves exactly the committed genesis. A progressed tip is
++        // not interpreted as legacy and must be resolved by a later consumer.
++        let tip = ExpectedTip {
++            boundary: Boundary {
++                sequence: 0,
++                history_revision: binding.base_history_revision,
++            },
++            terminal: None,
++        };
++        let _receiver_lock =
++            SqliteConversationWriter::open_quiescent(receiver_root, &binding, tip)?;
++        Ok(ExactOwner::CommittedGenesis)
++    }
++}
+diff --git a/storage/session-storage/src/service/sessions.rs b/storage/session-storage/src/service/sessions.rs
+index d68ee4a..ea536a7 100644
+--- a/storage/session-storage/src/service/sessions.rs
++++ b/storage/session-storage/src/service/sessions.rs
+@@ -7,7 +7,7 @@ fn milliseconds(time: SystemTime) -> i64 {
+         .unwrap_or(0)
+ }
+ 
+-fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
++pub(super) fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
+     let other = match kind {
+         BackendKind::Jsonl => BackendKind::Sqlite,
+         BackendKind::Sqlite => BackendKind::Jsonl,

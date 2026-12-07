@@ -1,0 +1,893 @@
+diff --git a/crates/proteus-core/src/local_aggregate_lab/provider.rs b/crates/proteus-core/src/local_aggregate_lab/provider.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4162b02f7c17cab93670bbf04ff6c7f2bd403421
+--- /dev/null
++++ b/crates/proteus-core/src/local_aggregate_lab/provider.rs
+@@ -0,0 +1,308 @@
++//! Two deterministic child implementations; neither can receive a store binding.
++#[cfg(feature = "local-aggregate-lab-pinned-fixtures")]
++mod installed;
++
++use std::{path::Path, sync::Arc};
++
++use anyhow::{Context, Result, ensure};
++use clap::ValueEnum;
++use proteus_contracts::{
++    aggregate_lab::{
++        AUTHORITY, AggregateBatch, CONTRACT_VERSION, FEATURE, METHOD, MODULE_ID, SLOT,
++    },
++    contracts::{ProcessComponentExportInitialize, ProcessComponentExportManifest},
++    record_store::AggregateResult,
++};
++use proteus_kernel::ExecutionScope;
++use proteus_module_protocol::{
++    ProcessComponentBinding, ProcessExportBinding, v3::NoAsyncHostRequests,
++};
++use proteus_module_sdk::{Export, hosts::HostBridge};
++use serde_json::{Value, json};
++
++use crate::process_adapters::{
++    ProcessComponentConfig, ProcessComponentLauncher, ProcessExportClient,
++};
++
++#[derive(Clone, Copy, ValueEnum)]
++pub(super) enum Implementation {
++    Fold,
++    Sorted,
++}
++
++impl Implementation {
++    const fn child_argument(self) -> &'static str {
++        match self {
++            Self::Fold => "--internal-aggregate-fold",
++            Self::Sorted => "--internal-aggregate-sorted",
++        }
++    }
++
++    pub(super) fn from_child_argument(value: &std::ffi::OsStr) -> Option<Self> {
++        [Self::Fold, Self::Sorted]
++            .into_iter()
++            .find(|implementation| value == implementation.child_argument())
++    }
++}
++
++struct AggregateExport(Implementation);
++
++pub(super) fn serve(implementation: Implementation) -> Result<()> {
++    proteus_module_sdk::run_local_aggregate(move |export: ProcessComponentExportInitialize| {
++        ensure!(
++            export
++                .module_config
++                .as_object()
++                .is_some_and(|config| config.is_empty()),
++            "aggregate worker accepts no configuration"
++        );
++        Ok(Box::new(AggregateExport(implementation)))
++    })
++}
++
++impl Export for AggregateExport {
++    fn manifest(&self) -> ProcessComponentExportManifest {
++        ProcessComponentExportManifest {
++            slot: SLOT.into(),
++            module_id: MODULE_ID.into(),
++            contract_version: CONTRACT_VERSION.into(),
++            composition: AUTHORITY.composition,
++            module_features: vec![FEATURE.into()],
++            config_schema: None,
++        }
++    }
++
++    fn invoke(&self, method: &str, params: Value, _host: &HostBridge) -> Result<Value> {
++        ensure!(method == METHOD, "unsupported aggregate method");
++        let mut batch: AggregateBatch = serde_json::from_value(params)?;
++        batch.validate()?;
++        let count = batch.values.len() as u32;
++        let (sum, min, max) = match self.0 {
++            Implementation::Fold => batch
++                .values
++                .iter()
++                .fold((0_i64, i32::MAX, i32::MIN), |(sum, min, max), &value| {
++                    (sum + i64::from(value), min.min(value), max.max(value))
++                }),
++            Implementation::Sorted => {
++                batch.values.sort_unstable();
++                let sum = batch
++                    .values
++                    .chunk_by(|left, right| left == right)
++                    .map(|group| i64::from(group[0]) * group.len() as i64)
++                    .sum();
++                (sum, batch.values[0], batch.values[batch.values.len() - 1])
++            }
++        };
++        Ok(serde_json::to_value(AggregateResult {
++            count,
++            sum,
++            min,
++            max,
++        })?)
++    }
++}
++
++pub(super) async fn invoke(
++    implementation: Implementation,
++    batch: AggregateBatch,
++    scope: &ExecutionScope,
++    store_root: &Path,
++) -> Result<AggregateResult> {
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute setup"
++    );
++    let executable = std::env::current_exe()?.canonicalize()?;
++    ensure!(
++        !executable.starts_with(store_root),
++        "worker executable must not live inside the store root"
++    );
++
++    // Fixed host-owned scratch, independent of invocation cwd, TMPDIR, and store.
++    let scratch = tempfile::tempdir_in("/tmp").context("create isolated compute scratch")?;
++    std::fs::set_permissions(scratch.path(), super::private_permissions())?;
++    let cwd = scratch.path().canonicalize()?;
++    ensure!(
++        !cwd.starts_with(store_root) && !store_root.starts_with(&cwd),
++        "compute scratch must be separate from the store root"
++    );
++    #[cfg(feature = "local-aggregate-lab-pinned-fixtures")]
++    let (executable, args) = (
++        installed::stage(implementation, &executable, &cwd)?,
++        &[] as &[&str],
++    );
++    #[cfg(not(feature = "local-aggregate-lab-pinned-fixtures"))]
++    let args = &[implementation.child_argument()];
++    let executable = executable
++        .to_str()
++        .context("compute executable path must be UTF-8")?;
++    let config: ProcessComponentConfig = serde_json::from_value(json!({
++        "command": executable, "args": args,
++        "env": {"PATH": ""},
++        "handshake_timeout_ms": 3000,
++        "exports": {(SLOT):{(MODULE_ID):{"timeout_ms":3000}}},
++    }))?;
++    invoke_process(config, &cwd, batch, scope).await
++}
++
++async fn invoke_process(
++    config: ProcessComponentConfig,
++    cwd: &Path,
++    batch: AggregateBatch,
++    scope: &ExecutionScope,
++) -> Result<AggregateResult> {
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute handshake"
++    );
++    config.validate_for("local-aggregate", "private aggregate launcher")?;
++    let export = ProcessExportBinding::new(SLOT, MODULE_ID, CONTRACT_VERSION, json!({}))?;
++    let binding = ProcessComponentBinding::new("local-aggregate", [export], &[AUTHORITY])?;
++    let launcher = ProcessComponentLauncher::new(config, binding)?;
++    let client = ProcessExportClient::connect(
++        SLOT,
++        CONTRACT_VERSION,
++        launcher.export(SLOT, MODULE_ID)?,
++        cwd,
++        3000,
++    )?;
++    // A signal may have arrived during the synchronous handshake. Do not
++    // submit the computation after a cancellation already seen by the owner.
++    ensure!(
++        !scope.cancellation.is_cancelled(),
++        "canceled before compute dispatch"
++    );
++    let count = batch.values.len() as u32;
++    let result: AggregateResult = client
++        .invoke_with_dispatcher_and_cancellation(
++            METHOD,
++            batch,
++            Arc::new(NoAsyncHostRequests),
++            &scope.cancellation,
++        )
++        .await?;
++    ensure!(
++        result.count == count,
++        "aggregate result count differs from admitted input"
++    );
++    Ok(result)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{path::PathBuf, time::Duration};
++
++    use proteus_contracts::domain::ExecutionId;
++    use proteus_kernel::CancellationToken;
++    use uuid::Uuid;
++
++    use super::*;
++    use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
++
++    fn fixture(mode: &str, invocation_timeout_ms: u64) -> ProcessComponentConfig {
++        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
++            .join("tests/fixtures/local_aggregate_cancel_worker.py");
++        serde_json::from_value(json!({
++            "command":"python3",
++            "args":[script,mode],
++            "handshake_timeout_ms":4000,
++            "exports":{(SLOT):{(MODULE_ID):{"timeout_ms":invocation_timeout_ms}}},
++        }))
++        .unwrap()
++    }
++
++    fn scope() -> ExecutionScope {
++        ExecutionScope::new(
++            ExecutionId::from_uuid(Uuid::new_v4()),
++            CancellationToken::new(),
++        )
++    }
++
++    fn batch() -> AggregateBatch {
++        AggregateBatch {
++            values: vec![5, -4, 10, 0],
++        }
++    }
++
++    async fn witness(root: &Path, name: &str) -> Result<String> {
++        let path = root.join(name);
++        tokio::time::timeout(Duration::from_secs(4), async {
++            loop {
++                match std::fs::read_to_string(&path) {
++                    Ok(contents) => return Ok(contents),
++                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                        tokio::time::sleep(Duration::from_millis(4)).await;
++                    }
++                    Err(error) => return Err(error.into()),
++                }
++            }
++        })
++        .await
++        .with_context(|| format!("aggregate worker did not provide witness {name}"))?
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn cancellation_before_and_during_handshake_never_dispatches() -> Result<()> {
++        let workspace = tempfile::tempdir()?;
++        let canceled = scope();
++        canceled.cancellation.cancel();
++        let error = invoke_process(
++            fixture("ordinary", 3000),
++            workspace.path(),
++            batch(),
++            &canceled,
++        )
++        .await
++        .unwrap_err();
++        assert!(
++            error.to_string().contains("before compute handshake"),
++            "{error:#}"
++        );
++        assert!(!workspace.path().join("handshake").exists());
++        let root = workspace.path().to_owned();
++        let pending = scope();
++        let token = pending.cancellation.clone();
++        let call = tokio::spawn(async move {
++            invoke_process(fixture("hold-handshake", 3000), &root, batch(), &pending).await
++        });
++        assert!(!witness(workspace.path(), "handshake").await?.is_empty());
++        token.cancel();
++        std::fs::write(workspace.path().join("release"), b"resume handshake")?;
++        let error = call.await?.unwrap_err();
++        assert!(
++            error.to_string().contains("before compute dispatch"),
++            "{error:#}"
++        );
++        assert!(!workspace.path().join("dispatch").exists());
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn dispatched_aggregate_observes_targeted_cancel_and_deadline() -> Result<()> {
++        for (cause, expected) in [
++            ("user", ProcessInvocationFailure::Canceled),
++            ("timeout", ProcessInvocationFailure::TimedOut),
++        ] {
++            let workspace = tempfile::tempdir()?;
++            let root = workspace.path().to_owned();
++            let pending = scope();
++            let token = pending.cancellation.clone();
++            let call = tokio::spawn(async move {
++                invoke_process(fixture("ordinary", 1500), &root, batch(), &pending).await
++            });
++            let invocation_id = witness(workspace.path(), "dispatch").await?;
++            assert!(!invocation_id.is_empty());
++            if cause == "user" {
++                token.cancel();
++            }
++            assert_eq!(witness(workspace.path(), "cancellation").await?, cause);
++            let error = call.await?.unwrap_err();
++            let terminal = error
++                .downcast_ref::<ProcessInvocationError>()
++                .unwrap_or_else(|| panic!("expected classified terminal for {cause}: {error:#}"));
++            assert_eq!(terminal.failure(), &expected);
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/proteus-core/src/local_aggregate_lab/provider/installed.rs b/crates/proteus-core/src/local_aggregate_lab/provider/installed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a93ca6b5470d3eba35dd5a073c4112f5345bc9e2
+--- /dev/null
++++ b/crates/proteus-core/src/local_aggregate_lab/provider/installed.rs
+@@ -0,0 +1,177 @@
++//! Fixed, build-approved fixture pair. Not a module installer or an OS sandbox.
++use std::{
++    fs::{OpenOptions, Permissions},
++    io::{Read, Write},
++    os::unix::fs::{OpenOptionsExt, PermissionsExt},
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context, Result, ensure};
++use ring::digest::{Context as Sha256, SHA256};
++
++use super::Implementation;
++
++const FOLD_SHA256: [u8; 32] = sha256_pin(env!("PROTEUS_LAB_AGGREGATE_FOLD_SHA256"));
++const SORTED_SHA256: [u8; 32] = sha256_pin(env!("PROTEUS_LAB_AGGREGATE_SORTED_SHA256"));
++const MAX_WORKER_BYTES: u64 = 128 * 1024 * 1024;
++
++const fn sha256_pin(hex: &str) -> [u8; 32] {
++    let hex = hex.as_bytes();
++    let mut bytes = [0; 32];
++    assert!(
++        hex.len() == 64,
++        "fixture pin requires 64 lowercase hex characters"
++    );
++    let mut i = 0;
++    while i < hex.len() {
++        let digit = match hex[i] {
++            b'0'..=b'9' => hex[i] - b'0',
++            b'a'..=b'f' => hex[i] - b'a' + 10,
++            _ => panic!("fixture pin requires lowercase SHA-256 hex"),
++        };
++        bytes[i / 2] = (bytes[i / 2] << 4) | digit;
++        i += 1;
++    }
++    bytes
++}
++
++const _: () = {
++    let mut i = 0;
++    while i < FOLD_SHA256.len() && FOLD_SHA256[i] == SORTED_SHA256[i] {
++        i += 1;
++    }
++    assert!(
++        i < FOLD_SHA256.len(),
++        "fixture executable digests must differ"
++    );
++};
++
++#[derive(Clone, Copy)]
++struct Worker {
++    name: &'static str,
++    sha256: [u8; 32],
++}
++
++impl Worker {
++    fn select(implementation: Implementation) -> Self {
++        match implementation {
++            Implementation::Fold => Self {
++                name: "proteus-lab-aggregate-fold",
++                sha256: FOLD_SHA256,
++            },
++            Implementation::Sorted => Self {
++                name: "proteus-lab-aggregate-sorted",
++                sha256: SORTED_SHA256,
++            },
++        }
++    }
++
++    fn stage(self, install: &Path, scratch: &Path) -> Result<PathBuf> {
++        let source = install.join(self.name);
++        let source = OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++            .open(&source)
++            .with_context(|| format!("open installed fixture {}", self.name))?;
++        let metadata = source.metadata()?;
++        let mode = metadata.permissions().mode();
++        ensure!(
++            metadata.is_file() && mode & 0o222 == 0 && mode & 0o100 != 0,
++            "installed fixture {} must be a read-only executable regular file",
++            self.name
++        );
++        ensure!(
++            (1..=MAX_WORKER_BYTES).contains(&metadata.len()),
++            "installed fixture {} exceeds the bounded copy size or is empty",
++            self.name
++        );
++
++        // Only bytes that match the build pin can be made executable. Launch a
++        // private copy, not a second path lookup in the mutable install directory.
++        // Scratch is not a barrier against another process of the same uid.
++        let staged = scratch.join(self.name);
++        let mut output = OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .mode(0o600)
++            .open(&staged)?;
++        let mut hash = Sha256::new(&SHA256);
++        let mut remaining = source.take(MAX_WORKER_BYTES + 1);
++        let mut buffer = [0_u8; 8192];
++        loop {
++            let count = remaining.read(&mut buffer)?;
++            if count == 0 {
++                break;
++            }
++            hash.update(&buffer[..count]);
++            output.write_all(&buffer[..count])?;
++        }
++        ensure!(remaining.limit() > 0, "installed fixture grew beyond copy size");
++        ensure!(
++            hash.finish().as_ref() == self.sha256.as_slice(),
++            "digest mismatch for installed fixture {}",
++            self.name
++        );
++        output.set_permissions(Permissions::from_mode(0o500))?;
++        Ok(staged)
++    }
++}
++
++pub(super) fn stage(implementation: Implementation, host: &Path, scratch: &Path) -> Result<PathBuf> {
++    let install = host
++        .parent()
++        .context("aggregate host has no install directory")?;
++    Worker::select(implementation).stage(install, scratch)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{fs, os::unix::fs::symlink};
++
++    use ring::digest::digest;
++
++    use super::*;
++
++    #[test]
++    fn staging_marks_only_build_approved_bytes_executable() -> Result<()> {
++        let install = tempfile::tempdir()?;
++        let scratch = tempfile::tempdir()?;
++        let bytes = b"pinned fixture bytes";
++        let worker = Worker {
++            name: "fixture",
++            sha256: digest(&SHA256, bytes).as_ref().try_into()?,
++        };
++        let source = install.path().join(worker.name);
++        let failure = |message: &str| {
++            let scratch = tempfile::tempdir().unwrap();
++            let error = worker.stage(install.path(), scratch.path()).unwrap_err();
++            assert!(error.to_string().contains(message), "{error:#}");
++            let bad_path = scratch.path().join(worker.name);
++            if let Ok(meta) = fs::metadata(bad_path) {
++                assert_eq!(meta.permissions().mode() & 0o111, 0);
++            }
++        };
++
++        failure("open installed");
++        fs::write(&source, bytes)?;
++        fs::set_permissions(&source, Permissions::from_mode(0o755))?;
++        failure("read-only executable regular file");
++        fs::set_permissions(&source, Permissions::from_mode(0o555))?;
++        let staged = worker.stage(install.path(), scratch.path())?;
++        assert_eq!(fs::read(&staged)?.as_slice(), bytes.as_slice());
++        assert_eq!(fs::metadata(staged)?.permissions().mode() & 0o777, 0o500);
++
++        fs::remove_file(&source)?;
++        let target = install.path().join("target");
++        fs::write(&target, bytes)?;
++        fs::set_permissions(&target, Permissions::from_mode(0o555))?;
++        symlink(target, &source)?;
++        failure("open installed");
++
++        fs::remove_file(&source)?;
++        fs::write(&source, b"not the approved bytes")?;
++        fs::set_permissions(&source, Permissions::from_mode(0o555))?;
++        failure("digest mismatch");
++        Ok(())
++    }
++}
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index db34d6d2cf12c7d0339a43866cc6275fe598197a..055fa099f9883bd74c4d56a73110a49ddda2f2b1 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -487,8 +487,13 @@ mod tests {
+             )
+             .expect("policy binding"),
+         ];
+-        let launcher = ProcessComponentLauncher::new("scope-probe", component, bindings.to_vec())
+-            .expect("launcher");
++        let binding = proteus_module_protocol::ProcessComponentBinding::new(
++            "scope-probe",
++            bindings,
++            proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
++        )
++        .expect("component binding");
++        let launcher = ProcessComponentLauncher::new(component, binding).expect("launcher");
+         let context = Arc::new(
+             ProcessExportClient::connect(
+                 "context",
+diff --git a/crates/proteus-core/src/process_adapters/client/cancellation_tests.rs b/crates/proteus-core/src/process_adapters/client/cancellation_tests.rs
+index d51aafff79ffe9def277749d87b283cda903e24b..a61309f5a333e7fff9527a3f0bcf55b7051e2015 100644
+--- a/crates/proteus-core/src/process_adapters/client/cancellation_tests.rs
++++ b/crates/proteus-core/src/process_adapters/client/cancellation_tests.rs
+@@ -45,7 +45,13 @@ fn client(workspace: &Path, env: Value) -> Arc<ProcessExportClient> {
+         json!({}),
+     )
+     .unwrap();
+-    let launcher = ProcessComponentLauncher::new("cancel-probe", config, vec![binding]).unwrap();
++    let binding = proteus_module_protocol::ProcessComponentBinding::new(
++        "cancel-probe",
++        [binding],
++        proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
++    )
++    .unwrap();
++    let launcher = ProcessComponentLauncher::new(config, binding).unwrap();
+     Arc::new(
+         ProcessExportClient::connect(
+             "context",
+diff --git a/crates/proteus-core/src/process_adapters/config.rs b/crates/proteus-core/src/process_adapters/config.rs
+index 398e7a49d7c954988bbe8a4a6edb5527515cab8d..9a4b622a96cc43e6e173a4113267745d025b77a0 100644
+--- a/crates/proteus-core/src/process_adapters/config.rs
++++ b/crates/proteus-core/src/process_adapters/config.rs
+@@ -17,17 +17,24 @@ use proteus_process_host::ProcessSpec;
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::contracts::{ProcessComponentExportRef, ProcessComponentManifest};
+-use proteus_contracts::domain::ProcessSandboxConfig;
++use proteus_contracts::{domain::ProcessSandboxConfig, record_store::INTERNAL_WORKER_ENV};
+ 
+ use super::sandbox::{resolve_process_cwd, resolve_sandbox};
+ 
+ const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+ 
++#[cfg(any(test, feature = "local-aggregate-lab"))]
++mod record_store_client;
++#[cfg(any(test, feature = "local-aggregate-lab"))]
++pub(crate) use record_store_client::RecordStoreClient;
++#[cfg(test)]
++mod record_store_integration;
++
+ /// Host-owned launch description for one persistent process component.
+ ///
+ /// Export identities are nested as `exports.<slot>.<module_id>` so config
+ /// includes merge them as objects instead of replacing one descriptor array.
+-#[derive(Debug, Clone, Serialize, Deserialize)]
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct ProcessComponentConfig {
+     command: String,
+@@ -60,7 +67,7 @@ pub struct ProcessComponentConfig {
+ 
+ /// Per-export launch controls. Contract identity comes from the containing map
+ /// keys; opaque implementation config remains in `module_config.<slot>.<id>`.
+-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct ProcessExportLaunchConfig {
+     #[serde(default)]
+@@ -226,6 +233,14 @@ impl ProcessComponentConfig {
+                 "{path}: {COMPONENT_MAX_FRAME_BYTES_ENV} is host-owned; configure transport.max_frame_bytes instead"
+             );
+         }
++        if self.env.contains_key(INTERNAL_WORKER_ENV)
++            || self
++                .env_allowlist
++                .iter()
++                .any(|name| name == INTERNAL_WORKER_ENV)
++        {
++            bail!("{path}: {INTERNAL_WORKER_ENV} is reserved for private host control");
++        }
+         if let Some(transport) = self.transport {
+             transport.validate().with_context(|| path.to_owned())?;
+         }
+@@ -257,10 +272,11 @@ impl ProcessComponentConfig {
+ /// component. A catalog owns one launcher; adapters built for the same
+ /// canonical workspace therefore share one persistent session and lifecycle.
+ pub(crate) struct ProcessComponentLauncher {
+-    component_id: String,
+     config: ProcessComponentConfig,
+     binding: ProcessComponentBinding,
+     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
++    #[cfg(any(test, feature = "local-aggregate-lab"))]
++    record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
+ }
+ 
+ enum ComponentEntry {
+@@ -272,7 +288,7 @@ impl std::fmt::Debug for ProcessComponentLauncher {
+     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         formatter
+             .debug_struct("ProcessComponentLauncher")
+-            .field("component_id", &self.component_id)
++            .field("component_id", &self.component_id())
+             .field("config", &self.config)
+             .field("binding", &self.binding)
+             .finish_non_exhaustive()
+@@ -281,17 +297,40 @@ impl std::fmt::Debug for ProcessComponentLauncher {
+ 
+ impl ProcessComponentLauncher {
+     pub(crate) fn new(
+-        component_id: impl Into<String>,
+         config: ProcessComponentConfig,
+-        exports: Vec<ProcessExportBinding>,
++        binding: ProcessComponentBinding,
+     ) -> Result<Arc<Self>> {
+-        let component_id = component_id.into();
+-        let binding = ProcessComponentBinding::new(component_id.clone(), exports)?;
++        // The immutable binding owns the authority; launch config must name
++        // exactly those exports, including restricted one-export components.
++        for export in binding.exports() {
++            if config.export(&export.slot, &export.module_id).is_none() {
++                bail!(
++                    "component {:?} has no configured export {}/{}",
++                    binding.component_id(),
++                    export.slot,
++                    export.module_id
++                );
++            }
++        }
++        if config.exports().count() != binding.exports().len() {
++            for (slot, module_id, _) in config.exports() {
++                if binding
++                    .export(&ProcessComponentExportRef::new(slot, module_id))
++                    .is_err()
++                {
++                    bail!(
++                        "component {:?} has no bound export {slot}/{module_id}",
++                        binding.component_id()
++                    );
++                }
++            }
++        }
+         Ok(Arc::new(Self {
+-            component_id,
+             config,
+             binding,
+             brokers: Mutex::new(HashMap::new()),
++            #[cfg(any(test, feature = "local-aggregate-lab"))]
++            record_store_control: None,
+         }))
+     }
+ 
+@@ -303,7 +342,7 @@ impl ProcessComponentLauncher {
+         let launch = self.config.export(slot, module_id).ok_or_else(|| {
+             anyhow::anyhow!(
+                 "component {:?} has no configured export {slot}/{module_id}",
+-                self.component_id
++                self.component_id()
+             )
+         })?;
+         let binding = self
+@@ -313,7 +352,7 @@ impl ProcessComponentLauncher {
+             .map_err(|_| {
+                 anyhow::anyhow!(
+                     "component {:?} has no bound export {slot}/{module_id}",
+-                    self.component_id
++                    self.component_id()
+                 )
+             })?;
+         Ok(ProcessExportConfig {
+@@ -328,12 +367,12 @@ impl ProcessComponentLauncher {
+         let workspace = std::fs::canonicalize(workspace).with_context(|| {
+             format!(
+                 "failed to resolve component {:?} workspace {}",
+-                self.component_id,
++                self.component_id(),
+                 workspace.display()
+             )
+         })?;
+         let mut brokers = self.brokers.lock().map_err(|_| {
+-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
++            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
+         })?;
+         if let Some(ComponentEntry::Connected(broker)) = brokers.get(&workspace) {
+             return Ok(Arc::clone(broker));
+@@ -344,8 +383,15 @@ impl ProcessComponentLauncher {
+     }
+ 
+     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
++        let process = self.config.process_spec(workspace)?;
++        #[cfg(any(test, feature = "local-aggregate-lab"))]
++        let process = if let Some(format) = self.record_store_control {
++            process.env(INTERNAL_WORKER_ENV, format.worker_control())
++        } else {
++            process
++        };
+         ComponentBroker::connect(
+-            self.config.process_spec(workspace)?,
++            process,
+             self.binding.clone(),
+             self.config
+                 .transport
+@@ -358,7 +404,19 @@ impl ProcessComponentLauncher {
+     }
+ 
+     pub(crate) fn component_id(&self) -> &str {
+-        &self.component_id
++        self.binding.component_id()
++    }
++
++    pub(crate) fn binding(&self) -> &ProcessComponentBinding {
++        &self.binding
++    }
++
++    /// Project already-admitted metadata without starting a broker.
++    pub(crate) fn binding_for(
++        &self,
++        config: &ProcessComponentConfig,
++    ) -> Option<&ProcessComponentBinding> {
++        (&self.config == config).then_some(self.binding())
+     }
+ 
+     pub(crate) fn releases_when_idle(&self) -> bool {
+@@ -379,7 +437,7 @@ impl ProcessComponentLauncher {
+ 
+     pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
+         let mut brokers = self.brokers.lock().map_err(|_| {
+-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
++            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
+         })?;
+         match brokers.get(workspace) {
+             Some(ComponentEntry::Connected(broker)) => broker.discovery_manifest(),
+@@ -404,7 +462,7 @@ impl ProcessComponentLauncher {
+                 && self.config.exports.keys().all(|slot| slot == "tool"));
+         let released: Vec<_> = {
+             let mut brokers = self.brokers.lock().map_err(|_| {
+-                anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
++                anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
+             })?;
+             // The cache is the only source of new broker owners. A sole
+             // cached owner means no runtime adapter retained this worker.
+@@ -429,7 +487,7 @@ impl ProcessComponentLauncher {
+ 
+     fn cached_broker(&self, workspace: &Path) -> Result<Option<Arc<ComponentBroker>>> {
+         let brokers = self.brokers.lock().map_err(|_| {
+-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
++            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
+         })?;
+         Ok(match brokers.get(workspace) {
+             Some(ComponentEntry::Connected(broker)) => Some(Arc::clone(broker)),
+@@ -535,6 +593,128 @@ mod tests {
+         .expect_err("unknown launch fields must fail");
+     }
+ 
++    #[test]
++    fn launcher_rejects_any_difference_between_configured_and_admitted_exports() {
++        use proteus_contracts::{
++            contracts::PROCESS_POLICY_CONTRACT_VERSION,
++            standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
++        };
++
++        let config: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
++            "command": "never-launched",
++            "exports": {"policy": {"one": {}, "two": {}}}
++        }))
++        .unwrap();
++        let build_binding = |ids: &[&str]| {
++            ProcessComponentBinding::new(
++                "probe",
++                ids.iter().map(|id| {
++                    ProcessExportBinding::new(
++                        "policy",
++                        *id,
++                        PROCESS_POLICY_CONTRACT_VERSION,
++                        serde_json::json!({}),
++                    )
++                    .unwrap()
++                }),
++                PROCESS_CONTRACT_AUTHORITIES,
++            )
++            .unwrap()
++        };
++
++        let exact = ProcessComponentLauncher::new(config.clone(), build_binding(&["two", "one"]))
++            .expect("binding order does not affect the configured export set");
++        assert_eq!(exact.component_id(), "probe");
++        for id in ["one", "two"] {
++            assert_eq!(exact.export("policy", id).unwrap().module_id(), id);
++        }
++        for (ids, expected) in [
++            (&["one"][..], "has no bound export policy/two"),
++            (
++                &["one", "other"][..],
++                "has no configured export policy/other",
++            ),
++            (
++                &["one", "two", "other"][..],
++                "has no configured export policy/other",
++            ),
++        ] {
++            let error = ProcessComponentLauncher::new(config.clone(), build_binding(ids))
++                .expect_err("the launcher must not be formed from mismatching exports");
++            assert_eq!(error.to_string(), format!("component \"probe\" {expected}"));
++        }
++    }
++
++    #[tokio::test]
++    async fn launcher_consumes_a_preadmitted_nonstandard_binding() -> Result<()> {
++        use crate::contracts::ProcessModuleComposition;
++        use proteus_module_protocol::{
++            ProcessContractAuthority,
++            v3::{ComponentBrokerErrorKind, InvocationTerminal},
++        };
++        use serde_json::json;
++
++        let workspace = tempfile::tempdir()?;
++        let marker = workspace.path().join("started");
++        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../proteus-module-protocol/tests/fixtures/neutral_calculation.py");
++        let config: ProcessComponentConfig = serde_json::from_value(json!({
++            "command": "python3",
++            "args": ["-B", fixture, marker, "yes"],
++            "handshake_timeout_ms": 3000,
++            "exports": {"calculations":{"fixture":{}}},
++        }))?;
++        let authority = ProcessContractAuthority {
++            slot: "calculations",
++            contract_version: "v1",
++            composition: ProcessModuleComposition::SelectOne,
++            module_methods: &["calculation.aggregate"],
++            module_method_features: &[("calculation.aggregate", "typed_sums")],
++            host_methods: &[],
++            host_features: &["typed_sums"],
++            required_features: &["typed_sums"],
++        };
++        let export = ProcessExportBinding::new("calculations", "fixture", "v1", json!({}))?;
++        let target = export.export_ref();
++        let binding = ProcessComponentBinding::new("neutral", [export], &[authority])?;
++        let launcher = ProcessComponentLauncher::new(config, binding)?;
++        assert!(
++            !marker.exists(),
++            "constructing a launcher must not start a worker"
++        );
++        let configured = launcher.export("calculations", "fixture")?;
++        let broker = configured.connect(workspace.path())?;
++        assert!(Arc::ptr_eq(
++            &broker,
++            &configured.connect(&workspace.path().join("."))?,
++        ));
++        assert_eq!(broker.authority(&target)?, authority);
++
++        let wait = Duration::from_secs(3);
++        let denied = broker
++            .start_invocation(&target, "calculation.other", json!({}), wait)
++            .await;
++        assert!(
++            matches!(denied, Err(error) if error.kind == ComponentBrokerErrorKind::InvalidInput)
++        );
++        assert_eq!(std::fs::read_to_string(&marker)?, "started\n");
++
++        let mut invocation = broker
++            .start_invocation(
++                &target,
++                "calculation.aggregate",
++                json!({"values": [-3, 5, 4]}),
++                wait,
++            )
++            .await?;
++        let InvocationTerminal::Success(value) = invocation.result().await? else {
++            bail!("expected inert arithmetic result");
++        };
++        assert_eq!(value, json!({"count":3,"sum":6}));
++        assert_eq!(std::fs::read_to_string(marker)?, "started\ndispatch\n");
++        Ok(())
++    }
++
+     #[test]
+     fn component_icon_is_retained_only_as_source_presentation_metadata() {
+         let mut source = serde_json::json!({"command":"worker","exports":{"model":{"fixture":{}}}});
+@@ -653,3 +833,6 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod effect_disposition_tests;

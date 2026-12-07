@@ -1,0 +1,154 @@
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_replace_cold.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_replace_cold.rs
+@@ -6,8 +6,9 @@
+ use anyhow::{Context, Result, bail, ensure};
+ use proteus_contracts::{
+     contracts::{StorageConversation, StorageResumeState, StorageRevision, storage_value_etag},
+-    domain::{AgentOutput, RecordId},
++    domain::{AgentOutput, ExecutionId, RecordId},
+     model_standard::CanonicalMessage,
++    record_store::conversation as wire,
+     storage::journal::JournalEntry,
+ };
+ use record_store::sqlite_conversation as sqlite;
+@@ -24,6 +25,26 @@
+     pub output: AgentOutput,
+     pub record_sha256: String,
+     pub body_sha256: String,
++    // Wire identity hashes the stored envelope, not just its typed body.
++    carrier_body_sha256: wire::Sha256,
++}
++
++impl ColdReplacement {
++    pub(in super::super) fn carrier_receipt(&self) -> Result<wire::TerminalReceipt> {
++        let receipt = wire::TerminalReceipt {
++            owner: wire::AttemptOwner {
++                opened_id: self.owner.opened_id,
++                execution_id: ExecutionId::from_uuid(self.owner.execution_id),
++                terminal_operation_id: self.owner.terminal_operation_id,
++            },
++            predecessor: self.predecessor,
++            current: self.birth.boundary,
++            record_sha256: wire::Sha256::new(self.record_sha256.clone())?,
++            body_sha256: self.carrier_body_sha256.clone(),
++        };
++        receipt.validate()?;
++        Ok(receipt)
++    }
+ }
+ 
+ impl VerifiedBirth {
+@@ -133,6 +154,7 @@
+             output: fold.output,
+             record_sha256: terminal.record_sha256,
+             body_sha256: fold.body_sha256,
++            carrier_body_sha256: wire::Sha256::of_bytes(&body),
+         })
+     }
+ }
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_process.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_socket_process.rs
+@@ -1,11 +1,15 @@
+ //! Ordinary /send dispatcher with an actual selected Modules writer process.
+ use super::*;
++use super::super::sqlite_fixture::replace_cold::ColdReplacement;
++use std::path::Path;
+ use crate::{
+     contracts::CancellationToken,
+     core::{ProcessMigratedTextStore, migrated_text_test_reusable_selection},
+-    process_adapters::start_private_conversation_fixture,
++    process_adapters::{selected_conversation::SelectedConversationClient, start_private_conversation_fixture},
++};
++use proteus_contracts::record_store::conversation::{
++    Binding, ExpectedHead, Launch, LaunchMode, Outcome, Sha256,
+ };
+-use proteus_contracts::record_store::conversation::{Binding, ExpectedHead, Launch, LaunchMode, Sha256};
+ 
+ struct Prepared {
+     artifacts: PathBuf,
+@@ -45,16 +49,63 @@
+         expected_head: ExpectedHead::SealedBase {},
+         mode: LaunchMode::ContinueExisting,
+     };
++    let client = start_pinned_worker(destination, launch).await?;
++    let port = Arc::new(ProcessMigratedTextStore::new(client, birth.clone(), seed.clone())?);
++    Ok((artifacts, birth, seed, port))
++}
++
++async fn start_pinned_worker(
++    destination: PathBuf,
++    launch: Launch,
++) -> Result<SelectedConversationClient> {
+     let worker = PathBuf::from(std::env::var_os("PROTEUS_TEST_PRIVATE_CONVERSATION_WORKER")
+         .ok_or_else(|| anyhow::anyhow!("missing exact Modules worker"))?);
+     let worker_pin = std::env::var("PROTEUS_TEST_PRIVATE_CONVERSATION_WORKER_SHA256")?;
+-    let client = tokio::task::spawn_blocking(move || {
++    tokio::task::spawn_blocking(move || {
+         start_private_conversation_fixture(
+             &worker, &worker_pin, &destination, launch, &CancellationToken::new(),
+         )
+-    }).await??;
+-    let port = Arc::new(ProcessMigratedTextStore::new(client, birth.clone(), seed.clone())?);
+-    Ok((artifacts, birth, seed, port))
++    })
++    .await?
++}
++
++/// Reopen only the disposable, already verified carrier. The worker's
++/// existing lease adapter checks the pinned tip again under its writer lease.
++async fn reopen_replacement_storage(
++    destination: &Path,
++    opened_id: RecordId,
++    expected_db_sha256: &str,
++) -> Result<(ColdReplacement, Arc<ProcessMigratedTextStore>)> {
++    let origin = load_verified_socket_birth()?;
++    let cold = origin.observe_replacement(destination, opened_id, expected_db_sha256)?;
++    let birth = &cold.birth;
++    let expected = cold.carrier_receipt()?;
++    let launch = Launch {
++        binding: Binding {
++            scope: birth.scope,
++            log_id: proteus_contracts::record_store::LogId::from_uuid(birth.log_id),
++            session_id: birth.session_id,
++            incarnation: birth.generation,
++        },
++        base_history_revision: cold.predecessor.history_revision,
++        base_seal_sha256: Sha256::new(birth.base_seal_sha256.clone())?,
++        expected_head: ExpectedHead::Terminal {
++            receipt: expected.clone(),
++        },
++        mode: LaunchMode::ContinueExisting,
++    };
++    let client = start_pinned_worker(destination.to_path_buf(), launch).await?;
++    ensure!(
++        matches!(client.terminal_status(expected.owner).await?,
++            Outcome::Committed { terminal } if terminal.receipt == expected),
++        "leased worker sees a different previously confirmed replacement"
++    );
++    let port = Arc::new(ProcessMigratedTextStore::new(
++        client,
++        birth.clone(),
++        cold.seed.clone(),
++    )?);
++    Ok((cold, port))
+ }
+ 
+ async fn prepare_paired_worker() -> Result<Prepared> {
+@@ -377,3 +428,6 @@
+ 
+ #[path = "migrated_text_replace_reopen.rs"]
+ mod replace_reopen;
++
++#[path = "migrated_text_replace_continue.rs"]
++mod replace_continue;
+--- a/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
++++ b/crates/proteus-core/src/app_server/http/tests/migrated_text_sqlite.rs
+@@ -6,7 +6,7 @@
+ pub(super) mod terminal_fold;
+ #[cfg(feature = "private-conversation")]
+ #[path = "migrated_text_replace_cold.rs"]
+-mod replace_cold;
++pub(super) mod replace_cold;
+ 
+ use std::{
+     collections::HashSet,

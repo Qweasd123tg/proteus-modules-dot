@@ -1,0 +1,174 @@
+From 4cd74b4cffda0cb884cd19787e0b8227d5512683 Mon Sep 17 00:00:00 2001
+From: Proteus Dot <dot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:34:22 +0800
+Subject: [PATCH] Separate SQLite row traversal from the existing v21 record
+ checks
+
+---
+ storage/session-storage/src/backend/sqlite.rs | 53 ++++++++++---------
+ .../src/backend/sqlite/record.rs              | 27 +++++++++-
+ 2 files changed, 52 insertions(+), 28 deletions(-)
+
+diff --git a/storage/session-storage/src/backend/sqlite.rs b/storage/session-storage/src/backend/sqlite.rs
+index 75ba04b..782feca 100644
+--- a/storage/session-storage/src/backend/sqlite.rs
++++ b/storage/session-storage/src/backend/sqlite.rs
+@@ -127,9 +127,14 @@ impl Sqlite {
+             let mut folded = initialize();
+             // Use the complete stock fingerprint range. Any failure discards
+             // this attempt and lets the legacy path preserve error precedence.
+-            let scanned = scan_display_rows(tx, id, end, cut, true, |record, boundary| {
+-                apply(&mut folded, record, boundary)
+-            });
++            let scanned = scan_display_rows(
++                tx,
++                end,
++                cut,
++                true,
++                |sequence, bytes| record::decode_for_session(id, sequence, bytes),
++                |record, boundary| apply(&mut folded, record, boundary),
++            );
+             if let Ok((hash, after)) = scanned
+                 && after == end
+             {
+@@ -224,7 +229,10 @@ fn replay_catalog_rows<T: Default>(
+             };
+             let bytes = payload_bytes(row, 1)?;
+             hash.update(bytes);
+-            apply(&mut folded, decode_record(id, sequence, bytes)?)?;
++            apply(
++                &mut folded,
++                record::decode_for_session(id, sequence, bytes)?,
++            )?;
+         }
+         if seen != end {
+             return Ok(None);
+@@ -369,7 +377,7 @@ impl RecordSnapshot for SqliteSnapshot {
+         let bytes = payload_bytes(row, 1)?;
+         self.current_hash.update(bytes);
+         let sequence = u64::try_from(sequence)?;
+-        let record = decode_record(self.id, sequence, bytes)?;
++        let record = record::decode_for_session(self.id, sequence, bytes)?;
+         self.after = sequence;
+         Ok(Some(record))
+     }
+@@ -385,7 +393,15 @@ impl RecordSnapshot for SqliteSnapshot {
+             return Ok(false);
+         }
+ 
+-        let (hash, after) = scan_display_rows(conn, self.id, self.end, cut, false, visit)?;
++        let id = self.id;
++        let (hash, after) = scan_display_rows(
++            conn,
++            self.end,
++            cut,
++            false,
++            |sequence, bytes| record::decode_for_session(id, sequence, bytes),
++            visit,
++        )?;
+         self.current_hash = hash;
+         self.after = after;
+         let actual = crate::io::digest_hex(self.current_hash.clone().finish());
+@@ -433,14 +449,15 @@ impl RecordSnapshot for SqliteSnapshot {
+ 
+ fn scan_display_rows(
+     conn: &Connection,
+-    id: SessionId,
+     end: u64,
+     cut: Option<u64>,
+     full_range: bool,
++    decode: impl Fn(u64, &[u8]) -> Result<JournalRecord>,
+     mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
+ ) -> Result<(HashContext, u64)> {
+     // Exact writer DDL proves one integral row per sequence; the caller folds
+-    // every record and checks continuity. Hash the literal stored BLOB bytes.
++    // every record and checks continuity. The decoder validates the stored
++    // record against the physical sequence. Hash the literal stored BLOB bytes.
+     let mut stmt = conn.prepare(if full_range {
+         "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
+     } else {
+@@ -459,8 +476,8 @@ fn scan_display_rows(
+         }
+         let bytes = payload_bytes(row, 1)?;
+         hash.update(bytes);
+-        let record = decode_record(id, sequence, bytes)?;
+-        after = record.session_seq;
++        let record = decode(sequence, bytes)?;
++        after = sequence;
+         let boundary = (cut == Some(after)).then(|| crate::io::digest_hex(hash.clone().finish()));
+         visit(record, boundary)?;
+     }
+@@ -478,22 +495,6 @@ fn writer_journal_for_display(conn: &Connection) -> bool {
+     .unwrap_or(false)
+ }
+ 
+-fn decode_record(id: SessionId, sequence: u64, bytes: &[u8]) -> Result<JournalRecord> {
+-    crate::diagnostics::decoded();
+-    ensure!(
+-        bytes.len() <= crate::io::MAX_PAYLOAD_BYTES * 2,
+-        "SQLite record exceeds maximum"
+-    );
+-    let record = record::decode(bytes)?;
+-    ensure!(
+-        record.session_seq == sequence
+-            && record.session_id == id
+-            && record.schema_version == JOURNAL_SCHEMA_VERSION,
+-        "SQLite journal record identity mismatch"
+-    );
+-    Ok(record)
+-}
+-
+ #[cfg(test)]
+ #[test]
+ fn payload_bytes_matches_owned_blob_reads_and_errors_for_both_projections() {
+diff --git a/storage/session-storage/src/backend/sqlite/record.rs b/storage/session-storage/src/backend/sqlite/record.rs
+index 8d668ba..96ac412 100644
+--- a/storage/session-storage/src/backend/sqlite/record.rs
++++ b/storage/session-storage/src/backend/sqlite/record.rs
+@@ -1,6 +1,9 @@
+ //! Self-contained SQLite rows with the explicit durable payload representation.
++use anyhow::{Result, ensure};
+ use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
+-use proteus_contracts::storage::journal::{JournalEntry, JournalKind, JournalRecord};
++use proteus_contracts::storage::journal::{
++    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
++};
+ use serde::{Deserialize, Serialize};
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -44,7 +47,7 @@ pub(super) fn encode(record: &JournalRecord) -> serde_json::Result<Vec<u8>> {
+     })
+ }
+ 
+-pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
++fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
+     let canonical_error = match serde_json::from_slice::<JournalRecord>(bytes) {
+         Ok(record) => return Ok(record),
+         Err(error) => error,
+@@ -67,3 +70,23 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
+         entry: JournalEntry::from_stored_kind_and_payload(record.entry.kind, record.entry.payload)?,
+     })
+ }
++
++pub(super) fn decode_for_session(
++    id: SessionId,
++    sequence: u64,
++    bytes: &[u8],
++) -> Result<JournalRecord> {
++    crate::diagnostics::decoded();
++    ensure!(
++        bytes.len() <= crate::io::MAX_PAYLOAD_BYTES * 2,
++        "SQLite record exceeds maximum"
++    );
++    let record = decode(bytes)?;
++    ensure!(
++        record.session_seq == sequence
++            && record.session_id == id
++            && record.schema_version == JOURNAL_SCHEMA_VERSION,
++        "SQLite journal record identity mismatch"
++    );
++    Ok(record)
++}
+-- 
+2.56.1
+

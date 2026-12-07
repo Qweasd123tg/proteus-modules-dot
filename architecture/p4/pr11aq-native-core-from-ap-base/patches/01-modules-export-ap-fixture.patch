@@ -1,0 +1,357 @@
+diff --git a/storage/session-storage/src/service/handoff/base.rs b/storage/session-storage/src/service/handoff/base.rs
+index d3a88b6..0217c4c 100644
+--- a/storage/session-storage/src/service/handoff/base.rs
++++ b/storage/session-storage/src/service/handoff/base.rs
+@@ -188,6 +188,41 @@ impl ResumeBasePin {
+     }
+ }
+ 
++// Isolated cross-process test witness only. The fixture controller retains the
++// digest of these exact bytes independently from the receiver's SQLite file.
++// This is deliberately not a loader, transport API or source of authority.
++#[cfg(all(test, unix))]
++impl ResumeBasePin {
++    pub(super) fn owner_fixture_bytes(&self) -> Result<Vec<u8>> {
++        #[derive(Serialize)]
++        struct OwnerFixture<'a> {
++            format: &'static str,
++            session_id: Uuid,
++            revision: StorageRevision,
++            generation: Uuid,
++            manifest: &'a str,
++            seal_sha256: &'a str,
++        }
++
++        const MAX_PIN_BYTES: usize = 256 * 1024;
++        ensure!(
++            self.manifest.len() <= MAX_PIN_BYTES,
++            "fixture pin too large"
++        );
++        let bytes = serde_json::to_vec(&OwnerFixture {
++            format: "proteus-resume-base-owner-fixture/v1",
++            session_id: self.session_id,
++            revision: self.revision,
++            generation: self.generation,
++            // Preserve the exact source bytes; do not re-encode the inner JSON.
++            manifest: std::str::from_utf8(&self.manifest)?,
++            seal_sha256: &self.seal,
++        })?;
++        ensure!(bytes.len() <= MAX_PIN_BYTES, "fixture pin too large");
++        Ok(bytes)
++    }
++}
++
+ impl ResumeBase {
+     /// Logical key lookup only. No extraction to paths on the filesystem.
+     pub(super) fn auxiliary(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+diff --git a/storage/session-storage/src/service/handoff/base/tests.rs b/storage/session-storage/src/service/handoff/base/tests.rs
+index 342888b..c1f810c 100644
+--- a/storage/session-storage/src/service/handoff/base/tests.rs
++++ b/storage/session-storage/src/service/handoff/base/tests.rs
+@@ -1,131 +1,193 @@
+ use crate::{
+-    StorageService,
++    BackendKind, StorageService,
+     io::sha256_hex,
+     tests::{Fixture, backends, text},
+ };
+ use proteus_contracts::contracts::session_storage::{
+-    SessionStorageRequest as Req, SessionStorageResponse as Res,
++    SessionStorageRequest as Req, SessionStorageResponse as Res, StorageResumeState,
++};
++use proteus_contracts::model_standard::{CanonicalMessage, MessageRole};
++use std::{
++    collections::BTreeMap,
++    fs,
++    io::Write,
++    os::unix::fs::{OpenOptionsExt, PermissionsExt},
++    path::{Path, PathBuf},
+ };
+-use std::{collections::BTreeMap, fs, path::Path};
+ use uuid::Uuid;
+ 
+ #[test]
+ fn sealed_base_cold_opens_history_and_settings_without_donor_root() {
+     for kind in backends() {
+-        let mut donor = Fixture::new(kind);
+-        let messages = [text("earlier history"), text("later history")];
+-        for message in &messages {
+-            donor.append(vec![message.clone()]);
+-        }
+-        let session = donor.descriptor.session.clone();
+-        let settings_key = "config_snapshot.json";
+-        let operation = Uuid::new_v4();
+-        let settings = serde_json::json!({"profile": "изолированный", "theme": "dark"});
+-        let Res::Metadata {
+-            document: Some(written),
+-        } = donor
+-            .service
+-            .execute(Req::CompareExchangeMetadata {
+-                lease: donor.lease.clone(),
+-                operation_id: operation,
+-                key: settings_key.into(),
+-                expected_etag: None,
+-                value: Some(settings.clone()),
+-            })
+-            .unwrap()
+-        else {
+-            panic!("stock metadata write");
+-        };
+-        assert_eq!(written.value, settings);
+-        let Res::Resumed { state: expected } = donor
++        let destination = tempfile::Builder::new()
++            .permissions(PermissionsExt::from_mode(0o700))
++            .tempdir()
++            .unwrap();
++        checked_base(
++            kind,
++            [text("earlier history"), text("later history")],
++            &destination.path().canonicalize().unwrap(),
++        );
++    }
++}
++
++// Native witness only. Select by its exact name with --ignored; the harness
++// owns the empty private destination. Normal tests never export artifacts.
++#[test]
++#[ignore = "needs an explicit private fixture directory for a separate Core process"]
++fn capture_owner_verified_base_for_separate_core() {
++    let destination = PathBuf::from(
++        std::env::var_os("PROTEUS_TEST_AP_BASE_OUTPUT")
++            .expect("set PROTEUS_TEST_AP_BASE_OUTPUT to a fresh absolute private directory"),
++    );
++    assert!(destination.is_absolute());
++    assert_eq!(destination.canonicalize().unwrap(), destination);
++    let meta = fs::symlink_metadata(&destination).unwrap();
++    assert!(meta.is_dir());
++    assert_eq!(meta.permissions().mode() & 0o077, 0);
++    assert!(fs::read_dir(&destination).unwrap().next().is_none());
++
++    let (pin, stock) = checked_base(
++        BackendKind::Jsonl,
++        [
++            text("old input"),
++            CanonicalMessage::text(MessageRole::Assistant, "done"),
++        ],
++        &destination,
++    );
++    assert_eq!(stock.conversation.revision.session_seq, 2);
++    assert_eq!(stock.conversation.revision.history_revision, 2);
++    // Both are sender-side evidence. Core consumes the owner pin; the stock
++    // Resume response is for the independent controller, not a seed for Core.
++    for (name, bytes) in [
++        ("owner-pin.json", pin.owner_fixture_bytes().unwrap()),
++        ("stock-resume.json", serde_json::to_vec(&stock).unwrap()),
++    ] {
++        let mut out = fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .mode(0o600)
++            .open(destination.join(name))
++            .unwrap();
++        out.write_all(&bytes).unwrap();
++        out.sync_all().unwrap();
++    }
++    crate::io::sync_directory(&destination).unwrap();
++}
++
++fn checked_base(
++    kind: BackendKind,
++    messages: [CanonicalMessage; 2],
++    destination_path: &Path,
++) -> (super::ResumeBasePin, StorageResumeState) {
++    let mut donor = Fixture::new(kind);
++    for message in &messages {
++        donor.append(vec![message.clone()]);
++    }
++    let session = donor.descriptor.session.clone();
++    let settings_key = "config_snapshot.json";
++    let operation = Uuid::new_v4();
++    let settings = serde_json::json!({"profile": "изолированный", "theme": "dark"});
++    let Res::Metadata {
++        document: Some(written),
++    } = donor
++        .service
++        .execute(Req::CompareExchangeMetadata {
++            lease: donor.lease.clone(),
++            operation_id: operation,
++            key: settings_key.into(),
++            expected_etag: None,
++            value: Some(settings.clone()),
++        })
++        .unwrap()
++    else {
++        panic!("stock metadata write");
++    };
++    assert_eq!(written.value, settings);
++    let Res::Resumed { state: expected } = donor
++        .service
++        .execute(Req::Resume {
++            lease: donor.lease.clone(),
++        })
++        .unwrap()
++    else {
++        panic!("stock resume");
++    };
++    assert_eq!(expected.conversation.messages.as_slice(), &messages);
++    let Res::Snapshot { snapshot } = donor
++        .service
++        .execute(Req::OpenSnapshot { session })
++        .unwrap()
++    else {
++        panic!("stock snapshot");
++    };
++    assert_eq!(snapshot.revision, expected.conversation.revision);
++    let generation = donor.lease.generation;
++    assert!(matches!(
++        donor
+             .service
+-            .execute(Req::Resume {
+-                lease: donor.lease.clone(),
++            .execute(Req::ReleaseSnapshot {
++                snapshot: snapshot.clone()
+             })
+-            .unwrap()
+-        else {
+-            panic!("stock resume");
+-        };
+-        assert_eq!(expected.conversation.messages.as_slice(), &messages);
+-        let Res::Snapshot { snapshot } = donor
++            .unwrap(),
++        Res::Done
++    ));
++    assert!(matches!(
++        donor
+             .service
+-            .execute(Req::OpenSnapshot { session })
+-            .unwrap()
+-        else {
+-            panic!("stock snapshot");
+-        };
+-        assert_eq!(snapshot.revision, expected.conversation.revision);
+-        let generation = donor.lease.generation;
+-        assert!(matches!(
+-            donor
+-                .service
+-                .execute(Req::ReleaseSnapshot {
+-                    snapshot: snapshot.clone()
+-                })
+-                .unwrap(),
+-            Res::Done
+-        ));
+-        assert!(matches!(
+-            donor
+-                .service
+-                .execute(Req::ReleaseWriter { lease: donor.lease })
+-                .unwrap(),
+-            Res::Done
+-        ));
+-        drop(donor.service);
++            .execute(Req::ReleaseWriter { lease: donor.lease })
++            .unwrap(),
++        Res::Done
++    ));
++    drop(donor.service);
+ 
+-        // The receiver and the parked donor live outside each other's roots.
+-        // Both and the input belong exclusively to this test.
+-        let parent = donor.root.path().parent().unwrap();
+-        let destination = tempfile::Builder::new()
+-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+-            .tempdir_in(parent)
+-            .unwrap();
+-        let destination_path = destination.path().canonicalize().unwrap();
+-        let parking = tempfile::tempdir_in(parent).unwrap();
+-        let (pin, expected_files) = {
+-            let service = StorageService::new(kind);
+-            let guard = service.fence_legacy_source(generation, &snapshot).unwrap();
+-            let inventory = guard.auxiliary_inventory().unwrap();
+-            let files: BTreeMap<_, _> = inventory
+-                .files
+-                .into_iter()
+-                .map(|(rel, info)| {
+-                    let bytes = fs::read(guard.session_dir().join(&rel)).unwrap();
+-                    assert_eq!(bytes.len() as u64, info.bytes);
+-                    assert_eq!(sha256_hex(&bytes), info.sha256);
+-                    (rel, (info.sha256, bytes))
+-                })
+-                .collect();
+-            (guard.stage_resume_base(&destination_path).unwrap(), files)
+-        };
+-        fs::rename(donor.root.path(), parking.path().join("offline")).unwrap();
+-        assert!(!donor.root.path().try_exists().unwrap());
++    // The receiver and the parked donor live outside each other's roots.
++    // Both and the input belong exclusively to this test.
++    let parent = donor.root.path().parent().unwrap();
++    let parking = tempfile::tempdir_in(parent).unwrap();
++    let (pin, expected_files) = {
++        let service = StorageService::new(kind);
++        let guard = service.fence_legacy_source(generation, &snapshot).unwrap();
++        let inventory = guard.auxiliary_inventory().unwrap();
++        let files: BTreeMap<_, _> = inventory
++            .files
++            .into_iter()
++            .map(|(rel, info)| {
++                let bytes = fs::read(guard.session_dir().join(&rel)).unwrap();
++                assert_eq!(bytes.len() as u64, info.bytes);
++                assert_eq!(sha256_hex(&bytes), info.sha256);
++                (rel, (info.sha256, bytes))
++            })
++            .collect();
++        (guard.stage_resume_base(destination_path).unwrap(), files)
++    };
++    fs::rename(donor.root.path(), parking.path().join("offline")).unwrap();
++    assert!(!donor.root.path().try_exists().unwrap());
+ 
+-        // This must be a fresh receiver read, not the donor's in-memory fold.
+-        let base = pin.open(&destination_path).unwrap();
+-        assert_eq!(base.state, expected);
+-        for (rel, (expected_hash, bytes)) in &expected_files {
+-            let restored = base.auxiliary(rel.as_path()).unwrap().unwrap();
+-            assert_eq!(sha256_hex(&restored), *expected_hash, "{rel:?}");
+-            assert_eq!(&restored, bytes, "{rel:?}");
+-        }
+-        assert!(expected_files.contains_key(Path::new("session.json")));
+-        let ledger = base
+-            .auxiliary(Path::new(".storage-metadata.json"))
+-            .unwrap()
+-            .unwrap();
+-        let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+-        let doc = &ledger["documents"][settings_key];
+-        assert_eq!(doc["etag"].as_str(), Some(written.etag.as_str()));
+-        assert_eq!(&ledger["receipts"][operation.to_string()]["document"], doc);
+-        let hash = doc["object_sha256"].as_str().unwrap();
+-        let object = Path::new(".metadata-objects").join(format!("{hash}.json"));
+-        let bytes = base.auxiliary(&object).unwrap().unwrap();
+-        assert_eq!(sha256_hex(&bytes), hash);
+-        assert_eq!(
+-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+-            settings
+-        );
++    // This must be a fresh receiver read, not the donor's in-memory fold.
++    let base = pin.open(destination_path).unwrap();
++    assert_eq!(base.state, expected);
++    for (rel, (expected_hash, bytes)) in &expected_files {
++        let restored = base.auxiliary(rel.as_path()).unwrap().unwrap();
++        assert_eq!(sha256_hex(&restored), *expected_hash, "{rel:?}");
++        assert_eq!(&restored, bytes, "{rel:?}");
+     }
++    assert!(expected_files.contains_key(Path::new("session.json")));
++    let ledger = base
++        .auxiliary(Path::new(".storage-metadata.json"))
++        .unwrap()
++        .unwrap();
++    let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
++    let doc = &ledger["documents"][settings_key];
++    assert_eq!(doc["etag"].as_str(), Some(written.etag.as_str()));
++    assert_eq!(&ledger["receipts"][operation.to_string()]["document"], doc);
++    let hash = doc["object_sha256"].as_str().unwrap();
++    let object = Path::new(".metadata-objects").join(format!("{hash}.json"));
++    let bytes = base.auxiliary(&object).unwrap().unwrap();
++    assert_eq!(sha256_hex(&bytes), hash);
++    assert_eq!(
++        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
++        settings
++    );
++    (pin, expected)
+ }

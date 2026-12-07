@@ -1,0 +1,426 @@
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection.rs b/storage/session-storage/src/service/handoff/advanced_projection.rs
+index 39bb4e4..3dc8924 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection.rs
+@@ -1,34 +1,79 @@
+-//! Pure projection from the separately verified sealed base and one known
+-//! current receiving terminal. Never selects a source, opens a database,
++//! Pure projection from the separately verified sealed base and an anchored,
++//! physically verified receiving prefix. Never selects a source, opens a database,
+ //! replays work, or returns execution/ownership authority.
+ use std::collections::HashSet;
+ 
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::{
+     contracts::{ExecutionAttribution, StorageResumeState, StorageRevision, storage_value_etag},
+-    domain::{AgentOutput, RecordId},
++    domain::{AgentOutput, MessageId, PartId, RecordId},
+     model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
+     record_store::{
+         conversation::{self as wire, Sha256, TerminalReceipt},
+-        owner_resolution::VerifiedSeed,
++        owner_resolution::{MAX_SEED_REPLY_BYTES, VerifiedSeed},
+     },
+ };
+ use record_store::sqlite_conversation as disk;
+ use serde::{Deserialize, Serialize};
+ 
+-/// The caller must independently verify the genesis selection and seals, and
+-/// read the *exact current quiescent* receiver tip for the admitted binding.
+-/// An ordinary read by historical operation ID or a nominal `VerifiedSeed`
+-/// alone is not authority. This leaf cross-checks those results against the
+-/// externally pinned receipt, then appends in the original owned history.
++pub(super) const MAX_TERMINAL_PREFIX_TURNS: usize = 1024;
++type RecordedTerminal = (disk::AttemptReceipt, disk::TurnReceipt, Vec<u8>);
++
++/// Preserve the original first-is-current reader: an ordinary historical
++/// status lookup is not a substitute for a physically verified, quiescent tip.
+ pub(super) fn project_first_terminal(
+-    mut sealed: VerifiedSeed,
++    sealed: VerifiedSeed,
+     receiver: &disk::ConversationBinding,
+     expected: &TerminalReceipt,
+     observed: disk::OwnedTerminalStatus,
+ ) -> Result<StorageResumeState> {
++    let disk::OwnedTerminalStatus::Committed {
++        open,
++        receipt,
++        body,
++    } = observed
++    else {
++        anyhow::bail!("selected receiving terminal is not committed");
++    };
++    project_rows(
++        sealed,
++        receiver,
++        expected,
++        expected,
++        [(open, receipt, body)].into_iter(),
++    )
++}
++
++/// Both ends are independent caller pins; the reader must establish a single
++/// quiescent physical snapshot and verify every admission/terminal in between.
++/// No record or embedded attribution is allowed to select the expected head.
++pub(super) fn project_terminal_prefix(
++    sealed: VerifiedSeed,
++    receiver: &disk::ConversationBinding,
++    first: &TerminalReceipt,
++    head: &TerminalReceipt,
++    records: Vec<RecordedTerminal>,
++) -> Result<StorageResumeState> {
++    project_rows(sealed, receiver, first, head, records.into_iter())
++}
++
++fn project_rows(
++    mut sealed: VerifiedSeed,
++    receiver: &disk::ConversationBinding,
++    first: &TerminalReceipt,
++    head: &TerminalReceipt,
++    records: impl ExactSizeIterator<Item = RecordedTerminal>,
++) -> Result<StorageResumeState> {
++    let count = records.len();
++    ensure!(
++        (1..=MAX_TERMINAL_PREFIX_TURNS).contains(&count)
++            && head.current.session_seq == count as u64
++            && (count != 1 || head == first),
++        "receiving prefix length or pinned endpoints differ"
++    );
+     sealed.binding.validate()?;
+-    expected.validate()?;
++    first.validate()?;
++    head.validate()?;
+     ensure!(
+         sealed.binding.scope == receiver.scope
+             && sealed.binding.log_id.into_uuid() == receiver.log_id
+@@ -44,68 +89,104 @@ pub(super) fn project_first_terminal(
+         "sealed source seed differs from the verified receiving base"
+     );
+     ensure!(
+-        expected.predecessor.session_seq == 0
+-            && expected.predecessor.history_revision == receiver.base_history_revision
+-            && expected.current.session_seq == 1
++        first.predecessor.session_seq == 0
++            && first.predecessor.history_revision == receiver.base_history_revision
++            && first.current.session_seq == 1
+             && receiver.base_history_revision.checked_add(1)
+-                == Some(expected.current.history_revision),
++                == Some(first.current.history_revision),
+         "expected terminal is not the first append to the sealed base"
+     );
+ 
+-    let disk::OwnedTerminalStatus::Committed {
+-        open,
+-        receipt,
+-        body,
+-    } = observed
+-    else {
+-        anyhow::bail!("selected receiving terminal is not committed");
+-    };
+-    ensure!(
+-        open.owner.opened_id == expected.owner.opened_id
+-            && open.owner.execution_id == expected.owner.execution_id.into_uuid()
+-            && open.owner.terminal_operation_id == expected.owner.terminal_operation_id
+-            && open.previous == boundary(expected.predecessor)
+-            && receipt.generation == receiver.generation
+-            && receipt.operation_id == expected.owner.terminal_operation_id
+-            && receipt.previous == boundary(expected.predecessor)
+-            && receipt.current == boundary(expected.current)
+-            && receipt.record_sha256 == expected.record_sha256.as_str()
+-            && !body.is_empty()
+-            && body.len() <= wire::MAX_BODY_BYTES
+-            && Sha256::of_bytes(&body) == expected.body_sha256,
+-        "physical receiving terminal differs from the independently confirmed receipt"
+-    );
++    // Keep sets only for suffix identities, not for the potentially large
++    // sealed history. Check the latter in a single pass, once all rows decoded.
++    let prefix_len = sealed.seed.conversation.messages.len();
++    let mut message_ids = HashSet::new();
++    let mut part_ids = HashSet::new();
++    let mut turn_ids: HashSet<_> = sealed.seed.last_history_turn.into_iter().collect();
++    let mut previous = first.predecessor;
++    let mut bytes_left = MAX_SEED_REPLY_BYTES;
++    for (i, (open, receipt, body)) in records.enumerate() {
++        bytes_left = bytes_left
++            .checked_sub(body.len())
++            .context("receiving prefix exceeds byte budget")?;
++        ensure!(
++            !body.is_empty()
++                && body.len() <= wire::MAX_BODY_BYTES
++                && open.previous == boundary(previous)
++                && receipt.generation == receiver.generation
++                && receipt.operation_id == open.owner.terminal_operation_id
++                && receipt.previous == open.previous
++                && previous.session_seq.checked_add(1) == Some(receipt.current.sequence)
++                && previous.history_revision.checked_add(1)
++                    == Some(receipt.current.history_revision),
++            "receiving terminal is not a dense append to the selected binding"
++        );
++        let pin = if i == 0 {
++            Some(first)
++        } else if i + 1 == count {
++            Some(head)
++        } else {
++            None
++        };
++        if let Some(pin) = pin {
++            ensure!(
++                open.owner.opened_id == pin.owner.opened_id
++                    && open.owner.execution_id == pin.owner.execution_id.into_uuid()
++                    && open.owner.terminal_operation_id == pin.owner.terminal_operation_id
++                    && receipt.previous == boundary(pin.predecessor)
++                    && receipt.current == boundary(pin.current)
++                    && receipt.record_sha256 == pin.record_sha256.as_str()
++                    && Sha256::of_bytes(&body) == pin.body_sha256,
++                "physical receiving terminal differs from the independently confirmed receipt"
++            );
++        }
++        let Envelope::<TurnV1> { body: typed, .. } = serde_json::from_slice(&body)?;
++        // Re-encode the entire envelope with its recomputed inner hash, so one
++        // literal comparison checks both canonical form and the inner seal.
++        ensure!(
++            canonical_payload(&typed)? == body,
++            "receiving terminal canonical bytes or inner digest differ"
++        );
++        let agent = typed
++            .binding
++            .attribution
++            .agent
++            .context("receiving append has no recorded history turn")?;
++        ensure!(
++            typed.version == 1
++                && typed.expected == previous
++                && typed.binding.operation_id == receipt.operation_id
++                && typed.binding.opened_record_id == open.owner.opened_id
++                && typed.binding.attribution.execution_id.into_uuid() == open.owner.execution_id
++                && agent.session_id == receiver.session_id
++                && !agent.thread_id.is_nil()
++                && !agent.turn_id.is_nil()
++                && turn_ids.insert(agent.turn_id),
++            "receiving terminal has a foreign, duplicate or unrecorded root attribution"
++        );
+ 
+-    let Envelope::<TurnV1> { body: typed, .. } = serde_json::from_slice(&body)?;
+-    // Re-encode the entire envelope with its recomputed inner hash, so one
+-    // literal comparison checks both canonical form and the inner seal.
+-    ensure!(
+-        canonical_payload(&typed)? == body,
+-        "receiving terminal canonical bytes or inner digest differ"
+-    );
+-    let agent = typed
+-        .binding
+-        .attribution
+-        .agent
+-        .context("receiving append has no recorded history turn")?;
++        let History::Append { messages } = typed.history;
++        validate_append(&mut message_ids, &mut part_ids, &messages)?;
++        sealed.seed.conversation.messages.extend(messages);
++        sealed.seed.last_history_turn = Some(agent.turn_id);
++        previous = StorageRevision {
++            session_seq: receipt.current.sequence,
++            history_revision: receipt.current.history_revision,
++        };
++    }
+     ensure!(
+-        typed.version == 1
+-            && typed.expected == expected.predecessor
+-            && typed.binding.operation_id == expected.owner.terminal_operation_id
+-            && typed.binding.opened_record_id == expected.owner.opened_id
+-            && typed.binding.attribution.execution_id == expected.owner.execution_id
+-            && agent.session_id == receiver.session_id
+-            && !agent.thread_id.is_nil()
+-            && !agent.turn_id.is_nil()
+-            && sealed.seed.last_history_turn != Some(agent.turn_id),
+-        "receiving terminal has a foreign or unrecorded root attribution"
++        !sealed.seed.conversation.messages[..prefix_len]
++            .iter()
++            .any(|message| {
++                message_ids.contains(&message.id)
++                    || message
++                        .parts
++                        .iter()
++                        .any(|part| part_ids.contains(&part.part_id))
++            }),
++        "receiving append collides with the sealed history identities"
+     );
+-
+-    let History::Append { messages } = typed.history;
+-    validate_append(&sealed.seed.conversation.messages, &messages)?;
+-    sealed.seed.conversation.messages.extend(messages);
+-    sealed.seed.conversation.revision = expected.current;
+-    sealed.seed.last_history_turn = Some(agent.turn_id);
++    sealed.seed.conversation.revision = previous;
+     // V1 does not establish post-turn usage/context or interruption state.
+     // Preserve these sealed prefix slices without inventing new observations.
+     Ok(sealed.seed)
+@@ -149,14 +230,16 @@ fn canonical_payload(body: &TurnV1) -> Result<Vec<u8>> {
+     Ok(serde_json::to_vec(&Envelope { body, body_sha256 })?)
+ }
+ 
+-fn validate_append(prefix: &[CanonicalMessage], messages: &[CanonicalMessage]) -> Result<()> {
++fn validate_append(
++    message_ids: &mut HashSet<MessageId>,
++    part_ids: &mut HashSet<PartId>,
++    messages: &[CanonicalMessage],
++) -> Result<()> {
+     ensure!(
+         matches!(messages, [input, answer]
+             if input.role == MessageRole::User && answer.role == MessageRole::Assistant),
+         "receiving terminal is not one user/assistant append"
+     );
+-    let mut message_ids = HashSet::with_capacity(2);
+-    let mut part_ids = HashSet::new();
+     for message in messages {
+         ensure!(
+             !message.id.is_nil()
+@@ -174,16 +257,6 @@ fn validate_append(prefix: &[CanonicalMessage], messages: &[CanonicalMessage]) -
+             "receiving append has unsupported content or duplicate identities"
+         );
+     }
+-    ensure!(
+-        !prefix.iter().any(|message| {
+-            message_ids.contains(&message.id)
+-                || message
+-                    .parts
+-                    .iter()
+-                    .any(|part| part_ids.contains(&part.part_id))
+-        }),
+-        "receiving append collides with the sealed history identities"
+-    );
+     Ok(())
+ }
+ 
+@@ -215,18 +288,23 @@ mod tests {
+     // The exact reader's physical checking is exercised separately; this
+     // fixture represents its typed result before the semantic projection.
+     fn fixture(colliding_suffix: bool) -> Result<Fixture> {
++        fixture_row(1, colliding_suffix)
++    }
++
++    fn fixture_row(seq: u64, colliding_suffix: bool) -> Result<Fixture> {
+         let id = Uuid::from_u128;
++        let row_id = |i: u128| id(u128::from(seq - 1) * 100 + i);
+         let source_cutoff = StorageRevision {
+             session_seq: 9,
+             history_revision: 4,
+         };
+         let predecessor = StorageRevision {
+-            session_seq: 0,
+-            history_revision: 4,
++            session_seq: seq - 1,
++            history_revision: 4 + seq - 1,
+         };
+         let current = StorageRevision {
+-            session_seq: 1,
+-            history_revision: 5,
++            session_seq: seq,
++            history_revision: 4 + seq,
+         };
+         let binding = wire::Binding {
+             scope: id(1),
+@@ -274,14 +352,18 @@ mod tests {
+             seed,
+         };
+         let owner = wire::AttemptOwner {
+-            opened_id: id(8),
+-            execution_id: ExecutionId::from_uuid(id(9)),
+-            terminal_operation_id: id(10),
++            opened_id: row_id(8),
++            execution_id: ExecutionId::from_uuid(row_id(9)),
++            terminal_operation_id: row_id(10),
++        };
++        let input_id = if colliding_suffix {
++            first.id
++        } else {
++            row_id(13)
+         };
+-        let input_id = if colliding_suffix { first.id } else { id(13) };
+         let messages = vec![
+             CanonicalMessage::text(MessageRole::User, "known input").with_id(input_id),
+-            CanonicalMessage::text(MessageRole::Assistant, "stored answer").with_id(id(14)),
++            CanonicalMessage::text(MessageRole::Assistant, "stored answer").with_id(row_id(14)),
+         ];
+         let expected_messages = [vec![first], messages.clone()].concat();
+         let body = canonical_payload(&TurnV1 {
+@@ -293,7 +375,7 @@ mod tests {
+                     owner.execution_id,
+                     binding.session_id,
+                     id(11),
+-                    id(12),
++                    row_id(12),
+                 ),
+             },
+             expected: predecessor,
+@@ -304,7 +386,7 @@ mod tests {
+             owner,
+             predecessor,
+             current,
+-            record_sha256: Sha256::of_bytes(b"independent confirmed physical digest"),
++            record_sha256: Sha256::of_bytes(owner.terminal_operation_id.as_bytes()),
+             body_sha256: Sha256::of_bytes(&body),
+         };
+         let observed = disk::OwnedTerminalStatus::Committed {
+@@ -382,4 +464,63 @@ mod tests {
+         assert!(project_first_terminal(sealed, &receiver, &expected, observed).is_err());
+         Ok(())
+     }
++
++    fn row(status: disk::OwnedTerminalStatus) -> RecordedTerminal {
++        match status {
++            disk::OwnedTerminalStatus::Committed {
++                open,
++                receipt,
++                body,
++            } => (open, receipt, body),
++            _ => panic!("expected committed fixture"),
++        }
++    }
++
++    #[test]
++    fn three_appends_use_physical_admissions_and_keep_only_unique_history() -> Result<()> {
++        let first = fixture(false)?;
++        let middle = fixture_row(2, false)?;
++        let last = fixture_row(3, false)?;
++        let mut rows = vec![
++            row(first.observed),
++            row(middle.observed),
++            row(last.observed),
++        ];
++        let sealed_bytes = serde_json::to_vec(&first.sealed)?;
++        let project = |head: &TerminalReceipt, rows| {
++            project_terminal_prefix(
++                serde_json::from_slice(&sealed_bytes)?,
++                &first.receiver,
++                &first.expected,
++                head,
++                rows,
++            )
++        };
++        let state = project(&last.expected, rows.clone())?;
++        assert_eq!(state.conversation.revision, last.expected.current);
++        let mut messages = first.expected_messages;
++        messages.extend_from_slice(&middle.expected_messages[1..]);
++        messages.extend_from_slice(&last.expected_messages[1..]);
++        assert_eq!(state.conversation.messages, messages);
++        assert_eq!(state.last_history_turn, Some(Uuid::from_u128(212)));
++        assert_eq!(state.usage, first.sealed.seed.usage);
++        assert_eq!(state.interrupted_turns, first.sealed.seed.interrupted_turns);
++
++        let mut wrong_open = rows.clone();
++        wrong_open[1].0.owner.opened_id = Uuid::from_u128(9000);
++        assert!(project(&last.expected, wrong_open).is_err());
++
++        // The last body and head pins agree, but the third turn reuses a
++        // message identity from the first, not its immediate predecessor.
++        let mut body = serde_json::from_slice::<Envelope<TurnV1>>(&rows[2].2)?.body;
++        let History::Append {
++            messages: ref mut suffix,
++        } = body.history;
++        suffix[0].id = messages[1].id;
++        rows[2].2 = canonical_payload(&body)?;
++        let mut duplicate = last.expected;
++        duplicate.body_sha256 = Sha256::of_bytes(&rows[2].2);
++        assert!(project(&duplicate, rows).is_err());
++        Ok(())
++    }
+ }

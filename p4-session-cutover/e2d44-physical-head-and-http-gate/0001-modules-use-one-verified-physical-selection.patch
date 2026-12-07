@@ -1,0 +1,461 @@
+--- a/storage/session-storage/src/service/control.rs
++++ b/storage/session-storage/src/service/control.rs
+@@ -23,7 +23,7 @@
+     ProgressLineage, exact_progress_record, prepare_bound_next, promote_bound_pending,
+ };
+ #[cfg(all(unix, feature = "private-owner-resolution"))]
+-pub(super) use committed::{SelectedOwnerPhase, selected_owner_phase};
++pub(super) use committed::{SelectedOwner, exact_selected_owner};
+ 
+ #[derive(Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+--- a/storage/session-storage/src/service/control/committed.rs
++++ b/storage/session-storage/src/service/control/committed.rs
+@@ -191,22 +191,35 @@
+     Ok((control.incarnation, anchor))
+ }
+ 
+-/// Classification under the caller's selected stock lease, not authority.
++/// An exact ledger expectation under the stock lease. Publication custody and
++/// the receiving database must still independently confirm it.
+ #[cfg(all(unix, feature = "private-owner-resolution"))]
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-pub(in crate::service) enum SelectedOwnerPhase {
+-    Ordinary,
+-    Genesis,
+-    Progress,
++pub(in crate::service) enum SelectedOwner {
++    Genesis(CommittedOwner),
++    Progress(ProgressLineage),
+ }
+ 
+ #[cfg(all(unix, feature = "private-owner-resolution"))]
+-pub(in crate::service) fn selected_owner_phase(dir: &Path) -> Result<SelectedOwnerPhase> {
+-    Ok(match read_exact_control(dir)?.ownership {
+-        None => SelectedOwnerPhase::Ordinary,
+-        Some(Ownership::Committed(_)) => SelectedOwnerPhase::Genesis,
+-        Some(Ownership::Anchored(_) | Ownership::Progress(_)) => SelectedOwnerPhase::Progress,
+-    })
++pub(in crate::service) fn exact_selected_owner(
++    dir: &Path,
++) -> Result<(Option<Uuid>, SelectedOwner)> {
++    let mut control = read_exact_control(dir)?;
++    let selected = match control.ownership.take() {
++        Some(Ownership::Committed(owner)) => SelectedOwner::Genesis(owner),
++        Some(Ownership::Anchored(anchor)) => {
++            SelectedOwner::Progress(ProgressLineage::Anchored(anchor))
++        }
++        Some(Ownership::Progress(progress)) => {
++            SelectedOwner::Progress(ProgressLineage::Progress(progress))
++        }
++        None => anyhow::bail!("selected chat is not physically published"),
++    };
++    let owner = match &selected {
++        SelectedOwner::Genesis(owner) => owner,
++        SelectedOwner::Progress(lineage) => &lineage.anchor().owner,
++    };
++    check_source(dir, &control, owner)?;
++    Ok((control.incarnation, selected))
+ }
+ 
+ #[cfg(unix)]
+--- a/storage/session-storage/src/service/handoff/owner_resolution.rs
++++ b/storage/session-storage/src/service/handoff/owner_resolution.rs
+@@ -480,6 +480,14 @@
+ 
+ #[cfg(feature = "private-owner-resolution")]
+ use proteus_contracts::record_store::owner_resolution as wire;
++/// One exact bounded reply for the physical installed phase. Point-in-time
++/// evidence only: it contains no writer, lock or installation authority.
++#[cfg(feature = "private-owner-resolution")]
++pub(super) enum VerifiedSelection {
++    Genesis(wire::VerifiedSeed),
++    Anchored(wire::VerifiedAnchoredFirst),
++    Progress(wire::VerifiedConfirmedProgress),
++}
+ 
+ #[cfg(feature = "private-owner-resolution")]
+ fn selected_backend(pins: &wire::Init) -> BackendKind {
+@@ -616,6 +624,126 @@
+         )
+     }
+ 
++    /// One fenced stock load selects the phase; verify only its existing
++    /// bounded proof. V3 pending is refused, never repaired by this read.
++    pub(super) fn inspect_published(
++        &self,
++        request: &wire::ReadSeed,
++        expected: &control::CommittedOwner,
++    ) -> Result<VerifiedSelection> {
++        use control::{ProgressLineage, SelectedOwner};
++        use proteus_contracts::record_store::{LogId, conversation::Binding};
++        use record_store::sqlite_conversation::fence_quiescent_genesis;
++
++        request.validate()?;
++        let pins = &self.pins;
++        let (stock, seed) = self
++            .service
++            .fence_checked_owner(
++                &pins.config_root,
++                &pins.workspace,
++                Selection::SavedSlot {
++                    basename: request.saved_basename.as_str(),
++                    expected: Some(request.expected_session_id),
++                },
++                &OwnerProfile::from(&pins.profile),
++                &pins.prepared_root,
++                &pins.receiver_root,
++                Some(wire::MAX_SEED_REPLY_BYTES),
++                |slot| {
++                    let (incarnation, owner) = control::exact_selected_owner(slot)?;
++                    let (owner, detail) = match owner {
++                        SelectedOwner::Genesis(owner) => (owner, None),
++                        SelectedOwner::Progress(lineage) => {
++                            ensure!(
++                                lineage.pending().is_none(),
++                                "a selected terminal is pending"
++                            );
++                            ensure!(
++                                !matches!(lineage, ProgressLineage::Progress(_))
++                                    || lineage.confirmed().current.session_seq >= 2,
++                                "stable V3 requires a confirmed terminal after the first"
++                            );
++                            (lineage.anchor().owner.clone(), Some(lineage))
++                        }
++                    };
++                    ensure!(
++                        &owner == expected,
++                        "physical publication differs from installation custody"
++                    );
++                    Ok((incarnation, Some((owner, detail))))
++                },
++            )?
++            .context("expected exact published stock owner")?;
++
++        let FencedStockOwner {
++            slot,
++            owner,
++            detail,
++            stock_lock,
++        } = stock;
++        if let Some(lineage @ ProgressLineage::Progress(_)) = detail {
++            let fenced = self.project_fenced_progress(
++                request,
++                FencedStockOwner {
++                    slot,
++                    owner,
++                    detail: lineage,
++                    stock_lock,
++                },
++                seed,
++            )?;
++            return self
++                .verified_progress_reply(request, fenced)
++                .map(VerifiedSelection::Progress);
++        }
++
++        let stock = FencedStockOwner {
++            slot,
++            owner,
++            detail,
++            stock_lock,
++        };
++        let binding = stock.receiver_binding();
++        let base = self.verified_base(request, &binding, stock.owner.donor_revision, seed)?;
++        match stock.detail {
++            None => {
++                let _receiver = fence_quiescent_genesis(&pins.receiver_root, &binding)?;
++                ensure!(
++                    !base.seed.conversation.messages.is_empty()
++                        && base.seed.interrupted_turns.is_empty(),
++                    "first admission requires nonempty sealed history without interrupted turns"
++                );
++                Ok(VerifiedSelection::Genesis(base))
++            }
++            Some(ProgressLineage::Anchored(anchored)) => {
++                let terminal = anchored.expected_first_terminal;
++                let observed = read_first_terminal(&pins.receiver_root, &binding, &terminal)?;
++                let state = super::advanced_projection::project_first_terminal(
++                    base, &binding, &terminal, observed,
++                )?;
++                wire::VerifiedAnchoredFirst::new_verified(
++                    pins,
++                    request,
++                    Binding {
++                        scope: binding.scope,
++                        log_id: LogId::from_uuid(binding.log_id),
++                        session_id: binding.session_id,
++                        incarnation: binding.generation,
++                    },
++                    stock.owner.donor_revision,
++                    wire::Sha256::new(binding.base_seal_sha256)?,
++                    terminal,
++                    state,
++                )
++                .map(VerifiedSelection::Anchored)
++            }
++            Some(ProgressLineage::Progress(_)) => {
++                unreachable!("handled by the same verified prefix projection above")
++            }
++        }
++    }
++
+     /// Only the committed genesis is a seed. Never open legacy storage or
+     /// substitute an unpinned sibling when the requested identity is stale.
+     pub fn read_seed(&self, request: wire::ReadSeed) -> Result<wire::VerifiedSeed> {
+@@ -685,9 +813,16 @@
+         &self,
+         request: &wire::ReadSeed,
+     ) -> Result<wire::VerifiedConfirmedProgress> {
++        let fenced = self.fence_progress_for(request, ProgressView::ConfirmedV3)?;
++        self.verified_progress_reply(request, fenced)
++    }
++
++    fn verified_progress_reply(
++        &self,
++        request: &wire::ReadSeed,
++        fenced: FencedProgressStock,
++    ) -> Result<wire::VerifiedConfirmedProgress> {
+         use proteus_contracts::record_store::{LogId, conversation::Binding};
+-
+-        let fenced = self.fence_progress_for(request, ProgressView::ConfirmedV3)?;
+         let binding = fenced.receiver_binding();
+         // ConfirmedV3 admits only a stable V3 ledger. fence_progress_for has
+         // matched its confirmed seal and terminal against the physical prefix.
+@@ -800,9 +935,6 @@
+         request: &wire::ReadSeed,
+         view: ProgressView,
+     ) -> Result<FencedProgressStock> {
+-        use super::advanced_projection::{MAX_TERMINAL_PREFIX_TURNS, project_terminal_prefix};
+-        use record_store::sqlite_conversation::observe_quiescent_terminal_prefix;
+-
+         request.validate()?;
+         let pins = &self.pins;
+         let (stock, seed) = self
+@@ -832,6 +964,18 @@
+                 },
+             )?
+             .context("progress requires an explicit V2/V3 stock owner")?;
++        self.project_fenced_progress(request, stock, seed)
++    }
++
++    fn project_fenced_progress(
++        &self,
++        request: &wire::ReadSeed,
++        stock: FencedStockOwner<control::ProgressLineage>,
++        seed: Option<VerifiedPreparedSeed>,
++    ) -> Result<FencedProgressStock> {
++        use super::advanced_projection::{MAX_TERMINAL_PREFIX_TURNS, project_terminal_prefix};
++        use record_store::sqlite_conversation::observe_quiescent_terminal_prefix;
++        let pins = &self.pins;
+         let binding = stock.receiver_binding();
+         let base = self.verified_base(request, &binding, stock.owner.donor_revision, seed)?;
+         let lineage = &stock.detail;
+--- a/storage/session-storage/src/service/handoff/cutover/enrollment.rs
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment.rs
+@@ -1,15 +1,14 @@
+ //! Private pilot composition. Installation policy must already have selected
+ //! one exact stock chat; ordinary requests cannot reach this seam.
++use super::super::owner_resolution::{BoundOwnerObserver, VerifiedSelection};
+ use super::{
+     Init, PublishedSelection, ReadSeed, Sha256, StorageService, check_snapshot_slot,
+     checked_cutover_slot, publication_record, publish_fenced, selected_backend,
+     selected_write::dispatch::SelectedConversationWriter,
+ };
+-use crate::service::{
+-    SessionWriteOwnership, StorageWriterLease,
+-    control::{SelectedOwnerPhase, selected_owner_phase},
+-};
+-use anyhow::{Context, Result, bail, ensure};
++use crate::service::StorageWriterLease;
++use anyhow::{Context, Result, ensure};
++use proteus_contracts::record_store::conversation as wire;
+ use proteus_contracts::{
+     contracts::session_storage::{StorageResumeState, StorageSnapshot},
+     record_store::owner_resolution::VerifiedSeed,
+@@ -43,6 +42,72 @@
+ pub(crate) enum ReopenedSelection {
+     Genesis(SelectedConversationWriter, VerifiedSeed),
+     Continued(SelectedConversationWriter, StorageResumeState),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum PhysicalPhase {
++    Genesis,
++    Anchored,
++    Progress,
++}
++
++#[derive(Clone, PartialEq, Eq)]
++pub(super) struct VerifiedHeadPin {
++    phase: PhysicalPhase,
++    launch: wire::Launch,
++    selection: Sha256,
++    confirmed_prefix: Option<Sha256>,
++}
++
++impl VerifiedSelection {
++    pub(super) fn head(&self) -> VerifiedHeadPin {
++        let (phase, binding, cutoff, seal, terminal, selection, confirmed_prefix) = match self {
++            Self::Genesis(p) => (
++                PhysicalPhase::Genesis,
++                &p.binding,
++                p.source_cutoff,
++                &p.base_seal_sha256,
++                None,
++                &p.owner_selection_sha256,
++                None,
++            ),
++            Self::Anchored(p) => (
++                PhysicalPhase::Anchored,
++                &p.binding,
++                p.source_cutoff,
++                &p.base_seal_sha256,
++                Some(&p.terminal),
++                &p.owner_selection_sha256,
++                None,
++            ),
++            Self::Progress(p) => (
++                PhysicalPhase::Progress,
++                &p.binding,
++                p.source_cutoff,
++                &p.base_seal_sha256,
++                Some(&p.terminal),
++                &p.owner_selection_sha256,
++                Some(p.confirmed_prefix_sha256.clone()),
++            ),
++        };
++        VerifiedHeadPin {
++            phase,
++            selection: selection.clone(),
++            confirmed_prefix,
++            launch: wire::Launch {
++                mode: wire::LaunchMode::ContinueExisting,
++                binding: binding.clone(),
++                base_history_revision: cutoff.history_revision,
++                base_seal_sha256: seal.clone(),
++                expected_head: match terminal {
++                    None => wire::ExpectedHead::SealedBase {},
++                    Some(receipt) => wire::ExpectedHead::Terminal {
++                        receipt: receipt.clone(),
++                    },
++                },
++            },
++        }
++    }
+ }
+ 
+ impl SelectedEnrollment {
+@@ -103,35 +168,50 @@
+         })
+     }
+ 
+-    /// Inspect the exact physical phase. Missing custody is not evidence
+-    /// of ordinary ownership, and a leftover staged record does not enroll.
++    /// Read-only phase selection. Neither an absent marker nor a bad pin can
++    /// start the ordinary writer, and this value itself cannot admit a writer.
++    pub(super) fn inspect(&self) -> Result<VerifiedSelection> {
++        self.inspect_and_owner().map(|(_, view)| view)
++    }
++
++    fn inspect_and_owner(&self) -> Result<(PublishedSelection, VerifiedSelection)> {
++        let owner = publication_record::read_owner(&self.custody_root, &self.pins, &self.target)?;
++        let view =
++            BoundOwnerObserver::bind(self.pins.clone())?.inspect_published(&self.target, &owner)?;
++        Ok((
++            PublishedSelection {
++                pins: self.pins.clone(),
++                target: self.target.clone(),
++                owner,
++            },
++            view,
++        ))
++    }
++
++    /// A separately scoped worker re-reads this exact phase once before
++    /// binding. A changed phase, selection, terminal or sealed V3 prefix is
++    /// an error. The expected head cannot create scope or choose another slot.
++    pub(super) fn reopen_matching(
++        &self,
++        expected: &VerifiedHeadPin,
++    ) -> Result<SelectedConversationWriter> {
++        let (selected, view) = self.inspect_and_owner()?;
++        let head = view.head();
++        ensure!(
++            &head == expected,
++            "selected writer head changed after read-only matching"
++        );
++        selected.bound_endpoint(head.launch)
++    }
++
+     pub(crate) fn reopen(&self) -> Result<ReopenedSelection> {
+-        let slot = checked_cutover_slot(&self.pins, &self.target)?;
+-        let guard = SessionWriteOwnership::acquire_slot(&slot)?;
+-        self.verify_slot(&slot)?;
+-        let phase = selected_owner_phase(&slot)?;
+-        drop(guard);
+-        // Each path revalidates the chosen physical phase and matches custody
+-        // under its own fences; a race advancing it is an error, not a fallback.
+-        match phase {
+-            SelectedOwnerPhase::Ordinary => bail!("selected chat is not physically published"),
+-            SelectedOwnerPhase::Genesis => {
+-                let (writer, proof) = PublishedSelection::reopen_first_conversation(
+-                    &self.custody_root,
+-                    &self.pins,
+-                    &self.target,
+-                )?;
+-                Ok(ReopenedSelection::Genesis(writer, proof))
+-            }
+-            SelectedOwnerPhase::Progress => {
+-                let (writer, state) = PublishedSelection::reopen_current_conversation(
+-                    &self.custody_root,
+-                    &self.pins,
+-                    &self.target,
+-                )?;
+-                Ok(ReopenedSelection::Continued(writer, state))
+-            }
+-        }
++        let (selected, view) = self.inspect_and_owner()?;
++        let writer = selected.bound_endpoint(view.head().launch)?;
++        Ok(match view {
++            VerifiedSelection::Genesis(p) => ReopenedSelection::Genesis(writer, p),
++            VerifiedSelection::Anchored(p) => ReopenedSelection::Continued(writer, p.state),
++            VerifiedSelection::Progress(p) => ReopenedSelection::Continued(writer, p.state),
++        })
+     }
+ 
+     fn verify_slot(&self, slot: &Path) -> Result<()> {
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+@@ -175,7 +175,10 @@
+ 
+     // Identity check only; no caller may return this endpoint until the
+     // appropriate physical genesis/terminal check has also passed.
+-    fn bound_endpoint(self, launch: wire::Launch) -> Result<SelectedConversationWriter> {
++    pub(in crate::service::handoff) fn bound_endpoint(
++        self,
++        launch: wire::Launch,
++    ) -> Result<SelectedConversationWriter> {
+         launch.validate()?;
+         let owner = &self.owner;
+         ensure!(
+--- a/storage/session-storage/src/service/handoff/cutover/enrollment/tests.rs
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment/tests.rs
+@@ -125,6 +125,17 @@
+         ensure!(matches!(launch.expected_head, ExpectedHead::SealedBase {}));
+         ensure!(first.seed.conversation.messages == messages);
+         drop(writer);
++        let scope = package.admit()?;
++        let matched = scope.inspect()?.head();
++        ensure!(&matched.launch == &launch && matched.phase == PhysicalPhase::Genesis);
++        let mut wrong = matched.clone();
++        wrong.phase = PhysicalPhase::Anchored;
++        ensure!(scope.reopen_matching(&wrong).is_err());
++        let mut wrong = matched.clone();
++        wrong.launch.binding.incarnation = Uuid::new_v4();
++        ensure!(scope.reopen_matching(&wrong).is_err());
++        let reopened = scope.reopen_matching(&matched)?;
++        ensure!(reopened.launch() == &launch);
+         let ReopenedSelection::Genesis(writer, fresh) = package.admit()?.reopen()? else {
+             anyhow::bail!(
+                 "fresh crate-local installation scope did not reopen the published genesis"

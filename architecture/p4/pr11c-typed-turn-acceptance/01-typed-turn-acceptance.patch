@@ -1,0 +1,214 @@
+diff --git a/crates/proteus-core/src/core/runtime/hooks.rs b/crates/proteus-core/src/core/runtime/hooks.rs
+index bc8ac3e..00b1697 100644
+--- a/crates/proteus-core/src/core/runtime/hooks.rs
++++ b/crates/proteus-core/src/core/runtime/hooks.rs
+@@ -1,8 +1,8 @@
+-use super::{AgentRuntime, execution::ExecutionAdmission};
++use super::{AgentRuntime, RuntimeSnapshot};
+ use crate::{
+     contracts::{
+-        ExecutionAttribution, ExecutionRecorder, HookEvent, HookEventKind, HookInput,
+-        HookTurnStatus, NoopExecutionRecorder,
++        ExecutionAttribution, ExecutionRecorder, ExecutionScope, HookEvent, HookEventKind,
++        HookInput, HookTurnStatus, NoopExecutionRecorder,
+     },
+     core::{SessionExecutionRecorder, TurnSettlementStatus},
+     domain::{AgentOutput, TurnId},
+@@ -48,13 +48,14 @@ impl AgentRuntime {
+ 
+     pub(super) async fn notify_turn_settled(
+         &self,
+-        admission: &ExecutionAdmission,
++        scope: &ExecutionScope,
++        runtime: &RuntimeSnapshot,
+         turn_id: TurnId,
+         status: TurnSettlementStatus,
+         output: Option<&AgentOutput>,
+         error: Option<&str>,
+     ) {
+-        let execution_id = admission.scope().execution_id;
++        let execution_id = scope.execution_id;
+         let attribution = ExecutionAttribution::for_turn(
+             execution_id,
+             self.session.session_id,
+@@ -76,11 +77,7 @@ impl AgentRuntime {
+             TurnSettlementStatus::Canceled => HookTurnStatus::Canceled,
+             TurnSettlementStatus::Timeout => HookTurnStatus::Timeout,
+         };
+-        let hooks = admission
+-            .binding()
+-            .runtime
+-            .registry
+-            .bind_hooks(admission.scope().clone(), recorder);
++        let hooks = runtime.registry.bind_hooks(scope.clone(), recorder);
+         if let Err(error) = hooks
+             .apply(HookInput {
+                 event: HookEvent::TurnSettled {
+diff --git a/crates/proteus-core/src/core/runtime/turn.rs b/crates/proteus-core/src/core/runtime/turn.rs
+index 9919009..14e67ca 100644
+--- a/crates/proteus-core/src/core/runtime/turn.rs
++++ b/crates/proteus-core/src/core/runtime/turn.rs
+@@ -1,6 +1,8 @@
+ use std::{error::Error as StdError, fmt, sync::Arc};
+ 
+ use anyhow::Result;
++use proteus_conversation::PreparedHistoryUpdate;
++use proteus_kernel::AcceptanceError;
+ use tokio::time::{Duration, timeout};
+ 
+ use crate::{
+@@ -8,7 +10,7 @@ use crate::{
+         CancellationToken, ExecutionAttribution, ExecutionScope, WorkflowHistoryInterruption,
+     },
+     core::SessionConfigSnapshot,
+-    domain::{AgentOutput, AgentTask, Event, EventContext},
++    domain::{AgentOutput, AgentTask, Event, EventContext, HistoryCompactionReport},
+     model_standard::CanonicalMessage,
+ };
+ 
+@@ -41,6 +43,23 @@ impl fmt::Display for TurnAbort {
+ 
+ impl StdError for TurnAbort {}
+ 
++/// Output is still only a candidate until the conversation port accepts its
++/// prepared history. It never contains a second scope or a storage lease.
++struct TurnCandidate {
++    history: PreparedHistoryUpdate,
++    compactions: Vec<HistoryCompactionReport>,
++    output: AgentOutput,
++}
++
++#[derive(Debug)]
++struct TurnAcceptanceFailed;
++
++impl fmt::Display for TurnAcceptanceFailed {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str("turn history acceptance was not confirmed")
++    }
++}
++
+ impl AgentRuntime {
+     pub async fn run(&self, text: String) -> Result<AgentOutput> {
+         self.run_with_cancellation(text, CancellationToken::new())
+@@ -133,8 +152,11 @@ impl AgentRuntime {
+                 let snapshot = reserved.snapshot.clone();
+                 let intent = reserved.intent.clone();
+                 let output = self.run_one_turn(reserved, cancellation.clone()).await?;
++                // Do not admit another queued turn on this canceled chain.
++                // The result of this turn was already accepted and settled.
+                 if cancellation.is_cancelled() {
+-                    anyhow::bail!("turn canceled by client");
++                    let finalization = self.session.steering.finalization_guard().await;
++                    return Ok((output, finalization));
+                 }
+                 match self
+                     .session
+@@ -225,8 +247,13 @@ impl AgentRuntime {
+         } else {
+             self.session.interrupted_turns.lock().await.clone()
+         };
++        // The old journal still requires the settlement hook to precede its
++        // durable terminal row. Keep only the admitted hook binding, not
++        // another ability to accept a candidate.
++        let settlement_scope = admission.scope().clone();
++        let settlement_runtime = Arc::clone(&admission.binding().runtime);
+         let result = self
+-            .run_opened_turn(reserved, &admission, task, interrupted_turns)
++            .run_opened_turn(reserved, admission, task, interrupted_turns)
+             .await;
+         let (status, output, error_text) = match &result {
+             Ok(output) => (
+@@ -237,12 +264,19 @@ impl AgentRuntime {
+             Err(error) => {
+                 let message = format!("{error:#}");
+                 let status =
+-                    turn_settlement_status(error, admission.scope().cancellation.is_cancelled());
++                    turn_settlement_status(error, settlement_scope.cancellation.is_cancelled());
+                 (status, None, Some(message))
+             }
+         };
+-        self.notify_turn_settled(&admission, turn_id, status, output, error_text.as_deref())
+-            .await;
++        self.notify_turn_settled(
++            &settlement_scope,
++            &settlement_runtime,
++            turn_id,
++            status,
++            output,
++            error_text.as_deref(),
++        )
++        .await;
+         if self.session.session_store.is_none()
+             && status == crate::core::TurnSettlementStatus::Canceled
+         {
+@@ -300,7 +334,7 @@ impl AgentRuntime {
+     async fn run_opened_turn(
+         &self,
+         reserved: ReservedUserMessage,
+-        admission: &ExecutionAdmission,
++        admission: ExecutionAdmission,
+         task: AgentTask,
+         interrupted_turns: Vec<WorkflowHistoryInterruption>,
+     ) -> Result<AgentOutput> {
+@@ -354,7 +388,9 @@ impl AgentRuntime {
+                 )
+                 .await?;
+         }
+-        let mut workflow_context = self.bind_agent_workflow_context(admission, turn_id).await?;
++        let mut workflow_context = self
++            .bind_agent_workflow_context(&admission, turn_id)
++            .await?;
+         self.notify_turn_started(&workflow_context, &task, &history)
+             .await;
+         workflow_context.queued_user_messages = self.session.steering.queued_count_handle();
+@@ -501,9 +537,37 @@ impl AgentRuntime {
+                     .await;
+             }
+         };
+-        self.commit_history_update(turn_id, history_update, &workflow_output.compactions, false)
+-            .await?;
+-        Ok(workflow_output.output)
++        let candidate = TurnCandidate {
++            history: history_update,
++            compactions: workflow_output.compactions,
++            output: workflow_output.output,
++        };
++        match admission
++            .accept_candidate(candidate, async |_, candidate| {
++                self.commit_history_update(
++                    turn_id,
++                    candidate.history,
++                    &candidate.compactions,
++                    false,
++                )
++                .await?;
++                Ok::<_, anyhow::Error>(candidate.output)
++            })
++            .await
++        {
++            Ok(output) => Ok(output),
++            Err(AcceptanceError::Cancelled) => {
++                self.fail_turn_preserving_steering(
++                    turn_id,
++                    TurnAbort::Canceled.into(),
++                    &delivery_records,
++                )
++                .await
++            }
++            // The domain is responsible for reconciling its own writes.
++            // Never relabel an unconfirmed acceptance as client cancellation.
++            Err(AcceptanceError::Domain(error)) => Err(error.context(TurnAcceptanceFailed)),
++        }
+     }
+ 
+     async fn persist_current_user_message(
+@@ -537,6 +601,9 @@ pub(crate) fn turn_settlement_status(
+     error: &anyhow::Error,
+     cancellation_is_set: bool,
+ ) -> crate::core::TurnSettlementStatus {
++    if error.is::<TurnAcceptanceFailed>() {
++        return crate::core::TurnSettlementStatus::Error;
++    }
+     for cause in error.chain() {
+         match cause.downcast_ref::<TurnAbort>() {
+             Some(TurnAbort::WorkflowTimeout { .. }) => {
