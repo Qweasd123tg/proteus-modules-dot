@@ -1,0 +1,9 @@
+# P8 / PR19: install model templates before choosing a concrete connection
+
+Desktop candidate against `85bfbe765abe8c43f08b4ad76935e7a767fe5012`. Catalog packages with exactly `model: ["*"]` and no other slots are template libraries (e.g. official model-pack), not concrete Core registrations. Passing that manifest directly to existing Core `ComponentPackageInstall` is rejected, correctly: a profile binding must name a concrete instance.
+
+The candidate requires at least one validated template, installs files and retains a Desktop receipt, and returns before sending any Core profile request. Existing model aliases aren't rewritten or selected. Choosing a new name in the existing connection flow constructs a concrete export with the staged command. Fixed and mixed export packages retain current behavior; Core wildcard checks remain unchanged. Catalog item's file-presence check still applies for template installs even without a matching alias.
+
+Patch SHA-256 `cc3f301b73fac1c8bc67d74aa651b124d75b53b837bf0c416311394dce353575`. Source pin, rustfmt and applicability checked individually and composed with the three earlier P8 Desktop catalog patches. [Isolated native](native-results.log): **11/11**. Exact installer/discovery/preference and file-copy bodies, synthetic package, explicit name and concrete command, source profile bytes unchanged. Uses OpenSSL for SHA-256 with independent known-value control; no compiler claim for GPUI integration.
+
+Still test in an actual Desktop: install from catalog, restart (real preference file), create a **new** connection pointing to the staged binary, verify no automatic switching of old aliases and profile before explicit selection. Bundled vs installed templates may have equal titles; inspect actual command. No Core-HTTP/GUI path was run for this patch, nor ZIP installer, upgrades of existing aliases, immutability or GC.

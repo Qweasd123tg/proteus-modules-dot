@@ -1,0 +1,190 @@
+--- a/crates/proteus-core/tests/hook_runtime/js_ports.rs
++++ b/crates/proteus-core/tests/hook_runtime/js_ports.rs
+@@ -26,6 +26,187 @@
+ }
+ 
+ #[tokio::test]
++async fn external_settlement_deadline_cancels_worker_and_keeps_session_writer() {
++    use proteus_contracts::contracts::{
++        HookStepOutcome, SessionStorage, SessionStorageRequest, SessionStorageResponse,
++        StorageWriterLease,
++    };
++    use proteus_core::core::StorageService;
++    use std::{
++        sync::{Arc, Mutex},
++        time::Duration,
++    };
++
++    struct SettlementLeases {
++        inner: StorageService,
++        committed: Mutex<Vec<(StorageWriterLease, u64)>>,
++    }
++
++    #[async_trait::async_trait]
++    impl SessionStorage for SettlementLeases {
++        fn supports_display_projection(&self) -> bool {
++            self.inner.supports_display_projection()
++        }
++
++        fn supports_display_tail(&self) -> bool {
++            self.inner.supports_display_tail()
++        }
++
++        async fn execute(
++            &self,
++            request: SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            self.inner.execute(request).await
++        }
++
++        async fn execute_borrowed(
++            &self,
++            request: &SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            let response = self.inner.execute_borrowed(request).await?;
++            if let SessionStorageRequest::Commit { commit } = request
++                && let SessionStorageResponse::Committed { ack } = &response
++                && matches!(ack.record.entry, JournalEntry::TurnSettled(_))
++            {
++                self.committed
++                    .lock()
++                    .unwrap()
++                    .push((commit.lease.clone(), ack.record.session_seq));
++            }
++            Ok(response)
++        }
++
++        fn execute_blocking(
++            &self,
++            request: SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            self.inner.execute_blocking(request)
++        }
++    }
++
++    let workspace = tempfile::tempdir().unwrap();
++    let entry = workspace.path().join("p5-deadline-witness.mjs");
++    let marker = workspace.path().join("p5-deadline-witness.log");
++    std::fs::write(
++        &entry,
++        r#"import { appendFileSync, existsSync } from "node:fs";
++export default function setup(hooks) {
++  const { marker, tail } = hooks.config;
++  hooks.on("turn_settled", async (_event, ctx) => {
++    if (tail || existsSync(marker)) {
++      appendFileSync(marker, tail ? "tail\n" : "next\n");
++      return;
++    }
++    appendFileSync(marker, "entered\n");
++    await new Promise((_resolve, reject) => {
++      ctx.signal.addEventListener("abort", () => {
++        appendFileSync(marker, "aborted\n");
++        reject(ctx.signal.reason);
++      }, { once: true });
++    });
++  });
++}
++"#,
++    )
++    .unwrap();
++
++    let entry = entry.to_str().unwrap();
++    let mut config = config().await;
++    // The stock adapter timeout is workflow_timeout_ms + 1 second. Make it
++    // longer than the test guard so only the 5-second cleanup budget can win.
++    config.runtime.workflow_timeout_ms = 30_000;
++    js_component(
++        &mut config,
++        &[
++            ("p5-deadline-witness", entry, json!({"marker": marker})),
++            (
++                "p5-deadline-tail",
++                entry,
++                json!({"marker": marker, "tail": true}),
++            ),
++        ],
++    );
++    config.modules.hook_events = serde_json::from_value(json!({
++        "p5-deadline-witness": ["turn_settled"],
++        "p5-deadline-tail": ["turn_settled"],
++    }))
++    .unwrap();
++    let storage = Arc::new(SettlementLeases {
++        inner: session_storage_fixture::storage(workspace.path()),
++        committed: Mutex::new(Vec::new()),
++    });
++    let runtime = AgentRuntime::builder(config, workspace.path().into())
++        .with_config_path(Some(&workspace.path().join("config.toml")))
++        .with_session_storage(storage.clone())
++        .build_async()
++        .await
++        .unwrap();
++    let uuid = runtime.session_id();
++    let session_dir = runtime.session_dir().unwrap().to_owned();
++
++    let first = tokio::time::timeout(Duration::from_secs(20), runtime.run("first input".into()))
++        .await
++        .expect("the external observer must not stall settlement");
++    assert!(first.is_ok(), "{first:?}");
++    assert_eq!(
++        std::fs::read_to_string(&marker).unwrap(),
++        "entered\naborted\n"
++    );
++    let first_records = records(&runtime);
++    let mut observations = first_records
++        .iter()
++        .filter_map(|record| match &record.entry {
++            JournalEntry::HookInvoked(trace)
++                if matches!(trace.input.event, HookEvent::TurnSettled { .. }) =>
++            {
++                Some((record, trace))
++            }
++            _ => None,
++        });
++    let (observed, trace) = observations.next().expect("one cleanup trace");
++    assert!(observations.next().is_none());
++    let [timed_out] = trace.steps.as_slice() else {
++        panic!("the expired budget must skip the tail observer");
++    };
++    assert_eq!(timed_out.module_id, "p5-deadline-witness");
++    assert!(
++        matches!(&timed_out.outcome, HookStepOutcome::Failed { message, .. }
++        if message.contains("turn_settled hook chain timed out"))
++    );
++    assert_eq!(trace.output.as_ref(), Some(&trace.input.event));
++    assert!(first_records.iter().any(|record| {
++        matches!(record.entry, JournalEntry::TurnSettled(_))
++            && record.turn_id == observed.turn_id
++            && record.session_seq > observed.session_seq
++    }));
++
++    let second = tokio::time::timeout(Duration::from_secs(20), runtime.run("next input".into()))
++        .await
++        .expect("the next turn must be admitted");
++    assert!(second.is_ok(), "{second:?}");
++    assert_eq!(runtime.session_id(), uuid);
++    assert_eq!(runtime.session_dir(), Some(session_dir.as_path()));
++    assert_eq!(
++        std::fs::read_to_string(&marker).unwrap(),
++        "entered\naborted\nnext\ntail\n"
++    );
++    {
++        let commits = storage.committed.lock().unwrap();
++        let [(first_lease, first_seq), (next_lease, next_seq)] = commits.as_slice() else {
++            panic!("expected one real storage settlement ACK for each turn");
++        };
++        assert!(
++            first_lease == next_lease,
++            "settlements did not share a writer lease"
++        );
++        assert!(first_seq < next_seq);
++    }
++    let journal = records(&runtime);
++    assert!(journal.starts_with(&first_records));
++    assert_committed_turn(runtime, &journal, &[&first, &second]).await;
++}
++
++#[tokio::test]
+ async fn ported_js_and_ts_handlers_compose_and_veto_through_the_existing_slot() {
+     let workspace = tempfile::tempdir().unwrap();
+     std::fs::write(workspace.path().join("probe.txt"), "x".repeat(2000)).unwrap();
