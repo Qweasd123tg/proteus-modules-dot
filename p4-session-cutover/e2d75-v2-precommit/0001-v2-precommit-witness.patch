@@ -1,0 +1,503 @@
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection.rs b/storage/session-storage/src/service/handoff/advanced_projection.rs
+index ae53ba4..9e9c850 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection.rs
+@@ -301,16 +301,10 @@ impl<'a> Projection<'a> {
+                     self.turn_ids.insert(agent.turn_id),
+                     "duplicate replacement history turn"
+                 );
+-                self.sealed.seed.conversation.messages = projected.messages;
++                projected.apply(&mut self.sealed.seed);
+                 self.prefix_len = self.sealed.seed.conversation.messages.len();
+                 self.message_ids.clear();
+                 self.part_ids.clear();
+-                let observations = &mut self.sealed.seed.conversation.model_context;
+-                let mut context = proteus_session_semantics::ModelContextState::from_snapshot(
+-                    std::mem::take(observations),
+-                );
+-                context.compacted();
+-                *observations = context.snapshot();
+             }
+         }
+         self.sealed.seed.last_history_turn = Some(agent.turn_id);
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs
+index 69c3aa9..00e8a72 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2.rs
+@@ -13,6 +13,23 @@ pub(in crate::service::handoff::advanced_projection) struct ValidatedReplace {
+     pub(in crate::service::handoff::advanced_projection) turn_id: proteus_contracts::domain::TurnId,
+ }
+ 
++impl ValidatedReplace {
++    pub(in crate::service::handoff::advanced_projection) fn apply(
++        self,
++        state: &mut StorageResumeState,
++    ) {
++        state.conversation.messages = self.messages;
++        state.conversation.revision = self.revision;
++        state.last_history_turn = Some(self.turn_id);
++        let observations = &mut state.conversation.model_context;
++        let mut context = proteus_session_semantics::ModelContextState::from_snapshot(
++            std::mem::take(observations),
++        );
++        context.compacted();
++        *observations = context.snapshot();
++    }
++}
++
+ #[cfg(test)]
+ fn decode(bytes: &[u8]) -> Result<TurnBody> {
+     let body = decode_body(bytes)?;
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs
+index 0488ee2..e8a5472 100644
+--- a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests.rs
+@@ -607,3 +607,5 @@ fn cold_replace_cannot_erase_invalid_append_or_reuse_prior_turn() -> Result<()>
+     );
+     Ok(())
+ }
++
++mod precommit;
+diff --git a/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests/precommit.rs b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests/precommit.rs
+new file mode 100644
+index 0000000..5914485
+--- /dev/null
++++ b/storage/session-storage/src/service/handoff/advanced_projection/selected/terminal_v2/tests/precommit.rs
+@@ -0,0 +1,437 @@
++//! Use the real RecordStore pin and existing reply DTOs, without a publisher.
++
++use super::*;
++use disk::{PrecommitTerminal, prefix_seal::AcceptedPrefixSeal};
++use proteus_contracts::{
++    contracts::ModelCallOrigin,
++    domain::{ModelRef, ModelRequestUsage, ModelUsageStatus},
++    record_store::owner_resolution::{
++        Init, ReadSeed, VerifiedAnchoredFirst, VerifiedConfirmedProgress,
++    },
++};
++use record_store::SlotWriterLease;
++use serde_json::Value;
++use std::io::{self, Write};
++
++const FRAME_LIMIT: usize = 8 << 20;
++const RPC_ID: &str = "h:3:10";
++
++struct Width(usize);
++impl Write for Width {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.0 = self
++            .0
++            .checked_add(bytes.len())
++            .ok_or_else(|| io::Error::other("encoded length overflow"))?;
++        Ok(bytes.len())
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++fn width(value: &impl Serialize) -> Result<usize> {
++    let mut count = Width(0);
++    serde_json::to_writer(&mut count, value)?;
++    Ok(count.0)
++}
++
++fn frame(value: Value) -> Result<usize> {
++    // Mirrors the private SDK transport success envelope plus LF. Measure the
++    // real value, not decoded literal bytes. No IPC frames are sent here.
++    width(&json!({ "jsonrpc": "2.0", "id": RPC_ID, "result": value }))?
++        .checked_add(1)
++        .context("encoded frame length overflow")
++}
++
++#[derive(Debug)]
++struct Sizes {
++    restore_typed: usize,
++    restore_value: usize,
++    restore_frame: usize,
++    finish_frame: usize,
++}
++
++fn restore_sizes(dto: &impl Serialize) -> Result<(usize, usize, usize)> {
++    let typed = width(dto)?;
++    let dynamic = serde_json::to_value(dto)?;
++    let actual = width(&dynamic)?;
++    ensure!(
++        typed.max(actual) <= MAX_SEED_REPLY_BYTES,
++        "resolved reply exceeds byte limit"
++    );
++    Ok((typed, actual, frame(dynamic)?))
++}
++
++struct Expectation<'a> {
++    stock_guard: &'a SlotWriterLease,
++    receiver_root: &'a std::path::Path,
++    receiver: &'a disk::ConversationBinding,
++    init: &'a Init,
++    read: &'a ReadSeed,
++    source_cutoff: StorageRevision,
++    open: &'a disk::AttemptReceipt,
++    accepted_prior: &'a AcceptedPrefixSeal,
++    used_literal_bytes: usize,
++    request: &'a wire::Request,
++    frame_limit: usize,
++}
++
++impl Expectation<'_> {
++    fn verify(
++        self,
++        physical: &PrecommitTerminal<'_>,
++        postimage: StorageResumeState,
++    ) -> Result<Sizes> {
++        let wire::Operation::Finish {
++            owner,
++            predecessor,
++            fact_count,
++            next_history_revision,
++            body,
++        } = &self.request.request
++        else {
++            anyhow::bail!("precommit fixture expects Finish");
++        };
++        let literal_sha = Sha256::of_bytes(body.as_bytes());
++        let terminal = physical.receipt();
++        let receipt = wire::TerminalReceipt {
++            owner: wire_owner(physical.owner()),
++            predecessor: *predecessor,
++            current: StorageRevision {
++                session_seq: terminal.current.sequence,
++                history_revision: terminal.current.history_revision,
++            },
++            record_sha256: Sha256::new(terminal.record_sha256.clone())?,
++            body_sha256: literal_sha.clone(),
++        };
++        let binding = wire::Binding {
++            scope: self.receiver.scope,
++            log_id: LogId::from_uuid(self.receiver.log_id),
++            session_id: self.receiver.session_id,
++            incarnation: self.receiver.generation,
++        };
++        ensure!(
++            std::ptr::eq(physical.stock_guard(), self.stock_guard)
++                && physical.receiver_root() == self.receiver_root
++                && physical.binding() == self.receiver
++                && self.request.binding == binding
++                && physical.attempt() == self.open
++                && receipt.owner == *owner
++                && self.open.fact_count == *fact_count
++                && *fact_count == 0
++                && terminal.generation == binding.incarnation
++                && terminal.operation_id == owner.terminal_operation_id
++                && terminal.previous == boundary(*predecessor)
++                && self.accepted_prior.boundary() == terminal.previous
++                && postimage.conversation.revision == receipt.current
++                && receipt.current.history_revision == *next_history_revision
++                && physical.literal_body_len() == body.as_bytes().len()
++                && physical.literal_body_sha256() == literal_sha.as_str(),
++            "prospective binding, Open or literal differs"
++        );
++        ensure!(
++            self.used_literal_bytes
++                .checked_add(physical.literal_body_len())
++                .is_some_and(|len| len <= MAX_SEED_REPLY_BYTES)
++                && terminal.current.sequence <= MAX_TERMINAL_PREFIX_TURNS as u64,
++            "prospective literal prefix exceeds budget"
++        );
++
++        let next_seal = self.accepted_prior.advance(physical.attempt(), terminal)?;
++        let response = wire::Response {
++            binding,
++            response: wire::Outcome::Finished {
++                terminal: wire::Terminal {
++                    receipt: receipt.clone(),
++                    body: body.clone(),
++                },
++            },
++        };
++        response.validate_for(self.request)?;
++        let finish_frame = frame(serde_json::to_value(response)?)?;
++        ensure!(
++            finish_frame <= self.frame_limit,
++            "Finish reply frame exceeds limit"
++        );
++
++        let base = Sha256::new(self.receiver.base_seal_sha256.clone())?;
++        let (restore_typed, restore_value, restore_frame) = if terminal.previous.sequence == 0 {
++            let dto = VerifiedAnchoredFirst::new_verified(
++                self.init,
++                self.read,
++                binding,
++                self.source_cutoff,
++                base,
++                receipt,
++                postimage,
++            )?;
++            restore_sizes(&dto)?
++        } else {
++            let dto = VerifiedConfirmedProgress::new_verified(
++                self.init,
++                self.read,
++                binding,
++                self.source_cutoff,
++                base,
++                receipt,
++                Sha256::new(next_seal.sha256().to_owned())?,
++                postimage,
++            )?;
++            restore_sizes(&dto)?
++        };
++        ensure!(
++            restore_frame <= self.frame_limit,
++            "restore reply frame exceeds limit"
++        );
++        Ok(Sizes {
++            restore_typed,
++            restore_value,
++            restore_frame,
++            finish_frame,
++        })
++    }
++}
++
++fn sample_usage(pad: usize) -> ModelRequestUsage {
++    ModelRequestUsage {
++        exchange_id: Uuid::from_u128(600),
++        turn_id: Some(Uuid::from_u128(3)),
++        model: ModelRef::new("fixture", "fixture"),
++        origin: ModelCallOrigin::Direct,
++        started_at_ms: 1,
++        finished_at_ms: Some(2),
++        status: ModelUsageStatus::Completed,
++        finish_reason: None,
++        usage: None,
++        message_count: 1,
++        tool_count: 0,
++        reasoning_effort: Some("p".repeat(pad)),
++        max_output_tokens: None,
++    }
++}
++
++fn run_capture(
++    follows: bool,
++    pad: usize,
++    frame_limit: usize,
++    over_literal: bool,
++) -> Result<Result<Sizes>> {
++    let mut rows = ColdRows::new()?;
++    let mut prior = rows.seed.seed.clone();
++    let mut turns = HashSet::new();
++    let mut used_literal_bytes = 0;
++    if follows {
++        rows.finish(
++            401,
++            message(4001, MessageRole::User, "earlier V1"),
++            None,
++            false,
++        )?;
++        (prior, _, turns) = rows.read(rows.expected_seal.sha256())?;
++        let observed = disk::read_owned_terminal_status(
++            rows.root.path(),
++            &rows.receiver,
++            disk::AttemptOwner {
++                opened_id: rows.rows[0].owner.opened_id,
++                execution_id: rows.rows[0].owner.execution_id.into_uuid(),
++                terminal_operation_id: rows.rows[0].owner.terminal_operation_id,
++            },
++        )?;
++        let disk::OwnedTerminalStatus::Committed { body, .. } = observed else {
++            anyhow::bail!("fixture lacks its physically confirmed first terminal");
++        };
++        used_literal_bytes = body.len();
++    }
++    let predecessor = rows.rows.last().map_or(PREDECESSOR, |head| head.current);
++    let receiver = &rows.receiver;
++    let scope = rows.seed.binding;
++    let init: Init = serde_json::from_value(json!({
++        "backend":"sqlite", "config_root":"/config", "workspace":"/workspace",
++        "prepared_root":"/prepared", "receiver_root":"/receiver",
++        "profile":{"path":"/config/profile", "file_sha256": rows.seed.base_seal_sha256,
++            "effective_sha256":rows.seed.base_seal_sha256, "role_path":[], "permission":"normal"}
++    }))?;
++    let read = ReadSeed::new("0000000001", receiver.session_id)?;
++    // Preserved nonterminal state changes DTO width without changing Finish or
++    // the terminal prefix. Synthetic sizing fixture, not an installed donor.
++    prior.usage.requests.push(sample_usage(pad));
++    if over_literal {
++        // Counter injection tests the same budget predicate without manufacturing
++        // four megabytes of journal rows. Other tests use observed literal bytes.
++        used_literal_bytes = MAX_SEED_REPLY_BYTES;
++    }
++    let owner = disk::AttemptOwner {
++        opened_id: Uuid::from_u128(5001),
++        execution_id: Uuid::from_u128(5002),
++        terminal_operation_id: Uuid::from_u128(5003),
++    };
++    let binder = || TurnBinding {
++        operation_id: owner.terminal_operation_id,
++        opened_record_id: owner.opened_id,
++        attribution: ExecutionAttribution::for_turn(
++            ExecutionId::from_uuid(owner.execution_id),
++            receiver.session_id,
++            Uuid::from_u128(5004),
++            Uuid::from_u128(5005),
++        ),
++    };
++    let text = "данные \"abc\" \\ \n \0";
++    let input = message(5010, MessageRole::User, text);
++    let mut open_literal = serde_json::to_value(OpenV1 {
++        version: 1,
++        binding: binder(),
++        input: input.clone(),
++        opened: JournalEntry::TurnOpened(TurnOpened {
++            task: AgentTask::new(text, PathBuf::from("/fixture")),
++            intent: None,
++            base_history_revision: predecessor.history_revision,
++            module_epoch: 0,
++            config_snapshot: json!({}),
++        }),
++    })?;
++    open_literal.sort_all_objects();
++    let open_literal = serde_json::to_vec(&open_literal)?;
++    let literal = canonical_payload(&TurnBody {
++        version: 2,
++        binding: binder(),
++        expected: predecessor,
++        history: History::Replace {
++            messages: vec![input],
++            context_effect: ContextEffect::HistoryCompacted,
++        },
++        output: AgentOutput::text(text),
++    })?;
++    let request = wire::Request {
++        binding: scope,
++        request: wire::Operation::Finish {
++            owner: wire_owner(owner),
++            predecessor,
++            fact_count: 0,
++            next_history_revision: predecessor.history_revision + 1,
++            body: wire::BoundedBody::from_bytes(literal.clone())?,
++        },
++    };
++
++    let stock_path = tempfile::tempdir()?;
++    let stock_guard = SlotWriterLease::acquire_slot(&stock_path.path().join("stock"))?;
++    let mut writer = SqliteConversationWriter::open(rows.root.path(), receiver)?;
++    let disk::OpenOutcome::Opened(open) =
++        writer.open_attempt(owner, boundary(predecessor), &open_literal)?
++    else {
++        anyhow::bail!("fixture expected a fresh Open");
++    };
++    let admitted = selected::admit_text(
++        &prior,
++        |id| turns.contains(&id),
++        predecessor,
++        wire_owner(owner),
++        predecessor,
++        &open_literal,
++    )?;
++    let projected = validate(
++        decode_cold(&literal)?,
++        &admitted,
++        predecessor,
++        &prior,
++        &open,
++    )?;
++    let revision = projected.revision;
++    projected.apply(&mut prior);
++    let expected = Expectation {
++        stock_guard: &stock_guard,
++        receiver_root: rows.root.path(),
++        receiver,
++        init: &init,
++        read: &read,
++        source_cutoff: rows.seed.source_cutoff,
++        open: &open,
++        accepted_prior: &rows.expected_seal,
++        used_literal_bytes,
++        request: &request,
++        frame_limit,
++    };
++    let mut callbacks = 0;
++    let mut retained = None;
++    let callback = |pin: &PrecommitTerminal<'_>| {
++        callbacks += 1;
++        retained = Some(expected.verify(pin, prior)?);
++        Ok(())
++    };
++    let append = TurnAppend {
++        operation_id: owner.terminal_operation_id,
++        expected: boundary(predecessor),
++        history_revision: revision.history_revision,
++        body: &literal,
++    };
++    let result = if follows {
++        writer.finish_progress_append_with_expectation(&stock_guard, owner, 0, append, callback)
++    } else {
++        writer.finish_first_append_with_expectation(&stock_guard, owner, 0, append, callback)
++    };
++    drop(writer);
++    assert_eq!(callbacks, 1);
++    let observed = disk::read_owned_terminal_status(rows.root.path(), receiver, owner)?;
++    match result {
++        Ok(done) => {
++            let disk::OwnedTerminalStatus::Committed { receipt, body, .. } = observed else {
++                anyhow::bail!("successful callback did not commit exact terminal");
++            };
++            assert_eq!(receipt, done);
++            assert_eq!(body, literal);
++            Ok(Ok(
++                retained.context("commit lacked a passing precommit verifier")?
++            ))
++        }
++        Err(error) => {
++            assert!(retained.is_none());
++            let disk::OwnedTerminalStatus::Unconfirmed(pending) = observed else {
++                anyhow::bail!("failed verifier did not leave exactly the unconfirmed Open");
++            };
++            assert_eq!(pending, open);
++            if let Some(old) = rows.rows.last() {
++                let old_owner = disk::AttemptOwner {
++                    opened_id: old.owner.opened_id,
++                    execution_id: old.owner.execution_id.into_uuid(),
++                    terminal_operation_id: old.owner.terminal_operation_id,
++                };
++                let disk::OwnedTerminalStatus::Committed { receipt, body, .. } =
++                    disk::read_owned_terminal_status(rows.root.path(), receiver, old_owner)?
++                else {
++                    anyhow::bail!("rejected next turn disturbed the preceding exact receipt");
++                };
++                assert_eq!(receipt.current, boundary(old.current));
++                assert_eq!(receipt.record_sha256, old.record_sha256.as_str());
++                assert_eq!(Sha256::of_bytes(&body), old.body_sha256);
++            }
++            Ok(Err(error))
++        }
++    }
++}
++
++#[test]
++fn precommit_counts_first_and_later_actual_reply_at_exact_bound() -> Result<()> {
++    for follows in [false, true] {
++        let small = run_capture(follows, 0, FRAME_LIMIT, false)??;
++        assert_eq!(small.restore_typed, small.restore_value);
++        assert!(small.restore_frame > small.restore_value);
++        let pad = MAX_SEED_REPLY_BYTES - small.restore_value;
++        let exact = run_capture(follows, pad, FRAME_LIMIT, false)??;
++        assert_eq!(exact.restore_value, MAX_SEED_REPLY_BYTES);
++        assert_eq!(exact.restore_typed, MAX_SEED_REPLY_BYTES);
++        assert_eq!(exact.finish_frame, small.finish_frame);
++        let rejected = run_capture(follows, pad + 1, FRAME_LIMIT, false)?.unwrap_err();
++        assert!(format!("{rejected:#}").contains("exceeds byte limit"));
++    }
++    Ok(())
++}
++
++#[test]
++fn precommit_oversized_finish_frame_or_prefix_never_acknowledges() -> Result<()> {
++    let small = run_capture(true, 0, FRAME_LIMIT, false)??;
++    let frame_fail = run_capture(true, 0, small.finish_frame - 1, false)?.unwrap_err();
++    assert!(format!("{frame_fail:#}").contains("Finish reply frame exceeds limit"));
++    let prefix_fail = run_capture(true, 0, FRAME_LIMIT, true)?.unwrap_err();
++    assert!(format!("{prefix_fail:#}").contains("literal prefix exceeds budget"));
++    Ok(())
++}
