@@ -1,0 +1,7 @@
+# P4 Desktop: pair the dormant launch plan with the verified Core
+
+Apply the one-file patch after the E76 Desktop checkpoint/lifetime packet, exact admitted.rs source. Exact partial Git roundtrip `f851cd9cf758008d22d0943dd01ed6399e7e5b28` → `d96363c930324f18d14ac6b6ab1e46e3e1e1a6b9`, reverse and whitespace clean.
+
+A fresh paired Core uses confirmed reads. Only the separate write pass asks for a write, and its already-host-pinned alias and UUID must match the validated v3 checkpoint byte-for-byte before forming the command. The cold pass has no write arguments. **9/9 isolated Rust planner tests** with the real v3 checkpoint/locked files and launcher/API stand-ins. The patch does not activate startup or add a shipping option.
+
+Two independent live Linux probes, including the exact Rust helper, verify a dedicated synthetic subreaper sees a detached grandchild after the original leader is gone, does not report a clean stop while the child lives, waits for it, and only then observes there are no children. No signals sent, cgroups, GPUI, Core or model launched in these probes. The helper must run in its own process with no other children or competing waiters; it does not authorize or sandbox any external process. Nested sandbox, actual Core and Desktop still need a paired native run. The read-only preflight checks the user's exact Desktop checkout, toolchain and display; it installs/builds/runs nothing.
