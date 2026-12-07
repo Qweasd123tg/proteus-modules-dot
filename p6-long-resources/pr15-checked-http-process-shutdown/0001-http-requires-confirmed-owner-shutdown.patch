@@ -1,0 +1,179 @@
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -1,7 +1,7 @@
+ use std::path::PathBuf;
+ 
+ use crate::app_server::runs::SendDispatch;
+-use anyhow::{Result, anyhow};
++use anyhow::{Context as _, Result, anyhow};
+ use serde_json::{Value, json};
+ 
+ use crate::{
+@@ -18,9 +18,11 @@
+     query: Option<&str>,
+ ) -> StdioOutput {
+     if matches!(request, StdioRequest::Shutdown { .. }) {
+-        shutdown_all_servers(state).await;
+-        let _ = state.shutdown.send(());
+-        return command_response(request.id(), Ok(None));
++        let result = shutdown_all_servers(state).await;
++        if result.is_ok() {
++            let _ = state.shutdown.send(());
++        }
++        return command_response(request.id(), result.map(|()| None));
+     }
+     match super::sessions::server_for_query(state, query).await {
+         Ok(server) => execute_session_request(state, &server, request).await,
+@@ -252,11 +254,21 @@
+     command_response(command.id, result)
+ }
+ 
+-pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
++async fn shutdown_all_servers(state: &HttpAppState) -> Result<()> {
++    let mut first_failure = Ok(());
+     for server in state.all_servers().await {
+-        server.shutdown().await;
++        let result = server.shutdown_checked().await;
+         state.emit_session_activity_for_server(&server).await;
++        if first_failure.is_ok() {
++            first_failure = result.with_context(|| {
++                format!(
++                    "HTTP shutdown could not confirm session {}",
++                    server.session_id()
++                )
++            });
++        }
+     }
++    first_failure
+ }
+ 
+ async fn execute_cancel(
+--- a/crates/proteus-core/src/app_server/http/tests/live.rs
++++ b/crates/proteus-core/src/app_server/http/tests/live.rs
+@@ -180,3 +180,77 @@
+         "a cached handle cannot recreate deleted storage"
+     );
+ }
++
++#[tokio::test]
++async fn shutdown_with_unsettled_owner_withholds_process_stop_and_retains_session() {
++    let (state, server, _config_dir) = test_state().await;
++    server.start_session().await.unwrap();
++    server
++        .send_user_message("local shutdown witness".into())
++        .await
++        .unwrap();
++    let session_dir = server.session_dir_path().unwrap();
++    let store = server.runtime.session_store().unwrap();
++    let before = store.load_messages().unwrap();
++    assert_eq!(before.len(), 2);
++    let mut process_stop = state.shutdown.subscribe();
++    let mut session_events = server.subscribe();
++
++    // Real pre-attach reservation under this incoming session's exact owner.
++    // Only the test wait duration is shorter; neither the error nor terminal
++    // disposition is injected, and no worker is dispatched.
++    let pending = server
++        .collaboration_owner
++        .hold_launch_for_shutdown_test(Duration::ZERO)
++        .unwrap();
++    let response = route_request(state.clone(), authed_json_request("/shutdown", Value::Null))
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert!(matches!(
++        response_output(response).await,
++        StdioOutput::Response { ok: false, error: Some(error), .. }
++            if error.contains("settlement not confirmed")
++    ));
++    assert!(matches!(
++        process_stop.try_recv(),
++        Err(broadcast::error::TryRecvError::Empty)
++    ));
++    while let Ok(event) = session_events.try_recv() {
++        assert!(!matches!(event, AppServerEvent::Shutdown));
++    }
++    // The independent live deletion path must also keep this owner.
++    let deletion = route_request(
++        state.clone(),
++        authed_json_request("/delete-session", json!({"session_dir": session_dir})),
++    )
++    .await
++    .unwrap();
++    assert!(matches!(
++        response_output(deletion).await,
++        StdioOutput::Response { ok: false, error: Some(error), .. }
++            if error.contains("settlement not confirmed")
++    ));
++    let registered = state.server_for_session_dir(&session_dir).await.unwrap();
++    assert!(Arc::ptr_eq(&server.inner, &registered.inner));
++    assert!(session_dir.exists());
++    assert_eq!(
++        serde_json::to_value(store.load_messages().unwrap()).unwrap(),
++        serde_json::to_value(before).unwrap(),
++    );
++    assert!(server.delete_closed_session().await.is_err());
++
++    // Release only the real reservation guard, then explicitly make a new
++    // request. The normal successful wire response and process signal remain.
++    drop(pending);
++    let response = route_request(state, authed_json_request("/shutdown", Value::Null))
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert!(matches!(
++        response_output(response).await,
++        StdioOutput::Response { ok: true, .. }
++    ));
++    assert!(process_stop.try_recv().is_ok());
++    assert!(session_dir.exists(), "closing does not delete history");
++}
+--- a/crates/proteus-core/src/core/agent_control/collaboration/control.rs
++++ b/crates/proteus-core/src/core/agent_control/collaboration/control.rs
+@@ -55,6 +55,8 @@
+     closed: AtomicBool,
+     settled: AtomicBool,
+     changed: Notify,
++    #[cfg(test)]
++    test_settle_deadline: OnceLock<Duration>,
+ }
+ 
+ /// Private AppServer incarnation (not a durable session or an epoch).
+@@ -595,9 +597,37 @@
+     }
+ 
+     pub(crate) async fn settle(&self) -> Result<()> {
++        #[cfg(test)]
++        if let Some(deadline) = self.state.test_settle_deadline.get() {
++            return self.settle_within(*deadline).await;
++        }
+         self.settle_within(APP_COLLABORATION_SETTLE_DEADLINE).await
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn hold_launch_for_shutdown_test(
++        &self,
++        deadline: Duration,
++    ) -> Result<impl Send + use<>> {
++        let reservation = self.control.reserve_for_turn(
++            self.key.session,
++            Some(self.key.thread),
++            "held_shutdown_launch",
++            "local_test",
++        )?;
++        let guard = super::reservation::LaunchReservation::new(
++            self.control.clone(),
++            self.key.session,
++            reservation.path,
++            None,
++        );
++        self.state
++            .test_settle_deadline
++            .set(deadline)
++            .map_err(|_| anyhow!("test settlement deadline already selected"))?;
++        Ok(guard)
++    }
++
+     pub(super) async fn settle_within(&self, deadline: Duration) -> Result<()> {
+         tokio::time::timeout(deadline, self.wait_for_monitor())
+             .await
