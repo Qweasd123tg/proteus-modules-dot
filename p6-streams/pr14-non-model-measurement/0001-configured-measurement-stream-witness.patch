@@ -1,0 +1,156 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index c3f0cad9a3123126ade474f084fccb89b818cd39..8fbd4c999a83d8cad68fa960d26550a15b7a77e1 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -339,3 +339,6 @@ mod tests {
+ 
+ #[cfg(test)]
+ mod durable_tests;
++
++#[cfg(test)]
++mod measurement_tests;
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/measurement_tests.rs b/crates/proteus-core/src/core/workflow_host/model_stream/measurement_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9d35131524081943447a5d892fda6edd1457421
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/measurement_tests.rs
+@@ -0,0 +1,139 @@
++//! Reuse the actual configured subprocess broker without routing live
++//! notifications through the model or adding a production stream method.
++use std::{num::NonZeroU32, path::Path, time::Duration};
++
++use anyhow::{Context, Result, ensure};
++use proteus_module_protocol::{
++    ProcessComponentBinding, ProcessExportBinding,
++    v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
++};
++use proteus_process_host::ProcessSpec;
++use serde::{Deserialize, Serialize};
++use serde_json::json;
++use tokio::time::timeout;
++
++use crate::contracts::{
++    PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD, ProcessComponentExportRef,
++};
++
++use super::{queue, slot};
++
++#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Reading {
++    millivolts: u32,
++}
++
++#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Frame {
++    seq: usize,
++    value: Reading,
++}
++
++#[derive(Debug, PartialEq, Eq, Serialize)]
++enum Item {
++    Frame(Frame),
++    Done(usize),
++}
++
++impl slot::StreamItem for Item {
++    fn is_terminal(&self) -> bool {
++        matches!(self, Self::Done(_))
++    }
++}
++
++fn frame(seq: usize) -> Item {
++    Item::Frame(Frame {
++        seq,
++        value: Reading { millivolts: 3300 },
++    })
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[ignore = "requires the local Python v3 fixture"]
++async fn configured_non_model_frames_use_the_bounded_slot_and_keep_the_terminal() -> Result<()> {
++    const WAIT: Duration = Duration::from_secs(5);
++    const COUNT: usize = 3;
++    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../proteus-module-protocol/tests/fixtures/multiplex_worker.py")
++        .canonicalize()?;
++    let target = ProcessComponentExportRef::new("workflow", "fixture.workflow");
++    let binding = ProcessComponentBinding::new(
++        "measurement-witness",
++        [ProcessExportBinding::new(
++            "workflow",
++            "fixture.workflow",
++            PROCESS_WORKFLOW_CONTRACT_VERSION,
++            json!({}),
++        )?],
++        proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
++    )?;
++    let broker = tokio::task::spawn_blocking(move || {
++        ComponentBroker::connect(
++            ProcessSpec::new("python3")
++                .arg("-B")
++                .arg(fixture.to_string_lossy().into_owned()),
++            binding,
++            ComponentBrokerOptions {
++                handshake_timeout: WAIT,
++                ..ComponentBrokerOptions::default()
++            },
++        )
++    })
++    .await??;
++    let mut invocation = broker
++        .start_invocation(
++            &target,
++            PROCESS_WORKFLOW_METHOD,
++            json!({"op":"flood", "count":COUNT, "payload":{"millivolts":3300}}),
++            WAIT,
++        )
++        .await?;
++    let mut notifications = invocation.notifications()?;
++    let budget = NonZeroU32::new(crate::json_size::exact_encoded_len(&frame(0))?.try_into()?)
++        .context("nonempty encoded frame")?;
++    let streams = slot::StreamSlot::default();
++    let id = streams.start(move || {
++        // At least one spare item slot: the second send must hit the byte
++        // semaphore, not the element limit. The test fixture emits only three
++        // bounded notifications, so no progress is dropped at the broker.
++        let (mut tx, rx) = queue::channel(COUNT + 1, budget);
++        let task = tokio::spawn(async move {
++            while let Some(note) = notifications.recv().await {
++                assert_eq!(note.method, "module.progress");
++                let frame: Frame = serde_json::from_value(note.params).unwrap();
++                tx.send(Item::Frame(frame)).await.unwrap();
++            }
++            assert_eq!(invocation.dropped_notifications(), 0);
++            let InvocationTerminal::Success(result) = invocation.result().await.unwrap() else {
++                panic!("independent process terminal was not success");
++            };
++            let count = result["value"]["flooded"].as_u64().unwrap();
++            tx.send(Item::Done(count.try_into().unwrap()))
++                .await
++                .unwrap();
++        });
++        (rx, task)
++    });
++    let id = id.expect("one owner admits the stream");
++    let waiting = streams
++        .take_pressure_probe(id)
++        .await
++        .flatten()
++        .context("active cursor pressure probe")?;
++    timeout(WAIT, waiting).await??;
++    for item in [frame(0), frame(1), frame(2), Item::Done(COUNT)] {
++        assert!(streams.is_active());
++        assert_eq!(timeout(WAIT, streams.next(id)).await?.unwrap(), item);
++    }
++    assert!(matches!(
++        streams.next(id).await,
++        Err(slot::SlotError::Inactive)
++    ));
++    assert!(!streams.close().await);
++    let settled = broker.snapshot()?;
++    ensure!(settled.active_invocations == 0 && settled.pending_invocations == 0);
++    ensure!(settled.pending_callbacks == 0 && settled.last_failure.is_none());
++    Ok(())
++}
