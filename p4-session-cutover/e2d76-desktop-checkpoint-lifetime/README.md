@@ -1,0 +1,5 @@
+# P4 Desktop: keep the window checkpoint locked until owned shutdown
+
+Pinned Desktop source lineage `abde6bcbc3b0ddb5d4cf160bb256d88ccd18db10`. Apply after the E71/E72 Desktop catalog, preferences and exact resume series; apply these five source proposals in numeric order. Forward/reverse checks on relevant pinned source blobs; not a complete Desktop checkout, UI build or package.
+
+The final dormant planner retains the same actual checkpoint lock if startup is refused after spawning, strict reread fails, or the old owned tree has not been verified as gone. A malformed settings file is refused and not moved or rewritten. Strict preferences 14/14 isolated Rust tests (fixture visual settings); shutdown planner 8/8 with genuine advisory lock and simulated supervisor, HTTP/launcher stand-ins. Counts are not a combined integration run. No live reaper, no actual process-tree proof, no GUI, and no changes to default startup. The separate rejecting synthetic entrypoint is not included until there is a paired runner to connect it to.

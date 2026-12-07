@@ -1,0 +1,269 @@
+diff --git a/src/ui/workspace/startup.rs b/src/ui/workspace/startup.rs
+index cb7a26990800e14c8dc91d792dcfdf60de40152e..e626a69c07a10d17721e96f12d5479e2df1aeaef 100644
+--- a/src/ui/workspace/startup.rs
++++ b/src/ui/workspace/startup.rs
+@@ -13,6 +13,9 @@ use crate::conversations::{AgentKind, ConversationSummary};
+ use crate::launch::{LaunchOptions, StartupIntent};
+ use crate::tabs::{self, ChatKey, ChatSpaces, TabLayout};
+ 
++// No ordinary startup call uses the admitted restore pilot.
++mod admitted;
++
+ #[cfg(test)]
+ #[path = "startup/tests.rs"]
+ mod tests;
+diff --git a/src/ui/workspace/startup/admitted.rs b/src/ui/workspace/startup/admitted.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e2b5bf604a5164d7f7df9fbe93fc386fc5a2ff7
+--- /dev/null
++++ b/src/ui/workspace/startup/admitted.rs
+@@ -0,0 +1,249 @@
++//! Dormant, explicitly requested one-tab pilot. No startup caller is wired.
++//! Hold the installation's single serial custody for the entire attempt and
++//! mount. An ordinary workspace loader, path-only open, or latest is not a
++//! fallback on any error in this module.
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::rc::Rc;
++
++use uuid::Uuid;
++
++use anyhow::{Context as _, Result, ensure};
++
++use crate::api::{Api, ExactResumeAck};
++use crate::connection::BackendGuard;
++use crate::conversations::{AgentKind, SavedProteusSelection};
++use crate::launch::{LaunchOptions, StartupIntent, Target};
++use crate::preferences::{Preferences, TabWorkspace, tab_stamps::durable::PilotWriter};
++use crate::tabs::{self, ChatSpaces};
++
++/// Dedicated pilot input from the installer. The caller must already have
++/// verified the announced binary and its immutable publication at this exact
++/// path, the explicit profile and the isolated single-writer checkpoint dir.
++/// We never resolve the pilot executable through PATH or a stock fallback.
++pub(super) struct ExplicitPilot<'a> {
++    pub(super) custody: Rc<PilotWriter>,
++    pub(super) logical_window: Uuid,
++    pub(super) paired_binary: &'a Path,
++}
++
++struct TargetSnapshot {
++    epoch: Uuid,
++    selected: SavedProteusSelection,
++    // Structural serialization catches a same-looking owner or changed focus,
++    // without comparing transient TabLayout closed-stack/navigation state.
++    layout: Vec<u8>,
++}
++
++pub(super) struct Plan {
++    custody: Rc<PilotWriter>,
++    logical_window: Uuid,
++    ticket: Uuid,
++    binary: PathBuf,
++    namespace: TabWorkspace,
++    snapshot: TargetSnapshot,
++}
++
++/// A return value of startup preparation, not a normal Boot. In particular it
++/// should only be mounted into the one checked layout, with no implicit stream,
++/// composer, latest/new fallback or ordinary client restart while pending.
++pub(super) struct AcknowledgedPilot {
++    pub(super) api: Api,
++    pub(super) backend: BackendGuard,
++    pub(super) opened: ExactResumeAck,
++    pub(super) confirmed_spaces: ChatSpaces,
++    pub(super) checkpoint_epoch: Uuid,
++    pub(super) custody: Rc<PilotWriter>,
++}
++
++/// The Send half. The UI/app coordinator retains Plan and its Rc for the
++/// entire operation, even if a window is cancelled/closed during launch.
++pub(super) struct Handshake {
++    ticket: Uuid,
++    command: Command,
++    selection: SavedProteusSelection,
++}
++
++pub(super) struct NeutralReply {
++    ticket: Uuid,
++    api: Api,
++    backend: BackendGuard,
++    opened: ExactResumeAck,
++}
++
++impl Plan {
++    /// Only call for an explicit dedicated pilot; the absence of an opt-in
++    /// belongs to ordinary startup outside of this gate.
++    pub(super) fn prepare(
++        pilot: ExplicitPilot<'_>,
++        options: &LaunchOptions,
++        prefs: &Preferences,
++        token: &str,
++    ) -> Result<(Self, Handshake)> {
++        let Target::Spawn {
++            profile: Some(profile),
++        } = &options.target
++        else {
++            anyhow::bail!("admitted pilot requires an explicit owned Spawn profile");
++        };
++        ensure!(
++            options.startup == StartupIntent::Restore
++                && options.agent == AgentKind::Proteus
++                && options.workspace.is_absolute()
++                && Path::new(profile).is_absolute()
++                && pilot.paired_binary.is_absolute(),
++            "admitted pilot requires explicit absolute installation, profile and workspace"
++        );
++        let namespace = TabWorkspace {
++            workspace: options.workspace.clone(),
++            profile: Some(profile.clone()),
++        };
++        let snapshot = read_snapshot(&pilot.custody, pilot.logical_window, &namespace, prefs)?;
++        let plan = Self {
++            custody: pilot.custody,
++            logical_window: pilot.logical_window,
++            ticket: Uuid::new_v4(),
++            binary: pilot.paired_binary.into(),
++            namespace,
++            snapshot,
++        };
++        let handshake = Handshake {
++            ticket: plan.ticket,
++            command: plan.command(token)?,
++            selection: plan.snapshot.selected.clone(),
++        };
++        Ok((plan, handshake))
++    }
++
++    fn command(&self, token: &str) -> Result<Command> {
++        ensure!(!token.is_empty(), "neutral listener must be authenticated");
++        let profile = self
++            .namespace
++            .profile
++            .as_deref()
++            .context("missing pilot profile")?;
++        let mut command = Command::new(&self.binary);
++        command
++            .current_dir(&self.namespace.workspace)
++            .env_remove("PROTEUS_HTTP_PREFERRED_SESSION")
++            .arg("--config")
++            .arg(profile)
++            .arg("--cwd")
++            .arg(&self.namespace.workspace)
++            .args([
++                "--workspace-only",
++                "server",
++                "http",
++                "--host",
++                "127.0.0.1",
++                "--port",
++                "0",
++                "--token",
++                token,
++                "--ready-stdout",
++            ]);
++        Ok(command)
++    }
++
++    /// The UI coordinator calls this only for a still-current explicit startup
++    /// request, with strict prefs reread under this same custody.
++    pub(super) fn finish(
++        self,
++        reply: NeutralReply,
++        prefs: &Preferences,
++    ) -> Result<AcknowledgedPilot> {
++        self.recheck(reply.ticket, prefs)?;
++        Ok(AcknowledgedPilot {
++            api: reply.api,
++            backend: reply.backend,
++            opened: reply.opened,
++            confirmed_spaces: prefs.tabs.clone(),
++            checkpoint_epoch: self.snapshot.epoch,
++            custody: self.custody,
++        })
++    }
++
++    fn recheck(&self, ticket: Uuid, prefs: &Preferences) -> Result<()> {
++        ensure!(
++            ticket == self.ticket,
++            "neutral reply belongs to another startup"
++        );
++        let current = read_snapshot(&self.custody, self.logical_window, &self.namespace, prefs)?;
++        ensure!(
++            current.epoch == self.snapshot.epoch
++                && current.layout == self.snapshot.layout
++                && current.selected == self.snapshot.selected,
++            "pilot checkpoint generation, layout or selection changed while opening"
++        );
++        Ok(())
++    }
++}
++
++impl Handshake {
++    /// The native pilot must supply a genuine, paired, ready child with an
++    /// owned guard. The background half cannot see GPUI, preferences, latest,
++    /// or the stock startup path, and this Handshake is consumed on first use.
++    pub(super) fn open_once(
++        self,
++        launch: impl FnOnce(Command) -> Result<(Api, BackendGuard)>,
++    ) -> Result<NeutralReply> {
++        let (api, backend) = launch(self.command)?;
++        let opened = api.resume_exact(&self.selection)?;
++        ensure!(
++            opened.connection() == api.connection_id() && opened.selection() == &self.selection,
++            "neutral listener acknowledgement changed lease or selection"
++        );
++        Ok(NeutralReply {
++            ticket: self.ticket,
++            api,
++            backend,
++            opened,
++        })
++    }
++}
++
++fn read_snapshot(
++    custody: &PilotWriter,
++    logical_window: Uuid,
++    scope: &TabWorkspace,
++    prefs: &Preferences,
++) -> Result<TargetSnapshot> {
++    let persisted = prefs
++        .tabs_workspace
++        .as_ref()
++        .context("missing owned layout")?;
++    ensure!(
++        persisted.workspace.as_os_str() == scope.workspace.as_os_str()
++            && persisted.profile == scope.profile,
++        "pilot namespace changed"
++    );
++    let spaces: &ChatSpaces = &prefs.tabs;
++    let owner = spaces.active_root().context("missing active owner")?;
++    let mut all = spaces.all_tabs();
++    ensure!(
++        all.next() == Some(owner) && all.next().is_none(),
++        "one actual owner tab required"
++    );
++    let layout = spaces.active_layout();
++    let pane = layout.pane(layout.focused).context("no focused pane")?;
++    ensure!(
++        pane.active.as_deref() == Some(owner)
++            && layout.panes().len() == 1
++            && tabs::chat_dir(owner).is_some(),
++        "pilot owner must be the sole focused Proteus slot"
++    );
++    let (epoch, evidence) = custody.load_expected_with_epoch(scope, logical_window, 1, spaces)?;
++    let selected = evidence
++        .mark(pane.id, owner)
++        .context("owner slot is not admitted")?
++        .clone();
++    let mut encoded = Vec::new();
++    // Use the same bounded codec representation that checked the layout; it
++    // excludes unstable live handles and carries the exact selection as well.
++    evidence.write(&mut encoded)?;
++    Ok(TargetSnapshot {
++        epoch,
++        selected,
++        layout: encoded,
++    })
++}
