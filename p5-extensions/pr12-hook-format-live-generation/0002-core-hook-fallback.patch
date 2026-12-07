@@ -1,0 +1,327 @@
+diff --git a/crates/proteus-core/src/process_adapters/client.rs b/crates/proteus-core/src/process_adapters/client.rs
+index db34d6d2cf12c7d0339a43866cc6275fe598197a..fa51ce9c045347dae7df974184fd97297179ce37 100644
+--- a/crates/proteus-core/src/process_adapters/client.rs
++++ b/crates/proteus-core/src/process_adapters/client.rs
+@@ -1,17 +1,23 @@
+-use std::{path::Path, sync::Arc, time::Duration};
++use std::{
++    future::Future,
++    path::Path,
++    sync::Arc,
++    time::{Duration, Instant},
++};
+ 
+ use anyhow::{Context, Result, bail};
+ use proteus_module_protocol::v3::{
+     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerError,
+-    InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
++    ComponentBrokerErrorKind, InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
+ };
+ use serde::{Serialize, de::DeserializeOwned};
+ use serde_json::Value;
+ 
+-use crate::contracts::CancellationToken;
++use crate::contracts::{CancellationToken, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse};
+ 
+ use super::{
+     ProcessExportConfig, ProcessInvocationError, ProcessInvocationFailure,
++    hook::SharedContextInvocation,
+     invocation_scope::{current_parent, scoped_dispatcher},
+ };
+ 
+@@ -159,24 +165,128 @@ impl ProcessExportClient {
+         }
+         let value = self.encode(method, &params)?;
+         drop(params);
+-        let mut handle = {
+-            let start = self.start(method, value, dispatcher);
+-            tokio::pin!(start);
+-            cancellation.begin_wait();
+-            // Dropping pending admission closes its terminal receiver, including
+-            // while the broker is waiting for a restarted worker's handshake.
+-            loop {
+-                tokio::select! {
+-                    result = &mut start => break result,
+-                    canceled = cancellation.observe() => {
+-                        if canceled {
+-                            bail!("process module {:?}: {method} was canceled", self.module_id);
+-                        }
++        let handle = self
++            .wait_for_start(
++                method,
++                self.start(method, value, dispatcher),
++                &mut cancellation,
++            )
++            .await?;
++        self.finish_cancellable(method, handle, &mut cancellation)
++            .await
++    }
++
++    /// Both representations invoke the same Hook/v8 method under one parent,
++    /// dispatcher and deadline. Only the broker can deny the compact form
++    /// before dispatch; the admitted invocation is never retried.
++    pub(super) async fn invoke_shared_context_hook<F>(
++        &self,
++        params: SharedContextInvocation,
++        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
++        check: F,
++    ) -> Result<ProcessHookResponse>
++    where
++        F: Fn() -> bool,
++    {
++        let method = PROCESS_HOOK_INVOKE_METHOD;
++        let mut cancellation = CancellationSource::Check { check, poll: None };
++        if cancellation.is_cancelled() {
++            bail!("process module {:?}: {method} was canceled", self.module_id);
++        }
++        let value = self.encode(method, &params.compact())?;
++        let deadline = Instant::now()
++            .checked_add(self.timeout)
++            .context("component-v3 invocation deadline overflowed")?;
++        let parent = current_parent(&self.broker);
++        let dispatcher = scoped_dispatcher(&self.broker, dispatcher);
++        let start = self.broker.start_hook_shared_context_invocation(
++            parent.as_ref(),
++            &self.target,
++            value,
++            deadline,
++            dispatcher.clone(),
++        );
++        let handle = match self.wait_for_start(method, start, &mut cancellation).await {
++            Err(error)
++                if error
++                    .downcast_ref::<ComponentBrokerError>()
++                    .is_some_and(|error| {
++                        error.kind == ComponentBrokerErrorKind::UnsupportedFeature
++                    }) =>
++            {
++                let check_legacy_admission = || -> Result<()> {
++                    if cancellation.is_cancelled() {
++                        bail!("process module {:?}: {method} was canceled", self.module_id);
++                    }
++                    if Instant::now() >= deadline {
++                        return Err(ProcessInvocationError::new(
++                            self.module_id.as_str(),
++                            method,
++                            ProcessInvocationFailure::TimedOut,
++                        )
++                        .into());
++                    }
++                    Ok(())
++                };
++                check_legacy_admission()?;
++                let legacy = params.into_legacy();
++                let value = self.encode(method, &legacy)?;
++                drop(legacy);
++                check_legacy_admission()?;
++                let start = self.broker.start_hook_legacy_invocation(
++                    parent.as_ref(),
++                    &self.target,
++                    value,
++                    deadline,
++                    dispatcher,
++                );
++                self.wait_for_start(method, start, &mut cancellation)
++                    .await?
++            }
++            other => {
++                drop(params);
++                other?
++            }
++        };
++        self.finish_cancellable(method, handle, &mut cancellation)
++            .await
++    }
++
++    async fn wait_for_start<F>(
++        &self,
++        method: &str,
++        start: impl Future<Output = Result<InvocationHandle, ComponentBrokerError>>,
++        cancellation: &mut CancellationSource<'_, F>,
++    ) -> Result<InvocationHandle>
++    where
++        F: Fn() -> bool,
++    {
++        tokio::pin!(start);
++        cancellation.begin_wait();
++        // Dropping pending admission closes its terminal receiver, including
++        // while the broker is waiting for a restarted worker's handshake.
++        loop {
++            tokio::select! {
++                result = &mut start => return result.with_context(|| self.invocation_context(method)),
++                canceled = cancellation.observe() => {
++                    if canceled {
++                        bail!("process module {:?}: {method} was canceled", self.module_id);
+                     }
+                 }
+             }
+         }
+-        .with_context(|| self.invocation_context(method))?;
++    }
++
++    async fn finish_cancellable<R, F>(
++        &self,
++        method: &str,
++        mut handle: InvocationHandle,
++        cancellation: &mut CancellationSource<'_, F>,
++    ) -> Result<R>
++    where
++        R: DeserializeOwned,
++        F: Fn() -> bool,
++    {
+         let cancel = handle.cancel_handle();
+         let mut terminal = Box::pin(handle.result());
+         cancellation.begin_wait();
+diff --git a/crates/proteus-core/src/process_adapters/hook.rs b/crates/proteus-core/src/process_adapters/hook.rs
+index cad051b3a70f677d2fd9ff09b6050491e7c3e88d..71efc00c51bd0e030fec6c390425b42a63df96f8 100644
+--- a/crates/proteus-core/src/process_adapters/hook.rs
++++ b/crates/proteus-core/src/process_adapters/hook.rs
+@@ -3,6 +3,7 @@ use crate::contracts::{
+     HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, HookEvent, HookHandler, HookHost, HookInput,
+     HookResponse, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse,
+ };
++use crate::model_standard::CanonicalMessage;
+ use anyhow::Result;
+ use async_trait::async_trait;
+ use serde::Serialize;
+@@ -37,7 +38,7 @@ impl ProcessHookAdapter {
+ #[async_trait]
+ impl HookHandler for ProcessHookAdapter {
+     async fn invoke(&self, mut input: HookInput, host: Arc<dyn HookHost>) -> Result<HookResponse> {
+-        let reuse_input_messages = match &mut input.event {
++        let shared_output = match &mut input.event {
+             HookEvent::BeforeContext { input, output, .. }
+                 if !host.is_cancelled()
+                     && !output.changed
+@@ -47,28 +48,69 @@ impl HookHandler for ProcessHookAdapter {
+                         .client
+                         .supports_feature(HOOK_SHARED_CONTEXT_MESSAGES_FEATURE) =>
+             {
+-                output.messages = Vec::new();
+-                Some(true)
++                Some(std::mem::take(&mut output.messages))
+             }
+             _ => None,
+         };
+-        let response: ProcessHookResponse = self
+-            .client
+-            .invoke_with_dispatcher_and_cancel_check(
+-                PROCESS_HOOK_INVOKE_METHOD,
+-                &HookInvocation {
+-                    input: &input,
+-                    reuse_input_messages,
+-                },
+-                Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
+-                move || host.is_cancelled(),
+-            )
+-            .await
+-            .map_err(decode_hook_failure)?;
++        let dispatcher = Arc::new(super::operation_host::OperationHost::Hook(host.clone()));
++        let canceled = move || host.is_cancelled();
++        let response: ProcessHookResponse = match shared_output {
++            Some(original_output) => {
++                self.client
++                    .invoke_shared_context_hook(
++                        SharedContextInvocation {
++                            input,
++                            original_output,
++                        },
++                        dispatcher,
++                        canceled,
++                    )
++                    .await
++            }
++            None => {
++                self.client
++                    .invoke_with_dispatcher_and_cancel_check(
++                        PROCESS_HOOK_INVOKE_METHOD,
++                        &HookInvocation {
++                            input: &input,
++                            reuse_input_messages: None,
++                        },
++                        dispatcher,
++                        canceled,
++                    )
++                    .await
++            }
++        }
++        .map_err(decode_hook_failure)?;
+         Ok(response.result)
+     }
+ }
+ 
++/// A compact candidate plus the original typed output, not a second JSON
++/// request. Equality permits the shortcut but cannot recover the exact
++/// legacy wire representation (for example, signed zero in tool arguments).
++pub(super) struct SharedContextInvocation {
++    input: HookInput,
++    original_output: Vec<CanonicalMessage>,
++}
++
++impl SharedContextInvocation {
++    pub(super) fn compact(&self) -> impl Serialize + '_ {
++        HookInvocation {
++            input: &self.input,
++            reuse_input_messages: Some(true),
++        }
++    }
++
++    pub(super) fn into_legacy(mut self) -> HookInput {
++        let HookEvent::BeforeContext { output, .. } = &mut self.input.event else {
++            unreachable!("only context-hook invocations are compacted");
++        };
++        output.messages = self.original_output;
++        self.input
++    }
++}
++
+ #[derive(Serialize)]
+ struct HookInvocation<'a> {
+     #[serde(flatten)]
+@@ -131,6 +173,46 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn legacy_candidate_restores_the_exact_original_typed_output() {
++        let mut message = CanonicalMessage::text(MessageRole::User, "probe");
++        message.metadata = json!({"marker": 0.0});
++        let mut original = message.clone();
++        original.metadata = json!({"marker": -0.0});
++        let mut input = HookInput {
++            event: HookEvent::BeforeContext {
++                input: ContextPreparationInput::new(vec![message], None),
++                output: ContextPreparationOutput::unchanged(vec![original]),
++                model_capabilities: None,
++                target: None,
++            },
++            attribution: ExecutionAttribution::detached(new_execution_id()),
++            cwd: ".".into(),
++            conversation: None,
++        };
++        let expected = serde_json::to_vec(
++            &serde_json::to_value(HookInvocation {
++                input: &input,
++                reuse_input_messages: None,
++            })
++            .unwrap(),
++        )
++        .unwrap();
++        let HookEvent::BeforeContext { output, .. } = &mut input.event else {
++            unreachable!();
++        };
++        let candidate = SharedContextInvocation {
++            original_output: std::mem::take(&mut output.messages),
++            input,
++        };
++        let compact = serde_json::to_value(candidate.compact()).unwrap();
++        assert_eq!(compact["reuse_input_messages"], true);
++        assert_eq!(compact["event"]["output"]["messages"], json!([]));
++        let legacy = serde_json::to_value(candidate.into_legacy()).unwrap();
++        assert!(legacy.get("reuse_input_messages").is_none());
++        assert_eq!(serde_json::to_vec(&legacy).unwrap(), expected);
++    }
++
+     #[tokio::test]
+     async fn unchanged_context_crosses_the_default_frame_budget_without_a_duplicate() {
+         let workspace = tempfile::tempdir().unwrap();
