@@ -1,0 +1,179 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/reply_budget.rs b/storage/session-storage/src/service/handoff/cutover/reply_budget.rs
+index 2abaac1..fc521ed 100644
+--- a/storage/session-storage/src/service/handoff/cutover/reply_budget.rs
++++ b/storage/session-storage/src/service/handoff/cutover/reply_budget.rs
+@@ -12,6 +12,7 @@ use proteus_contracts::{
+     },
+ };
+ use serde::Serialize;
++use serde_json::ser::{CompactFormatter, Formatter};
+ use uuid::Uuid;
+ 
+ const OVER_BUDGET: &str = "private anchored cutover exceeds reply budget";
+@@ -27,8 +28,7 @@ pub(super) fn check(state: &StorageResumeState, cutoff: StorageRevision) -> Resu
+     // Check both serializations used by the reader. In the dynamic wire
+     // shape an f32 (for example a context score) can widen to an f64; counting
+     // the typed writer alone can therefore accept an unrepresentable reply.
+-    let typed = count(state)?;
+-    let wire = count(&serde_json::to_value(state)?)?;
++    let (typed, wire) = count_state_widths(state)?;
+     let base = typed.max(wire);
+     let id = Uuid::from_u128(1);
+     let binding = Binding {
+@@ -125,28 +125,78 @@ fn budget(base: usize, additional: usize) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn count(value: &impl Serialize) -> Result<usize> {
+-    struct Bytes(usize);
+-    impl Write for Bytes {
+-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+-            self.0 = self
+-                .0
+-                .checked_sub(bytes.len())
+-                .ok_or_else(|| io::Error::other(OVER_BUDGET))?;
+-            Ok(bytes.len())
+-        }
+-        fn flush(&mut self) -> io::Result<()> {
+-            Ok(())
+-        }
++struct BytesLeft(usize);
++
++impl Write for BytesLeft {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.0 = self
++            .0
++            .checked_sub(bytes.len())
++            .ok_or_else(|| io::Error::other(OVER_BUDGET))?;
++        Ok(bytes.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
+     }
+-    let mut writer = Bytes(MAX_SEED_REPLY_BYTES);
++}
++
++fn count(value: &impl Serialize) -> Result<usize> {
++    let mut writer = BytesLeft(MAX_SEED_REPLY_BYTES);
+     serde_json::to_writer(&mut writer, value).context(OVER_BUDGET)?;
+     Ok(MAX_SEED_REPLY_BYTES - writer.0)
+ }
+ 
++/// Count the borrowed state once, without constructing the SDK's Value copy.
++/// For these DTOs, the Value conversion changes only f32 spellings and key
++/// ordering; the order does not affect the compact byte count.
++fn count_state_widths(state: &StorageResumeState) -> Result<(usize, usize)> {
++    let mut floats = FloatWidths::default();
++    let mut encoder =
++        serde_json::Serializer::with_formatter(BytesLeft(MAX_SEED_REPLY_BYTES), &mut floats);
++    state.serialize(&mut encoder).context(OVER_BUDGET)?;
++    let typed = MAX_SEED_REPLY_BYTES - encoder.into_inner().0;
++    let wire = typed
++        .checked_sub(floats.typed)
++        .and_then(|bytes| bytes.checked_add(floats.wire))
++        .context(OVER_BUDGET)?;
++    budget(wire, 0)?;
++    Ok((typed, wire))
++}
++
++#[derive(Default)]
++struct FloatWidths {
++    typed: usize,
++    wire: usize,
++}
++
++impl Formatter for &mut FloatWidths {
++    fn write_f32<W: ?Sized + Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
++        // Store only the compact spelling of this finite f32, not the state.
++        let mut spelling = [0; 32];
++        let mut typed = io::Cursor::new(spelling.as_mut_slice());
++        CompactFormatter.write_f32(&mut typed, value)?;
++        let typed_len = typed.position() as usize;
++        writer.write_all(&spelling[..typed_len])?;
++        self.typed += typed_len;
++
++        let mut wire = BytesLeft(32);
++        CompactFormatter.write_f64(&mut wire, f64::from(value))?;
++        self.wire += 32 - wire.0;
++        Ok(())
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use proteus_contracts::{
++        contracts::ModelContextObservation,
++        domain::ContextChunk,
++        model_standard::{
++            CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
++        },
++    };
+     use serde_json::json;
+ 
+     #[test]
+@@ -166,4 +216,63 @@ mod tests {
+         assert!(budget(usize::MAX, 1).is_err());
+         Ok(())
+     }
++
++    #[test]
++    fn borrowed_widths_match_both_serializations_on_short_history() -> Result<()> {
++        let session = Uuid::from_u128(1);
++        let turn = Uuid::from_u128(2);
++        let revision = StorageRevision {
++            session_seq: 7,
++            history_revision: 2,
++        };
++        let mut state = StorageResumeState {
++            conversation: StorageConversation {
++                messages: vec![
++                    CanonicalMessage::text(MessageRole::User, "Как перевести \"hello\"?"),
++                    CanonicalMessage::text(
++                        MessageRole::Assistant,
++                        "Привет! 👋\nИли «Здравствуйте».",
++                    ),
++                ],
++                revision,
++                model_context: vec![ModelContextObservation::Usage {
++                    total_tokens: 80,
++                    last_tokens: 30,
++                }],
++            },
++            usage: SessionUsageSnapshot {
++                session_id: session,
++                revision: 1,
++                latest_turn_id: Some(turn),
++                requests: Vec::new(),
++            },
++            last_history_turn: Some(turn),
++            interrupted_turns: Vec::new(),
++        };
++        let assistant = &mut state.conversation.messages[1];
++        assistant.metadata = json!({"duration_s": 0.1_f64, "cached": true});
++        for score in [None, Some(0.1), Some(0.5), Some(0.9)] {
++            if let Some(score) = score {
++                state.conversation.messages[1]
++                    .parts
++                    .push(CanonicalPart::new(
++                        PartProvenance::ContextBuilder,
++                        PartScope::Conversation,
++                        ContentPart::Context {
++                            chunk: ContextChunk::new("notes", "Глоссарий приветствий")
++                                .with_score(score),
++                        },
++                    ));
++            }
++            assert_eq!(
++                count_state_widths(&state)?,
++                (
++                    serde_json::to_vec(&state)?.len(),
++                    serde_json::to_vec(&serde_json::to_value(&state)?)?.len()
++                ),
++            );
++            check(&state, revision)?;
++        }
++        Ok(())
++    }
+ }
