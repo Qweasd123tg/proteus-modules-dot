@@ -1,0 +1,184 @@
+diff --git a/src/declarative/process.rs b/src/declarative/process.rs
+index 2c9f99b..3ebfee6 100755
+--- a/src/declarative/process.rs
++++ b/src/declarative/process.rs
+@@ -6,6 +6,7 @@
+ 
+ mod budget;
+ mod io;
++mod launch_lease;
+ #[cfg(test)]
+ mod tests;
+ 
+@@ -22,6 +23,7 @@ use std::time::Duration;
+ 
+ use anyhow::{Context as _, Result};
+ use budget::{Budget, Permit};
++use launch_lease::LaunchLease;
+ 
+ use super::manifest::Installed;
+ use super::protocol::{self, Incoming, Outgoing};
+@@ -129,8 +131,19 @@ struct Frame {
+     _reservation: Permit,
+ }
+ 
++struct OwnedChild {
++    child: Child,
++    lease: Option<LaunchLease>,
++}
++
++impl OwnedChild {
++    fn id(&self) -> u32 {
++        self.child.id()
++    }
++}
++
+ struct State {
+-    child: Mutex<Option<Child>>,
++    child: Mutex<Option<OwnedChild>>,
+     closed: AtomicBool,
+     incoming: Arc<Budget>,
+     outgoing: Arc<Budget>,
+@@ -168,7 +181,11 @@ impl State {
+             // it first could allow the numeric process-group id to be reused.
+             thread::sleep(STOP_TIMEOUT);
+             unsafe { libc::killpg(group, libc::SIGKILL) };
+-            let _ = child.wait();
++            if child.child.wait().is_ok()
++                && let Some(lease) = child.lease
++            {
++                lease.confirmed_gone();
++            }
+         });
+     }
+ }
+@@ -223,9 +240,16 @@ impl Process {
+                 Ok(())
+             });
+         }
+-        let mut child = command
+-            .spawn()
+-            .with_context(|| format!("cannot start `{program}`"))?;
++        let lease = LaunchLease::acquire(&extension.dir, extension.id())?;
++        let mut child = match command.spawn() {
++            Ok(child) => child,
++            Err(error) => {
++                if let Some(lease) = lease {
++                    lease.confirmed_gone();
++                }
++                return Err(error).with_context(|| format!("cannot start `{program}`"));
++            }
++        };
+         let mut stdin = child.stdin.take().expect("piped stdin");
+         let stdout = child.stdout.take().expect("piped stdout");
+         let stderr = child.stderr.take().expect("piped stderr");
+@@ -233,7 +257,7 @@ impl Process {
+         let (writer, lines) = async_channel::bounded::<Frame>(QUEUE_COUNT);
+         let (failure, errors) = async_channel::bounded(1);
+         let state = Arc::new(State {
+-            child: Mutex::new(Some(child)),
++            child: Mutex::new(Some(OwnedChild { child, lease })),
+             closed: AtomicBool::new(false),
+             incoming: budgets.0,
+             outgoing: budgets.1,
+diff --git a/src/declarative/process/launch_lease.rs b/src/declarative/process/launch_lease.rs
+new file mode 100644
+index 0000000..0b7256c
+--- /dev/null
++++ b/src/declarative/process/launch_lease.rs
+@@ -0,0 +1,95 @@
++//! Scope: cooperate with the opt-in managed installer, not existing packages.
++use std::{
++    fs::{self, File, OpenOptions, TryLockError},
++    os::unix::fs::OpenOptionsExt,
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context as _, Result, ensure};
++
++const GENERATION: &str = ".proteus-ui-generation-";
++
++pub(super) struct LaunchLease {
++    _generation: File,
++    intent: PathBuf,
++}
++
++impl LaunchLease {
++    /// Pin precisely the physical selection already captured by discovery.
++    /// Never reread its logical active pointer here.
++    pub(super) fn acquire(dir: &Path, id: &str) -> Result<Option<Self>> {
++        let Some(generation) = dir.parent() else {
++            return Ok(None);
++        };
++        let Some(name) = generation.file_name().and_then(|s| s.to_str()) else {
++            return Ok(None);
++        };
++        let Some(suffix) = name.strip_prefix(GENERATION) else {
++            return Ok(None);
++        };
++        let uuid = uuid::Uuid::parse_str(suffix).context("invalid managed generation")?;
++        ensure!(
++            name == format!("{GENERATION}{uuid}"),
++            "invalid managed generation"
++        );
++        ensure!(
++            dir.file_name().and_then(|n| n.to_str()) == Some(id),
++            "different managed extension id"
++        );
++        let root = generation
++            .parent()
++            .context("missing managed installation root")?;
++        let authority = open_regular(&root.join(".proteus-ui-generation.lock"))?;
++        // Use the same order as the installer/collector. A contended lease
++        // means fail closed for this launch, never follow the replacement.
++        let generation_lock = {
++            authority.lock().context("lock managed installation root")?;
++            ensure!(
++                generation.symlink_metadata()?.file_type().is_dir()
++                    && dir.symlink_metadata()?.file_type().is_dir(),
++                "managed generation unavailable"
++            );
++            let file = open_regular(&generation.join(".lease"))?;
++            match file.try_lock_shared() {
++                Ok(()) => {}
++                Err(TryLockError::WouldBlock) => anyhow::bail!("managed generation busy"),
++                Err(TryLockError::Error(err)) => return Err(err).context("pin managed generation"),
++            }
++            file
++        };
++        let intent = generation.join(format!(".launch-{}", uuid::Uuid::new_v4()));
++        // This record deliberately survives an unconfirmed exit (including
++        // abrupt Desktop cleanup). Any future collector must honor it.
++        OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&intent)?
++            .sync_all()?;
++        File::open(generation)?.sync_all()?;
++        drop(authority);
++        Ok(Some(Self {
++            _generation: generation_lock,
++            intent,
++        }))
++    }
++
++    /// Only call after a failed OS spawn (no child) or confirmed child.wait().
++    pub(super) fn confirmed_gone(self) {
++        let _ = fs::remove_file(&self.intent);
++        // An unsuccessful cleanup stays conservative: no collector should
++        // interpret an old intent as proof a process still owns a kernel FD.
++    }
++}
++
++fn open_regular(path: &Path) -> Result<File> {
++    let f = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)
++        .with_context(|| format!("open managed lease {}", path.display()))?;
++    ensure!(
++        f.metadata()?.is_file(),
++        "managed lease must be a regular file"
++    );
++    Ok(f)
++}

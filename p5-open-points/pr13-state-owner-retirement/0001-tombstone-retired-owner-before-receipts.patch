@@ -1,0 +1,266 @@
+--- a/src/epoch_store.rs
++++ b/src/epoch_store.rs
+@@ -7,7 +7,8 @@
+ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+ 
+ const APP_ID: i64 = 0x5053_5445;
+-const FORMAT: i64 = 1;
++// This isolated fixture does not migrate format 1.
++const FORMAT: i64 = 2;
+ const MAX_RECEIPTS: i64 = 64;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -77,7 +78,8 @@
+                 singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                 owner TEXT NOT NULL, slot TEXT NOT NULL, module TEXT NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch>0),
+-                revision INTEGER NOT NULL, value INTEGER NOT NULL
++                revision INTEGER NOT NULL, value INTEGER NOT NULL,
++                retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0,1))
+              );
+              CREATE TABLE receipts (
+                 owner TEXT NOT NULL, slot TEXT NOT NULL, module TEXT NOT NULL,
+@@ -87,7 +89,8 @@
+              );",
+         )?;
+         tx.execute(
+-            "INSERT INTO state VALUES(1, ?1, ?2, ?3, ?4, 0, 0)",
++            "INSERT INTO state(singleton, owner, slot, module, epoch, revision, value)
++             VALUES(1, ?1, ?2, ?3, ?4, 0, 0)",
+             params![
+                 approved.instance,
+                 approved.export.slot,
+@@ -160,7 +163,7 @@
+             .db
+             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+         // Acquire the writer lock before checking the durable owner record. A
+-        // rotation cannot slip between this check, the row CAS and receipt.
++        // rotation or retirement cannot slip between this check, the row CAS and receipt.
+         if owner != &read_owner(&tx)? {
+             return Err(Rejected::Revoked);
+         }
+@@ -240,7 +243,8 @@
+     let tx = installer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+     let rows = tx.execute(
+         "UPDATE state SET epoch=?1
+-         WHERE singleton=1 AND owner=?2 AND slot=?3 AND module=?4 AND epoch=?5",
++         WHERE singleton=1 AND owner=?2 AND slot=?3 AND module=?4 AND epoch=?5
++           AND retired=0",
+         params![
+             epoch,
+             old.instance,
+@@ -259,9 +263,26 @@
+     })
+ }
+ 
++// Installer-only retirement: retain state and receipts for the old installation,
++// but remove the active owner. The same transaction lock serializes retirement
++// against the runtime's check + CAS + receipt. Neither rotates a tombstone.
++fn retire_owner(installer: &mut Connection, old: &Owner) -> Result<()> {
++    let tx = installer.transaction_with_behavior(TransactionBehavior::Immediate)?;
++    let rows = tx.execute(
++        "UPDATE state SET retired=1
++         WHERE singleton=1 AND owner=?1 AND slot=?2 AND module=?3 AND epoch=?4 AND retired=0",
++        params![old.instance, old.export.slot, old.export.module, old.epoch],
++    )?;
++    if rows != 1 {
++        return Err(Rejected::Revoked);
++    }
++    tx.commit()?;
++    Ok(())
++}
++
+ fn read_owner(db: &Connection) -> Result<Owner> {
+     db.query_row(
+-        "SELECT owner, slot, module, epoch FROM state WHERE singleton=1",
++        "SELECT owner, slot, module, epoch FROM state WHERE singleton=1 AND retired=0",
+         [],
+         |row| {
+             Ok(Owner {
+--- a/src/epoch_store/tests.rs
++++ b/src/epoch_store/tests.rs
+@@ -211,3 +211,184 @@
+         .unwrap();
+     assert_eq!(receipts, MAX_RECEIPTS);
+ }
++
++const OLD_BUMP: Bump<'static> = Bump {
++    operation: OP,
++    expected: 0,
++    delta: 7,
++};
++const NEW_BUMP: Bump<'static> = Bump {
++    operation: OP,
++    expected: 0,
++    delta: -2,
++};
++
++fn original_owner() -> Owner {
++    Owner {
++        instance: "fixture-install".into(),
++        export: Export {
++            slot: "tool".into(),
++            module: "fixture.counter".into(),
++        },
++        epoch: 1,
++    }
++}
++
++fn replacement_owner() -> Owner {
++    Owner {
++        instance: "fixture-reinstall".into(),
++        ..original_owner()
++    }
++}
++
++#[test]
++fn retirement_fences_held_lease_and_cold_owner_before_any_receipt() {
++    let (temp, path, owner, mut installer) = installed_fixture();
++    let mut old = Store::open_existing(&path).unwrap();
++    let lease = old.issue(Some(&owner), &owner.export).unwrap();
++    assert_eq!(
++        old.bump(Some(&lease), &owner.export, OLD_BUMP).unwrap(),
++        Ack {
++            revision: 1,
++            value: 7
++        }
++    );
++    // Controls: wrong installation and wrong epoch cannot retire it.
++    let wrong_epoch = Owner {
++        epoch: owner.epoch + 1,
++        ..owner.clone()
++    };
++    let live = std::fs::read(&path).unwrap();
++    for denied in [replacement_owner(), wrong_epoch] {
++        assert!(matches!(
++            retire_owner(&mut installer, &denied),
++            Err(Rejected::Revoked)
++        ));
++    }
++    assert_eq!(std::fs::read(&path).unwrap(), live);
++    retire_owner(&mut installer, &owner).unwrap();
++    let retired = std::fs::read(&path).unwrap();
++    let changes = old.db.total_changes();
++
++    // Make receipt access fail on this connection if it precedes revocation.
++    // The durable receipt still exists in main; a local TEMP name shadows it.
++    old.db
++        .execute_batch("CREATE TEMP VIEW receipts AS SELECT * FROM absent_receipt_probe;")
++        .unwrap();
++    assert!(
++        old.db
++            .query_row("SELECT expected FROM receipts", [], |row| row
++                .get::<_, i64>(0))
++            .is_err()
++    );
++    for request in [
++        OLD_BUMP,
++        Bump {
++            operation: OTHER,
++            expected: 1,
++            delta: 5,
++        },
++    ] {
++        assert!(matches!(
++            old.bump(Some(&lease), &owner.export, request),
++            Err(Rejected::Revoked)
++        ));
++    }
++    assert!(matches!(
++        old.issue(Some(&owner), &owner.export),
++        Err(Rejected::Revoked)
++    ));
++    assert!(matches!(
++        retire_owner(&mut installer, &owner),
++        Err(Rejected::Revoked)
++    ));
++    assert!(matches!(
++        rotate_epoch(&mut installer, &owner),
++        Err(Rejected::Revoked)
++    ));
++    assert_eq!(old.db.total_changes(), changes);
++    assert_eq!(std::fs::read(&path).unwrap(), retired);
++    // Provisioning a new owner cannot reopen/reclaim this file.
++    let replacement = replacement_owner();
++    assert!(Store::install(&mut installer, &replacement).is_err());
++    assert_eq!(std::fs::read(&path).unwrap(), retired);
++    drop((old, installer));
++
++    // The simulator supplies a different immutable install id and a separate
++    // namespace at the same export alias. There is no public alias/ID registry.
++    let new_path = temp.path().join("reinstalled-state.sqlite");
++    let mut new_db = Connection::open(&new_path).unwrap();
++    Store::install(&mut new_db, &replacement).unwrap();
++    drop(new_db);
++    let output = std::process::Command::new(std::env::current_exe().unwrap())
++        .args([
++            "--exact",
++            "epoch_store::tests::cold_retirement_child",
++            "--ignored",
++            "--nocapture",
++        ])
++        .env_clear()
++        .env("PROTEUS_FIXTURE_DIR", temp.path())
++        .output()
++        .unwrap();
++    assert!(output.status.success(), "{:?}", output);
++    let stdout = String::from_utf8(output.stdout).unwrap();
++    assert!(stdout.contains("COLD_RETIREMENT_VERIFIED") && stdout.contains("1 passed; 0 failed"));
++    println!("{}", stdout.trim());
++    assert_eq!(std::fs::read(path).unwrap(), retired);
++}
++
++#[test]
++#[ignore = "invoked in a fresh process by the retirement test"]
++fn cold_retirement_child() {
++    let dir = std::path::PathBuf::from(std::env::var_os("PROTEUS_FIXTURE_DIR").unwrap());
++    let old_path = dir.join("private-state.sqlite");
++    let new_path = dir.join("reinstalled-state.sqlite");
++    let old = Store::open_existing(&old_path).unwrap();
++    let mut fresh = Store::open_existing(&new_path).unwrap();
++    let original = original_owner();
++    let replacement = replacement_owner();
++    assert_eq!(original.export, replacement.export);
++    assert_ne!(original.instance, replacement.instance);
++    for owner in [&original, &replacement] {
++        assert!(matches!(
++            old.issue(Some(owner), &owner.export),
++            Err(Rejected::Revoked)
++        ));
++    }
++    let backup: (i64,i64,i64,i64) = old.db.query_row(
++        "SELECT retired, state.revision, state.value, (SELECT count(*) FROM receipts) FROM state", [],
++        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
++    ).unwrap();
++    assert_eq!(backup, (1, 1, 7, 1));
++    let fresh_bytes = std::fs::read(&new_path).unwrap();
++    assert!(matches!(
++        fresh.issue(Some(&original), &original.export),
++        Err(Rejected::Revoked)
++    ));
++    assert_eq!(std::fs::read(&new_path).unwrap(), fresh_bytes);
++    let lease = fresh
++        .issue(Some(&replacement), &replacement.export)
++        .unwrap();
++    assert_eq!(
++        fresh
++            .bump(Some(&lease), &replacement.export, NEW_BUMP)
++            .unwrap(),
++        Ack {
++            revision: 1,
++            value: -2
++        }
++    );
++    let after = std::fs::read(&new_path).unwrap();
++    assert_eq!(
++        fresh
++            .bump(Some(&lease), &replacement.export, NEW_BUMP)
++            .unwrap(),
++        Ack {
++            revision: 1,
++            value: -2
++        }
++    );
++    assert_eq!(std::fs::read(&new_path).unwrap(), after);
++    println!("COLD_RETIREMENT_VERIFIED");
++}
