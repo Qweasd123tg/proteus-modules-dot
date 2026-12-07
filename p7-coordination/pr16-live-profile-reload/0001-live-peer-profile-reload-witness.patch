@@ -1,0 +1,320 @@
+--- a/crates/proteus-core/src/app_server/profile_watch/tests.rs
++++ b/crates/proteus-core/src/app_server/profile_watch/tests.rs
+@@ -1,3 +1,6 @@
++#[cfg(unix)]
++mod collaboration_reload;
++
+ use super::*;
+ use crate::{
+     app_server::AgentAppServer,
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/profile_watch/tests/collaboration_reload.rs
+@@ -0,0 +1,308 @@
++use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
++
++use anyhow::{Result, bail};
++use async_trait::async_trait;
++use serde_json::json;
++
++use super::{AgentAppServer, AppConfig, AppServerEvent, AppServerHandle};
++use crate::{
++    contracts::{
++        AgentDeliveryDisposition, AgentLifecycleStatus, AgentListSnapshot, AgentMessageReceipt,
++        AgentSpawnReceipt, AgentWaitSnapshot, Workflow, WorkflowInvocationContext, WorkflowOutput,
++    },
++    core::{PreparedAssembly, ToolOrchestrator},
++    domain::{AgentOutput, AgentTask, Event, ToolCall, ToolResult, new_call_id},
++    model_standard::{CanonicalMessage, MessageRole},
++};
++
++const TARGET: &str = "reload_peer";
++const WORKFLOW: &str = "test_collaboration_reload";
++const WAIT: Duration = Duration::from_secs(6);
++
++/// The ordinary root turn invokes exactly one fixed, local fixture operation.
++struct ProfileProbe;
++
++#[async_trait]
++impl Workflow for ProfileProbe {
++    async fn run(
++        &self,
++        task: AgentTask,
++        _history: Vec<CanonicalMessage>,
++        ctx: WorkflowInvocationContext,
++    ) -> Result<WorkflowOutput> {
++        let (tool, args) = match task.text.as_str() {
++            "spawn" => (
++                "spawn_agent",
++                json!({"task_name": TARGET, "message": "initial", "agent_type": "helper"}),
++            ),
++            "list" => ("list_agents", json!({"path_prefix":TARGET})),
++            "followup" => (
++                "followup_task",
++                json!({"target":TARGET, "message":"local hello"}),
++            ),
++            "wait" => ("wait_agent", json!({"timeout_ms":4000})),
++            "poll" => ("wait_agent", json!({"timeout_ms":0})),
++            _ => bail!("unknown profile probe"),
++        };
++        let result = ToolOrchestrator::default()
++            .execute(
++                &ctx.into_agent()?,
++                &task,
++                ToolCall::new(new_call_id(), tool, args),
++            )
++            .await?;
++        let text = serde_json::to_string(&result)?;
++        Ok(WorkflowOutput::new(
++            AgentOutput::text(&text),
++            vec![CanonicalMessage::text(MessageRole::Assistant, text)],
++        ))
++    }
++}
++
++async fn probe(server: &AppServerHandle, action: &str) -> ToolResult {
++    let output = tokio::time::timeout(WAIT, server.send_user_message(action.to_owned()))
++        .await
++        .expect("fixture parent turn must finish")
++        .unwrap();
++    serde_json::from_str(&output.text).unwrap()
++}
++
++fn response<T: serde::de::DeserializeOwned>(result: ToolResult) -> T {
++    assert!(result.ok, "{result:?}");
++    serde_json::from_str(&result.output).unwrap()
++}
++
++async fn reached_marker(path: &Path) {
++    tokio::time::timeout(WAIT, async {
++        while !path.exists() {
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .unwrap_or_else(|_| panic!("peer did not produce {}", path.display()));
++}
++
++// Reuse the existing stdio identity handshake. This peer never runs a model or
++// a tool, and only responds to two short fixture messages. A marker, not a
++// guessed delay, holds the original physical process across profile publication.
++fn write_peer(path: &Path) {
++    let startup = include_str!(concat!(
++        env!("CARGO_MANIFEST_DIR"),
++        "/tests/fixtures/agent_session_start.py"
++    ));
++    std::fs::write(
++        path,
++        format!(
++            r#"#!/usr/bin/env python3
++import json
++import os
++import pathlib
++import sys
++import time
++
++os.chdir(sys.argv[sys.argv.index("--cwd") + 1])
++with pathlib.Path("launched").open("a") as f:
++    print(os.getpid(), file=f)
++{startup}
++initial = None
++for line in sys.stdin:
++    request = json.loads(line)
++    assert request["type"] == "send"
++    if initial is None:
++        assert request["text"] == "initial"
++        initial = request["id"]
++        pathlib.Path("in_flight").touch()
++        continue
++    assert request["text"].endswith("\nlocal hello")
++    print(json.dumps({{"type":"response", "id":request["id"], "ok":True,
++                      "output":{{"queued":True, "accepted":True}}, "error":None}}), flush=True)
++    pathlib.Path("message_received").write_text(str(os.getpid()))
++    deadline = time.monotonic() + 12
++    while not pathlib.Path("release").exists():
++        assert time.monotonic() < deadline
++        time.sleep(0.005)
++    print(json.dumps({{"type":"response", "id":initial, "ok":True,
++                      "output":{{"text":"one terminal", "metadata":None}}, "error":None}}), flush=True)
++"#
++        ),
++    )
++    .unwrap();
++    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
++}
++
++fn catalog(config: &AppConfig) -> crate::core::ModuleCatalog {
++    let mut catalog = crate::test_support::module_catalog_for(config);
++    catalog.register_test_workflow(WORKFLOW, Arc::new(ProfileProbe));
++    catalog
++}
++
++#[tokio::test]
++async fn published_role_change_keeps_the_live_peer_but_does_not_resume_the_removed_role() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = root.path().join("workspace");
++    std::fs::create_dir(&cwd).unwrap();
++    let peer = root.path().join("peer.py");
++    write_peer(&peer);
++    let child = root.path().join("child.json");
++    let mut config = AppConfig {
++        active_provider: None,
++        providers: Default::default(),
++        ..AppConfig::default()
++    };
++    // No model, session store, shell or file tool is needed for this witness.
++    std::fs::write(&child, serde_json::to_vec(&config).unwrap()).unwrap();
++    crate::test_support::select_test_modules(&mut config, WORKFLOW);
++    config.tools.enabled.clear();
++    config.agent_control = serde_json::from_value(json!({
++        "binary":peer, "surface":"collaboration", "max_parallel":1, "max_idle_processes":1,
++        "roles":[{"name":"helper", "description":"read-only local fixture", "config":child,
++                  "parallel_safe":true, "max_processes":1, "timeout_ms":30_000}]
++    }))
++    .unwrap();
++    let a = root.path().join("a.json");
++    std::fs::write(&a, serde_json::to_vec(&config).unwrap()).unwrap();
++    let loaded = AppConfig::load(Some(&a)).await.unwrap();
++    // Do not start a background watcher: the test invokes the actual publication
++    // boundary after loading both external profiles, with a deterministic ordering.
++    let server = AgentAppServer::launch_with_module_catalog(
++        loaded.clone(),
++        cwd.clone(),
++        None,
++        catalog(&loaded),
++    )
++    .await
++    .unwrap();
++    let mut events = server.subscribe();
++    let started: AgentSpawnReceipt = response(probe(&server, "spawn").await);
++    assert_eq!(started.path.as_str(), "/root/reload_peer");
++    reached_marker(&cwd.join("in_flight")).await;
++
++    // Keep the original pool alive to make this a real rejected resume, not a
++    // false pass from an already-evicted task id. Calls still use the new epoch.
++    let old = server.runtime.snapshot().await;
++    config.agent_control.roles[0].name = "replacement".into();
++    let b = root.path().join("b.json");
++    std::fs::write(&b, serde_json::to_vec(&config).unwrap()).unwrap();
++    let loaded = AppConfig::load(Some(&b)).await.unwrap();
++    let prepared =
++        PreparedAssembly::from_catalog(loaded.clone(), cwd.clone(), Some(&b), catalog(&loaded))
++            .unwrap();
++    let report = server
++        .publish_profile(prepared, None, || async { Ok(()) })
++        .await
++        .unwrap();
++    assert_eq!(report.old_epoch, old.epoch.as_u64());
++    assert!(report.new_epoch > report.old_epoch);
++    let new = server.runtime.snapshot().await;
++    assert_eq!(new.epoch.as_u64(), report.new_epoch);
++    let roles = new.registry.agent_control.as_ref().unwrap().profiles();
++    assert_eq!(roles.len(), 1);
++    assert_eq!(roles[0].name, "replacement");
++
++    let live: AgentListSnapshot = response(probe(&server, "list").await);
++    let [live] = live.agents.as_slice() else {
++        panic!("exactly one live peer")
++    };
++    assert_eq!(live.status, AgentLifecycleStatus::Running);
++    assert_eq!(live.path, started.path);
++    assert_eq!(live.generation, started.generation);
++    let delivery: AgentMessageReceipt = response(probe(&server, "followup").await);
++    assert_eq!(delivery.path, started.path);
++    assert_eq!(delivery.delivery, AgentDeliveryDisposition::Queued);
++    assert!(!delivery.turn_started);
++    reached_marker(&cwd.join("message_received")).await;
++    std::fs::write(cwd.join("release"), "").unwrap();
++
++    let finished: AgentWaitSnapshot = response(probe(&server, "wait").await);
++    assert!(!finished.timed_out);
++    let [finished] = finished.agents.as_slice() else {
++        panic!("exactly one completion")
++    };
++    assert_eq!(finished.status, AgentLifecycleStatus::Completed);
++    assert_eq!(finished.generation, started.generation);
++    assert_eq!(finished.path, started.path);
++    assert_eq!(finished.summary.as_deref(), Some("one terminal"));
++    let child_thread_id = finished
++        .child_thread_id
++        .expect("old pool retained its task");
++
++    let rejected = probe(&server, "followup").await;
++    assert!(!rejected.ok, "{rejected:?}");
++    assert!(
++        rejected
++            .error
++            .as_deref()
++            .unwrap_or_default()
++            .contains("unknown agent profile: helper"),
++        "{rejected:?}",
++    );
++    let empty: AgentWaitSnapshot = response(probe(&server, "poll").await);
++    assert!(
++        empty.agents.is_empty(),
++        "terminal completion must be delivered once"
++    );
++    let settled: AgentListSnapshot = response(probe(&server, "list").await);
++    assert_eq!(settled.agents.len(), 1);
++    assert_eq!(settled.agents[0].generation, started.generation);
++    assert_eq!(settled.agents[0].child_thread_id, Some(child_thread_id));
++    assert_eq!(settled.agents[0].status, AgentLifecycleStatus::Completed);
++
++    let launched = std::fs::read_to_string(cwd.join("launched")).unwrap();
++    assert_eq!(
++        launched.lines().count(),
++        1,
++        "reload must not launch another peer"
++    );
++    assert_eq!(
++        std::fs::read_to_string(cwd.join("message_received")).unwrap(),
++        launched.trim(),
++        "message must reach the original physical process",
++    );
++    let mut launches = Vec::new();
++    let mut terminals = Vec::new();
++    let mut observed_publication = false;
++    while let Ok(event) = events.try_recv() {
++        match event {
++            AppServerEvent::ModulesReloaded {
++                old_epoch,
++                new_epoch,
++                ..
++            } => {
++                assert_eq!((old_epoch, new_epoch), (report.old_epoch, report.new_epoch));
++                observed_publication = true;
++            }
++            AppServerEvent::Runtime { envelope } if envelope.session_id == server.session_id() => {
++                match envelope.event {
++                    Event::SubagentStarted {
++                        child_thread_id,
++                        role,
++                        ..
++                    } => {
++                        assert!(
++                            !observed_publication,
++                            "the only child must precede publication"
++                        );
++                        launches.push((child_thread_id, role));
++                    }
++                    Event::SubagentFinished {
++                        child_thread_id,
++                        status,
++                        ..
++                    } => {
++                        assert!(
++                            observed_publication,
++                            "old child must finish after new epoch"
++                        );
++                        terminals.push((child_thread_id, status));
++                    }
++                    _ => {}
++                }
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(launches, [(child_thread_id, "helper".to_owned())]);
++    assert_eq!(terminals, [(child_thread_id, "completed".to_owned())]);
++    drop(old);
++    server.shutdown().await;
++}
