@@ -1,0 +1,351 @@
+diff --git a/storage/session-storage/src/service/handoff/cutover/enrollment.rs b/storage/session-storage/src/service/handoff/cutover/enrollment.rs
+index 3ded13d77da2443d224d849ed7dab72fbc0a977e..9f426c3c461ae3ef277a1a078fe958767615179b 100644
+--- a/storage/session-storage/src/service/handoff/cutover/enrollment.rs
++++ b/storage/session-storage/src/service/handoff/cutover/enrollment.rs
+@@ -3,10 +3,11 @@
+ use super::super::owner_resolution::{BoundOwnerObserver, VerifiedSelection};
+ use super::{
+     Init, PublishedSelection, ReadSeed, Sha256, StorageService, check_snapshot_slot,
+-    checked_cutover_slot, publication_record, publish_fenced, selected_backend,
++    check_stock_file, checked_cutover_slot, checked_stock_slot, installed::InstalledSelection,
++    publication_record, publish_fenced, selected_backend,
+     selected_write::dispatch::SelectedConversationWriter,
+ };
+-use crate::service::StorageWriterLease;
++use crate::service::{State, StorageWriterLease, control, locator, sessions};
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::record_store::conversation as wire;
+ use proteus_contracts::{
+@@ -37,6 +38,7 @@ pub(crate) struct ReleasedOrdinaryOwner {
+     selection: SelectedEnrollment,
+     snapshot: StorageSnapshot,
+     generation: Uuid,
++    installed: bool,
+ }
+ 
+ pub(crate) enum ReopenedSelection {
+@@ -157,35 +159,58 @@ impl SelectedEnrollment {
+         let slot = checked_cutover_slot(&self.pins, &self.target)?;
+         check_snapshot_slot(&self.pins, &self.target, &slot, &lease.session)?;
+         self.require_unused_preparation()?;
++        check_backend(service, &self.pins)?;
++        let mut state = service.lock_state()?;
++        require_sole_writer(&mut state, &lease)?;
++        let snapshot = snapshot_writer(&mut state, &lease)?;
++        release_writer(&mut state, &lease)?;
++        Ok(ReleasedOrdinaryOwner {
++            selection: self,
++            snapshot,
++            generation: lease.generation,
++            installed: false,
++        })
++    }
++
++    /// Explicit installed operation. The caller already owns the exact
++    /// scope and the real ordinary lease; no storage request reaches this seam.
++    /// The scope's root is preprovisioned. Only this operation creates its leaf.
++    pub(in crate::service::handoff) fn release_installed_ordinary(
++        scope: &InstalledSelection,
++        service: &StorageService,
++        lease: StorageWriterLease,
++    ) -> Result<ReleasedOrdinaryOwner> {
++        let (pins, target) = scope.scope();
++        check_backend(service, pins)?;
++        let mut state = service.lock_state()?;
++        require_sole_writer(&mut state, &lease)?;
++        // The Writer still owns the physical stock-slot lock under state.
++        let slot = checked_stock_slot(pins, target)?;
++        check_snapshot_slot(pins, target, &slot, &lease.session)?;
++        sessions::check_selected_format(service.kind, &slot)?;
++        let key = locator::parse(&lease.session)?;
+         ensure!(
+-            matches!(
+-                (service.kind, self.pins.backend),
+-                (crate::BackendKind::Sqlite, super::Backend::Sqlite)
+-                    | (crate::BackendKind::Jsonl, super::Backend::Jsonl)
+-            ),
+-            "foreign ordinary backend"
++            control::exact_ordinary_generation(&slot, key.incarnation)? == lease.generation,
++            "installed transfer differs from the live ordinary generation"
+         );
+-        let mut state = service.lock_state()?;
++        scope.verify_absence()?;
++        let fold = state.writer_fold(&lease)?;
+         ensure!(
+-            state.writer(&lease)?.tokens.len() == 1,
+-            "the selected ordinary writer still has another handle"
++            !fold.validation.history().is_empty() && fold.validation.interrupted_turns().is_empty(),
++            "enrollment requires nonempty settled history"
+         );
+-        // This is the stock OpenSnapshot implementation, but the handle
+-        // need not be registered or sent out: only its validated pin survives.
+-        let snapshot = state
+-            .prepare_snapshot(lease.session.clone())?
+-            .identity
+-            .clone();
+-        let generation = lease.generation;
+-        let writer = state
+-            .writers
+-            .remove(&lease.session)
+-            .context("ordinary writer disappeared")?;
+-        state.close_writer(&lease.session, writer);
++        check_stock_file(&service.kind.description_path(&slot))?;
++        verify_transfer_profile(pins)?;
++        let snapshot = snapshot_writer(&mut state, &lease)?;
++        scope.prepare_transfer_leaf()?;
++        let selection =
++            Self::from_installation(pins.clone(), target.clone(), scope.custody_root())?;
++        release_writer(&mut state, &lease)?;
+         Ok(ReleasedOrdinaryOwner {
+-            selection: self,
++            selection,
+             snapshot,
+-            generation,
++            generation: lease.generation,
++            installed: true,
+         })
+     }
+ 
+@@ -317,6 +342,57 @@ impl SelectedEnrollment {
+     }
+ }
+ 
++fn check_backend(service: &StorageService, pins: &Init) -> Result<()> {
++    ensure!(
++        matches!(
++            (service.kind, pins.backend),
++            (crate::BackendKind::Sqlite, super::Backend::Sqlite)
++                | (crate::BackendKind::Jsonl, super::Backend::Jsonl)
++        ),
++        "foreign ordinary backend"
++    );
++    Ok(())
++}
++
++fn verify_transfer_profile(pins: &Init) -> Result<()> {
++    let profile = &pins.profile;
++    ensure!(
++        profile.path.is_absolute() && profile.path.canonicalize()? == profile.path,
++        "noncanonical profile path"
++    );
++    check_stock_file(&profile.path)?;
++    ensure!(
++        crate::io::sha256_matches(
++            &crate::io::bounded_read(&profile.path, 64 * 1024)?,
++            profile.file_sha256.as_str(),
++        ),
++        "selected profile file changed"
++    );
++    Ok(())
++}
++
++fn require_sole_writer(state: &mut State, lease: &StorageWriterLease) -> Result<()> {
++    ensure!(
++        state.writer(lease)?.tokens.len() == 1,
++        "the selected ordinary writer still has another handle"
++    );
++    Ok(())
++}
++
++fn snapshot_writer(state: &mut State, lease: &StorageWriterLease) -> Result<StorageSnapshot> {
++    // Capture through stock OpenSnapshot without registering an extra handle.
++    Ok(state.prepare_snapshot(lease.session.clone())?.identity)
++}
++
++fn release_writer(state: &mut State, lease: &StorageWriterLease) -> Result<()> {
++    let writer = state
++        .writers
++        .remove(&lease.session)
++        .context("ordinary writer disappeared")?;
++    state.close_writer(&lease.session, writer);
++    Ok(())
++}
++
+ impl ReleasedOrdinaryOwner {
+     /// Consumes the release and existing installation scope together. There
+     /// is no retry on an indeterminate publication; cold inspect instead.
+@@ -325,6 +401,7 @@ impl ReleasedOrdinaryOwner {
+             selection,
+             snapshot,
+             generation,
++            installed,
+         } = self;
+         let slot = checked_cutover_slot(&selection.pins, &selection.target)?;
+         check_snapshot_slot(&selection.pins, &selection.target, &slot, &snapshot.session)?;
+@@ -341,6 +418,11 @@ impl ReleasedOrdinaryOwner {
+                 && donor.resume.interrupted_turns.is_empty(),
+             "enrollment requires nonempty settled history"
+         );
++        // The controller's approved profile must still be exactly the file
++        // being committed; a changed file cannot retire the donor.
++        if installed {
++            verify_transfer_profile(&selection.pins)?;
++        }
+         let stage = &selection.pins.prepared_root;
+         let bundle = donor.stage_session_bundle(stage)?;
+         let receipt = Sha256::new(bundle.save_prepared_receipt(&donor, stage)?)?;
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed.rs b/storage/session-storage/src/service/handoff/cutover/installed.rs
+index 0d37e90a008002125d67693608ef59cce35b356d..37ed794c4b1ea7f17992fe907e95084ee625e8c2 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed.rs
+@@ -12,6 +12,7 @@ use crate::service::{
+ use anyhow::{Result, ensure};
+ use std::{
+     fs,
++    os::unix::fs::DirBuilderExt,
+     path::{Path, PathBuf},
+ };
+ 
+@@ -118,6 +119,21 @@ impl InstalledSelection {
+         }
+     }
+ 
++    // The explicit issuer calls this only while it owns the last exact
++    // ordinary writer and its physical stock lock. No read/startup calls it.
++    pub(super) fn prepare_transfer_leaf(&self) -> Result<()> {
++        checked_dir(&self.root, true)?;
++        create_private_child(&self.root, &self.leaf)?;
++        for path in [
++            self.custody_root(),
++            self.pins.prepared_root.clone(),
++            self.pins.receiver_root.clone(),
++        ] {
++            create_private_child(&self.leaf, &path)?;
++        }
++        Ok(())
++    }
++
+     pub(in crate::service::handoff) fn verify_custody(&self, owner: &CommittedOwner) -> Result<()> {
+         checked_dir(&self.root, true)?;
+         checked_dir(&self.leaf, true)?;
+@@ -131,6 +147,14 @@ impl InstalledSelection {
+     }
+ }
+ 
++fn create_private_child(parent: &Path, path: &Path) -> Result<()> {
++    // Never merge with, chmod, or clean up an existing leaf. A partial leaf
++    // is visible to recovery and bars later installed ordinary acquisition.
++    fs::DirBuilder::new().mode(0o700).create(path)?;
++    checked_dir(path, true)?;
++    crate::io::sync_directory(parent)
++}
++
+ impl State {
+     /// Opt-in stock admission for an exact saved slot. A read-only Ordinary
+     /// observation is not a lease; publication can race with it. Keep this
+diff --git a/storage/session-storage/src/service/handoff/cutover/installed/tests.rs b/storage/session-storage/src/service/handoff/cutover/installed/tests.rs
+index 622f3b7fd397db1457a6a295f0022afc892e3787..a07c6eab50445d88437c72202a187591bd6b33e8 100644
+--- a/storage/session-storage/src/service/handoff/cutover/installed/tests.rs
++++ b/storage/session-storage/src/service/handoff/cutover/installed/tests.rs
+@@ -153,21 +153,14 @@ impl Scope {
+ 
+     fn publish(
+         &self,
++        root: &Path,
+         service: &StorageService,
+         lease: StorageWriterLease,
+         expected: &[CanonicalMessage],
+     ) -> Result<()> {
+-        private(&self.leaf)?;
+-        for name in ["prepared", "receiver", "custody"] {
+-            private(&self.leaf.join(name))?;
+-        }
+-        let (writer, proof) = SelectedEnrollment::from_installation(
+-            self.pins.clone(),
+-            self.target.clone(),
+-            self.leaf.join("custody"),
+-        )?
+-        .release_ordinary(service, lease)?
+-        .publish()?;
++        let (writer, proof) =
++            SelectedEnrollment::release_installed_ordinary(&self.selection(root)?, service, lease)?
++                .publish()?;
+         ensure!(proof.seed.conversation.messages == expected);
+         drop(writer);
+         Ok(())
+@@ -223,8 +216,24 @@ fn installed_selection_matches_two_real_publications_and_one_live_ordinary() ->
+                 && b_scope.leaf != c_scope.leaf
+         );
+         ensure!(a_scope.target.expected_session_id != b_scope.target.expected_session_id);
+-        a_scope.publish(&home.service, home.lease.clone(), &a_rows)?;
+-        b_scope.publish(&home.service, b.lease.clone(), &b_rows)?;
++        let a = a_scope.selection(&root)?;
++        let mut forged = home.lease.clone();
++        forged.token = uuid::Uuid::new_v4();
++        ensure!(SelectedEnrollment::release_installed_ordinary(&a, &home.service, forged).is_err());
++        ensure!(
++            SelectedEnrollment::release_installed_ordinary(&a, &home.service, b.lease.clone(),)
++                .is_err()
++        );
++        ensure!(!a_scope.leaf.exists() && !b_scope.leaf.exists());
++        let extra = acquire(&home.service, &home.descriptor)?;
++        ensure!(
++            SelectedEnrollment::release_installed_ordinary(&a, &home.service, home.lease.clone(),)
++                .is_err()
++        );
++        ensure!(!a_scope.leaf.exists());
++        extra.release(&home.service)?;
++        a_scope.publish(&root, &home.service, home.lease.clone(), &a_rows)?;
++        b_scope.publish(&root, &home.service, b.lease.clone(), &b_rows)?;
+         let first_a = a_scope.read_genesis(&root)?;
+         let first_b = b_scope.read_genesis(&root)?;
+         ensure!(first_a.seed.conversation.messages == a_rows);
+@@ -344,3 +353,58 @@ fn installed_selection_matches_two_real_publications_and_one_live_ordinary() ->
+     }
+     Ok(())
+ }
++
++#[test]
++fn installed_transfer_refuses_a_changed_donor_after_explicit_release() -> Result<()> {
++    for kind in backends() {
++        let mut home = Fixture::new(kind);
++        let rows = vec![text("previously settled")];
++        let shape = home.append(rows.clone());
++        let installation = tempfile::Builder::new()
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir()?;
++        let root = installation.path().canonicalize()?;
++        let path = home.root.path().canonicalize()?.join("pinned.json");
++        let profile_bytes = b"explicit transfer test profile";
++        fs::write(&path, profile_bytes)?;
++        let profile = Profile {
++            path,
++            file_sha256: Sha256::of_bytes(profile_bytes),
++            effective_sha256: Sha256::of_bytes(b"stable package profile"),
++            role_path: vec![],
++            permission: PermissionMode::Normal,
++        };
++        let scope = Scope::new(&root, &home, kind, profile, &home.descriptor)?;
++        let installed = scope.selection(&root)?;
++        let released = SelectedEnrollment::release_installed_ordinary(
++            &installed,
++            &home.service,
++            home.lease.clone(),
++        )?;
++        ensure!(scope.leaf.is_dir() && installed.inspect().is_err());
++        // Compatibility stock does not use installed admission. Let it
++        // really acquire and append before publish attempts to re-fence.
++        let mut competitor = acquire(&home.service, &home.descriptor)?;
++        let late = vec![text("ordinary append in re-fence window")];
++        competitor.append(&home.service, &shape, late.clone())?;
++        competitor.release(&home.service)?;
++        ensure!(released.publish().is_err());
++        ensure!(installed.inspect().is_err());
++        ensure!(
++            !scope
++                .leaf
++                .join("custody/prepared-selection-v1.json")
++                .exists()
++        );
++        let reopened = acquire(&home.service, &home.descriptor)?;
++        let Res::Resumed { state } = home.service.execute(Req::Resume {
++            lease: reopened.lease.clone(),
++        })?
++        else {
++            anyhow::bail!("ordinary donor was unexpectedly retired");
++        };
++        ensure!(state.conversation.messages == [rows, late].concat());
++        reopened.release(&home.service)?;
++    }
++    Ok(())
++}
