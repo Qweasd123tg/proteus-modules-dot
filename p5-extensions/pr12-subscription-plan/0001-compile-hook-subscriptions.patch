@@ -1,0 +1,211 @@
+diff --git a/crates/proteus-core/src/core/config.rs b/crates/proteus-core/src/core/config.rs
+index 5f6373e1738f99b1e17516dc0d831d67abca1598..c79862a141d0f9f15ee9098348b3385fc0784022 100644
+--- a/crates/proteus-core/src/core/config.rs
++++ b/crates/proteus-core/src/core/config.rs
+@@ -461,8 +461,13 @@ impl HookSubscriptions {
+         self.0.is_empty()
+     }
+ 
++    pub(crate) fn events_for(&self, id: &str) -> Option<&[crate::contracts::HookEventKind]> {
++        self.0.get(id).map(Vec::as_slice)
++    }
++
+     pub(crate) fn includes(&self, id: &str, event: crate::contracts::HookEventKind) -> bool {
+-        self.0.get(id).is_none_or(|events| events.contains(&event))
++        self.events_for(id)
++            .is_none_or(|events| events.contains(&event))
+     }
+ }
+ 
+diff --git a/crates/proteus-core/src/core/execution_hooks.rs b/crates/proteus-core/src/core/execution_hooks.rs
+index bc8e1ff9a845a46bce2b1677db27c73a808a6d66..27d9a4a622f9db597d92fe9d9bc9b8cab1951076 100644
+--- a/crates/proteus-core/src/core/execution_hooks.rs
++++ b/crates/proteus-core/src/core/execution_hooks.rs
+@@ -15,9 +15,62 @@ use tokio::time::{Duration, Instant, sleep_until};
+ 
+ const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
+ 
++// Only explicit subscriptions introduce a point here. This keeps the common
++// dispatcher independent of which points a particular hook family defines.
++struct HookRoutes {
++    unlisted: Vec<usize>,
++    by_point: Vec<(HookEventKind, Vec<usize>)>,
++}
++
++impl HookRoutes {
++    fn compile(
++        handlers: &[(String, Arc<dyn HookHandler>)],
++        subscriptions: &HookSubscriptions,
++    ) -> Option<Box<Self>> {
++        if handlers
++            .iter()
++            .all(|(id, _)| subscriptions.events_for(id).is_none())
++        {
++            return None; // Every handler gets every point, with no index allocation.
++        }
++
++        let mut routes = Self {
++            unlisted: Vec::new(),
++            by_point: Vec::new(),
++        };
++        for (i, (id, _)) in handlers.iter().enumerate() {
++            let Some(events) = subscriptions.events_for(id) else {
++                routes.unlisted.push(i);
++                continue;
++            };
++            for &point in events {
++                if routes.by_point.iter().any(|(known, _)| *known == point) {
++                    continue;
++                }
++                // Enumerating handlers (not the config map) preserves declaration
++                // order, including handlers without an explicit event list.
++                let indices = handlers
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(i, (id, _))| subscriptions.includes(id, point).then_some(i))
++                    .collect();
++                routes.by_point.push((point, indices));
++            }
++        }
++        Some(Box::new(routes))
++    }
++
++    fn indices(&self, point: HookEventKind) -> &[usize] {
++        self.by_point
++            .iter()
++            .find(|(known, _)| *known == point)
++            .map_or(&self.unlisted, |(_, indices)| indices)
++    }
++}
++
+ pub struct RuntimeHookChain {
+     handlers: Vec<(String, Arc<dyn HookHandler>)>,
+-    subscriptions: HookSubscriptions,
++    routes: Option<Box<HookRoutes>>,
+     scope: ExecutionScope,
+     recorder: Arc<dyn ExecutionRecorder>,
+     model_service: Option<Arc<ModelService>>,
+@@ -32,7 +85,7 @@ impl RuntimeHookChain {
+     ) -> Self {
+         Self {
+             handlers,
+-            subscriptions: HookSubscriptions::default(),
++            routes: None,
+             scope,
+             recorder,
+             model_service,
+@@ -40,9 +93,15 @@ impl RuntimeHookChain {
+         }
+     }
+     pub(crate) fn with_subscriptions(mut self, subscriptions: HookSubscriptions) -> Self {
+-        self.subscriptions = subscriptions;
++        self.routes = HookRoutes::compile(&self.handlers, &subscriptions);
+         self
+     }
++    fn handler_indices(&self, point: HookEventKind) -> impl ExactSizeIterator<Item = usize> + '_ {
++        let selected = self.routes.as_ref().map(|routes| routes.indices(point));
++        (0..selected.map_or(self.handlers.len(), <[usize]>::len))
++            .map(move |i| selected.map_or(i, |indices| indices[i]))
++    }
++
+     pub(crate) fn bind_operations(
+         &self,
+         operations: super::extension_operations::ExtensionOperations,
+@@ -59,9 +118,7 @@ impl ExecutionHooks for RuntimeHookChain {
+         !self.handlers.is_empty()
+     }
+     fn is_active_for(&self, event: HookEventKind) -> bool {
+-        self.handlers
+-            .iter()
+-            .any(|(id, _)| self.subscriptions.includes(id, event))
++        self.handler_indices(event).len() != 0
+     }
+     async fn apply(&self, input: HookInput) -> Result<HookEvent> {
+         if input.attribution.execution_id != self.scope.execution_id {
+@@ -70,7 +127,8 @@ impl ExecutionHooks for RuntimeHookChain {
+         let kind = input.event.kind();
+         // An unsubscribed boundary has no hook decision to journal. Keep the
+         // scope check above even when the event can be returned unchanged.
+-        if !self.is_active_for(kind) {
++        let handlers = self.handler_indices(kind);
++        if handlers.len() == 0 {
+             return Ok(input.event);
+         }
+         let notification = matches!(
+@@ -101,10 +159,8 @@ impl ExecutionHooks for RuntimeHookChain {
+             steps: vec![],
+             output: None,
+         };
+-        for (module_id, handler) in &self.handlers {
+-            if !self.subscriptions.includes(module_id, kind) {
+-                continue;
+-            }
++        for index in handlers {
++            let (module_id, handler) = &self.handlers[index];
+             let event = accepted.as_ref().unwrap_or(&trace.input.event);
+             let invocation = HookInput {
+                 event: event.clone(),
+diff --git a/crates/proteus-core/src/core/execution_hooks_tests.rs b/crates/proteus-core/src/core/execution_hooks_tests.rs
+index 7711d13472e30cd8f819d301a33b73f3b41ba4a9..e93f11831e3eb5006f16afd8b05d4e81583bd28a 100644
+--- a/crates/proteus-core/src/core/execution_hooks_tests.rs
++++ b/crates/proteus-core/src/core/execution_hooks_tests.rs
+@@ -352,6 +352,42 @@ fn selection_event() -> HookEvent {
+     }
+ }
+ 
++#[test]
++fn subscriptions_preserve_handler_order_wildcards_and_explicit_empty_lists() {
++    let (chain, _) = chain(
++        &[
++            ("z", false, false),
++            ("all", false, false),
++            ("off", false, false),
++            ("a", false, false),
++        ],
++        CancellationToken::new(),
++    );
++    let chain = chain.with_subscriptions(
++        serde_json::from_value(serde_json::json!({
++            "a": ["before_context", "before_tool"],
++            "z": ["before_tool", "before_tool"],
++            "off": [],
++            "not_loaded": ["before_stop"]
++        }))
++        .unwrap(),
++    );
++    for (point, expected) in [
++        (HookEventKind::BeforeTool, vec![0, 1, 3]),
++        (HookEventKind::BeforeContext, vec![1, 3]),
++        (HookEventKind::BeforeStop, vec![1]),
++    ] {
++        assert_eq!(chain.handler_indices(point).collect::<Vec<_>>(), expected);
++    }
++    let chain = chain.with_subscriptions(Default::default());
++    assert_eq!(
++        chain
++            .handler_indices(HookEventKind::BeforeTool)
++            .collect::<Vec<_>>(),
++        [0, 1, 2, 3]
++    );
++}
++
+ #[tokio::test]
+ async fn selection_without_subscribers_keeps_event_and_scope_without_journal_writes() {
+     for configured in [false, true] {
+@@ -361,10 +397,12 @@ async fn selection_without_subscribers_keeps_event_and_scope_without_journal_wri
+             vec![]
+         };
+         let (mut chain, calls) = chain(&names, CancellationToken::new());
+-        chain.subscriptions = serde_json::from_value(serde_json::json!({
+-            "context_only": ["before_context"]
+-        }))
+-        .unwrap();
++        chain = chain.with_subscriptions(
++            serde_json::from_value(serde_json::json!({
++                "context_only": ["before_context"]
++            }))
++            .unwrap(),
++        );
+         let recorded = Arc::new(RecordedHooks::default());
+         chain.recorder = recorded.clone();
+         let event = selection_event();

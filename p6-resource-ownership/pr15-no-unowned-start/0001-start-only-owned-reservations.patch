@@ -1,0 +1,195 @@
+diff --git a/crates/proteus-core/src/core/agent_control/pending.rs b/crates/proteus-core/src/core/agent_control/pending.rs
+index 2df9845f5cbfa9b44f12843777b23aa720df4c38..99601cceab1a9e3116d0ae013fbc7f1dfb1b0f8a 100644
+--- a/crates/proteus-core/src/core/agent_control/pending.rs
++++ b/crates/proteus-core/src/core/agent_control/pending.rs
+@@ -2,18 +2,19 @@
+ //! spawn_id.
+ //!
+ //! Жизненный цикл записи: `reserve` (жёсткий cap по `max_parallel`) →
+-//! `attach` (detached monitor забирает JoinHandle) → кешированный terminal
++//! `start_reserved` (monitor запускает задачу и ждёт её результат) → кешированный terminal
+ //! outcome. Waiter никогда не владеет JoinHandle, поэтому его отмена не теряет
+ //! результат; завершённая запись вытесняется при следующем `reserve`, когда
+ //! реестр упирается в cap.
+ 
+ use std::{
+     collections::HashMap,
++    future::Future,
+     sync::{Arc, Mutex},
+ };
+ 
+ use anyhow::{Result, anyhow, bail};
+-use tokio::{sync::Notify, task::JoinHandle};
++use tokio::sync::Notify;
+ 
+ use crate::contracts::{AgentAddress, AgentControlMessage, AgentControlResult, CancellationToken};
+ 
+@@ -32,6 +33,7 @@
+     agent_target: Option<AgentAddress>,
+     outcome: Arc<PendingOutcome>,
+     evictable_when_ready: bool,
++    started: bool,
+ }
+ 
+ #[derive(Default)]
+@@ -90,29 +92,36 @@
+                 agent_target,
+                 outcome: Arc::new(PendingOutcome::default()),
+                 evictable_when_ready,
++                started: false,
+             },
+         );
+         Ok(())
+     }
+ 
+-    /// Прикрепляет JoinHandle к зарезервированному слоту.
+-    pub(super) fn attach(&mut self, spawn_id: &str, join: JoinHandle<Result<AgentControlResult>>) {
+-        if let Some(entry) = self.entries.get_mut(spawn_id) {
+-            let outcome = entry.outcome.clone();
+-            tokio::spawn(async move {
+-                let result = match join.await {
+-                    Ok(Ok(result)) => Ok(result),
+-                    Ok(Err(error)) => Err(format!("{error:#}")),
+-                    Err(error) => Err(format!("subagent child task failed: {error}")),
+-                };
+-                outcome.complete(result);
+-            });
+-        } else {
+-            // Слот сняли между reserve и attach (не должен случаться:
+-            // оба вызова идут подряд в spawn) — не оставляем таску без
+-            // индивидуальной отмены незаметно.
+-            join.abort();
+-        }
++    /// An unpolled child may start only once, while its reservation is owned.
++    pub(super) fn start_reserved(
++        &mut self,
++        spawn_id: &str,
++        child: impl Future<Output = Result<AgentControlResult>> + Send + 'static,
++    ) -> Result<()> {
++        let entry = self
++            .entries
++            .get_mut(spawn_id)
++            .ok_or_else(|| anyhow!("subagent start reservation missing"))?;
++        if entry.started {
++            bail!("subagent start reservation already used");
++        }
++        entry.started = true;
++        let outcome = entry.outcome.clone();
++        tokio::spawn(async move {
++            let result = match tokio::spawn(child).await {
++                Ok(Ok(result)) => Ok(result),
++                Ok(Err(error)) => Err(format!("{error:#}")),
++                Err(error) => Err(format!("subagent child task failed: {error}")),
++            };
++            outcome.complete(result);
++        });
++        Ok(())
+     }
+ 
+     /// Снимает резервацию (ошибка между reserve и attach).
+@@ -232,8 +241,8 @@
+ mod tests {
+     use super::*;
+     use crate::contracts::AgentLifecycleStatus;
+-    fn dummy_join() -> JoinHandle<Result<AgentControlResult>> {
+-        tokio::spawn(async { Ok(AgentControlResult::new("", AgentLifecycleStatus::Completed)) })
++    async fn dummy_child() -> Result<AgentControlResult> {
++        Ok(AgentControlResult::new("", AgentLifecycleStatus::Completed))
+     }
+ 
+     fn mailbox() -> Arc<ChildMailbox> {
+@@ -246,12 +255,40 @@
+         pending
+             .reserve("a", CancellationToken::new(), mailbox(), None, 4, true)
+             .expect("reserve");
+-        pending.attach("a", dummy_join());
++        pending.start_reserved("a", dummy_child()).unwrap();
+         let outcome = pending.outcome("a").expect("outcome");
+         let result = outcome.wait().await.expect("result");
+         assert_eq!(result.status, AgentLifecycleStatus::Completed);
+         let repeated = outcome.wait().await.expect("repeatable result");
+         assert_eq!(repeated.status, AgentLifecycleStatus::Completed);
++    }
++
++    #[tokio::test]
++    async fn only_one_reserved_child_is_started() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        let starts = Arc::new(AtomicUsize::new(0));
++        let child = |summary: &'static str| {
++            let starts = starts.clone();
++            async move {
++                starts.fetch_add(1, Ordering::SeqCst);
++                Ok(AgentControlResult::new(
++                    summary,
++                    AgentLifecycleStatus::Completed,
++                ))
++            }
++        };
++
++        let mut pending = PendingChildren::default();
++        assert!(pending.start_reserved("a", child("absent")).is_err());
++        pending
++            .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
++            .unwrap();
++        pending.start_reserved("a", child("accepted")).unwrap();
++        assert!(pending.start_reserved("a", child("duplicate")).is_err());
++        let outcome = pending.outcome("a").unwrap();
++        assert_eq!(outcome.wait().await.unwrap().summary, "accepted");
++        pending.consume("a", &outcome).unwrap();
++        assert_eq!(starts.load(Ordering::SeqCst), 1);
+     }
+ 
+     #[tokio::test]
+@@ -273,7 +310,7 @@
+         pending
+             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+             .expect("reserve");
+-        pending.attach("a", dummy_join());
++        pending.start_reserved("a", dummy_child()).unwrap();
+         let outcome = pending.outcome("a").expect("outcome");
+         while !outcome.is_ready() {
+             tokio::task::yield_now().await;
+@@ -290,7 +327,7 @@
+         pending
+             .reserve("a", CancellationToken::new(), mailbox(), None, 1, false)
+             .expect("reserve retained child");
+-        pending.attach("a", dummy_join());
++        pending.start_reserved("a", dummy_child()).unwrap();
+         let outcome = pending.outcome("a").expect("outcome");
+         while !outcome.is_ready() {
+             tokio::task::yield_now().await;
+@@ -327,7 +364,7 @@
+         pending
+             .reserve("a", token.clone(), mailbox(), None, 1, true)
+             .expect("reserve");
+-        pending.attach("a", dummy_join());
++        pending.start_reserved("a", dummy_child()).unwrap();
+         let outcome = pending.outcome("a").expect("outcome");
+         pending
+             .begin_cancel_and_close_mailbox("a")
+diff --git a/crates/proteus-core/src/core/agent_control/process/mod.rs b/crates/proteus-core/src/core/agent_control/process/mod.rs
+index b22edd5ad97108cd63f3a0e01a5a1df777a9f4ff..c34cb8d2d6c61de125d888d0312bc32171d4c6c3 100644
+--- a/crates/proteus-core/src/core/agent_control/process/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/process/mod.rs
+@@ -562,7 +562,7 @@
+                 prepared.history.clone(),
+             );
+         }
+-        let join = tokio::spawn(self.inner.clone().execute(
++        let child = self.inner.clone().execute(
+             prepared.profile,
+             request,
+             ctx,
+@@ -571,8 +571,10 @@
+             prepared.history,
+             prepared.model,
+             mailbox,
+-        ));
+-        self.inner.lock_pending()?.attach(&spawn_id, join);
++        );
++        self.inner
++            .lock_pending()?
++            .start_reserved(&spawn_id, child)?;
+         reservation.transfer();
+         Ok(handle)
+     }
