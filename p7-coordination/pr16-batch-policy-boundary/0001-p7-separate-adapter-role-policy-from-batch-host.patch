@@ -1,0 +1,401 @@
+diff --git a/crates/proteus-core/src/core/mod.rs b/crates/proteus-core/src/core/mod.rs
+index a8ba17cee1ba8da1b3efcdb62652dbc1508a071b..bbadcd0dd54194b8af6a166bf204294aa32477d2 100644
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -37,7 +37,8 @@ pub(crate) mod workflow_host;
+ 
+ pub use agent_control::AgentControlRuntime;
+ pub(crate) use agent_control::{
+-    PROCESS_PEER_EVENTS_ENV, process_peer_observes, retire_deleted_collaboration_session,
++    PROCESS_PEER_EVENTS_ENV, TASK_TOOL, calls_are_parallel_eligible, process_peer_observes,
++    retire_deleted_collaboration_session,
+ };
+ pub use approval::HeadlessApprovalTransport;
+ pub use assembly::{
+diff --git a/crates/proteus-core/src/core/workflow_host.rs b/crates/proteus-core/src/core/workflow_host.rs
+index 04969f4a314d12dd36f2f29d5ec1fe0fbdc4f73d..9bc20e8af98868224e6bc3a30aae4dd2921cf46b 100644
+--- a/crates/proteus-core/src/core/workflow_host.rs
++++ b/crates/proteus-core/src/core/workflow_host.rs
+@@ -20,11 +20,15 @@ use crate::{
+     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
+ };
+ 
+-use super::{
+-    ToolOrchestrator,
+-    agent_control::{TASK_TOOL, calls_are_parallel_eligible},
+-    model_call_scope::with_model_call_origin,
+-};
++use super::{ToolOrchestrator, model_call_scope::with_model_call_origin};
++
++/// One adapter-owned grouping exception. This predicate cannot execute a
++/// tool, change its arguments, or participate in admission.
++#[derive(Clone, Copy)]
++pub(crate) struct BatchFence<'a> {
++    pub(crate) name: &'static str,
++    pub(crate) allows_overlap: &'a (dyn Fn(&[ToolCall]) -> bool + Sync),
++}
+ 
+ /// Async host capability surface shared by all process Workflow exports.
+ pub(crate) struct WorkflowHostRuntime {
+@@ -322,9 +326,10 @@ impl WorkflowHostRuntime {
+         &self,
+         task: AgentTask,
+         calls: Vec<ToolCall>,
++        fence: Option<BatchFence<'_>>,
+     ) -> Result<Vec<ToolResult>> {
+         let _guard = self.operation_gate.read().await;
+-        self.run_active(execute_tool_batch(self, &task, calls))
++        self.run_active(execute_tool_batch(self, &task, calls, fence))
+             .await
+     }
+ 
+@@ -367,11 +372,12 @@ impl WorkflowHostRuntime {
+ 
+ /// Executes a batch through the same registry/policy/safety path as in-process
+ /// workflows. Consecutive explicitly parallel calls may overlap; other calls
+-/// fence the sequence. The root-owned task group has its own role eligibility.
++/// fence the sequence. An adapter may supply one additional group fence.
+ async fn execute_tool_batch(
+     host: &WorkflowHostRuntime,
+     task: &AgentTask,
+     calls: Vec<ToolCall>,
++    fence: Option<BatchFence<'_>>,
+ ) -> Result<Vec<ToolResult>> {
+     host.ensure_active()?;
+     // A batch needs scheduling metadata only for its own names. Full discovery
+@@ -380,9 +386,7 @@ async fn execute_tool_batch(
+         .detached_tools()
+         .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()));
+     let ordinary_parallel = |call: &ToolCall| {
+-        // Task calls belong to the separate role-based scheduler, even
+-        // when a registered spec advertises ordinary parallel execution.
+-        call.name != TASK_TOOL
++        !fence.is_some_and(|fence| call.name == fence.name)
+             && specs
+                 .iter()
+                 .find(|spec| spec.name == call.name)
+@@ -392,42 +396,25 @@ async fn execute_tool_batch(
+     let mut results = Vec::with_capacity(calls.len());
+     let mut queue = calls.into_iter().peekable();
+     while let Some(call) = queue.next() {
+-        if call.name == TASK_TOOL {
++        let (group, overlap) = if let Some(fence) = fence.filter(|fence| call.name == fence.name) {
+             let mut group = vec![call];
+-            while queue.peek().is_some_and(|call| call.name == TASK_TOOL) {
+-                group.push(queue.next().expect("peeked task call"));
+-            }
+-            if calls_are_parallel_eligible(
+-                &group,
+-                &host
+-                    .ctx
+-                    .agent()
+-                    .ok()
+-                    .and_then(|ctx| ctx.agent_control.as_ref())
+-                    .map(|control| control.profiles())
+-                    .unwrap_or_default(),
+-            ) {
+-                let outputs = futures_util::future::join_all(
+-                    group
+-                        .into_iter()
+-                        .map(|call| host.execute_tool(task.clone(), call)),
+-                )
+-                .await;
+-                for output in outputs {
+-                    results.push(output?);
+-                }
+-            } else {
+-                for call in group {
+-                    results.push(host.execute_tool(task.clone(), call).await?);
+-                }
++            while queue.peek().is_some_and(|call| call.name == fence.name) {
++                group.push(queue.next().expect("peeked fenced call"));
+             }
+-            continue;
+-        }
+-        if ordinary_parallel(&call) {
++            let overlap = (fence.allows_overlap)(&group);
++            (group, overlap)
++        } else if ordinary_parallel(&call) {
+             let mut group = vec![call];
+             while queue.peek().is_some_and(&ordinary_parallel) {
+                 group.push(queue.next().expect("peeked call"));
+             }
++            (group, true)
++        } else {
++            results.push(host.execute_tool(task.clone(), call).await?);
++            continue;
++        };
++
++        if overlap {
+             let outputs = futures_util::future::join_all(
+                 group
+                     .into_iter()
+@@ -438,7 +425,9 @@ async fn execute_tool_batch(
+                 results.push(output?);
+             }
+         } else {
+-            results.push(host.execute_tool(task.clone(), call).await?);
++            for call in group {
++                results.push(host.execute_tool(task.clone(), call).await?);
++            }
+         }
+     }
+     Ok(results)
+diff --git a/crates/proteus-core/src/core/workflow_host/batch_benchmark.rs b/crates/proteus-core/src/core/workflow_host/batch_benchmark.rs
+index 1e884ae9189664ad1616142fa729cab5d37bc76e..1f5e8084493e48ed94ccbfac3a7f91b7565999ee 100644
+--- a/crates/proteus-core/src/core/workflow_host/batch_benchmark.rs
++++ b/crates/proteus-core/src/core/workflow_host/batch_benchmark.rs
+@@ -112,7 +112,10 @@ async fn batch_process_policy_cost() {
+         let first = "probe_0000";
+         let last = format!("probe_{:04}", size - 1);
+         let calls = || vec![call("first", first), call("last", &last)];
+-        let warm = host.execute_tools(task.clone(), calls()).await.unwrap();
++        let warm = host
++            .execute_tools(task.clone(), calls(), None)
++            .await
++            .unwrap();
+         assert!(warm.iter().all(|r| r.ok && r.output == "done"));
+         for sample in 0..samples {
+             let before_visibility = policy.visibility.load(Ordering::Relaxed);
+@@ -120,7 +123,10 @@ async fn batch_process_policy_cost() {
+             let before_invocations = invocations.load(Ordering::Relaxed);
+             let start = Instant::now();
+             for _ in 0..iterations {
+-                let results = host.execute_tools(task.clone(), calls()).await.unwrap();
++                let results = host
++                    .execute_tools(task.clone(), calls(), None)
++                    .await
++                    .unwrap();
+                 assert_eq!(
+                     results
+                         .iter()
+diff --git a/crates/proteus-core/src/core/workflow_host/batch_tests.rs b/crates/proteus-core/src/core/workflow_host/batch_tests.rs
+index ece99ce8de3cb993f69fec37d6edc1984a50819d..58de2a242d90f36a629b84d490eeb8d2fa052b1f 100644
+--- a/crates/proteus-core/src/core/workflow_host/batch_tests.rs
++++ b/crates/proteus-core/src/core/workflow_host/batch_tests.rs
+@@ -4,6 +4,7 @@ use crate::contracts::{
+     ExecutionScope, PolicyContext, PolicyVisibilityContext, Tool, ToolContext, ToolRegistry,
+     WorkflowExecutionContext,
+ };
++use crate::core::agent_control::{TASK_TOOL, calls_are_parallel_eligible};
+ use crate::domain::{
+     PermissionMode, PolicyDecision, ToolSafety, new_session_id, new_thread_id, new_turn_id,
+ };
+@@ -173,7 +174,7 @@ async fn batch_queries_only_distinct_called_tools_and_still_authorizes_each_call
+             call("d", "private"),
+             call("e", "unknown"),
+         ];
+-        let results = host.execute_tools(task(), calls).await.unwrap();
++        let results = host.execute_tools(task(), calls, None).await.unwrap();
+         assert_eq!(visibility(&policy), ["probe_00", "probe_63"]);
+         assert_eq!(*policy.executions.lock().unwrap(), ["a", "b", "c", "d"]);
+         assert_eq!(
+@@ -222,6 +223,7 @@ async fn private_hidden_unknown_and_serial_tools_keep_parallel_group_barriers()
+                     call("after_a", "after_a"),
+                     call("after_b", "after_b"),
+                 ],
++                None,
+             )
+             .await
+             .unwrap();
+@@ -275,7 +277,11 @@ async fn each_batch_recaptures_current_specs_and_visibility() {
+         events.lock().unwrap().clear();
+         policy.visibility.lock().unwrap().clear();
+         let results = host
+-            .execute_tools(task(), vec![call("c", "changing"), call("s", "stable")])
++            .execute_tools(
++                task(),
++                vec![call("c", "changing"), call("s", "stable")],
++                None,
++            )
+             .await
+             .unwrap();
+         assert!(results.iter().all(|r| r.ok));
+@@ -300,11 +306,16 @@ async fn empty_and_canceled_batches_do_not_query_unrelated_policy() {
+     add_tool(&mut registry, &events, "probe", true, true);
+     let policy = Arc::new(Policy::default());
+     let host = host(registry, policy.clone());
+-    assert!(host.execute_tools(task(), vec![]).await.unwrap().is_empty());
++    assert!(
++        host.execute_tools(task(), vec![], None)
++            .await
++            .unwrap()
++            .is_empty()
++    );
+     assert!(visibility(&policy).is_empty());
+     host.ctx.execution().scope.cancellation.cancel();
+     assert!(
+-        host.execute_tools(task(), vec![call("a", "probe")])
++        host.execute_tools(task(), vec![call("a", "probe")], None)
+             .await
+             .is_err()
+     );
+@@ -319,7 +330,14 @@ async fn task_groups_still_require_agent_role_eligibility() {
+     add_tool(&mut registry, &events, TASK_TOOL, true, true);
+     let host = host(registry, Arc::new(Policy::default()));
+     let results = host
+-        .execute_tools(task(), vec![call("a", TASK_TOOL), call("b", TASK_TOOL)])
++        .execute_tools(
++            task(),
++            vec![call("a", TASK_TOOL), call("b", TASK_TOOL)],
++            Some(BatchFence {
++                name: TASK_TOOL,
++                allows_overlap: &|calls| calls_are_parallel_eligible(calls, &[]),
++            }),
++        )
+         .await
+         .unwrap();
+     assert!(results.iter().all(|r| r.ok));
+@@ -348,6 +366,10 @@ async fn task_calls_between_ordinary_parallel_groups_keep_the_role_fence() {
+                 call("after-a", "probe"),
+                 call("after-b", "probe"),
+             ],
++            Some(BatchFence {
++                name: TASK_TOOL,
++                allows_overlap: &|calls| calls_are_parallel_eligible(calls, &[]),
++            }),
+         )
+         .await
+         .unwrap();
+@@ -376,5 +398,64 @@ async fn task_calls_between_ordinary_parallel_groups_keep_the_role_fence() {
+     assert!(position(&events, "end:task-b") < position(&events, "start:after-a"));
+ }
+ 
++#[tokio::test]
++async fn a_fence_runs_the_whole_role_group_serially_if_any_role_is_ineligible() {
++    use crate::contracts::{AgentIsolation, AgentProfile};
++
++    let roles = [
++        AgentProfile::new("read", "read only").with_parallel_safe(true),
++        AgentProfile::new("isolated", "isolated writer").with_isolation(AgentIsolation::Worktree),
++        AgentProfile::new("writer", "shared workspace writer"),
++    ];
++    let allows_overlap = |calls: &[ToolCall]| calls_are_parallel_eligible(calls, &roles);
++    for (middle, overlap) in [("isolated", true), ("writer", false), ("unknown", false)] {
++        let events = Arc::new(Mutex::new(vec![]));
++        let mut registry = ToolRegistry::new();
++        add_tool(&mut registry, &events, TASK_TOOL, true, true);
++        let policy = Arc::new(Policy::default());
++        let host = host(registry, policy.clone());
++        let group = ["read", middle, "read"]
++            .into_iter()
++            .zip(["a", "b", "c"])
++            .map(|(role, id)| {
++                ToolCall::new(
++                    id.to_owned(),
++                    TASK_TOOL,
++                    serde_json::json!({"agent_type":role}),
++                )
++            })
++            .collect();
++        let results = host
++            .execute_tools(
++                task(),
++                group,
++                Some(BatchFence {
++                    name: TASK_TOOL,
++                    allows_overlap: &allows_overlap,
++                }),
++            )
++            .await
++            .unwrap();
++        assert!(results.iter().all(|result| result.ok));
++        assert_eq!(
++            results
++                .iter()
++                .map(|result| result.call_id.as_str())
++                .collect::<Vec<_>>(),
++            ["a", "b", "c"]
++        );
++        assert_eq!(*policy.executions.lock().unwrap(), ["a", "b", "c"]);
++        let events = events.lock().unwrap();
++        assert_eq!(
++            position(&events, "start:b") < position(&events, "end:a"),
++            overlap
++        );
++        assert_eq!(
++            position(&events, "start:c") < position(&events, "end:b"),
++            overlap
++        );
++    }
++}
++
+ #[path = "batch_benchmark.rs"]
+ mod benchmark;
+diff --git a/crates/proteus-core/src/process_adapters/workflow.rs b/crates/proteus-core/src/process_adapters/workflow.rs
+index 60444a0e0a1b82fdc11e2c83d94b290a3a21d70f..cbee7f43451eb160775172eeb1a66a88e0d5dab9 100644
+--- a/crates/proteus-core/src/process_adapters/workflow.rs
++++ b/crates/proteus-core/src/process_adapters/workflow.rs
+@@ -11,8 +11,8 @@ use serde_json::Value;
+ 
+ use crate::{
+     contracts::{
+-        PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD, ProcessWorkflowInput,
+-        ProcessWorkflowResponse, WORKFLOW_HOST_BUILD_CONTEXT_METHOD,
++        AgentControl, PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD,
++        ProcessWorkflowInput, ProcessWorkflowResponse, WORKFLOW_HOST_BUILD_CONTEXT_METHOD,
+         WORKFLOW_HOST_COMPLETE_MODEL_METHOD, WORKFLOW_HOST_EMIT_EVENT_METHOD,
+         WORKFLOW_HOST_EXECUTE_TOOL_METHOD, WORKFLOW_HOST_EXECUTE_TOOLS_METHOD,
+         WORKFLOW_HOST_PREPARE_CONTEXT_METHOD, WORKFLOW_HOST_RUNTIME_STATUS_METHOD,
+@@ -22,7 +22,10 @@ use crate::{
+         WorkflowInvocationContext, WorkflowOutput, WorkflowPrepareContextRequest,
+         WorkflowRuntimeStatusRequest, WorkflowSelectToolsRequest, WorkflowVisibleToolsRequest,
+     },
+-    core::workflow_host::WorkflowHostRuntime,
++    core::{
++        TASK_TOOL, calls_are_parallel_eligible,
++        workflow_host::{BatchFence, WorkflowHostRuntime},
++    },
+     domain::AgentTask,
+     model_standard::CanonicalMessage,
+ };
+@@ -81,9 +84,14 @@ impl Workflow for ProcessWorkflowAdapter {
+             runtime: ctx.runtime_info(self.workflow_timeout_ms)?,
+         };
+         let cancellation = ctx.execution().scope.cancellation.clone();
++        let task_control = ctx
++            .agent()
++            .ok()
++            .and_then(|agent| agent.agent_control.clone());
+         let runtime = Arc::new(WorkflowHostRuntime::new(ctx, cwd));
+         let dispatcher: Arc<dyn AsyncHostRequestDispatcher> = Arc::new(ProcessWorkflowDispatcher {
+             runtime: runtime.clone(),
++            task_control,
+         });
+ 
+         let response: Result<ProcessWorkflowResponse> = self
+@@ -121,6 +129,7 @@ impl Workflow for ProcessWorkflowAdapter {
+ 
+ struct ProcessWorkflowDispatcher {
+     runtime: Arc<WorkflowHostRuntime>,
++    task_control: Option<Arc<dyn AgentControl>>,
+ }
+ 
+ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
+@@ -219,9 +228,25 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
+                     Err(error) => return Box::pin(async move { Err(error) }),
+                 };
+                 let runtime = Arc::clone(&self.runtime);
++                let task_control = self.task_control.clone();
+                 Box::pin(async move {
++                    // Preserve the task-name fence even when no control service
++                    // exists. Only qualifying groups ask for live role profiles.
++                    let allows_overlap = |calls: &[crate::domain::ToolCall]| {
++                        let roles = task_control
++                            .as_ref()
++                            .map(|control| control.profiles())
++                            .unwrap_or_default();
++                        calls_are_parallel_eligible(calls, &roles)
++                    };
++                    let fence = BatchFence {
++                        name: TASK_TOOL,
++                        allows_overlap: &allows_overlap,
++                    };
+                     host_result(
+-                        runtime.execute_tools(input.task, input.calls).await,
++                        runtime
++                            .execute_tools(input.task, input.calls, Some(fence))
++                            .await,
+                         &method,
+                     )
+                 })
