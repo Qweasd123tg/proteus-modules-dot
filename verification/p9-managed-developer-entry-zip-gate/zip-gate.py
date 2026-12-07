@@ -43,6 +43,17 @@ def fixture(title):
     }
 
 
+def stage_rejection_fixture():
+    files = fixture("Incomplete staged update")
+    manifest = json.loads(files["extension.json"][0])
+    manifest["required_features"].append("manifest.agent_instructions.v1")
+    manifest["agent_instructions"] = [{"skill": "guide", "path": "skills/guide"}]
+    files["extension.json"] = (json.dumps(manifest, sort_keys=True).encode(), 0o644)
+    # Give load() a materialized directory but omit the required SKILL.md.
+    files["skills/guide/README.md"] = (b"Fixture marker only.\n", 0o644)
+    return files
+
+
 def write_zip(path, contents, method):
     with zipfile.ZipFile(path, "x") as z:
         for name, (raw, mode) in contents.items():
@@ -140,15 +151,36 @@ def gate(binary, pinned_hash, parent):
     publication(a, "archive", fixture("Stored"))
 
     before = (root / b / RECEIPT).read_bytes()
+
+    def root_snapshot():
+        out = {}
+        for path in sorted(root.rglob("*")):
+            name = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                out[name] = ("symlink", str(path.readlink()))
+            elif path.is_dir():
+                out[name] = ("dir", stat.S_IMODE(path.stat().st_mode))
+            elif path.is_file():
+                out[name] = ("file", stat.S_IMODE(path.stat().st_mode), sha(path))
+            else:
+                raise RuntimeError(f"unexpected object inside developer root: {name}")
+        return out
+
+    before_tree = root_snapshot()
     generations = sorted(p.name for p in root.iterdir() if p.name.startswith(GEN))
     _, error = cli(False, "archive", root, ID, b, parent / "not-zip.zip")
     require("ZIP" in error, "not rejected by archive decoder")
     _, error = cli(False, "archive", root, ID, b, parent / "no-manifest.zip")
     require("extension.json" in error, "not rejected at package admission")
+    _, error = cli(False, "archive", root, ID, b, parent / "missing-skill.zip")
+    require("cannot resolve SKILL.md" in error,
+            "not rejected by manifest::load after staging files")
     require(cli(True, "status", root, ID)[0] == b and (root / b / RECEIPT).read_bytes() == before,
             "failed input changed active generation or receipt")
     require(sorted(p.name for p in root.iterdir() if p.name.startswith(GEN)) == generations,
             "rejected package unexpectedly created published generation")
+    require(root_snapshot() == before_tree,
+            "rejected staged update changed old bytes/receipt or left a temporary entry")
 
     cli(True, "remove", root, ID, b)
     require(cli(True, "status", root, ID)[0] == "new", "slot not withdrawn")
@@ -162,7 +194,7 @@ def gate(binary, pinned_hash, parent):
                 desktop_base_expected=REVISION, c2200_patch_expected=PATCH,
                 command_results=checks, entries_checked=3, actual_cli=True,
                 zip_stored=True, zip_deflated=True, catalog_mode_and_byte_parity=True,
-                retained_previous_generation=True)
+                retained_previous_generation=True, staged_failure_rollback=True)
 
 
 def main():
@@ -187,10 +219,15 @@ def main():
             verify_fixture(path, fixture(title), method)
         (parent / "not-zip.zip").write_bytes(b"Plain text, not a ZIP archive.")
         write_zip(parent / "no-manifest.zip", {"README": (b"text", 0o644)}, zipfile.ZIP_STORED)
+        staged = stage_rejection_fixture()
+        assert "skills/guide/SKILL.md" not in staged
+        write_zip(parent / "missing-skill.zip", staged, zipfile.ZIP_DEFLATED)
+        verify_fixture(parent / "missing-skill.zip", staged, zipfile.ZIP_DEFLATED)
         write_catalog(parent / "checkout", fixture("Deflated"))
         if args.fixture_only:
             report = dict(status="fixture_inputs_only", zip_tested_by_proteus=False,
-                          stored_inputs=True, deflated_inputs=True, catalog_input=True)
+                          stored_inputs=True, deflated_inputs=True, catalog_input=True,
+                          staged_rejection_input=True)
         else:
             report = gate(args.binary.resolve(strict=True), args.sha256, parent)
         print(json.dumps(report, sort_keys=True))
