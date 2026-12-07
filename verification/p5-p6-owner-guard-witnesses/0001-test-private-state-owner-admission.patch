@@ -1,0 +1,165 @@
+diff --git a/crates/proteus-module-protocol/tests/broker_v3.rs b/crates/proteus-module-protocol/tests/broker_v3.rs
+--- a/crates/proteus-module-protocol/tests/broker_v3.rs
++++ b/crates/proteus-module-protocol/tests/broker_v3.rs
+@@ -5,7 +5,7 @@
+     time::Duration,
+ };
+ 
+-use anyhow::{Result, ensure};
++use anyhow::{Context, Result, ensure};
+ use proteus_contracts::contracts::{
+     CONTEXT_HOST_PROVIDER_METHOD, PROCESS_CONTEXT_BUILD_METHOD, PROCESS_CONTEXT_CONTRACT_VERSION,
+     PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_METHOD,
+@@ -25,6 +25,152 @@
+ use serde_json::{Value, json};
+ 
+ const INVOCATION_TIMEOUT: Duration = Duration::from_secs(3);
++
++// Admission-only model: the fixture supplies the host's already-approved
++// owner record. The worker supplies neither this record nor a namespace.
++#[derive(Clone)]
++struct SyntheticOwnerRecord {
++    owner_id: u128,
++    schema_epoch: u64,
++    export: ProcessComponentExportRef,
++}
++
++struct SyntheticStateLease {
++    broker: std::sync::Weak<ComponentBroker>,
++    owner: SyntheticOwnerRecord,
++    generation: u64,
++}
++
++impl SyntheticStateLease {
++    fn issue(
++        approved: Option<&SyntheticOwnerRecord>,
++        broker: &Arc<ComponentBroker>,
++        invocation: &InvocationHandle,
++    ) -> Result<Option<Self>> {
++        let Some(owner) = approved.filter(|owner| &owner.export == invocation.invocation().target())
++        else {
++            return Ok(None);
++        };
++        let live = broker.snapshot()?;
++        if live.pid.is_none() || live.generation != invocation.generation() {
++            return Ok(None);
++        }
++        Ok(Some(Self {
++            broker: Arc::downgrade(broker),
++            owner: owner.clone(),
++            generation: live.generation,
++        }))
++    }
++
++    fn admits(
++        &self,
++        current_owner: Option<&SyntheticOwnerRecord>,
++        broker: &Arc<ComponentBroker>,
++        invocation: &InvocationHandle,
++    ) -> Result<bool> {
++        let Some(current) = current_owner else {
++            return Ok(false);
++        };
++        if current.owner_id != self.owner.owner_id
++            || current.schema_epoch != self.owner.schema_epoch
++            || current.export != self.owner.export
++            || invocation.invocation().target() != &self.owner.export
++            || invocation.generation() != self.generation
++            || !self
++                .broker
++                .upgrade()
++                .is_some_and(|origin| Arc::ptr_eq(&origin, broker))
++        {
++            return Ok(false);
++        }
++        let live = broker.snapshot()?;
++        Ok(live.pid.is_some() && live.generation == self.generation)
++    }
++}
++
++#[tokio::test]
++async fn private_state_admission_distinguishes_owner_export_and_broker_generation() -> Result<()> {
++    let original = Arc::new(broker(ComponentBrokerOptions::default())?);
++    let workflow = export("workflow", "fixture.workflow");
++    let context = export("context", "fixture.context");
++    let approved = SyntheticOwnerRecord {
++        owner_id: 1,
++        schema_epoch: 1,
++        export: workflow.clone(),
++    };
++    let first = state_owner_fixture_invocation(&original, &workflow, PROCESS_WORKFLOW_METHOD).await?;
++    ensure!(first.generation() == 1);
++    ensure!(SyntheticStateLease::issue(None, &original, &first)?.is_none());
++    let lease = SyntheticStateLease::issue(Some(&approved), &original, &first)?
++        .context("the explicitly approved fixture export should be admitted")?;
++    ensure!(lease.admits(Some(&approved), &original, &first)?);
++    ensure!(!lease.admits(None, &original, &first)?);
++
++    let sibling =
++        state_owner_fixture_invocation(&original, &context, PROCESS_CONTEXT_BUILD_METHOD).await?;
++    ensure!(first.pid() == sibling.pid() && first.generation() == sibling.generation());
++    ensure!(SyntheticStateLease::issue(Some(&approved), &original, &sibling)?.is_none());
++    ensure!(!lease.admits(Some(&approved), &original, &sibling)?);
++
++    let migrated = SyntheticOwnerRecord {
++        schema_epoch: 2,
++        ..approved.clone()
++    };
++    let replaced = SyntheticOwnerRecord {
++        owner_id: 2,
++        ..approved.clone()
++    };
++    ensure!(!lease.admits(Some(&migrated), &original, &first)?);
++    ensure!(!lease.admits(Some(&replaced), &original, &first)?);
++    let renewed = SyntheticStateLease::issue(Some(&migrated), &original, &first)?
++        .context("the live broker still admits an explicitly renewed owner epoch")?;
++    ensure!(renewed.admits(Some(&migrated), &original, &first)?);
++    ensure!(!renewed.admits(Some(&approved), &original, &first)?);
++
++    // The new broker uses exactly the same configuration and local counter.
++    // Check the identity comparison while the original is still eligible.
++    let restarted = Arc::new(broker(ComponentBrokerOptions::default())?);
++    let same_local =
++        state_owner_fixture_invocation(&restarted, &workflow, PROCESS_WORKFLOW_METHOD).await?;
++    ensure!(same_local.generation() == first.generation());
++    ensure!(same_local.invocation().id() == first.invocation().id());
++    ensure!(!lease.admits(Some(&approved), &restarted, &same_local)?);
++    let new_lease = SyntheticStateLease::issue(Some(&migrated), &restarted, &same_local)?
++        .context("the current broker and migrated owner should be admitted")?;
++    ensure!(new_lease.admits(Some(&migrated), &restarted, &same_local)?);
++    ensure!(!new_lease.admits(Some(&approved), &restarted, &same_local)?);
++
++    // Retire just the first worker, preserving the originating broker.
++    ensure!(original.release_if_idle().await?);
++    let fresh = state_owner_fixture_invocation(&original, &workflow, PROCESS_WORKFLOW_METHOD).await?;
++    ensure!(fresh.generation() == first.generation() + 1);
++    ensure!(!lease.admits(Some(&approved), &original, &first)?);
++    ensure!(!lease.admits(Some(&approved), &original, &fresh)?);
++    ensure!(SyntheticStateLease::issue(Some(&approved), &original, &first)?.is_none());
++    let later = SyntheticStateLease::issue(Some(&approved), &original, &fresh)?
++        .context("fresh worker should receive a fresh lease")?;
++    ensure!(later.admits(Some(&approved), &original, &fresh)?);
++    Ok(())
++}
++
++// Obtain a real process-side response and a broker-issued identity. There
++// is no state RPC or callback; all owner decisions stay in the test process.
++async fn state_owner_fixture_invocation(
++    broker: &ComponentBroker,
++    export: &ProcessComponentExportRef,
++    method: &str,
++) -> Result<InvocationHandle> {
++    let mut invocation = broker
++        .start_invocation(
++            export,
++            method,
++            json!({"op":"echo","value":"private-state-admission-fixture"}),
++            INVOCATION_TIMEOUT,
++        )
++        .await?;
++    ensure!(value(invocation.result().await?)? == json!("private-state-admission-fixture"));
++    Ok(invocation)
++}
+ 
+ #[tokio::test]
+ async fn configuration_metadata_is_validated_and_read_without_invocation() -> Result<()> {
