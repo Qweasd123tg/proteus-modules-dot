@@ -1,0 +1,310 @@
+diff --git a/crates/proteus-core/src/app_server/startup/saved_owner/installed_diagnosis.rs b/crates/proteus-core/src/app_server/startup/saved_owner/installed_diagnosis.rs
+index 29555151b341de7f623bc0ab61ebdab2cff30f74..147b3b21e887838b009842b82e68c1ff6d6391c1 100644
+--- a/crates/proteus-core/src/app_server/startup/saved_owner/installed_diagnosis.rs
++++ b/crates/proteus-core/src/app_server/startup/saved_owner/installed_diagnosis.rs
+@@ -5,14 +5,17 @@ use std::{path::Path, time::Duration};
+ use anyhow::{Context, Result};
+ use proteus_contracts::record_store::{
+     INTERNAL_WORKER_ENV,
+-    owner_resolution::{Init, ReadSeed},
++    owner_resolution::{Init, MAX_SEED_REPLY_BYTES, ReadSeed, VerifiedConfirmedProgress},
+ };
+ use proteus_module_protocol::private_conversation::INSTALLED_SELECTED_MODE;
+ use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+ 
+ use super::{AdmittedSavedOwner, admitted_export};
+-use crate::core::{AppConfig, saved_stock_observation};
++use crate::{
++    core::{AppConfig, saved_stock_observation},
++    process_adapters::ProcessExportConfig,
++};
+ 
+ const REPLIES: &[&[u8]] = &[
+     b"{\"status\":\"ordinary\"}\n",
+@@ -77,3 +80,79 @@ pub(super) fn diagnose(
+     // The transport admits only the two exact LF frames, EOF, and a clean exit.
+     Ok(serde_json::from_value::<Reply>(reply)?.status)
+ }
++
++#[derive(Serialize)]
++struct ReadConfirmed<'a> {
++    read_confirmed: &'static str,
++    pins: &'a Init,
++    target: &'a ReadSeed,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ConfirmedReply {
++    confirmed_progress: serde_json::Value,
++}
++
++fn decode_confirmed_envelope(body: &[u8]) -> Result<serde_json::Value> {
++    let reply: ConfirmedReply = serde_json::from_slice(body)?;
++    anyhow::ensure!(
++        reply.confirmed_progress.is_object(),
++        "installed confirmed proof is not an object"
++    );
++    Ok(reply.confirmed_progress)
++}
++
++/// Blocking read of the installed, already confirmed V3 projection. The
++/// caller preflights the exact profile and saved UUID; the package executable
++/// comes from the same independently matched release as for diagnosis.
++/// Transport, framing or proof rejection never starts a writer or falls back.
++pub(super) fn read_confirmed(
++    selected: &ProcessExportConfig,
++    admitted: &AdmittedSavedOwner,
++    target: &ReadSeed,
++    expected_worker: &Path,
++) -> Result<VerifiedConfirmedProgress> {
++    const ENVELOPE_LIMIT: usize = MAX_SEED_REPLY_BYTES + 128;
++    let pins = &admitted.init;
++    let spec = selected
++        .bind_packaged_stock_executable(&admitted.component, pins, expected_worker)?
++        .env(INTERNAL_WORKER_ENV, INSTALLED_SELECTED_MODE);
++    let request = serde_json::to_value(ReadConfirmed {
++        read_confirmed: "installed-worker-v1",
++        pins,
++        target,
++    })?;
++    let proof = proteus_process_host::exchange_owner_proof_one_shot(
++        &spec,
++        request,
++        ENVELOPE_LIMIT,
++        decode_confirmed_envelope,
++        selected.timeout(12_000).min(BUDGET),
++    )
++    .context("installed confirmed progress observation failed")?;
++    VerifiedConfirmedProgress::decode_for(proof, pins, target)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn confirmed_envelope_cannot_fall_back_to_status_or_launch() {
++        assert_eq!(
++            decode_confirmed_envelope(br#"{"confirmed_progress":{}}"#).unwrap(),
++            json!({})
++        );
++        for body in [
++            br#"{"status":"ordinary"}"#.as_slice(),
++            br#"{"confirmed_progress":null}"#,
++            br#"{"confirmed_progress":{},"confirmed_progress":{}}"#,
++            br#"{"confirmed_progress":{},"launch":{}}"#,
++            br#"{"confirmed_progress":{}} {}"#,
++        ] {
++            assert!(decode_confirmed_envelope(body).is_err());
++        }
++    }
++}
+diff --git a/crates/proteus-process-host/src/lib.rs b/crates/proteus-process-host/src/lib.rs
+index 890ce6829012ecc182692d2c03e50959a8809d7c..9183246f8d5cb3da7430e9f006da89f31ef74018 100644
+--- a/crates/proteus-process-host/src/lib.rs
++++ b/crates/proteus-process-host/src/lib.rs
+@@ -30,10 +30,10 @@ pub use receive::{
+ pub use sandbox::ProcessSandbox;
+ pub use session::ProcessSession;
+ pub use spec::{DEFAULT_ENV_ALLOWLIST, ProcessSpec};
++pub use transport::{ProcessFrameReader, ProcessTransport, ProcessTransportLimits};
+ #[cfg(all(target_os = "linux", feature = "private-owner-one-shot"))]
+ #[doc(hidden)]
+-pub use transport::exchange_owner_one_shot;
+-pub use transport::{ProcessFrameReader, ProcessTransport, ProcessTransportLimits};
++pub use transport::{exchange_owner_one_shot, exchange_owner_proof_one_shot};
+ pub use wake::ProcessWake;
+ pub use writer::{
+     DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES, DEFAULT_MAX_QUEUED_CONTROL_WRITES,
+diff --git a/crates/proteus-process-host/src/owner_one_shot.rs b/crates/proteus-process-host/src/owner_one_shot.rs
+index 99d42375b72b68e4f08d8aff7a4b6d46be921a15..864f1a7133f0fbffdef5da6929672551c5841b77 100644
+--- a/crates/proteus-process-host/src/owner_one_shot.rs
++++ b/crates/proteus-process-host/src/owner_one_shot.rs
+@@ -73,6 +73,76 @@ impl Framing for OneShotFraming {
+     }
+ }
+ 
++/// Strict LF + EOF framing for one dynamically sized proof. Let the caller
++/// decode the closed envelope directly so a duplicate envelope field cannot
++/// silently collapse into a JSON map before it is checked.
++#[derive(Clone, Copy)]
++struct ProofFraming {
++    reply_limit: usize,
++    decode: fn(&[u8]) -> Result<Value>,
++}
++
++impl Framing for ProofFraming {
++    fn write_frame<W: Write>(&self, writer: &mut W, request: &Value) -> Result<()> {
++        NewlineJsonFraming::new(MAX_REQUEST_BYTES).write_frame(writer, request)
++    }
++
++    fn read_frame<R: BufRead>(&self, reader: &mut R) -> Result<Value> {
++        let mut raw = Vec::new();
++        loop {
++            let chunk = reader.fill_buf()?;
++            if chunk.is_empty() {
++                break;
++            }
++            ensure!(
++                chunk.len() <= self.reply_limit - raw.len(),
++                "owner proof exceeds its bound"
++            );
++            ensure!(
++                raw.last() != Some(&b'\n')
++                    && !chunk.contains(&b'\r')
++                    && !chunk[..chunk.len() - 1].contains(&b'\n'),
++                "expected one owner proof frame"
++            );
++            raw.extend_from_slice(chunk);
++            let count = chunk.len();
++            reader.consume(count);
++        }
++        let body = raw
++            .strip_suffix(b"\n")
++            .filter(|body| !body.is_empty())
++            .context("owner proof is missing its exact LF framing")?;
++        (self.decode)(body)
++    }
++}
++
++/// Private matched-owner proof exchange. Both the wire frame and the sole
++/// queued proof value are capped. The caller defines the typed reply, and
++/// must check it against the independent request and installation selection.
++#[doc(hidden)]
++pub fn exchange_owner_proof_one_shot(
++    spec: &ProcessSpec,
++    request: Value,
++    reply_limit: usize,
++    decode: fn(&[u8]) -> Result<Value>,
++    timeout: Duration,
++) -> Result<Value> {
++    ensure!(
++        (2..=crate::DEFAULT_MAX_FRAME_BYTES).contains(&reply_limit),
++        "invalid owner proof byte limit"
++    );
++    exchange(
++        spec,
++        request,
++        ProofFraming {
++            reply_limit,
++            decode,
++        },
++        reply_limit,
++        timeout,
++    )
++}
++
+ /// Exchange a single bounded request with one installed owner worker. The
+ /// supplied spec must already be resolved and authorized by the caller. We
+ /// retain its existing environment, working directory and sandbox and never
+@@ -89,8 +159,23 @@ pub fn exchange_owner_one_shot(
+     expected_replies: &'static [&'static [u8]],
+     timeout: Duration,
+ ) -> Result<Value> {
+-    let framing = OneShotFraming::new(expected_replies)?;
+-    let limits = ProcessTransportLimits::new(ReceiveLimits::new(1, MAX_REPLY_BYTES), 1)
++    exchange(
++        spec,
++        request,
++        OneShotFraming::new(expected_replies)?,
++        MAX_REPLY_BYTES,
++        timeout,
++    )
++}
++
++fn exchange(
++    spec: &ProcessSpec,
++    request: Value,
++    framing: impl Framing,
++    reply_limit: usize,
++    timeout: Duration,
++) -> Result<Value> {
++    let limits = ProcessTransportLimits::new(ReceiveLimits::new(1, reply_limit), 1)
+         .with_write_byte_limits(
+             MAX_REQUEST_BYTES - 1,
+             MAX_REQUEST_BYTES - 1,
+@@ -188,6 +273,68 @@ mod tests {
+             .arg(format!("{expect_request} {tail}"))
+     }
+ 
++    fn proof_json(bytes: &[u8]) -> Result<Value> {
++        serde_json::from_slice(bytes).context("invalid test proof")
++    }
++
++    #[test]
++    fn proof_is_one_bounded_lf_frame_with_actual_eof() {
++        let wire = b"{\"confirmed_progress\":{}}\n";
++        let framing = ProofFraming {
++            reply_limit: wire.len(),
++            decode: proof_json,
++        };
++        for size in [1, 4096] {
++            let mut split = BufReader::with_capacity(size, Cursor::new(wire));
++            assert_eq!(
++                framing.read_frame(&mut split).unwrap(),
++                json!({"confirmed_progress":{}})
++            );
++            assert!(framing.read_frame(&mut split).is_err());
++        }
++        for invalid in [
++            &wire[..wire.len() - 1],
++            b"{\"confirmed_progress\":{}}\r\n",
++            b"{\"confirmed_progress\":{}}\n\n",
++            b"{\"confirmed_progress\":{}}\n{}",
++            b"{}\n{}\n",
++            b"\n",
++            b"",
++        ] {
++            for size in [1, 4096] {
++                let mut split = BufReader::with_capacity(size, Cursor::new(invalid));
++                assert!(framing.read_frame(&mut split).is_err());
++            }
++        }
++        let too_small = ProofFraming {
++            reply_limit: wire.len() - 1,
++            ..framing
++        };
++        assert!(too_small.read_frame(&mut Cursor::new(wire)).is_err());
++    }
++
++    #[test]
++    fn dynamic_proof_waits_for_clean_exit_even_with_valid_frame() {
++        let proof = json!({"confirmed_progress":{"text":"x".repeat(4096)}});
++        let request = json!({"inspect":"test"});
++        let tail = format!("printf '%s\\n' '{proof}'");
++        for (ending, success) in [("", true), ("; exit 23", false), ("; printf extra", false)] {
++            let spec = shell_fixture(&format!("{tail}{ending}"));
++            let observed = exchange_owner_proof_one_shot(
++                &spec,
++                request.clone(),
++                8192,
++                proof_json,
++                Duration::from_secs(5),
++            );
++            if success {
++                assert_eq!(observed.unwrap(), proof);
++            } else {
++                assert!(observed.is_err(), "{ending}");
++            }
++        }
++    }
++
+     #[test]
+     fn immediate_child_exit_does_not_overtake_the_final_status() {
+         for _ in 0..32 {
+diff --git a/crates/proteus-process-host/src/transport.rs b/crates/proteus-process-host/src/transport.rs
+index 3f2aaa3e92500dcab33a61bda3f77a3c4a2a69bb..386becff764bbe17f344ed426f1cf016c5b1cfbc 100644
+--- a/crates/proteus-process-host/src/transport.rs
++++ b/crates/proteus-process-host/src/transport.rs
+@@ -31,7 +31,7 @@ use crate::{
+ #[path = "owner_one_shot.rs"]
+ mod owner_one_shot;
+ #[cfg(all(target_os = "linux", feature = "private-owner-one-shot"))]
+-pub use owner_one_shot::exchange_owner_one_shot;
++pub use owner_one_shot::{exchange_owner_one_shot, exchange_owner_proof_one_shot};
+ 
+ /// Bounds owned by the protocol-neutral process transport.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
