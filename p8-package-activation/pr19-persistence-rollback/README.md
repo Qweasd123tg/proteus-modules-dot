@@ -1,0 +1,5 @@
+# P8 / PR19: installation survives failed activation and retry
+
+Test-only changes. Prepare a valid candidate B that replaces existing binding A. Force the actual config persistence path to fail after preparation using a directory at the expected overlay file. Verify the exact active configuration and executable path stay at A, both files are still available, and the original profile source is unchanged. Remove the obstruction only, repeat exactly the same request, and require B in the active and cold configurations.
+
+**12/12** native Core package tests pass, including this scenario. Exact integrated Core tree `c6b9598f55d4aacab631ace6cf62ce5d990e2a50`, libtest SHA-256 `0eaab376fc97d510ffbaf505b90079ca07229cddf696e6817ed4bf438fdc83bd`. Single added test is portable against unchanged package fixture context; run Core libtest filtered by `app_server::config_builder::component_packages::tests` after binding actual reference and JSONL storage fixture binaries. No GUI/ZIP installer, lease, release or power-loss claims.
