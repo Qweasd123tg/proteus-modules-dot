@@ -1,0 +1,273 @@
+--- a/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
++++ b/storage/session-storage/src/service/handoff/cutover/selected_write/dispatch.rs
+@@ -60,6 +60,64 @@
+ }
+ 
+ impl PublishedSelection {
++    /// Only the owner of the physical publication reaches this method. Derive
++    /// the first launch and its read proof together, not from a caller receipt.
++    pub(in crate::service::handoff) fn into_first_conversation(
++        self,
++    ) -> Result<(
++        SelectedConversationWriter,
++        proteus_contracts::record_store::owner_resolution::VerifiedSeed,
++    )> {
++        use record_store::sqlite_conversation::{Boundary, ExpectedTip, SqliteConversationWriter};
++        let (stock, binding, proof) =
++            BoundOwnerObserver::bind(self.pins.clone())?.fenced_genesis_base(&self.target)?;
++        ensure!(
++            stock.expected_v1() == &self.owner,
++            "genesis differs from published owner"
++        );
++        // A staged record and V1 stock ledger alone do not prove that the
++        // receiver is still empty. Hold stock while checking the real tip.
++        drop(SqliteConversationWriter::open_quiescent(
++            &self.pins.receiver_root,
++            &binding,
++            ExpectedTip {
++                boundary: Boundary {
++                    sequence: 0,
++                    history_revision: binding.base_history_revision,
++                },
++                terminal: None,
++            },
++        )?);
++        let launch = wire::Launch {
++            binding: proof.binding,
++            base_history_revision: binding.base_history_revision,
++            base_seal_sha256: proof.base_seal_sha256.clone(),
++            expected_head: wire::ExpectedHead::SealedBase {},
++            mode: wire::LaunchMode::ContinueExisting,
++        };
++        let writer = self.bound_endpoint(launch)?;
++        drop(stock);
++        Ok((writer, proof))
++    }
++
++    /// Reconstruct a lost in-process publication only for an independently
++    /// selected installation, from the same record AND the exact sealed stores.
++    pub(in crate::service::handoff) fn reopen_first_conversation(
++        custody_root: &std::path::Path,
++        pins: &super::super::Init,
++        target: &super::super::ReadSeed,
++    ) -> Result<(
++        SelectedConversationWriter,
++        proteus_contracts::record_store::owner_resolution::VerifiedSeed,
++    )> {
++        let owner = super::super::publication_record::read_owner(custody_root, pins, target)?;
++        Self {
++            pins: pins.clone(),
++            target: target.clone(),
++            owner,
++        }
++        .into_first_conversation()
++    }
+     /// Reopen only an independently selected, already confirmed conversation.
+     /// The installation supplies the custody location and expected selection;
+     /// neither a request nor the saved record can choose them or advance the head.
+@@ -150,18 +208,16 @@
+         self,
+         launch: wire::Launch,
+     ) -> Result<SelectedConversationWriter> {
++        if matches!(&launch.expected_head, wire::ExpectedHead::SealedBase {}) {
++            let (writer, _) = self.into_first_conversation()?;
++            ensure!(
++                writer.launch == launch,
++                "expected launch differs from the published genesis"
++            );
++            return Ok(writer);
++        }
+         let endpoint = self.bound_endpoint(launch)?;
+-        match &endpoint.launch.expected_head {
+-            wire::ExpectedHead::SealedBase {} => {
+-                let observer = BoundOwnerObserver::bind(endpoint.selected.pins.clone())?;
+-                let (stock, _, _) = observer.fenced_genesis_base(&endpoint.selected.target)?;
+-                ensure!(
+-                    stock.expected_v1() == &endpoint.selected.owner,
+-                    "sealed launch is not the exact published owner"
+-                );
+-            }
+-            wire::ExpectedHead::Terminal { .. } => drop(endpoint.fence_confirmed()?),
+-        }
++        drop(endpoint.fence_confirmed()?);
+         Ok(endpoint)
+     }
+ }
+--- a/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor/sdk_worker.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor/sdk_worker.rs
+@@ -106,7 +106,7 @@
+     source_seed_sha256: String,
+ ) -> Result<()> {
+     // Read via the actual selected converter, independently of the stock oracle.
+-    let sealed = BoundOwnerObserver::bind(init.clone())?.read_seed(read.clone())?;
++    let (writer, sealed) = selected.into_first_conversation()?;
+     let predecessor = StorageRevision {
+         session_seq: 0,
+         history_revision: binding.base_history_revision,
+@@ -119,13 +119,21 @@
+             && sealed.canonical_seed_sha256.as_str() == source_seed_sha256
+             && expected.conversation.messages.len() == 2
+     );
+-    let launch = wire::Launch {
+-        binding: sealed.binding,
+-        base_history_revision: predecessor.history_revision,
+-        base_seal_sha256: sealed.base_seal_sha256.clone(),
+-        expected_head: wire::ExpectedHead::SealedBase {},
+-        mode: wire::LaunchMode::ContinueExisting,
+-    };
++    let launch = writer.launch().clone();
++    if std::env::var("PROTEUS_E2D42_GENESIS").as_deref() == Ok("publish-only") {
++        ensure!(
++            std::env::var("PROTEUS_E2D30_PHASE").as_deref() == Ok("publish")
++                && restart::durable_custody()?.is_some()
++        );
++        let dir = rendezvous()?.context("isolated publication output missing")?;
++        return publish(
++            &dir,
++            "published-genesis.json",
++            &json!({
++                "init":init,"request":read,"reply":sealed,"launch":launch
++            }),
++        );
++    }
+     let seed = json!({
+         "session_id": read.expected_session_id, "workspace": init.workspace, "seed": sealed.seed,
+         "scope": sealed.binding.scope, "log_id": sealed.binding.log_id, "generation": sealed.binding.incarnation,
+@@ -140,7 +148,7 @@
+         predecessor,
+         expected,
+     };
+-    serve_at(selected, launch, proof, seed, Some(source_seed_sha256))
++    serve_writer(writer, launch, proof, seed, Some(source_seed_sha256))
+ }
+ 
+ fn serve_at(
+@@ -171,6 +179,17 @@
+     );
+     // Test-only lane discriminator: the opaque writer was already acquired
+     // through durable custody before the SDK sees the controller's init.
++    let first_adapter = std::env::var("PROTEUS_E2D42_GENESIS").as_deref() == Ok("reopen");
++    if first_adapter {
++        ensure!(
++            restart::resume_requested()?
++                && restart::durable_custody()?.is_some()
++                && proof.predecessor.session_seq == 0
++                && dir.is_some()
++                && source_seed_sha256.is_some()
++                && matches!(&launch.expected_head, wire::ExpectedHead::SealedBase {})
++        );
++    }
+     let selected_adapter = match std::env::var("PROTEUS_E2D41_SELECTED_ADAPTER") {
+         Ok(flag) => {
+             ensure!(
+@@ -183,7 +202,7 @@
+             );
+             true
+         }
+-        Err(std::env::VarError::NotPresent) => false,
++        Err(std::env::VarError::NotPresent) => first_adapter,
+         Err(error) => return Err(error.into()),
+     };
+     let verify = Arc::new(proof);
+@@ -369,18 +388,27 @@
+                 // current head. Check both the independent seed and the new pin.
+                 let (writer, resumed) =
+                     PublishedSelection::reopen_current_conversation(&root, init, read)?;
+-                let first = previous_anchor.as_ref().context("missing first terminal")?;
+-                ensure!(resumed == expected && first != &terminal.receipt);
+-                ensure!(matches!(&writer.launch().expected_head,
+-                    wire::ExpectedHead::Terminal { receipt } if receipt == &terminal.receipt));
+-                let mut stale = writer.launch().clone();
+-                stale.expected_head = wire::ExpectedHead::Terminal {
+-                    receipt: first.clone(),
+-                };
+                 ensure!(
+-                    PublishedSelection::reopen_conversation_writer(&root, init, read, stale)
+-                        .is_err()
++                    resumed == expected
++                        && matches!(&writer.launch().expected_head,
++                    wire::ExpectedHead::Terminal { receipt } if receipt == &terminal.receipt)
+                 );
++                if let Some(first) = previous_anchor {
++                    ensure!(first != &terminal.receipt);
++                    let mut stale = writer.launch().clone();
++                    stale.expected_head = wire::ExpectedHead::Terminal {
++                        receipt: first.clone(),
++                    };
++                    ensure!(
++                        PublishedSelection::reopen_conversation_writer(&root, init, read, stale)
++                            .is_err()
++                    );
++                } else {
++                    ensure!(
++                        PublishedSelection::reopen_first_conversation(&root, init, read).is_err(),
++                        "first writer accepted an already advanced physical tip"
++                    );
++                }
+             }
+         }
+         let child = if sdk_stdout {
+--- a/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor/sdk_worker/restart.rs
++++ b/storage/session-storage/src/service/handoff/audit/tests/e2d4_anchor/sdk_worker/restart.rs
+@@ -184,6 +184,61 @@
+     ));
+     let root = durable_custody()?;
+     let (init, read) = (base.init, base.target);
++    if env::var("PROTEUS_E2D42_GENESIS").as_deref() == Ok("reopen") {
++        let root = root.context("native genesis fixture requires durable custody")?;
++        ensure!(env::var("PROTEUS_E2D38_PROFILE_PIN")? == init.profile.effective_sha256.as_str());
++        let (writer, sealed) = PublishedSelection::reopen_first_conversation(&root, &init, &read)?;
++        let launch = writer.launch().clone();
++        ensure!(
++            sealed.canonical_seed_sha256 == base.source_seed_sha256
++                && sealed.seed.conversation.messages.len() == 2
++                && launch.binding == sealed.binding
++                && matches!(&launch.expected_head, wire::ExpectedHead::SealedBase {})
++        );
++        // Independently reopen the committed stock for the post-Finish oracle.
++        let stock =
++            crate::service::handoff::owner_resolution::fence_exact_committed_stock(&init, &read)?;
++        let original = stock.expected_v1().clone();
++        drop(stock);
++        let binding = super::ConversationBinding {
++            scope: launch.binding.scope,
++            log_id: launch.binding.log_id.into_uuid(),
++            session_id: launch.binding.session_id,
++            generation: launch.binding.incarnation,
++            base_history_revision: launch.base_history_revision,
++            base_seal_sha256: launch.base_seal_sha256.as_str().to_owned(),
++        };
++        let predecessor = proteus_contracts::contracts::StorageRevision {
++            session_seq: 0,
++            history_revision: launch.base_history_revision,
++        };
++        let seed = json!({"session_id":read.expected_session_id,"workspace":init.workspace,"seed":sealed.seed,
++            "scope":binding.scope,"log_id":binding.log_id,"generation":binding.generation,
++            "base_seal_sha256":binding.base_seal_sha256,"boundary":predecessor,"source_cutoff":sealed.source_cutoff});
++        let dir = super::rendezvous()?.context("isolated genesis output missing")?;
++        super::publish(
++            &dir,
++            "matched-genesis.json",
++            &json!({"init":init,"request":read,"reply":sealed}),
++        )?;
++        let proof = Verify {
++            init,
++            read,
++            binding,
++            original,
++            previous_anchor: None,
++            predecessor,
++            expected: sealed.seed,
++        };
++        return serve_writer(
++            writer,
++            launch,
++            proof,
++            seed,
++            Some(base.source_seed_sha256.as_str().to_owned()),
++        );
++    }
++
+     let (anchor, expected, binding, confirmed, prefix) = {
+         let stock = BoundOwnerObserver::bind(init.clone())?.fence_progress(&read)?;
+         let confirmed = stock.lineage().confirmed();
