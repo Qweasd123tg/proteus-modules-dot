@@ -1,0 +1,167 @@
+diff --git a/crates/proteus-core/src/app_server/runs/operations.rs b/crates/proteus-core/src/app_server/runs/operations.rs
+index 5d6067a6f79ddc4e60520dc36dc5d5c8aafc63bf..da9ef59bc49a1d9c625d1d34241bc7984e53524f 100644
+--- a/crates/proteus-core/src/app_server/runs/operations.rs
++++ b/crates/proteus-core/src/app_server/runs/operations.rs
+@@ -1,5 +1,9 @@
+ //! Detached session tools retain their own cancellation and settlement without
+ //! replacing the root turn or restricting the runtime's existing concurrency.
++use std::panic::{AssertUnwindSafe, resume_unwind};
++
++use futures_util::FutureExt;
++
+ use super::*;
+ 
+ const MAX_STANDALONE_OPERATIONS: usize = 32;
+@@ -41,14 +45,21 @@ impl AppServerHandle {
+         // The session registry owns cancellation and a settlement receiver even
+         // when the transport drops this response consumer.
+         let operation = tokio::spawn(async move {
+-            let result = server.runtime.execute_tool(call, cancellation).await;
++            // Execution owns no runs lock. Unwind only to release admission;
++            // do not turn a panic into a normal tool result or retry its effects.
++            let result = AssertUnwindSafe(server.runtime.execute_tool(call, cancellation))
++                .catch_unwind()
++                .await;
+             {
+                 let mut runs = server.runs.lock().await;
+                 runs.operations.remove(&id);
+                 runs.publish_worker_idle();
+             }
+             settled_tx.send_replace(true);
+-            result
++            match result {
++                Ok(result) => result,
++                Err(panic) => resume_unwind(panic),
++            }
+         });
+         operation.await?
+     }
+diff --git a/crates/proteus-core/src/app_server/runs/tests.rs b/crates/proteus-core/src/app_server/runs/tests.rs
+index c998826019b69ed803caef6259c32b592985e60d..8488179f1e37dfc58f8824e26b146708874f83db 100644
+--- a/crates/proteus-core/src/app_server/runs/tests.rs
++++ b/crates/proteus-core/src/app_server/runs/tests.rs
+@@ -212,6 +212,124 @@ async fn rotation_reserves_only_idle_registry_and_closes_future_admission() {
+     server.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn standalone_tool_panic_leaves_no_ghost_operation() {
++    use crate::{
++        contracts::{Tool, ToolContext, ToolSource},
++        core::{PreparedAssembly, SessionConfigSnapshot},
++        domain::{ToolCall, ToolResult, ToolSafety, ToolSpec},
++    };
++    use std::sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    };
++
++    struct Probe(Arc<AtomicUsize>);
++
++    #[async_trait::async_trait]
++    impl Tool for Probe {
++        fn spec(&self) -> ToolSpec {
++            ToolSpec::new(
++                "standalone_probe",
++                "Lifecycle probe without external effects",
++                serde_json::json!({
++                    "type": "object",
++                    "required": ["panic"],
++                    "properties": {"panic": {"type": "boolean"}},
++                }),
++                ToolSafety::ReadOnly,
++            )
++        }
++
++        async fn invoke(&self, call: &ToolCall, _: ToolContext) -> Result<ToolResult> {
++            self.0.fetch_add(1, Ordering::Relaxed);
++            assert_ne!(
++                call.args["panic"].as_bool(),
++                Some(true),
++                "intentional panic in probe"
++            );
++            Ok(ToolResult::ok(call.id.clone(), "probe completed"))
++        }
++    }
++
++    let cwd = tempfile::tempdir().unwrap();
++    let mut config = crate::core::AppConfig::default();
++    crate::test_support::storage_config(&mut config);
++    crate::test_support::select_test_modules(&mut config, "coding.single_loop");
++    config.active_provider = None;
++    config.providers.clear();
++    let catalog = crate::test_support::module_catalog_for(&config);
++    let server = crate::app_server::AgentAppServer::launch_with_module_catalog(
++        config.clone(),
++        cwd.path().into(),
++        None,
++        crate::test_support::module_catalog_for(&config),
++    )
++    .await
++    .unwrap();
++
++    let mut assembly =
++        PreparedAssembly::from_catalog(config.clone(), cwd.path().into(), None, catalog).unwrap();
++    let invoked = Arc::new(AtomicUsize::new(0));
++    assembly
++        .registry_mut()
++        .tools
++        .register_arc(
++            ToolSource::Dynamic {
++                origin: "settlement-test".into(),
++            },
++            Arc::new(Probe(invoked.clone())),
++        )
++        .unwrap();
++    let config_snapshot = SessionConfigSnapshot::from_runtime_config(
++        &config,
++        assembly.registry(),
++        config.permissions.mode,
++        server.runtime.approval_available(),
++    );
++    server
++        .runtime
++        .reload_assembly(assembly, Some(config_snapshot))
++        .await
++        .unwrap();
++
++    let mut idle = server.watch_worker_idle().await;
++    assert!(idle.borrow_and_update().is_some());
++    let error = bounded(server.run_tool_call(
++        Some("panicking-operation".into()),
++        ToolCall::new(
++            "panicking-call",
++            "standalone_probe",
++            serde_json::json!({"panic": true}),
++        ),
++    ))
++    .await
++    .expect_err("panicking operation must not report a tool result");
++    assert!(
++        error
++            .downcast_ref::<tokio::task::JoinError>()
++            .is_some_and(tokio::task::JoinError::is_panic)
++    );
++    assert_eq!(invoked.load(Ordering::Relaxed), 1);
++    assert!(server.running_run_ids().await.is_empty());
++    assert!(idle.has_changed().unwrap() && idle.borrow_and_update().is_some());
++
++    let next = bounded(server.run_tool_call(
++        Some("healthy-operation".into()),
++        ToolCall::new(
++            "healthy-call",
++            "standalone_probe",
++            serde_json::json!({"panic": false}),
++        ),
++    ))
++    .await
++    .unwrap();
++    assert!(next.ok);
++    assert_eq!(invoked.load(Ordering::Relaxed), 2);
++    bounded(server.close_idle_runs()).await.unwrap();
++    bounded(server.shutdown()).await;
++}
++
+ #[tokio::test]
+ async fn worker_reclamation_ignores_a_deadline_from_an_earlier_idle_period() {
+     let root = tempfile::tempdir().unwrap();
