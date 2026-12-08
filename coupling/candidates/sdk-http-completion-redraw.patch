@@ -1,0 +1,248 @@
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index 75f46a6..d9b2ed5 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -303,6 +303,16 @@ impl Host {
+     fn render_poll_ready<E: Extension + Default>(
+         &mut self,
+         extension: &mut instances::Instances<E>,
++    ) {
++        self.render_background_views(extension, |extension, session| {
++            extension.session_poll_ready(session)
++        });
++    }
++
++    fn render_background_views<E: Extension + Default>(
++        &mut self,
++        extension: &mut instances::Instances<E>,
++        ready: impl Fn(&instances::Instances<E>, &Option<String>) -> bool,
+     ) {
+         let mut readiness = HashMap::new();
+         let mut views: Vec<_> = self
+@@ -311,7 +321,7 @@ impl Host {
+                 let session = self.view_session_key(view);
+                 *readiness
+                     .entry(session)
+-                    .or_insert_with(|| extension.session_poll_ready(session))
++                    .or_insert_with(|| ready(extension, session))
+             })
+             .cloned()
+             .collect();
+@@ -323,8 +333,30 @@ impl Host {
+         self.poll_render = false;
+     }
+ 
+-    /// True in render callbacks started by the idle refresh timer. A package
+-    /// may omit an unchanged view while still acknowledging explicit actions.
++    #[cfg(feature = "http-api")]
++    fn poll_http_reads<E: Extension + Default>(&mut self, extension: &mut instances::Instances<E>) {
++        if !self.http_reads.get_mut().pending() {
++            return;
++        }
++        let sessions = self
++            .poll_views()
++            .map(|view| self.view_session_key(view))
++            .cloned()
++            .collect::<HashSet<_>>();
++        let wake = self
++            .http_reads
++            .get_mut()
++            .tick(|session, _| sessions.iter().any(|live| live.as_deref() == session));
++        if wake.retry || !wake.completed.is_empty() {
++            self.render_background_views(extension, |extension, session| {
++                wake.completed.contains(session)
++                    || (wake.retry && extension.session_poll_ready(session))
++            });
++        }
++    }
++
++    /// True in background renders from the refresh timer or deferred HTTP.
++    /// A package may omit an unchanged view while still acknowledging explicit actions.
+     pub fn is_poll_render(&self) -> bool {
+         self.poll_render
+     }
+@@ -954,20 +986,7 @@ pub fn run<E: Extension + Default>(extension: E) {
+     let mut poll_deadline: Option<Instant> = None;
+     loop {
+         #[cfg(feature = "http-api")]
+-        if host.http_reads.get_mut().pending() {
+-            let sessions = host
+-                .poll_views()
+-                .map(|view| host.view_session_key(view))
+-                .cloned()
+-                .collect::<HashSet<_>>();
+-            if host
+-                .http_reads
+-                .get_mut()
+-                .tick(|session, _| sessions.iter().any(|live| live.as_deref() == session))
+-            {
+-                host.render_poll_ready(&mut extension);
+-            }
+-        }
++        host.poll_http_reads(&mut extension);
+         let mut poll = host.poll(&extension);
+         #[cfg(feature = "http-api")]
+         if host.http_reads.get_mut().pending() {
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index ccea534..5efec57 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -1,6 +1,6 @@
+ //! A bounded background channel shared by the package's HTTP consumers.
+ use std::{
+-    collections::HashMap,
++    collections::{HashMap, HashSet},
+     sync::{
+         Arc,
+         atomic::{AtomicBool, AtomicUsize, Ordering},
+@@ -136,12 +136,17 @@ pub(super) struct Reads {
+     retry: Option<Instant>,
+ }
+ 
++pub(super) struct ReadWake {
++    pub(super) completed: HashSet<Option<String>>,
++    pub(super) retry: bool,
++}
++
+ impl Reads {
+     pub(super) fn pending(&self) -> bool {
+         self.retry.is_some() || self.requests.values().any(|entry| entry.pending.is_some())
+     }
+ 
+-    pub(super) fn tick(&mut self, live: impl Fn(Option<&str>, Option<&str>) -> bool) -> bool {
++    pub(super) fn tick(&mut self, live: impl Fn(Option<&str>, Option<&str>) -> bool) -> ReadWake {
+         let now = Instant::now();
+         self.requests.retain(|key, entry| {
+             live(key.session.as_deref(), key.workspace.as_deref())
+@@ -151,14 +156,15 @@ impl Reads {
+                         .as_ref()
+                         .is_some_and(|(deadline, _, _)| now < *deadline))
+         });
+-        let mut updated = self.retry.take().is_some();
++        let retry = self.retry.take().is_some();
++        let mut completed = HashSet::new();
+         let mut retained_bytes = self
+             .requests
+             .values()
+             .filter_map(|entry| entry.cached.as_ref())
+             .map(|(_, bytes, _)| *bytes)
+             .sum::<usize>();
+-        for entry in self.requests.values_mut() {
++        for (key, entry) in &mut self.requests {
+             let Some(result) = entry
+                 .pending
+                 .as_ref()
+@@ -177,9 +183,9 @@ impl Reads {
+             };
+             retained_bytes += bytes;
+             entry.cached = Some((deadline, bytes, result));
+-            updated = true;
++            completed.insert(key.session.clone());
+         }
+-        updated
++        ReadWake { completed, retry }
+     }
+ 
+     fn read(&mut self, host: &Host, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+@@ -297,6 +303,92 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn completed_read_redraws_only_its_visible_session_without_a_timer() {
++        use super::super::instances::Instances;
++        use crate::{Extension, Surface};
++        use serde_json::json;
++
++        #[derive(Default)]
++        struct Probe {
++            timer: bool,
++        }
++
++        impl Extension for Probe {
++            fn poll(&self) -> Option<Duration> {
++                self.timer.then_some(Duration::from_secs(5))
++            }
++
++            fn render(
++                &mut self,
++                host: &mut Host,
++                view: &str,
++                _: Surface,
++                _: Option<&str>,
++            ) -> Result {
++                self.timer = host.session.as_deref() == Some("/timer");
++                host.send(json!({"view":view, "background":host.is_poll_render()}));
++                Ok(())
++            }
++        }
++
++        let mut host = Host::default();
++        let mut extension = Instances::new(Probe::default());
++        for (view, session, surface, hidden) in [
++            ("read-page", "/read", "page", false),
++            ("read-panel", "/read", "panel", false),
++            ("hidden", "/read", "panel", true),
++            ("timer", "/timer", "page", false),
++        ] {
++            host.handle(
++                &mut extension,
++                json!({"type":"render", "view":view, "context":view, "session_dir":session,
++                       "surface":surface, "hidden":hidden}),
++            )
++            .unwrap();
++        }
++        host.sent.borrow_mut().clear();
++
++        let (sender, response) = mpsc::sync_channel(1);
++        host.http_reads.get_mut().requests.insert(
++            ReadKey {
++                session: Some("/read".into()),
++                workspace: None,
++                path: "/fixture".into(),
++                query: Vec::new(),
++            },
++            ReadEntry {
++                pending: Some(PendingHttp {
++                    response,
++                    discarded: Arc::new(AtomicBool::new(false)),
++                }),
++                cached: None,
++            },
++        );
++        host.poll_http_reads(&mut extension);
++        assert!(host.sent.borrow().is_empty());
++
++        sender.send(Ok((Value::Null, 4))).unwrap();
++        host.poll_http_reads(&mut extension);
++        assert_eq!(
++            host.sent.take(),
++            [
++                json!({"view":"read-page", "background":true}),
++                json!({"view":"read-panel", "background":true}),
++            ]
++        );
++        host.poll_http_reads(&mut extension);
++        assert!(host.sent.borrow().is_empty());
++
++        // Saturation still asks the legacy polling sessions to retry.
++        host.http_reads.get_mut().retry = Some(Instant::now());
++        host.poll_http_reads(&mut extension);
++        assert_eq!(
++            host.sent.take(),
++            [json!({"view":"timer", "background":true})]
++        );
++    }
++
+     #[test]
+     fn closing_a_session_during_a_slow_read_preserves_the_new_session_response() {
+         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+@@ -341,6 +433,8 @@ mod tests {
+             .http_reads
+             .get_mut()
+             .tick(|session, _| session == Some("new"))
++            .completed
++            .contains(&Some("new".into()))
+         {
+             assert!(Instant::now() < deadline);
+             std::thread::sleep(Duration::from_millis(2));
