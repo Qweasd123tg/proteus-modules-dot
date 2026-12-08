@@ -1,0 +1,242 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index 76c8d47..70f4886 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -5,19 +5,27 @@ use anyhow::{Result, anyhow};
+ use futures_util::StreamExt;
+ 
+ mod fifo;
+-use fifo::{Fifo, FifoError};
++use fifo::{Fifo, FifoError, Frame};
+ 
+ use crate::{
+     contracts::{
+         ExecutionContext, ModelCallOrigin, WorkflowModelStreamCursor, WorkflowModelStreamItem,
+     },
+     core::model_call_scope::with_model_call_origin,
+-    model_standard::{CanonicalModelRequest, ModelFailure, ModelStreamEvent},
++    model_standard::{
++        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ModelFailure,
++        ModelStreamEvent,
++    },
+ };
+ 
+ #[derive(Default)]
+ pub(super) struct ModelStreams {
+-    fifo: Fifo<WorkflowModelStreamItem>,
++    fifo: Fifo<CanonicalMessage, ModelEnd>,
++}
++
++enum ModelEnd {
++    Response(CanonicalModelResponse),
++    Failure(ModelFailure),
+ }
+ 
+ fn model_stream_error(error: FifoError) -> anyhow::Error {
+@@ -55,20 +63,17 @@ impl ModelStreams {
+                             while let Some(event) = stream.next().await {
+                                 let item = match event? {
+                                     ModelStreamEvent::MessageCompleted { message } => {
+-                                        WorkflowModelStreamItem::MessageCompleted { message }
++                                        Frame::Item(message)
+                                     }
+                                     ModelStreamEvent::Response { response } => {
+-                                        WorkflowModelStreamItem::Response { response }
++                                        Frame::End(ModelEnd::Response(response))
+                                     }
+                                     ModelStreamEvent::Error { failure } => {
+-                                        WorkflowModelStreamItem::Error { failure }
++                                        Frame::End(ModelEnd::Failure(failure))
+                                     }
+                                     _ => continue,
+                                 };
+-                                let terminal = !matches!(
+-                                    &item,
+-                                    WorkflowModelStreamItem::MessageCompleted { .. }
+-                                );
++                                let terminal = item.is_end();
+                                 if sender.send(item).await.is_err() || terminal {
+                                     return Ok(());
+                                 }
+@@ -78,9 +83,9 @@ impl ModelStreams {
+                         .await;
+                         if let Err(error) = result {
+                             let _ = sender
+-                                .send(WorkflowModelStreamItem::Error {
+-                                    failure: ModelFailure::from_error(&error),
+-                                })
++                                .send(Frame::End(ModelEnd::Failure(ModelFailure::from_error(
++                                    &error,
++                                ))))
+                                 .await;
+                         }
+                     },
+@@ -94,12 +99,18 @@ impl ModelStreams {
+         &self,
+         cursor: WorkflowModelStreamCursor,
+     ) -> Result<WorkflowModelStreamItem> {
+-        self.fifo
+-            .next(cursor.stream_id, |item| {
+-                !matches!(item, WorkflowModelStreamItem::MessageCompleted { .. })
+-            })
++        let frame = self
++            .fifo
++            .next(cursor.stream_id)
+             .await
+-            .map_err(model_stream_error)
++            .map_err(model_stream_error)?;
++        Ok(match frame {
++            Frame::Item(message) => WorkflowModelStreamItem::MessageCompleted { message },
++            Frame::End(ModelEnd::Response(response)) => {
++                WorkflowModelStreamItem::Response { response }
++            }
++            Frame::End(ModelEnd::Failure(failure)) => WorkflowModelStreamItem::Error { failure },
++        })
+     }
+ 
+     pub(super) async fn close(&self) -> bool {
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+index dd6108b..fe9427c 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+@@ -17,24 +17,36 @@ pub(super) enum FifoError {
+     MissingOutcome,
+ }
+ 
+-pub(super) struct Fifo<T> {
+-    active: Mutex<Option<Active<T>>>,
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum Frame<T, E> {
++    Item(T),
++    End(E),
++}
++
++impl<T, E> Frame<T, E> {
++    pub(super) fn is_end(&self) -> bool {
++        matches!(self, Self::End(_))
++    }
++}
++
++pub(super) struct Fifo<T, E> {
++    active: Mutex<Option<Active<T, E>>>,
+     closing: CancellationToken,
+ }
+ 
+-struct Active<T> {
++struct Active<T, E> {
+     id: Uuid,
+-    items: mpsc::Receiver<T>,
++    items: mpsc::Receiver<Frame<T, E>>,
+     task: JoinHandle<()>,
+ }
+ 
+-impl<T> Drop for Active<T> {
++impl<T, E> Drop for Active<T, E> {
+     fn drop(&mut self) {
+         self.task.abort();
+     }
+ }
+ 
+-impl<T> Default for Fifo<T> {
++impl<T, E> Default for Fifo<T, E> {
+     fn default() -> Self {
+         Self {
+             active: Mutex::new(None),
+@@ -43,7 +55,7 @@ impl<T> Default for Fifo<T> {
+     }
+ }
+ 
+-impl<T> Fifo<T> {
++impl<T, E> Fifo<T, E> {
+     pub(super) fn is_active(&self) -> bool {
+         self.active
+             .try_lock()
+@@ -53,7 +65,7 @@ impl<T> Fifo<T> {
+     pub(super) fn start(
+         &self,
+         capacity: usize,
+-        start_producer: impl FnOnce(mpsc::Sender<T>) -> JoinHandle<()>,
++        start_producer: impl FnOnce(mpsc::Sender<Frame<T, E>>) -> JoinHandle<()>,
+     ) -> Result<Uuid, FifoError> {
+         let mut active = self.active.try_lock().map_err(|_| FifoError::Pending)?;
+         if active.is_some() {
+@@ -69,11 +81,7 @@ impl<T> Fifo<T> {
+         Ok(id)
+     }
+ 
+-    pub(super) async fn next(
+-        &self,
+-        id: Uuid,
+-        is_terminal: impl FnOnce(&T) -> bool,
+-    ) -> Result<T, FifoError> {
++    pub(super) async fn next(&self, id: Uuid) -> Result<Frame<T, E>, FifoError> {
+         let mut active = self.active.try_lock().map_err(|_| FifoError::Pending)?;
+         let stream = active.as_mut().ok_or(FifoError::Idle)?;
+         if stream.id != id {
+@@ -84,7 +92,7 @@ impl<T> Fifo<T> {
+             _ = self.closing.cancelled() => return Err(FifoError::Closed),
+             item = stream.items.recv() => item.ok_or(FifoError::MissingOutcome)?,
+         };
+-        if is_terminal(&item) {
++        if item.is_end() {
+             active.take();
+         }
+         Ok(item)
+@@ -106,39 +114,31 @@ mod tests {
+     use super::*;
+ 
+     #[tokio::test]
+-    async fn typed_readings_retire_the_cursor_after_delivery() {
++    async fn typed_end_retires_only_after_delivery() {
+         #[derive(Debug, PartialEq, Eq)]
+-        enum Reading {
+-            Millivolts(u16),
+-            Done,
+-        }
++        struct Millivolts(u16);
++        #[derive(Debug, PartialEq, Eq)]
++        struct SampleCount(u8);
++
+         let fifo = Fifo::default();
++        let (queued, ready) = tokio::sync::oneshot::channel();
+         let id = fifo
+-            .start(1, |sender| {
++            .start(3, |sender| {
+                 tokio::spawn(async move {
+-                    for reading in [
+-                        Reading::Millivolts(102),
+-                        Reading::Millivolts(103),
+-                        Reading::Done,
+-                    ] {
+-                        sender.send(reading).await.unwrap();
+-                    }
++                    sender.send(Frame::Item(Millivolts(102))).await.unwrap();
++                    sender.send(Frame::Item(Millivolts(103))).await.unwrap();
++                    sender.send(Frame::End(SampleCount(2))).await.unwrap();
++                    assert!(queued.send(()).is_ok());
+                 })
+             })
+             .unwrap();
+-        for expected in [
+-            Reading::Millivolts(102),
+-            Reading::Millivolts(103),
+-            Reading::Done,
+-        ] {
+-            assert!(fifo.is_active());
+-            assert_eq!(
+-                fifo.next(id, |item| matches!(item, Reading::Done))
+-                    .await
+-                    .unwrap(),
+-                expected
+-            );
+-        }
++        ready.await.unwrap();
++        assert!(fifo.is_active());
++        assert_eq!(fifo.next(id).await.unwrap(), Frame::Item(Millivolts(102)));
++        assert!(fifo.is_active());
++        assert_eq!(fifo.next(id).await.unwrap(), Frame::Item(Millivolts(103)));
++        assert!(fifo.is_active());
++        assert_eq!(fifo.next(id).await.unwrap(), Frame::End(SampleCount(2)));
+         assert!(!fifo.is_active());
+     }
+ }
