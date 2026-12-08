@@ -16,7 +16,7 @@
 На офлайн-стенде для шести Git-зависимостей временно подставлены локальные источники **той же ревизии** Core. Скрипт подготовки сверил сохранность версий, контрольных сумм и рёбер Cargo.lock. Других замен не делал. Изменённые для стенда манифест и lock не публикуются. Проверки запускались с `PROTEUS_TEST_HARNESS_ROOT`, указывающим на ту же чистую ревизию Core. Штатная команда из отдельного Modules для закреплённых исходников:
 
 ```sh
-python3 scripts/test.py -p proteus-reference-module --test context_preparation_interop uses_scope_not_workflow_message_names
+python3 scripts/test.py -p proteus-reference-module --test context_preparation_interop -- uses_scope_not_workflow_message_names
 ```
 
 См. также [какую копию проверяет раннер](../pr20-compactor-interop-pin/README.md). Это результат для закреплённого корпуса, не подтверждение любых локальных изменений.
