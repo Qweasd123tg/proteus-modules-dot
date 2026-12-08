@@ -1,0 +1,520 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index 70f488659920196acf67317735c6dcf2c7135f18..17cdfae748eb07408d5fc2cdd1869e6d4c09ef5a 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -1,10 +1,13 @@
+ //! A workflow-scoped pump keeps model IO moving while the worker handles an
+ //! item (including an approval or a tool invocation). Only completed items cross
+ //! the workflow boundary; token presentation remains owned by BoundModel.
++use std::num::NonZeroU32;
++
+ use anyhow::{Result, anyhow};
+ use futures_util::StreamExt;
+ 
+ mod fifo;
++mod weight;
+ use fifo::{Fifo, FifoError, Frame};
+ 
+ use crate::{
+@@ -18,6 +21,10 @@ use crate::{
+     },
+ };
+ 
++// Logical queue charge, not a limit on the provider or the process heap.
++// A single larger allowed frame occupies the whole queue budget.
++const STREAM_QUEUE_BUDGET: NonZeroU32 = NonZeroU32::new(16 * 1024 * 1024).unwrap();
++
+ #[derive(Default)]
+ pub(super) struct ModelStreams {
+     fifo: Fifo<CanonicalMessage, ModelEnd>,
+@@ -28,6 +35,15 @@ enum ModelEnd {
+     Failure(ModelFailure),
+ }
+ 
++fn frame_weight(frame: &Frame<CanonicalMessage, ModelEnd>) -> usize {
++    let limit = STREAM_QUEUE_BUDGET.get() as usize;
++    match frame {
++        Frame::Item(message) => weight::message(message, limit),
++        Frame::End(ModelEnd::Response(response)) => weight::response(response, limit),
++        Frame::End(ModelEnd::Failure(failure)) => weight::failure(failure, limit),
++    }
++}
++
+ fn model_stream_error(error: FifoError) -> anyhow::Error {
+     match error {
+         FifoError::Pending => anyhow!("model stream operation already pending"),
+@@ -49,11 +65,11 @@ impl ModelStreams {
+         ctx: &ExecutionContext,
+         request: CanonicalModelRequest,
+     ) -> Result<WorkflowModelStreamCursor> {
+-        // Completed items only. Bounded backpressure does not depend on tokens
+-        // and preserves the provider's ordering without an unbounded queue.
++        // Completed items only. One ordered queue bounds both entries and
++        // its logical payload charge, independent of provider token counts.
+         let id = self
+             .fifo
+-            .start(64, |sender| {
++            .start(64, STREAM_QUEUE_BUDGET, |sender| {
+                 let ctx = ctx.clone();
+                 tokio::spawn(with_model_call_origin(
+                     ModelCallOrigin::Direct,
+@@ -74,7 +90,8 @@ impl ModelStreams {
+                                     _ => continue,
+                                 };
+                                 let terminal = item.is_end();
+-                                if sender.send(item).await.is_err() || terminal {
++                                let size = frame_weight(&item);
++                                if sender.send(item, size).await.is_err() || terminal {
+                                     return Ok(());
+                                 }
+                             }
+@@ -82,11 +99,10 @@ impl ModelStreams {
+                         }
+                         .await;
+                         if let Err(error) = result {
+-                            let _ = sender
+-                                .send(Frame::End(ModelEnd::Failure(ModelFailure::from_error(
+-                                    &error,
+-                                ))))
+-                                .await;
++                            let item =
++                                Frame::End(ModelEnd::Failure(ModelFailure::from_error(&error)));
++                            let size = frame_weight(&item);
++                            let _ = sender.send(item, size).await;
+                         }
+                     },
+                 ))
+@@ -122,6 +138,88 @@ impl ModelStreams {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn weighted_model_pump_preserves_normal_items_and_both_terminal_outcomes() {
++        use std::{borrow::Cow, sync::Arc};
++
++        use crate::{
++            contracts::{CancellationToken, ExecutionScope, Model, ModelEventStream, ToolRegistry},
++            domain::ModelRef,
++            model_standard::{FinishReason, MessageRole, ModelCapabilities},
++        };
++
++        struct Fixture(Vec<ModelStreamEvent>);
++
++        #[async_trait::async_trait]
++        impl Model for Fixture {
++            fn id(&self) -> Cow<'static, str> {
++                "fixture".into()
++            }
++
++            fn capabilities(&self, _: &ModelRef) -> Result<ModelCapabilities> {
++                Ok(ModelCapabilities::empty())
++            }
++
++            async fn stream(&self, _: CanonicalModelRequest) -> Result<ModelEventStream> {
++                Ok(Box::pin(futures_util::stream::iter(
++                    self.0.clone().into_iter().map(Ok),
++                )))
++            }
++        }
++
++        for fails in [false, true] {
++            let message = CanonicalMessage::text(MessageRole::Assistant, "fixture");
++            let expected = CanonicalModelResponse::new(message.clone(), vec![], FinishReason::Stop);
++            let failure = ModelFailure::other("fixture failed")
++                .with_completed_messages(vec![message.clone()]);
++            let terminal = if fails {
++                ModelStreamEvent::Error {
++                    failure: failure.clone(),
++                }
++            } else {
++                ModelStreamEvent::Response {
++                    response: expected.clone(),
++                }
++            };
++            let ctx = ExecutionContext::new(
++                ExecutionScope::fresh(CancellationToken::new()),
++                0,
++                Some(Arc::new(Fixture(vec![
++                    ModelStreamEvent::MessageCompleted {
++                        message: message.clone(),
++                    },
++                    terminal,
++                ]))),
++                ToolRegistry::default(),
++                Arc::new(crate::stubs::DenyAllPolicy),
++                Arc::new(crate::core::HeadlessApprovalTransport),
++            );
++            let streams = ModelStreams::default();
++            let cursor = streams
++                .start(
++                    &ctx,
++                    CanonicalModelRequest::new(ModelRef::new("fixture", "model"), vec![]),
++                )
++                .await
++                .unwrap();
++            assert!(matches!(
++                streams.next(cursor.clone()).await.unwrap(),
++                WorkflowModelStreamItem::MessageCompleted { message: item } if item == message
++            ));
++            assert!(streams.is_active().await);
++            match streams.next(cursor).await.unwrap() {
++                WorkflowModelStreamItem::Response { response } if !fails => {
++                    assert_eq!(response, expected)
++                }
++                WorkflowModelStreamItem::Error { failure: outcome } if fails => {
++                    assert_eq!(outcome, failure)
++                }
++                _ => panic!("unexpected fixture outcome"),
++            }
++            assert!(!streams.is_active().await);
++        }
++    }
++
+     #[tokio::test]
+     async fn cursor_validation_and_cleanup_do_not_leave_a_pending_next() {
+         let streams = ModelStreams::default();
+@@ -129,7 +227,7 @@ mod tests {
+         let cursor = WorkflowModelStreamCursor {
+             stream_id: streams
+                 .fifo
+-                .start(1, |sender| {
++                .start(1, STREAM_QUEUE_BUDGET, |sender| {
+                     assert!(test_sender.send(sender).is_ok());
+                     tokio::spawn(std::future::pending())
+                 })
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+index fe9427c66164ceff0d8f7d862929b531314a8334..ff1feac37fc45dd36eadba54ed6e643da004c35a 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+@@ -1,6 +1,7 @@
+ //! Own a single, bounded FIFO and retire it when its reader sees the terminal.
++use std::{num::NonZeroU32, sync::Arc};
+ use tokio::{
+-    sync::{Mutex, mpsc},
++    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+     task::JoinHandle,
+ };
+ 
+@@ -29,6 +30,43 @@ impl<T, E> Frame<T, E> {
+     }
+ }
+ 
++// Capacity controls the number of frames; the permit controls their combined logical weight.
++struct Queued<T, E> {
++    frame: Frame<T, E>,
++    _weight: OwnedSemaphorePermit,
++}
++
++pub(super) struct Sender<T, E> {
++    items: mpsc::Sender<Queued<T, E>>,
++    budget: Arc<Semaphore>,
++    limit: usize,
++}
++
++impl<T, E> Sender<T, E> {
++    pub(super) async fn send(&self, frame: Frame<T, E>, weight: usize) -> Result<(), FifoError> {
++        // A legal frame larger than the budget can still be delivered, but only alone.
++        let charge = weight.clamp(1, self.limit) as u32;
++        let permit = tokio::select! {
++            biased;
++            _ = self.items.closed() => return Err(FifoError::Closed),
++            permit = self.budget.clone().acquire_many_owned(charge) =>
++                permit.map_err(|_| FifoError::Closed)?,
++        };
++        self.items
++            .send(Queued {
++                frame,
++                _weight: permit,
++            })
++            .await
++            .map_err(|_| FifoError::Closed)
++    }
++
++    #[cfg(test)]
++    pub(super) fn is_closed(&self) -> bool {
++        self.items.is_closed()
++    }
++}
++
+ pub(super) struct Fifo<T, E> {
+     active: Mutex<Option<Active<T, E>>>,
+     closing: CancellationToken,
+@@ -36,7 +74,7 @@ pub(super) struct Fifo<T, E> {
+ 
+ struct Active<T, E> {
+     id: Uuid,
+-    items: mpsc::Receiver<Frame<T, E>>,
++    items: mpsc::Receiver<Queued<T, E>>,
+     task: JoinHandle<()>,
+ }
+ 
+@@ -65,7 +103,8 @@ impl<T, E> Fifo<T, E> {
+     pub(super) fn start(
+         &self,
+         capacity: usize,
+-        start_producer: impl FnOnce(mpsc::Sender<Frame<T, E>>) -> JoinHandle<()>,
++        budget: NonZeroU32,
++        start_producer: impl FnOnce(Sender<T, E>) -> JoinHandle<()>,
+     ) -> Result<Uuid, FifoError> {
+         let mut active = self.active.try_lock().map_err(|_| FifoError::Pending)?;
+         if active.is_some() {
+@@ -76,7 +115,12 @@ impl<T, E> Fifo<T, E> {
+         }
+         let id = Uuid::new_v4();
+         let (sender, items) = mpsc::channel(capacity);
+-        let task = start_producer(sender);
++        let limit = (budget.get() as usize).min(Semaphore::MAX_PERMITS);
++        let task = start_producer(Sender {
++            items: sender,
++            budget: Arc::new(Semaphore::new(limit)),
++            limit,
++        });
+         *active = Some(Active { id, items, task });
+         Ok(id)
+     }
+@@ -90,7 +134,7 @@ impl<T, E> Fifo<T, E> {
+         let item = tokio::select! {
+             biased;
+             _ = self.closing.cancelled() => return Err(FifoError::Closed),
+-            item = stream.items.recv() => item.ok_or(FifoError::MissingOutcome)?,
++            item = stream.items.recv() => item.ok_or(FifoError::MissingOutcome)?.frame,
+         };
+         if item.is_end() {
+             active.take();
+@@ -123,11 +167,11 @@ mod tests {
+         let fifo = Fifo::default();
+         let (queued, ready) = tokio::sync::oneshot::channel();
+         let id = fifo
+-            .start(3, |sender| {
++            .start(3, NonZeroU32::new(3).unwrap(), |sender| {
+                 tokio::spawn(async move {
+-                    sender.send(Frame::Item(Millivolts(102))).await.unwrap();
+-                    sender.send(Frame::Item(Millivolts(103))).await.unwrap();
+-                    sender.send(Frame::End(SampleCount(2))).await.unwrap();
++                    sender.send(Frame::Item(Millivolts(102)), 1).await.unwrap();
++                    sender.send(Frame::Item(Millivolts(103)), 1).await.unwrap();
++                    sender.send(Frame::End(SampleCount(2)), 1).await.unwrap();
+                     assert!(queued.send(()).is_ok());
+                 })
+             })
+@@ -141,4 +185,33 @@ mod tests {
+         assert_eq!(fifo.next(id).await.unwrap(), Frame::End(SampleCount(2)));
+         assert!(!fifo.is_active());
+     }
++
++    #[tokio::test]
++    async fn full_budget_terminal_waits_for_both_earlier_items() {
++        let fifo = Fifo::default();
++        let (give, take) = tokio::sync::oneshot::channel();
++        let id = fifo
++            .start(5, NonZeroU32::new(5).unwrap(), |sender| {
++                assert!(give.send(sender).is_ok());
++                tokio::spawn(std::future::pending())
++            })
++            .unwrap();
++        let sender = take.await.unwrap();
++        sender.send(Frame::Item(10u8), 4).await.unwrap();
++        sender.send(Frame::Item(11u8), 1).await.unwrap();
++        let terminal = sender.send(Frame::End(2u8), 6);
++        tokio::pin!(terminal);
++        for expected in [10, 11] {
++            tokio::select! {
++                biased;
++                _ = &mut terminal => panic!("terminal entered before the queue drained"),
++                () = std::future::ready(()) => {}
++            }
++            assert_eq!(fifo.next(id).await.unwrap(), Frame::Item(expected));
++        }
++        terminal.await.unwrap();
++        assert!(fifo.is_active());
++        assert_eq!(fifo.next(id).await.unwrap(), Frame::End(2));
++        assert!(!fifo.is_active());
++    }
+ }
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/weight.rs b/crates/proteus-core/src/core/workflow_host/model_stream/weight.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45a215d05d88d035d3b9b9e413b1c636cd1b8238
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/weight.rs
+@@ -0,0 +1,181 @@
++//! Approximate logical bytes retained by one delivery, not allocator, wire or RSS bytes.
++//! Never serialize or clone for admission. Unknown or costly-to-walk shapes use one full window.
++use std::mem::size_of_val;
++
++use serde_json::Value;
++
++use crate::{
++    domain::ToolCall,
++    model_standard::{CanonicalMessage, CanonicalModelResponse, ContentPart, ModelFailure},
++};
++
++pub(super) fn message(message: &CanonicalMessage, limit: usize) -> usize {
++    measured(limit, |b| b.message(message))
++}
++
++pub(super) fn response(response: &CanonicalModelResponse, limit: usize) -> usize {
++    measured(limit, |b| {
++        b.add(size_of_val(response));
++        b.messages(&response.messages);
++        for call in &response.tool_calls {
++            if b.left == 0 {
++                break;
++            }
++            b.call(call);
++        }
++        b.json(&response.provider_metadata, 0);
++    })
++}
++
++pub(super) fn failure(failure: &ModelFailure, limit: usize) -> usize {
++    measured(limit, |b| {
++        b.add(size_of_val(failure));
++        b.add(failure.message.len());
++        b.messages(&failure.completed_messages);
++    })
++}
++
++fn measured(limit: usize, visit: impl FnOnce(&mut Budget)) -> usize {
++    let mut b = Budget {
++        left: limit,
++        visits: 4096,
++    };
++    visit(&mut b);
++    limit - b.left
++}
++
++struct Budget {
++    left: usize,
++    // Shared across the entire frame, not reset per message, part, or JSON value.
++    visits: usize,
++}
++
++impl Budget {
++    fn add(&mut self, n: usize) {
++        self.left = self.left.saturating_sub(n);
++    }
++
++    fn enter(&mut self, bytes: usize) -> bool {
++        if self.visits == 0 {
++            self.left = 0;
++        }
++        if self.left == 0 {
++            return false;
++        }
++        self.visits -= 1;
++        self.add(bytes);
++        self.left != 0
++    }
++
++    fn messages(&mut self, messages: &[CanonicalMessage]) {
++        for msg in messages {
++            if self.left == 0 {
++                break;
++            }
++            self.message(msg);
++        }
++    }
++
++    fn message(&mut self, msg: &CanonicalMessage) {
++        if !self.enter(size_of_val(msg)) {
++            return;
++        }
++        self.add(msg.name.as_ref().map_or(0, String::len));
++        self.add(msg.tool_call_id.as_ref().map_or(0, String::len));
++        self.json(&msg.metadata, 0);
++        for part in &msg.parts {
++            if !self.enter(size_of_val(part)) {
++                break;
++            }
++            match &part.payload {
++                ContentPart::Text { text } | ContentPart::ReasoningSummary { text } => {
++                    self.add(text.len())
++                }
++                ContentPart::Reasoning { text, signature } => {
++                    self.add(text.len());
++                    self.add(signature.as_ref().map_or(0, String::len));
++                }
++                ContentPart::FileRef { path, content } => {
++                    self.add(path.as_os_str().len());
++                    self.add(content.as_ref().map_or(0, String::len));
++                }
++                ContentPart::Image { image } => {
++                    self.add(image.id.len());
++                    self.add(image.name.len());
++                    self.add(image.mime_type.len());
++                    self.add(image.path.as_os_str().len());
++                }
++                ContentPart::Context { chunk } => {
++                    self.add(chunk.source.len());
++                    self.add(chunk.content.len());
++                    self.add(chunk.path.as_ref().map_or(0, |p| p.as_os_str().len()));
++                    self.json(&chunk.metadata, 0);
++                }
++                ContentPart::Patch { patch } => self.add(patch.content.len()),
++                ContentPart::ToolCall { call } => self.call(call),
++                ContentPart::Opaque { format, data } => {
++                    self.add(format.len());
++                    self.json(data, 0);
++                }
++                _ => self.left = 0,
++            }
++        }
++    }
++
++    fn call(&mut self, call: &ToolCall) {
++        if self.enter(size_of_val(call)) {
++            self.add(call.id.len());
++            self.add(call.name.len());
++            self.add(call.raw_arguments.as_ref().map_or(0, String::len));
++            self.json(&call.args, 0);
++        }
++    }
++
++    fn json(&mut self, value: &Value, depth: usize) {
++        if depth >= 32 {
++            self.left = 0;
++            return;
++        }
++        if !self.enter(size_of_val(value)) {
++            return;
++        }
++        match value {
++            Value::String(s) => self.add(s.len()),
++            Value::Array(items) => {
++                for item in items {
++                    if self.left == 0 {
++                        break;
++                    }
++                    self.json(item, depth + 1);
++                }
++            }
++            Value::Object(fields) => {
++                for (key, item) in fields {
++                    if self.left == 0 {
++                        break;
++                    }
++                    self.add(key.len());
++                    self.json(item, depth + 1);
++                }
++            }
++            Value::Null | Value::Bool(_) | Value::Number(_) => {}
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::model_standard::MessageRole;
++
++    #[test]
++    fn ordinary_text_and_metadata_charge_their_bytes_without_taking_the_whole_window() {
++        let small = CanonicalMessage::text(MessageRole::Assistant, "a")
++            .with_metadata(serde_json::json!({"provider": "x"}));
++        let larger = CanonicalMessage::text(MessageRole::Assistant, "abc")
++            .with_metadata(serde_json::json!({"provider": "xyz"}));
++        assert_eq!(message(&larger, 4096) - message(&small, 4096), 4);
++        assert_eq!(message(&larger, 2), 2);
++        assert_eq!(message(&larger, 0), 0);
++    }
++}
