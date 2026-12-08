@@ -1,0 +1,377 @@
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream.rs b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+index 2d03886..76c8d47 100644
+--- a/crates/proteus-core/src/core/workflow_host/model_stream.rs
++++ b/crates/proteus-core/src/core/workflow_host/model_stream.rs
+@@ -1,12 +1,11 @@
+ //! A workflow-scoped pump keeps model IO moving while the worker handles an
+ //! item (including an approval or a tool invocation). Only completed items cross
+ //! the workflow boundary; token presentation remains owned by BoundModel.
+-use anyhow::{Result, anyhow, ensure};
++use anyhow::{Result, anyhow};
+ use futures_util::StreamExt;
+-use tokio::{
+-    sync::{Mutex, mpsc},
+-    task::JoinHandle,
+-};
++
++mod fifo;
++use fifo::{Fifo, FifoError};
+ 
+ use crate::{
+     contracts::{
+@@ -18,87 +17,76 @@ use crate::{
+ 
+ #[derive(Default)]
+ pub(super) struct ModelStreams {
+-    active: Mutex<Option<ActiveStream>>,
+-    closing: crate::contracts::CancellationToken,
+-}
+-
+-struct ActiveStream {
+-    id: uuid::Uuid,
+-    items: mpsc::Receiver<WorkflowModelStreamItem>,
+-    task: JoinHandle<()>,
++    fifo: Fifo<WorkflowModelStreamItem>,
+ }
+ 
+-impl Drop for ActiveStream {
+-    fn drop(&mut self) {
+-        self.task.abort();
++fn model_stream_error(error: FifoError) -> anyhow::Error {
++    match error {
++        FifoError::Pending => anyhow!("model stream operation already pending"),
++        FifoError::Active => anyhow!("workflow already has an active model stream"),
++        FifoError::Closed => anyhow!("workflow model streams are closed"),
++        FifoError::Idle => anyhow!("no active model stream"),
++        FifoError::UnknownCursor => anyhow!("unknown model stream cursor"),
++        FifoError::MissingOutcome => anyhow!("model stream pump stopped without an outcome"),
+     }
+ }
+ 
+ impl ModelStreams {
+     pub(super) async fn is_active(&self) -> bool {
+-        self.active
+-            .try_lock()
+-            .map_or(true, |active| active.is_some())
++        self.fifo.is_active()
+     }
++
+     pub(super) async fn start(
+         &self,
+         ctx: &ExecutionContext,
+         request: CanonicalModelRequest,
+     ) -> Result<WorkflowModelStreamCursor> {
+-        let mut active = self
+-            .active
+-            .try_lock()
+-            .map_err(|_| anyhow!("model stream operation already pending"))?;
+-        ensure!(
+-            active.is_none(),
+-            "workflow already has an active model stream"
+-        );
+-        ensure!(
+-            !self.closing.is_cancelled(),
+-            "workflow model streams are closed"
+-        );
+-        let id = uuid::Uuid::new_v4();
+         // Completed items only. Bounded backpressure does not depend on tokens
+         // and preserves the provider's ordering without an unbounded queue.
+-        let (sender, items) = mpsc::channel(64);
+-        let ctx = ctx.clone();
+-        let task = tokio::spawn(with_model_call_origin(
+-            ModelCallOrigin::Direct,
+-            async move {
+-                let result = async {
+-                    let mut stream = ctx.require_model()?.stream(request).await?;
+-                    while let Some(event) = stream.next().await {
+-                        let item = match event? {
+-                            ModelStreamEvent::MessageCompleted { message } => {
+-                                WorkflowModelStreamItem::MessageCompleted { message }
++        let id = self
++            .fifo
++            .start(64, |sender| {
++                let ctx = ctx.clone();
++                tokio::spawn(with_model_call_origin(
++                    ModelCallOrigin::Direct,
++                    async move {
++                        let result = async {
++                            let mut stream = ctx.require_model()?.stream(request).await?;
++                            while let Some(event) = stream.next().await {
++                                let item = match event? {
++                                    ModelStreamEvent::MessageCompleted { message } => {
++                                        WorkflowModelStreamItem::MessageCompleted { message }
++                                    }
++                                    ModelStreamEvent::Response { response } => {
++                                        WorkflowModelStreamItem::Response { response }
++                                    }
++                                    ModelStreamEvent::Error { failure } => {
++                                        WorkflowModelStreamItem::Error { failure }
++                                    }
++                                    _ => continue,
++                                };
++                                let terminal = !matches!(
++                                    &item,
++                                    WorkflowModelStreamItem::MessageCompleted { .. }
++                                );
++                                if sender.send(item).await.is_err() || terminal {
++                                    return Ok(());
++                                }
+                             }
+-                            ModelStreamEvent::Response { response } => {
+-                                WorkflowModelStreamItem::Response { response }
+-                            }
+-                            ModelStreamEvent::Error { failure } => {
+-                                WorkflowModelStreamItem::Error { failure }
+-                            }
+-                            _ => continue,
+-                        };
+-                        let terminal =
+-                            !matches!(&item, WorkflowModelStreamItem::MessageCompleted { .. });
+-                        if sender.send(item).await.is_err() || terminal {
+-                            return Ok(());
++                            Err(anyhow!("model stream ended without a terminal outcome"))
+                         }
+-                    }
+-                    Err(anyhow!("model stream ended without a terminal outcome"))
+-                }
+-                .await;
+-                if let Err(error) = result {
+-                    let _ = sender
+-                        .send(WorkflowModelStreamItem::Error {
+-                            failure: ModelFailure::from_error(&error),
+-                        })
+                         .await;
+-                }
+-            },
+-        ));
+-        *active = Some(ActiveStream { id, items, task });
++                        if let Err(error) = result {
++                            let _ = sender
++                                .send(WorkflowModelStreamItem::Error {
++                                    failure: ModelFailure::from_error(&error),
++                                })
++                                .await;
++                        }
++                    },
++                ))
++            })
++            .map_err(model_stream_error)?;
+         Ok(WorkflowModelStreamCursor { stream_id: id })
+     }
+ 
+@@ -106,33 +94,16 @@ impl ModelStreams {
+         &self,
+         cursor: WorkflowModelStreamCursor,
+     ) -> Result<WorkflowModelStreamItem> {
+-        let mut active = self
+-            .active
+-            .try_lock()
+-            .map_err(|_| anyhow!("model stream operation already pending"))?;
+-        let stream = active
+-            .as_mut()
+-            .ok_or_else(|| anyhow!("no active model stream"))?;
+-        ensure!(stream.id == cursor.stream_id, "unknown model stream cursor");
+-        let item = tokio::select! {
+-            biased;
+-            _ = self.closing.cancelled() => return Err(anyhow!("workflow model streams are closed")),
+-            item = stream.items.recv() => item.ok_or_else(|| anyhow!("model stream pump stopped without an outcome"))?,
+-        };
+-        if !matches!(item, WorkflowModelStreamItem::MessageCompleted { .. }) {
+-            active.take();
+-        }
+-        Ok(item)
++        self.fifo
++            .next(cursor.stream_id, |item| {
++                !matches!(item, WorkflowModelStreamItem::MessageCompleted { .. })
++            })
++            .await
++            .map_err(model_stream_error)
+     }
+ 
+     pub(super) async fn close(&self) -> bool {
+-        self.closing.cancel();
+-        let Some(mut stream) = self.active.lock().await.take() else {
+-            return false;
+-        };
+-        stream.task.abort();
+-        let _ = (&mut stream.task).await;
+-        true
++        self.fifo.close().await
+     }
+ }
+ 
+@@ -143,15 +114,17 @@ mod tests {
+     #[tokio::test]
+     async fn cursor_validation_and_cleanup_do_not_leave_a_pending_next() {
+         let streams = ModelStreams::default();
++        let (test_sender, test_receiver) = tokio::sync::oneshot::channel();
+         let cursor = WorkflowModelStreamCursor {
+-            stream_id: uuid::Uuid::new_v4(),
++            stream_id: streams
++                .fifo
++                .start(1, |sender| {
++                    assert!(test_sender.send(sender).is_ok());
++                    tokio::spawn(std::future::pending())
++                })
++                .unwrap(),
+         };
+-        let (sender, items) = mpsc::channel(1);
+-        *streams.active.lock().await = Some(ActiveStream {
+-            id: cursor.stream_id,
+-            items,
+-            task: tokio::spawn(std::future::pending()),
+-        });
++        let sender = test_receiver.await.unwrap();
+         let foreign = WorkflowModelStreamCursor {
+             stream_id: uuid::Uuid::new_v4(),
+         };
+diff --git a/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+new file mode 100644
+index 0000000..dd6108b
+--- /dev/null
++++ b/crates/proteus-core/src/core/workflow_host/model_stream/fifo.rs
+@@ -0,0 +1,144 @@
++//! Own a single, bounded FIFO and retire it when its reader sees the terminal.
++use tokio::{
++    sync::{Mutex, mpsc},
++    task::JoinHandle,
++};
++
++use crate::contracts::CancellationToken;
++use uuid::Uuid;
++
++#[derive(Debug)]
++pub(super) enum FifoError {
++    Pending,
++    Active,
++    Closed,
++    Idle,
++    UnknownCursor,
++    MissingOutcome,
++}
++
++pub(super) struct Fifo<T> {
++    active: Mutex<Option<Active<T>>>,
++    closing: CancellationToken,
++}
++
++struct Active<T> {
++    id: Uuid,
++    items: mpsc::Receiver<T>,
++    task: JoinHandle<()>,
++}
++
++impl<T> Drop for Active<T> {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++impl<T> Default for Fifo<T> {
++    fn default() -> Self {
++        Self {
++            active: Mutex::new(None),
++            closing: CancellationToken::new(),
++        }
++    }
++}
++
++impl<T> Fifo<T> {
++    pub(super) fn is_active(&self) -> bool {
++        self.active
++            .try_lock()
++            .map_or(true, |active| active.is_some())
++    }
++
++    pub(super) fn start(
++        &self,
++        capacity: usize,
++        start_producer: impl FnOnce(mpsc::Sender<T>) -> JoinHandle<()>,
++    ) -> Result<Uuid, FifoError> {
++        let mut active = self.active.try_lock().map_err(|_| FifoError::Pending)?;
++        if active.is_some() {
++            return Err(FifoError::Active);
++        }
++        if self.closing.is_cancelled() {
++            return Err(FifoError::Closed);
++        }
++        let id = Uuid::new_v4();
++        let (sender, items) = mpsc::channel(capacity);
++        let task = start_producer(sender);
++        *active = Some(Active { id, items, task });
++        Ok(id)
++    }
++
++    pub(super) async fn next(
++        &self,
++        id: Uuid,
++        is_terminal: impl FnOnce(&T) -> bool,
++    ) -> Result<T, FifoError> {
++        let mut active = self.active.try_lock().map_err(|_| FifoError::Pending)?;
++        let stream = active.as_mut().ok_or(FifoError::Idle)?;
++        if stream.id != id {
++            return Err(FifoError::UnknownCursor);
++        }
++        let item = tokio::select! {
++            biased;
++            _ = self.closing.cancelled() => return Err(FifoError::Closed),
++            item = stream.items.recv() => item.ok_or(FifoError::MissingOutcome)?,
++        };
++        if is_terminal(&item) {
++            active.take();
++        }
++        Ok(item)
++    }
++
++    pub(super) async fn close(&self) -> bool {
++        self.closing.cancel();
++        let Some(mut stream) = self.active.lock().await.take() else {
++            return false;
++        };
++        stream.task.abort();
++        let _ = (&mut stream.task).await;
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn typed_readings_retire_the_cursor_after_delivery() {
++        #[derive(Debug, PartialEq, Eq)]
++        enum Reading {
++            Millivolts(u16),
++            Done,
++        }
++        let fifo = Fifo::default();
++        let id = fifo
++            .start(1, |sender| {
++                tokio::spawn(async move {
++                    for reading in [
++                        Reading::Millivolts(102),
++                        Reading::Millivolts(103),
++                        Reading::Done,
++                    ] {
++                        sender.send(reading).await.unwrap();
++                    }
++                })
++            })
++            .unwrap();
++        for expected in [
++            Reading::Millivolts(102),
++            Reading::Millivolts(103),
++            Reading::Done,
++        ] {
++            assert!(fifo.is_active());
++            assert_eq!(
++                fifo.next(id, |item| matches!(item, Reading::Done))
++                    .await
++                    .unwrap(),
++                expected
++            );
++        }
++        assert!(!fifo.is_active());
++    }
++}
