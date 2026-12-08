@@ -1,0 +1,280 @@
+diff --git a/storage/session-storage/src/execution_results.rs b/storage/session-storage/src/execution_results.rs
+index b9f317298b54699c657254748997d09f66a71f4b..0e912162b2a9777eb9a85b0dffd967781ff9f6a2 100644
+--- a/storage/session-storage/src/execution_results.rs
++++ b/storage/session-storage/src/execution_results.rs
+@@ -9,7 +9,9 @@ use anyhow::{Result, ensure};
+ use proteus_contracts::domain::ExecutionId;
+ use rusqlite::{Connection, OpenFlags, params};
+ 
+-const FILE_NAME: &str = "execution-results-v1.sqlite3";
++// This experimental layout starts from an empty owner store. Do not read or
++// upgrade the earlier result-only prototype as if it contained admissions.
++const FILE_NAME: &str = "execution-results-v2.sqlite3";
+ const MAX_TYPE_BYTES: usize = 128;
+ const MAX_VALUE_BYTES: usize = 64 * 1024;
+ 
+@@ -43,6 +45,27 @@ impl InlineResult {
+     }
+ }
+ 
++/// Host-issued identity. The digest covers the canonical versioned operation
++/// and input; it is an equality witness, not a credential or execution key.
++#[derive(Clone, Copy)]
++pub struct Admission {
++    pub id: ExecutionId,
++    pub operation_digest: [u8; 32],
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum AdmitOutcome {
++    New,
++    Existing,
++}
++
++/// Only recorded facts: admission does not imply that an executor is alive.
++#[derive(Debug, PartialEq, Eq)]
++pub enum StoredExecution {
++    Admitted,
++    Completed(InlineResult),
++}
++
+ pub struct ResultWriter(Connection);
+ 
+ impl ResultWriter {
+@@ -55,34 +78,66 @@ impl ResultWriter {
+         db.execute_batch(
+             "CREATE TABLE IF NOT EXISTS execution_result (
+                 id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
+-                type_tag TEXT NOT NULL,
+-                value BLOB NOT NULL
++                operation_digest BLOB NOT NULL CHECK(length(operation_digest) = 32),
++                type_tag TEXT,
++                value BLOB,
++                CHECK ((type_tag IS NULL) = (value IS NULL))
+              ) STRICT, WITHOUT ROWID",
+         )?;
+         Ok(Self(db))
+     }
+ 
+-    /// Store once. An exact repeat is harmless; a different result for the same
+-    /// execution is rejected rather than replacing the original.
+-    pub fn record(&self, id: ExecutionId, result: &InlineResult) -> Result<()> {
+-        let uuid = id.into_uuid();
++    /// Register an operation without scheduling it. Existing means the caller
++    /// has observed a prior accept; it is never a request to run it again.
++    pub fn admit(&self, admission: Admission) -> Result<AdmitOutcome> {
++        let uuid = admission.id.into_uuid();
+         let args = params![
+             uuid.as_bytes().as_slice(),
+-            result.type_tag(),
+-            result.bytes()
++            admission.operation_digest.as_slice()
+         ];
+         let inserted = self.0.execute(
+-            "INSERT INTO execution_result (id, type_tag, value) VALUES (?1, ?2, ?3)
++            "INSERT INTO execution_result (id, operation_digest) VALUES (?1, ?2)
+              ON CONFLICT(id) DO NOTHING",
+             args,
+         )?;
+-        if inserted == 0 {
+-            let same: bool = self.0.query_row(
+-                "SELECT type_tag = ?2 AND value = ?3 FROM execution_result WHERE id = ?1",
++        if inserted == 1 {
++            return Ok(AdmitOutcome::New);
++        }
++        let same: bool = self.0.query_row(
++            "SELECT operation_digest = ?2 FROM execution_result WHERE id = ?1",
++            args,
++            |row| row.get(0),
++        )?;
++        ensure!(same, "execution ID already bound to another operation");
++        Ok(AdmitOutcome::Existing)
++    }
++
++    /// One atomic transition. A repeat of the same accepted operation and
++    /// result is harmless, even if the previous caller missed the response.
++    pub fn record(&self, admission: Admission, result: &InlineResult) -> Result<()> {
++        let uuid = admission.id.into_uuid();
++        let args = params![
++            uuid.as_bytes().as_slice(),
++            admission.operation_digest.as_slice(),
++            result.type_tag(),
++            result.bytes()
++        ];
++        let changed = self.0.execute(
++            "UPDATE execution_result SET type_tag = ?3, value = ?4
++             WHERE id = ?1 AND operation_digest = ?2 AND type_tag IS NULL",
++            args,
++        )?;
++        if changed == 0 {
++            let repeated: bool = self.0.query_row(
++                "SELECT EXISTS(SELECT 1 FROM execution_result WHERE id = ?1
++                 AND operation_digest = ?2 AND type_tag = ?3 AND value = ?4)",
+                 args,
+                 |row| row.get(0),
+             )?;
+-            ensure!(same, "execution already has a different result");
++            ensure!(
++                repeated,
++                "no matching admission or conflicting terminal result"
++            );
+         }
+         Ok(())
+     }
+@@ -101,7 +156,7 @@ impl ResultReader {
+     }
+ 
+     /// Only a missing ID returns None; failure to decode or query is an error.
+-    pub fn read(&self, id: ExecutionId) -> Result<Option<InlineResult>> {
++    pub fn read(&self, id: ExecutionId) -> Result<Option<StoredExecution>> {
+         let mut query = self
+             .0
+             .prepare_cached("SELECT type_tag, value FROM execution_result WHERE id = ?1")?;
+@@ -110,7 +165,20 @@ impl ResultReader {
+         let Some(row) = rows.next()? else {
+             return Ok(None);
+         };
+-        InlineResult::new(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_blob()?).map(Some)
++        let (tag, value) = (row.get_ref(0)?, row.get_ref(1)?);
++        if matches!(
++            (tag, value),
++            (
++                rusqlite::types::ValueRef::Null,
++                rusqlite::types::ValueRef::Null
++            )
++        ) {
++            return Ok(Some(StoredExecution::Admitted));
++        }
++        Ok(Some(StoredExecution::Completed(InlineResult::new(
++            tag.as_str()?,
++            value.as_blob()?,
++        )?)))
+     }
+ }
+ 
+@@ -120,6 +188,13 @@ mod tests {
+     use proteus_contracts::domain::new_execution_id;
+     use tempfile::tempdir;
+ 
++    fn admission(id: ExecutionId, marker: u8) -> Admission {
++        Admission {
++            id,
++            operation_digest: [marker; 32],
++        }
++    }
++
+     #[test]
+     fn cold_reads_return_the_requested_execution_without_creating_or_changing_a_store() -> Result<()>
+     {
+@@ -134,15 +209,21 @@ mod tests {
+         assert!(!path.exists());
+         {
+             let writer = ResultWriter::open(owner.path())?;
++            let (a, b) = (admission(a, 1), admission(b, 2));
++            writer.admit(a)?;
++            writer.admit(b)?;
+             writer.record(a, &five)?;
+             writer.record(b, &eleven)?;
+         }
+ 
+         let before = std::fs::read(&path)?;
+         let reader = ResultReader::open(owner.path())?;
+-        assert_eq!(reader.read(a)?, Some(five.clone()));
+-        assert_eq!(reader.read(b)?, Some(eleven));
+-        assert_eq!(reader.read(a)?, Some(five));
++        assert_eq!(
++            reader.read(a)?,
++            Some(StoredExecution::Completed(five.clone()))
++        );
++        assert_eq!(reader.read(b)?, Some(StoredExecution::Completed(eleven)));
++        assert_eq!(reader.read(a)?, Some(StoredExecution::Completed(five)));
+         assert_eq!(reader.read(missing)?, None);
+         assert_eq!(std::fs::read(path)?, before);
+         Ok(())
+@@ -154,20 +235,25 @@ mod tests {
+         let id = new_execution_id();
+         let first = InlineResult::new("sum/u8/v1", &[5])?;
+         let writer = ResultWriter::open(owner.path())?;
+-        writer.record(id, &first)?;
+-        writer.record(id, &first)?;
++        let accept = admission(id, 1);
++        writer.admit(accept)?;
++        writer.record(accept, &first)?;
++        writer.record(accept, &first)?;
+         assert!(
+             writer
+-                .record(id, &InlineResult::new("sum/u8/v1", &[11])?)
++                .record(accept, &InlineResult::new("sum/u8/v1", &[11])?)
+                 .is_err()
+         );
+         assert!(
+             writer
+-                .record(id, &InlineResult::new("other/u8/v1", &[5])?)
++                .record(accept, &InlineResult::new("other/u8/v1", &[5])?)
+                 .is_err()
+         );
+         drop(writer);
+-        assert_eq!(ResultReader::open(owner.path())?.read(id)?, Some(first));
++        assert_eq!(
++            ResultReader::open(owner.path())?.read(id)?,
++            Some(StoredExecution::Completed(first))
++        );
+         Ok(())
+     }
+ 
+@@ -178,10 +264,51 @@ mod tests {
+         let b = tempdir()?;
+         let one = InlineResult::new("sum/u8/v1", &[1])?;
+         let two = InlineResult::new("sum/u8/v1", &[2])?;
+-        ResultWriter::open(a.path())?.record(id, &one)?;
+-        ResultWriter::open(b.path())?.record(id, &two)?;
+-        assert_eq!(ResultReader::open(a.path())?.read(id)?, Some(one));
+-        assert_eq!(ResultReader::open(b.path())?.read(id)?, Some(two));
++        for (dir, value) in [(a.path(), &one), (b.path(), &two)] {
++            let writer = ResultWriter::open(dir)?;
++            let accept = admission(id, 1);
++            writer.admit(accept)?;
++            writer.record(accept, value)?;
++        }
++        assert_eq!(
++            ResultReader::open(a.path())?.read(id)?,
++            Some(StoredExecution::Completed(one))
++        );
++        assert_eq!(
++            ResultReader::open(b.path())?.read(id)?,
++            Some(StoredExecution::Completed(two))
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn cold_admission_is_distinct_from_missing_and_cannot_be_rebound() -> Result<()> {
++        let owner = tempdir()?;
++        let original = admission(new_execution_id(), 1);
++        let changed = admission(original.id, 2);
++        let result = InlineResult::new("sum/u8/v1", &[5])?;
++        {
++            let writer = ResultWriter::open(owner.path())?;
++            assert!(writer.record(original, &result).is_err());
++            assert_eq!(writer.admit(original)?, AdmitOutcome::New);
++        }
++        {
++            let reader = ResultReader::open(owner.path())?;
++            assert_eq!(reader.read(original.id)?, Some(StoredExecution::Admitted));
++            assert_eq!(reader.read(new_execution_id())?, None);
++        }
++        {
++            let writer = ResultWriter::open(owner.path())?;
++            assert!(writer.admit(changed).is_err());
++            assert!(writer.record(changed, &result).is_err());
++            assert_eq!(writer.admit(original)?, AdmitOutcome::Existing);
++            writer.record(original, &result)?;
++            assert_eq!(writer.admit(original)?, AdmitOutcome::Existing);
++        }
++        assert_eq!(
++            ResultReader::open(owner.path())?.read(original.id)?,
++            Some(StoredExecution::Completed(result))
++        );
+         Ok(())
+     }
+ 
