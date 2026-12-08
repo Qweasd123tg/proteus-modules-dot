@@ -1,0 +1,189 @@
+--- a/check.py
++++ b/check.py
+@@ -9,9 +9,11 @@
+ import secrets
+ import select
+ import shutil
++import sqlite3
+ import subprocess
+ import tomllib
+ import urllib.parse
++import uuid
+ 
+ TREE = "c67c5f8010688253f1b3a6f465aa3d97153e000d"
+ CORE = "058bf7ffea5f9e2a661028f47318dd9da84c7d3b"
+@@ -51,6 +53,7 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     for flag in (*PINS, "core-source", "build-receipt", "scratch"):
+         parser.add_argument("--" + flag, required=True, type=Path)
++    parser.add_argument("--backend", choices=("jsonl", "sqlite"), default="jsonl")
+     options = parser.parse_args()
+     root = options.scratch.parent.resolve(strict=True) / options.scratch.name
+     assert not root.exists() and not root.is_symlink()
+@@ -70,7 +73,7 @@
+         assert hashlib.sha256(data).hexdigest() == expected, path
+         src[path] = data
+     root.mkdir(mode=0o700)
+-    return root, pins, src
++    return root, pins, src, options.backend
+ 
+ 
+ @contextmanager
+@@ -127,7 +130,7 @@
+                     proc.wait()
+ 
+ 
+-def profile_file(root, pins, sources):
++def profile_file(root, pins, sources, backend):
+     defaults, compactor, helper, model = SOURCES
+     profile = tomllib.loads(sources[defaults].decode())
+     profile.pop("instructions", None)
+@@ -137,7 +140,7 @@
+         "vision": {"provider": "vision", "model": "fixture", "stream": True},
+     }
+     profile["modules"] = {
+-        "workflow": "coding.codex_loop", "policy": "allow_all", "session_storage": "jsonl",
++        "workflow": "coding.codex_loop", "policy": "allow_all", "session_storage": backend,
+         "hooks": ["python_suffix"], "hook_events": {"python_suffix": ["before_context"]},
+     }
+ 
+@@ -149,6 +152,8 @@
+         target.write_bytes(data)
+     storage = profile["components"]["session-storage"]
+     storage["command"] = str(pins["storage"])
++    assert storage["exports"]["session_storage"] == {"jsonl": {}}
++    storage["exports"]["session_storage"] = {backend: {}}
+     profile["components"] = {
+         "session-storage": storage,
+         "workflow": {"command": str(pins["reference"]), "exports": {
+@@ -205,6 +210,44 @@
+     return [json.loads(line) for line in data.splitlines()]
+ 
+ 
++def stored_journal(journal, backend):
++    if backend == "jsonl":
++        return None, journal.read_bytes()
++    # Keep raw keys/BLOBs for equality, use a new short read-only transaction
++    # to see committed WAL data. Do not hash SQLite pages, copy or lock the DB.
++    assert journal.resolve(strict=True) == journal
++    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
++        db.execute("PRAGMA query_only=ON")
++        db.execute("BEGIN")
++        identity, = db.execute(
++            "SELECT singleton, schema_version, session_id FROM journal_identity",
++        ).fetchall()
++        rows = tuple(db.execute(
++            "SELECT sequence, record_id, payload FROM journal ORDER BY sequence",
++        ).fetchall())
++    one, version, sid = identity
++    assert one == 1 and isinstance(version, int) and str(uuid.UUID(sid)) == sid
++    for expect, (sequence, record_id, blob) in enumerate(rows, 1):
++        assert sequence == expect and str(uuid.UUID(record_id)) == record_id and type(blob) is bytes
++        data = json.loads(blob)
++        assert (data["session_seq"], data["record_id"], data["session_id"], data["schema_version"]) == (
++            sequence, record_id, sid, version)
++    return identity, rows
++
++
++def stored_rows(snapshot, backend):
++    if backend == "jsonl":
++        return journal_rows(snapshot[1])
++    rows = []
++    for _, _, blob in snapshot[1]:
++        record = json.loads(blob)
++        # Translate only representation for model and projection assertions.
++        # Original sequence, id and payload BLOBs remain unmodified.
++        entry = record["entry"]
++        rows.append({**record, "kind": entry["kind"], "payload": {"value": entry["payload"]}})
++    return rows
++
++
+ def payload(row):
+     return row["payload"]["value"]
+ 
+@@ -234,9 +277,9 @@
+ 
+ 
+ def main():
+-    root, pins, sources = inputs()
++    root, pins, sources, backend = inputs()
+     assert len(ATTACHMENT) == 69 and hashlib.sha256(ATTACHMENT).hexdigest() == ATTACHMENT_ID
+-    profile, capture = profile_file(root, pins, sources)
++    profile, capture = profile_file(root, pins, sources, backend)
+     with instance(root, pins["cli"], profile, "live") as (ask, live_pid):
+         bootstrap = ask("GET", "/bootstrap")
+         session = bootstrap.get("session_dir")
+@@ -246,8 +289,10 @@
+             session = new["output"]["session_dir"]
+         session = Path(session)
+         assert session.is_absolute() and session.resolve().is_relative_to(root)
+-        journal = session / "journal.jsonl"
++        journal = session / f"journal.{backend}"
+         query = "?" + urllib.parse.urlencode({"session_dir": str(session)})
++        def snapshot():
++            return stored_journal(journal, backend)
+         for i, prompt in enumerate(PROMPTS, 1):
+             body = {"session_dir": str(session), "id": f"turn-{i}", "text": prompt}
+             if i == 1:
+@@ -260,16 +305,17 @@
+             if i == 2:
+                 seed_view = read_chat(ask, query)
+                 assert len(seed_view) == 4 and [r["text"] for r in seed_view[::2]] == list(PROMPTS[:2])
+-                before = journal.read_bytes()
+-        after_send = journal.read_bytes()
+-        assert len(after_send) > len(before) and after_send.startswith(before)
++                before = snapshot()
++        after_send = snapshot()
++        assert after_send[0] == before[0]
++        assert len(after_send[1]) > len(before[1]) and after_send[1][:len(before[1])] == before[1]
+         live = read_chat(ask, query)
+         assert live[:4] == seed_view
+         verify_attachment(ask, query, session, live)
+-        assert journal.read_bytes() == after_send
+-    assert journal.read_bytes() == after_send
++        assert snapshot() == after_send
++    assert snapshot() == after_send
+ 
+-    rows = journal_rows(after_send)
++    rows = stored_rows(after_send, backend)
+     turns = [row for row in rows if row["kind"] == "turn_settled"]
+     assert len(turns) == 3 and all(payload(row)["status"] == "success" for row in turns)
+     ids = [row["turn_id"] for row in turns]
+@@ -293,26 +339,32 @@
+     assert any(row["kind"] == "history_mutated" and row["turn_id"] == ids[0]
+                and any(message["id"] == live[0]["message_id"] and image_ids([message]) == [ATTACHMENT_ID]
+                        for message in payload(row)["messages"])
+-               for row in journal_rows(before)), "original attachment in unchanged journal prefix"
++               for row in stored_rows(before, backend)), "original attachment in unchanged journal prefix"
+ 
+     with instance(root, pins["cli"], profile, "fresh", resume=session) as (ask, fresh_pid):
+         assert fresh_pid != live_pid
+         cold = read_chat(ask, query)
+         assert cold == live
+         verify_attachment(ask, query, session, cold)
+-        assert journal.read_bytes() == after_send and capture.read_bytes() == captured
+-    assert journal.read_bytes() == after_send and capture.read_bytes() == captured
++        assert snapshot() == after_send and capture.read_bytes() == captured
++    assert snapshot() == after_send and capture.read_bytes() == captured
+     result = {
+         "tree": TREE, "core": CORE, "pins": PINS, "source_pins": SOURCES,
+         "workflow": "coding.codex_loop", "model": "local image_probe", "tools": [],
+-        "session_storage": "jsonl", "ordinary_successful_turns": 3,
++        "session_storage": backend, "ordinary_successful_turns": 3,
+         "model_image_counts": [len(ids) for ids in expected],
+         "compaction_checkpoint_input_output": [4, 2],
+         "png_bytes": len(ATTACHMENT), "png_sha256": ATTACHMENT_ID, "mime": "image/png",
+         "visible_history_messages": len(live),
+         "clean_core_exits": 2, "same_visible_ref_and_image_bytes_after_restart": True,
+-        "old_journal_prefix_byte_identical": True, "reads_did_not_write_journal_or_call_model": True,
++        "reads_did_not_write_journal_or_call_model": True,
+     }
++    if backend == "sqlite":
++        result["old_journal_prefix_identity_sequence_ids_and_raw_payloads_preserved"] = True
++        result["journal_rows_after_two_turns"] = len(before[1])
++        result["journal_rows_after_three_turns_and_cold_read"] = len(after_send[1])
++    else:
++        result["old_journal_prefix_byte_identical"] = True
+     print(json.dumps(result, indent=2))
+ 
+ 
