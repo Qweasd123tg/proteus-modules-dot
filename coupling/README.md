@@ -631,6 +631,17 @@
 - [#0343 Символы расширений](ready/0343-desktop-extension-only-symbol-inventory.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: упаковщик больше не перебирает общую папку `bin` для выбранных Extensions. [49/49 штатных тестов](reports/wave93-extension-split-symbols.md) отдельно и после #0253. Побайтное сравнение ELF/символов выполнено на синтетическом стенде; полный Portable не собирался.
 
 
+### Wave 94: описания инструментов и область проверок
+
+- [#0344 Memory Adapter](ready/0344-modules-memory-tool-specs-without-store.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1` **после #0282**: описание строится без экземпляра хранилища. [Нативный A/B](reports/wave94-modules-memory-tool-descriptors.md) 5/5 до, 6/6 после, дескрипторы и ответы совпали побайтно. SQLite по-прежнему открывается при запуске воркера. Применять вместо W82-кандидата, не вместе с ним.
+- [#0345 Проверка лицензий](ready/0345-desktop-prune-git-admin-from-license-scan.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: служебные данные `.git` больше не считаются исходниками. [69/69 тестов](reports/wave94-license-source-scope.md) отдельно и после #0343; на Python 3.12 в синтетическом дереве 516 → 0 обходов внутри `.git`.
+- [#0346 Чтение проекта](ready/0346-core-workspace-get-project-root.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: GET удерживает только путь, а не всю сессию. [Нативная проверка](reports/wave94-core-workspace-get-owner.md) воспроизвела удержание до правки; 2/2 после. Уже принятое чтение не изменилось, новое без сессии отклоняется.
+- [#0347 Запрос OpenAI](ready/0347-modules-openai-index-only-freeform-call-ids.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: индекс хранит только freeform-вызовы, а переиспользование идентификатора обрабатывается как раньше. [13/13 целевых тестов](reports/wave94-openai-request-freeform-index.md) на обеих версиях; 74 898 сравнений входной истории, без запросов к провайдеру.
+- [#0348 Context](ready/0348-extensions-context-popup-borrow-mounted-tree.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: закрытый попап освобождает дерево виджетов. [Проверка с реальным SDK](reports/wave94-extensions-context-popup-owner.md): исходник удерживал дерево; после 6/6 с фикстурой и 5/5 штатных, JSON отображения идентичен.
+
+Отдельно: [кандидат для меню моделей Codex](candidates/desktop-codex-model-menu-action-projection.patch) копирует только нужные действию поля. [Изолированная проверка](reports/wave94-desktop-codex-model-menu.md) прошла, нативное меню ещё не проверено.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
