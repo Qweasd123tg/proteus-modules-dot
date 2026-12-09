@@ -273,6 +273,12 @@
 | #0218 | Desktop | [Патч](ready/0218-desktop-test-shortcut-isolate-optional-desktop-tools.patch): Тесты не обращаются к унаследованным утилитам рабочего стола. После #0184 и #0202; 8/8, 7→0 внешних вызовов на стенде. |
 
 [Синтетическая проба сносок и блоков кода](reports/wave44-markdown-footnote-boundaries.md): единый проход парсера подтверждён на четырёх вариантах; производственный рендер и потоковый кэш не менялись.
+| #0219 | Desktop | [Патч](ready/0219-desktop-keep-extension-settings-text-across-ack.patch): Запоздавшая отрисовка ответа не стирает свежую правку поля. После #0215; 5/5. |
+| #0220 | Core | [Патч](ready/0220-core-keep-validated-paged-catalog-preview.patch): Открытый старый чат сохраняет заголовок из проверенного снимка без нового чтения журнала. 11/11 и 12/12 с #0169. |
+| #0221 | Desktop | [Патч](ready/0221-desktop-image-placeholder-distinguish-retry-wait.patch): При повторной загрузке миниатюры показывает значок и имя вместо пустого квадрата. 3/3, 3 200 сценариев. |
+| #0222 | Extensions | [Патч](ready/0222-extensions-git-changes-document-partial-scope.patch): Обрезанный Git Diff отмечает неполный список и число загруженных файлов. 14/14 офлайн. |
+| #0223 | Modules | [Патч](ready/0223-modules-context-provider-source-help.patch): Подсказка различает ID провайдера и включённые источники Context Pack. После #0183; 5/5 отдельно. |
+| #0224 | Desktop | [Патч](ready/0224-desktop-test-launcher-use-fixture-python.patch): Тесты используют свой Python, а не случайный из PATH. После #0218; 18/18. |
 
 ### Перед интеграцией
 
