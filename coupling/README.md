@@ -240,6 +240,12 @@
 | #0194 | Extensions | [Патч](ready/0194-extensions-quota-positive-remainder-label.patch): Положительный остаток меньше 0,1% не выглядит как исчерпанная квота. 13 офлайн-тестов и три проверки отображения. |
 | #0195 | Modules | [Патч](ready/0195-modules-fake-advertise-instance-streaming.patch): Тестовый Fake с включёнными дельтами объявляет стриминг; проверены четыре режима. |
 | #0196 | Desktop | [Патч](ready/0196-desktop-log-modules-hook-sdk-phase.patch): Отметка начала упаковки hook SDK отличает этот сбой от сборки воркеров. 45/45 отдельно, 82/82 с предыдущими правками. |
+| #0197 | Desktop | [Патч](ready/0197-desktop-ignore-stale-theme-open.patch): Запоздавший диалог не затирает свежую тему. 4/4. |
+| #0198 | Core | [Патч](ready/0198-core-require-hosted-page-completion-for-result.patch): Карточка не выдаёт незавершённое действие за успех. 2/2. |
+| #0199 | Desktop | [Патч](ready/0199-desktop-sent-attachment-occurrence-owns-visual-state.patch): Одинаковые вложения не делят состояние наведения и анимации. 2/2, 1 280 сценариев. |
+| #0200 | Extensions | [Патч](ready/0200-extensions-context-unknown-window-map-caption.patch): При неизвестном размере окна карта явно показывает только занятые токены. 4/4. |
+| #0201 | Modules | [Патч](ready/0201-modules-memory-empty-recall-label.patch): Пустой результат поиска не объявляет всё хранилище пустым. 2/2. |
+| #0202 | Desktop | [Патч](ready/0202-desktop-test-shortcut-icon-roundtrip.patch): Тест проверяет копирование SVG ярлыка и удаление вместе с .desktop. 2/2, две мутации пойманы. |
 
 ### Перед интеграцией
 
