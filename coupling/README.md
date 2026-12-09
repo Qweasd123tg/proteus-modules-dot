@@ -129,6 +129,13 @@
 | [#0116](ready/0116-extensions-inherit-mermaid-aliased-current-color.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Переменная в свойстве color, раскрытая в currentColor, наследует цвет родителя. 14 тестов и 11 сравнений; без воркера; без изменения CSS-каскада. |
 
 [Проверка отдельного крейта proteus-diff](reports/wave20-native-diff-crate-check.md): 15 штатных тестов на неизменённых исходниках Desktop с отдельным офлайн-lock. Это не сборка полного Desktop и не тест всего стека.
+| [#0117](ready/0117-modules-preserve-literal-final-response.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Single Loop и финальный обзор отличают буквальное сообщение от отсутствия текста. 38 тестов и 12 синтетических трасс с FakeHost, без реального Core/провайдеров. |
+| [#0118](ready/0118-desktop-expose-reorder-row-accessible-name.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | У фокусируемой строки есть имя для средств доступности; Delete объявляется только при поддержке. 2 изолированных теста и 32 варианта, без диктора. |
+| [#0119](ready/0119-desktop-retain-sent-image-placeholder-name.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Подсказка изображения сохраняет имя при загрузке/вытеснении. 90 проекций, без чтения изображений и GUI. |
+| [#0120](ready/0120-core-clarify-absent-context-usage-diagnostic.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Сообщает только об отсутствии расхода токенов, не ошибочно об отсутствии иной телеметрии. 128 проекций, без HTTP. |
+| [#0121](ready/0121-extensions-normalize-owned-markdown-fence-language.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | ASCII-нормализация в готовой строке блока Markdown. 63 теста, 65 с #0028/#0060; без GUI. |
+
+[Проверка наложения #0109–#0116](reports/wave21-ready-0109-0116-check.md): все восемь применились поверх предыдущего 101. Итого 109 из 112 на этом рубеже; для #0117–#0121 пока целевые проверки. Полной сборки не было.
 
 ### Перед интеграцией
 
