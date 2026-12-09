@@ -267,6 +267,12 @@
 | #0214 | Modules | [Патч](ready/0214-modules-form-flag-duplicate-hosted-options.patch): Форма заранее показывает, что повтор опции недопустим; правила не меняются. 3/3 и 21 сравнение. |
 
 Дополнительно: [проверка #0211 поверх 38 патчей Desktop](reports/wave43-desktop-portable-link-stack-check.md) и [записка о глобальной нумерации сносок Markdown](reports/wave43-markdown-footnote-scope.md) без изменения рендера.
+| #0215 | Desktop | [Патч](ready/0215-desktop-keep-extension-settings-text-reverts.patch): Возвращение к исходному тексту до подтверждения предыдущей правки не теряется. 4/4. |
+| #0216 | Desktop | [Патч](ready/0216-desktop-content-surface-use-source-after-empty-reply.patch): После готового ответа с пустым контейнером показывается исходный текст. 3/3, 1 008 сценариев. |
+| #0217 | Modules | [Патч](ready/0217-modules-search-empty-result-label.patch): Пустой ответ поиска не утверждает, что поиск завершился без совпадений. 3/3, 90 сравнений. |
+| #0218 | Desktop | [Патч](ready/0218-desktop-test-shortcut-isolate-optional-desktop-tools.patch): Тесты не обращаются к унаследованным утилитам рабочего стола. После #0184 и #0202; 8/8, 7→0 внешних вызовов на стенде. |
+
+[Синтетическая проба сносок и блоков кода](reports/wave44-markdown-footnote-boundaries.md): единый проход парсера подтверждён на четырёх вариантах; производственный рендер и потоковый кэш не менялись.
 
 ### Перед интеграцией
 
