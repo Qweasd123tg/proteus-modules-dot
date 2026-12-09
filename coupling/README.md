@@ -660,6 +660,15 @@
 
 Отдельно: [кандидат Core](candidates/core-config-dont-group-active-as-inactive.patch) исключает активного провайдера до группировки неактивных. [Изолированное сравнение](reports/wave96-core-config-inactive-groups.md) прошло, нативный Core не собран. [Нативный план Desktop](reports/wave96-desktop-codex-clipboard-acceptance.md) разделяет синтетический Codex и вставку в обычном чате; это не отчёт о запуске.
 
+### Wave 97: строки вложений и срок жизни данных Plan
+
+- [#0355 Форматирование FileRef](ready/0355-modules-render-file-reference-with-exact-capacity.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: строка для UTF-8 пути собирается без роста буфера, для остальных путей прежнее форматирование. [2/2 точных изолированных тестов](reports/wave97-file-reference-wire-render.md) и 130 совпавших JSON-блоков.
+- [#0356 Plan](ready/0356-extensions-plan-release-unused-projection-source.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: неиспользуемые части исходных аргументов освобождаются до построения строк. [24/24 штатных изолированных проверок](reports/wave97-extensions-plan-drop-input-owners.md), 28/28 с четырьмя предыдущими совместимыми патчами.
+
+Отдельно: [кандидат холодного снимка SQLite](candidates/modules-sqlite-snapshot-move-decoded-records.patch) забирает уже разобранные записи без копий. [Изолированная проверка](reports/wave97-modules-sqlite-owned-snapshot.md) прошла; целевые тесты всего пакета пока не запускались.
+
+Отдельно: [проверка заглушки окна Codex](reports/wave97-desktop-codex-window-gate.md) готова, но изолированное окно не запустилось. Кандидат меню в готовую серию не включён.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
