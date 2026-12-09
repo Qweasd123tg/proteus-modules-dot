@@ -366,6 +366,13 @@
 [Проверка #0275 на локальном HTTP](reports/wave59-core-explicit-history-bound.md): при позиции за концом проверенной истории ответ прежний, а обращений к журналу 0 с целым индексом и 4 без него.
 
 [Сборка Core с #0283](reports/wave59-core-resident-catalog-stock.md): 2/2 штатных теста каталога на точном наборе из 26 патчей.
+| #0284 | Desktop | [Патч](ready/0284-desktop-show-partial-extension-zip-import-result.patch): При смешанном результате импорта ZIP видны и добавленные расширения, и ошибки. 3/3, 25 сценариев. |
+| #0285 | Extensions | [Патч](ready/0285-extensions-context-history-estimate-is-not-occupancy.patch): Оценка объёма истории не выдаётся за заполненность окна модели. 5/5, с #0146/#0200/#0233 — 7/7. |
+| #0286 | Core | [Патч](ready/0286-core-share-config-builder-model-provider-projection.patch): Выбор активного провайдера вычисляется один раз для двух списков настроек. 2/2 изолированно, 280 равных результатов JSON. |
+
+[Сверка Desktop](reports/wave60-desktop-incremental.md): все 21 новых патча наложились поверх 56 и строго откатились к проверенному рубежу. Не сборка. [Core #0283](reports/wave60-core-published-catalogue-checkpoint.md): четыре дополнительных штатных теста каталога прошли на проверенном наборе из 26 патчей.
+
+[Core с #0286](reports/wave60-core-config-builder-stock.md): сборка точного набора из 27 патчей и 2/2 штатных теста Config Builder.
 
 ### Перед интеграцией
 
