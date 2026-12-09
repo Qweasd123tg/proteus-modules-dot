@@ -1,0 +1,10 @@
+# Подготовка зависимостей Desktop на Debian 13
+
+Для Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b` проверил графические зависимости на Debian 13 amd64. Использовал официальный Debian Snapshot от **7 декабря 2026, 16:00 UTC** (`trixie`, `trixie-updates`, `trixie-security`). APT проверил подписи индексов и скачал 66 пакетов. Пакеты распакованы через `dpkg-deb -x` в отдельный каталог, без `sudo`, записей в системные каталоги и выполнения пакетных установочных скриптов. [Файлы и версии пакетов](wave95-debian-gui-package-versions.tsv) · [SHA-256 пакетов](wave95-debian-gui-packages.SHA256SUMS), повторно сверены **66/66**.
+
+- **14/14** проверок `pkg-config` разрешились в этом каталоге: XCB и пять расширений, XKB common и X11, Fontconfig, FreeType, Wayland Client/EGL, Vulkan, EGL. Синтетическая программа слинковалась GCC и Clang, сохранила зависимости от всех 14 библиотек и запустилась без обращения к дисплею.
+- Clang, Debian lld и библиотека libclang ответили версией **19.1.7**, Wayland scanner — **1.23.1**. Отдельная программа на Rust **1.100.1** слинковала XCB и EGL с проектным `-fuse-ld=lld` и запустилась; Rust выбрал свой lld **23.1.5**. Это не проверка полного bindgen или сборки Desktop.
+
+Для следующей сборки: ограничить переменные отдельной оболочкой Desktop. Если `S` — каталог распаковки, а `L=$S/usr/lib/x86_64-linux-gnu`, добавить `$S/usr/bin` в `PATH`, задать `PKG_CONFIG_SYSROOT_DIR=$S`, `PKG_CONFIG_LIBDIR=$L/pkgconfig:$S/usr/share/pkgconfig`, очистить `PKG_CONFIG_PATH`, добавить `$L` в `LIBRARY_PATH` и `LD_LIBRARY_PATH`, задать `LIBCLANG_PATH=$L`. В этом стенде заголовки и библиотеки OpenSSL оставались системными. Проверить зависимости точного Cargo.lock через `cargo +1.100.1 fetch --locked --offline --target x86_64-unknown-linux-gnu`; при пустом кэше скачать их с тем же lock-файлом. Для штатного Ghostty требуется отдельная проектная подготовка Zig и его зависимостей.
+
+Полную сборку, Portable и графический запуск не выполнял. Активного X11/Wayland не было, Xvfb и Weston не установлены. Связь с Vulkan-загрузчиком не доказывает наличие драйвера или рендерера; для проверки окна нужен отдельный стенд.

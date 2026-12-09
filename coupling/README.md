@@ -642,6 +642,17 @@
 Отдельно: [кандидат для меню моделей Codex](candidates/desktop-codex-model-menu-action-projection.patch) копирует только нужные действию поля. [Изолированная проверка](reports/wave94-desktop-codex-model-menu.md) прошла, нативное меню ещё не проверено.
 
 
+### Wave 95: Files, анализ журнала и подготовка Desktop
+
+- [#0349 Files](ready/0349-extensions-files-forget-panel-on-view-rebind.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: когда адрес окна переключается с панели на другое представление, старый снимок строк освобождается. Соседняя панель продолжает владеть своими данными. [56/56 штатных тестов и сравнение SDK](reports/wave95-extensions-files-panel-rebind.md).
+- [#0350 Анализ журнала](ready/0350-core-analysis-read-own-store-only.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: чтение хранит только хранилище, а не AppServer сессии. [3/3 нативных тестов после исправления](reports/wave95-core-analysis-store-owner.md); ответ и журнал не изменились. Нативная проверка поверх +35; патч строго применим и на чистой базе.
+- [#0351 Хвост JSONL](ready/0351-modules-jsonl-borrow-bounded-display-tail.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: парсер работает с нужным срезом буфера без сдвига байтов. [13/13 тестов до и после](reports/wave95-modules-jsonl-display-tail.md); границы чтения не менялись.
+- [#0352 Запрос Anthropic](ready/0352-modules-anthropic-collect-system-in-message-pass.patch), Modules на той же базе: системные фрагменты собираются в основном обходе сообщений. [Сравнение полного JSON и ошибок](reports/wave95-anthropic-system-message-pass.md); кэш и сериализация сохраняются.
+
+Отдельно: [кандидат вставки вложений](candidates/desktop-attachment-paste-borrowed-text-check.patch) не создаёт копию текста для выбора получателя вставки. [Изолированная проверка](reports/wave95-desktop-borrowed-clipboard-routing.md) прошла, нативный Desktop не запускался.
+
+Дополнительно проверены [совместимость наложения пяти патчей Modules](reports/wave95-modules-five-patch-apply.md) и [графические зависимости Desktop](reports/wave95-desktop-gui-preflight.md): 14/14 `pkg-config` на отдельном стенде, не полный Portable и не проверка окна.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
