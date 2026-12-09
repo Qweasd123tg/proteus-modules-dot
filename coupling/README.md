@@ -290,6 +290,12 @@
 | #0233 | Extensions | [Патч](ready/0233-extensions-context-map-mark-estimated-categories.patch): Карта помечает оценочные данные, не меняя итог провайдера. 4/4, 5/5 с #0146 и #0200. |
 | #0234 | Modules | [Патч](ready/0234-modules-sqlite-recall-result-diagnostic.patch): Различает ошибку разбора ответа и ошибку чтения базы. 2/2 и 96 точных сравнений. |
 | #0235 | Desktop | [Патч](ready/0235-desktop-test-core-offline-cli-failure.patch): Ловит неверный код успеха после сбоя Cargo и проверяет отсутствие новой поставки. 45/45, 46/46 в группе. |
+| #0236 | Core | [Патч](ready/0236-core-pin-git-history-page-to-observed-head.patch): Обычная история Git читается от HEAD, указанного в ответе. Пара с #0237; 3/3 в тестовом репозитории. |
+| #0237 | Extensions | [Патч](ready/0237-extensions-git-branch-history-head-anchor.patch): Продолжает обычную историю только при совпадении HEAD. После #0227, в паре с Core #0236; 35/35. |
+| #0238 | Desktop | [Патч](ready/0238-desktop-refresh-passive-settings-group-default.patch): Нетронутое поле подтягивает новое умолчание схемы, не затирая ручной ввод. 4/4. |
+| #0239 | Modules | [Патч](ready/0239-modules-prompt-cache-key-blank-help.patch): Подсказка различает обработку пустого ключа кэша в API и Codex. Только текст; 3/3, 36 сравнений. |
+
+[Сверка 12 упаковочных патчей](reports/wave48-desktop-packaging-stack.md): 128/128 тестов, обязательная последовательность #0202 → #0218 → #0224. [Граница заголовка вкладки](reports/wave48-tab-title-check.md) проверена без изменений кода.
 
 ### Перед интеграцией
 
