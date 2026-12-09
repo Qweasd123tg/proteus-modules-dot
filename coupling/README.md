@@ -428,6 +428,11 @@
 | #0318 | Modules | [Патч](ready/0318-modules-list-dir-count-render-bytes-once.patch): Размер ответа list_dir считается при сборе строк. 812 одинаковых выводов, 2/2. |
 
 [Ещё два штатных теста #0313](reports/wave69-core-published-catalogue-projection.md): смена провайдера и одинаковые ID в разных маршрутах. **[Кандидат Core](candidates/core-keep-native-path-in-config-builder-target-metadata.patch), не применять в серии:** вычислять показываемый путь конфигурации из исходного Path, а не его отображаемой строки. 2/2 изолированно, штатная проверка ещё нужна.
+[Сверка Extensions](reports/wave70-extensions-strict-checkpoint.md): 31/31 патч строго наложился и откатился на точных исходниках; каталог 13 пакетов актуален, 4/4 штатных Python-теста. #0303 требует #0292; #0312 и #0317 совместимы в обоих порядках.
+
+[Путь Config Builder](reports/wave70-core-config-builder-native-path-layering.md): кандидат совместим с #0286 и #0313, штатная сборка ещё нужна.
+
+**Кандидаты Desktop, не применять в серии:** [название режима](candidates/desktop-keep-named-mode-title-readable.patch) показывает ID вместо пустого заголовка; [поиск по списку сессий](candidates/desktop-sidebar-search-reuse-ascii-title-buffer.patch) использует один буфер для ASCII, Unicode-ветка прежняя. Наложение проверено; Rust-сборка не запускалась.
 
 ### Перед интеграцией
 
