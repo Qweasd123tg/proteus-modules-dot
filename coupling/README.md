@@ -340,6 +340,12 @@
 | #0264 | Extensions | [Патч](ready/0264-extensions-plan-interrupted-update-selection.patch): Прерывание возвращает подтверждённый план, running остаётся в предпросмотре. 24/24; после #0176, пара с #0263. |
 | #0265 | Desktop | [Патч](ready/0265-desktop-expose-reset-for-invalid-group-input.patch): Ошибочное поле само по себе делает сброс группы доступным. Соседние черновики не меняются; 3/3. |
 | #0266 | Desktop | [Патч](ready/0266-desktop-snapshot-do-not-borrow-clock-across-different-attachments.patch): Без подтверждённого ID время переносится лишь при совпадении вложений. 3/3. |
+| #0267 | Core | [Патч](ready/0267-core-share-saved-tool-record-presentation-gate.patch): Запрос, результат и резервная запись используют одну проверку видимости. 2/2 изолированных теста, 11 520 сравнений. |
+| #0268 | Modules | [Патч](ready/0268-modules-audit-propagate-workspace-enumeration-errors.patch): Аудит не игнорирует ошибки перечисления рабочих папок; обычный список не меняется. 3/3 изолированных проверки. |
+| #0269 | Desktop | [Патч](ready/0269-desktop-borrow-model-picker-dedup-keys.patch): Сравнение пресетов не копирует строки. 268 → 76 аллокаций на синтетических 64 пресетах; после #0148. |
+| #0270 | Desktop | [Патч](ready/0270-desktop-scroller-one-native-remeasure-for-viewport-and-renderer.patch): Смена ширины и рендерера помечает строки для замера один раз. 768 синтетических сценариев; совместимо с #0164. |
+
+[23 патча Core, четыре штатных теста](reports/wave56-core-full-stack-stock-tests.md): холодный /context и три сценария плана. Новый #0267 в этот прогон не входил. [Core + Extensions, три офлайн-проверки](reports/wave56-plan-paired-offline-probe.md): #0263 и #0264 согласны по прерванному обновлению и успешной очистке. Не запускались вместе как процессы.
 
 ### Перед интеграцией
 
