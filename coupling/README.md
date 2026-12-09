@@ -422,6 +422,12 @@
 | #0314 | Desktop | [Патч](ready/0314-desktop-child-status-resolve-once-per-parent-text-run.patch): Статус дочернего окна пересчитывается один раз на пачку фрагментов родителя. Все события расширениям сохранены. 21/21 с #0273 и #0302, без GUI или IPC. |
 
 [Проверка Core #0313](reports/wave68-core-lazy-catalog-native-stock.md): офлайн-сборка точного набора из 30 патчей, штатные холодный, прогретый и активный сценарии.
+| #0315 | Desktop | [Патч](ready/0315-desktop-keep-last-agent-visual-binding-intent.patch): Поздняя проверка файла не отменяет более новый выбор оформления агента. 4/4 после #0254. |
+| #0316 | Desktop | [Патч](ready/0316-desktop-sidebar-skip-ancestry-data-for-flat-catalog.patch): Каталог без дочерних чатов не строит данные дерева. 43/43; в примере с 50 000 сессий на 3,02 МиБ меньше запрошено у аллокатора. |
+| #0317 | Extensions | [Патч](ready/0317-extensions-json-render-omit-unwritten-empty-children.patch): JSON Render не добавляет отсутствующий пустой children там, где Desktop уже подставляет пустой список. 10/10; с #0312 — 11/11. |
+| #0318 | Modules | [Патч](ready/0318-modules-list-dir-count-render-bytes-once.patch): Размер ответа list_dir считается при сборе строк. 812 одинаковых выводов, 2/2. |
+
+[Ещё два штатных теста #0313](reports/wave69-core-published-catalogue-projection.md): смена провайдера и одинаковые ID в разных маршрутах. **[Кандидат Core](candidates/core-keep-native-path-in-config-builder-target-metadata.patch), не применять в серии:** вычислять показываемый путь конфигурации из исходного Path, а не его отображаемой строки. 2/2 изолированно, штатная проверка ещё нужна.
 
 ### Перед интеграцией
 
