@@ -346,6 +346,13 @@
 | #0270 | Desktop | [Патч](ready/0270-desktop-scroller-one-native-remeasure-for-viewport-and-renderer.patch): Смена ширины и рендерера помечает строки для замера один раз. 768 синтетических сценариев; совместимо с #0164. |
 
 [23 патча Core, четыре штатных теста](reports/wave56-core-full-stack-stock-tests.md): холодный /context и три сценария плана. Новый #0267 в этот прогон не входил. [Core + Extensions, три офлайн-проверки](reports/wave56-plan-paired-offline-probe.md): #0263 и #0264 согласны по прерванному обновлению и успешной очистке. Не запускались вместе как процессы.
+| #0271 | Modules | [Патч](ready/0271-modules-compactor-trigger-window-limit-help.patch): Форма и расчёт используют общий предел 90% окна; поведение прежнее. 2/2, 12 306 сравнений; после #0262. |
+| #0272 | Desktop | [Патч](ready/0272-desktop-clear-provider-creation-error-on-rename.patch): При исправлении имени пропадает старая ошибка, закрытая форма не меняет новую. 5/5 изолированных тестов. |
+| #0273 | Desktop | [Патч](ready/0273-desktop-stream-keep-unchanged-source-and-skip-row-layout.patch): Неизменившийся потоковый текст не перевыделяется и не инвалидирует раскладку строки. 14/14 офлайн. |
+| #0274 | Extensions | [Патч](ready/0274-extensions-git-commit-list-statistics-scope.patch): Инспектор коммита показывает неполный список и не подменяет неизвестную статистику нулями. 7/7; совместимость с #0182, 8/8. |
+| #0275 | Core | [Патч](ready/0275-core-keep-verified-history-position-out-of-recovery.patch): Позиция за пределами проверенного снимка сразу отклоняется без перечитывания журнала. 4/4 и 2 984 сравнения; проверка наложения 25 патчей. |
+
+[Штатные тесты журнала Core](reports/wave57-core-journal-stock-tests.md): 5/5 на точном наборе из 24 патчей через #0267. Новый #0275 в этот прогон не входил.
 
 ### Перед интеграцией
 
