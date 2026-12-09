@@ -262,6 +262,11 @@
 | #0209 | Desktop | [Патч](ready/0209-desktop-tool-card-hide-superseded-patch-diff.patch): Карточка не показывает старый diff после смены параметров. 3/3, 768 сценариев. |
 | #0210 | Modules | [Патч](ready/0210-modules-read-many-source-budget-help.patch): Объясняет различие между лимитом исходного текста и общим выводом; числа из констант. Только описание, 2/2. |
 | #0211 | Desktop | [Патч](ready/0211-desktop-test-portable-relative-link-relocation.patch): Тест распаковки ловит подмену относительной ссылки обычным файлом. 10/10 на неизменённом упаковщике. |
+| #0212 | Desktop | [Патч](ready/0212-desktop-bind-catalog-readme-to-selection.patch): Запоздавший ответ прежнего открытия не заменяет новый README. 4/4, совместимо с #0207. |
+| #0213 | Desktop | [Патч](ready/0213-desktop-tool-details-retain-undisplayed-subject.patch): Раскрытая карточка показывает аргумент, если он не отображён отдельно. 3/3, совместимо с #0209. |
+| #0214 | Modules | [Патч](ready/0214-modules-form-flag-duplicate-hosted-options.patch): Форма заранее показывает, что повтор опции недопустим; правила не меняются. 3/3 и 21 сравнение. |
+
+Дополнительно: [проверка #0211 поверх 38 патчей Desktop](reports/wave43-desktop-portable-link-stack-check.md) и [записка о глобальной нумерации сносок Markdown](reports/wave43-markdown-footnote-scope.md) без изменения рендера.
 
 ### Перед интеграцией
 
