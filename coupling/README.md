@@ -87,8 +87,21 @@
 | [#0082](ready/0082-modules-reuse-static-form-defaults.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Форма использует те же константные дефолты напрямую; 720 байт JSON совпали, 14 → 11 аллокаций в изоляции. |
 | [#0083](ready/0083-extensions-show-unknown-git-commit-time.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Граф, инспектор и вкладка показывают неизвестное время без даты эпохи; 10 инертных проверок, без GUI. |
 | [#0084](ready/0084-desktop-analyze-verified-screenshot-bytes.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Цветовые области считаются по тем же PNG-байтам, для которых сверена SHA. 34 → 17 чтений на 17 синтетических PNG, данные и отказ при плохой SHA прежние; без GPU/CI. |
+| [#0085](ready/0085-desktop-defer-hidden-settings-navigation.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | При поиске не строит скрытую навигацию и метки изменений. 1152 изолированных сравнений, без GPUI. |
+| [#0086](ready/0086-desktop-borrow-split-child-count.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Не копирует размеры ради числа панелей. 46 080 одинаковых изолированных переходов; без окна. |
+| [#0087](ready/0087-core-write-repl-summary-directly.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Пишет списки прямо в итоговые строки заголовка. 4 теста и 267 побайтовых сравнений, без запуска CLI. |
+| [#0088](ready/0088-modules-share-display-string-slot-check.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Одна проверка вместо пяти при переносе строк в JSON истории. 6 штатных тестов в изоляции, 9 форм слота; с #0034 в обоих порядках. |
+| [#0089](ready/0089-extensions-distinguish-context-headroom.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Подпись отличает место до автокомпакта от всех свободных токенов. 3 теста и совместимость с #0013 в обоих порядках. |
+| [#0090](ready/0090-desktop-check-terminal-benchmark-result-identity.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Отбрасывает результаты другого движка или размера. Новый целевой тест прошёл; старый тест жизненного цикла одинаково падает до и после в облачном окружении. Реальные движки не запускались. |
 
-Патчи ready/0001 и ready/0005 применяются в указанном порядке; прочие готовы независимо. В соответствующей чистой рабочей копии: `git apply --check <patch>`, затем `git apply <patch>`. Для проверки: `cargo test --locked -p extension-model` или `cargo test --locked -p model-pack --lib adapters::openai::go::tests::existing_worker_can_encode_a_discovered_model_before_describe -- --exact`. Папки candidates и diagnostics не входят в набор для интеграции.
+### Перед интеграцией
+
+- Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
+- **Core:** для #0081 сначала примените #0003. На `d02b36f` контекст цепочки #0003 → #0037 → #0052 → #0081 совпал; #0081 на чистой базе не применяется.
+- **Extensions:** #0001 → #0005 проверены на своей старой базе `8f6e823`. На `3b114118` эти два патча требуют переноса из-за изменений `popup.rs`. При переносе сохраните оба результата: отказ одного провайдера не скрывает рабочие модели, пустой каталог не скрывает остальные настройки.
+- **Modules:** не накладывайте #0004 без переноса на `6b19a3db`. В этом исходнике уже есть пересекающееся [улучшение диагностики Bubblewrap](https://github.com/Proteus-harness/Proteus-modules/commit/a43dd02862df8a1ad3e108645eede9743d5de839); отказ при неработающей изоляции сохранён. Причина сбоя на машине пользователя не установлена.
+
+Порядок и пересечения выше сверены по исходникам; полной сборки серии не было. В соответствующей чистой рабочей копии: `git apply --check <patch>`, затем `git apply <patch>`. Для проверки: `cargo test --locked -p extension-model` или `cargo test --locked -p model-pack --lib adapters::openai::go::tests::existing_worker_can_encode_a_discovered_model_before_describe -- --exact`. Папки candidates и diagnostics не входят в набор для интеграции.
 
 Ещё один подтверждённый по исходникам стык Desktop `b90e4993591c63930283762c6cd288549ffa02d7`: рантайм виджетов принимает неиспользуемый Window; кроме того, вложенная страница любого попапа определяется по Picker с действием «назад». Первый случай простой, второй требует теста совместимости существующего выбора модели; патчей на него здесь нет.
 
