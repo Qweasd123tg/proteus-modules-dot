@@ -307,6 +307,13 @@
 | #0243 | Modules | [Патч](ready/0243-modules-explain-nonblank-instructions.patch): Подсказка объясняет существующее правило непустого текста. Только описание, 3/3. |
 
 [Штатные локальные тесты представления команд](reports/wave50-standalone-test-coverage.md): 14/14 на 56 патчах Desktop, отрицательный контроль ловит #0213. [Уточнение документации вкладок JSON Render](docs/wave50-json-render-named-tabs-guide.patch) не меняет код.
+| #0244 | Desktop | [Патч](ready/0244-desktop-distinguish-connected-context-provider.patch): Бейдж различает подключённого поставщика контекста и выбранного в профиле. 3/3. |
+| #0245 | Core | [Патч](ready/0245-core-bind-live-context-telemetry-to-event-sink.patch): Пассивная диагностика живой сессии читает журнал, куда она пишет. 5/5. |
+| #0246 | Desktop | [Патч](ready/0246-desktop-tool-card-keep-result-until-current-preview.patch): Карточка сохраняет текущий текст до готовности diff/плана. После #0209; 32/32, совместимо с #0213. |
+| #0247 | Extensions | [Патч](ready/0247-extensions-mode-preview-per-view.patch): Каждое окно демо Mode хранит свой выбор. 7/7 офлайн. |
+| #0248 | Modules | [Патч](ready/0248-modules-sqlite-memory-empty-path-help.patch): Подсказка SQLite различает пропущенный путь и явно пустой путь временной базы. 2/2; поведение не менялось. |
+
+[Точные штатные тесты выбора модели](reports/wave51-settings-model-tests-offline-blocker.md) не запущены: в офлайн-кэше нет закреплённых версий serde/serde_json. Зависимости не подменялись.
 
 ### Перед интеграцией
 
