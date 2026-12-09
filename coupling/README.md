@@ -52,6 +52,12 @@
 | [#0047](ready/0047-desktop-retain-embedded-editor-scrollbar.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Один рендерер полосы на экземпляр встроенного редактора. Изолированно 502 → 1 созданий; без окна и FPS. |
 | [#0048](ready/0048-extensions-share-quota-bucket-title.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Единое название лимита для карточки и бейджа. 12 тестов отображения, без HTTP. |
 | [#0049](ready/0049-desktop-test-reuse-launcher-fixture-code.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Делит скомпилированный код, не модуль или моки. 20 тестов до и после; 12 → 1 чтений кода; локальная медиана 56 → 47 мс, не CI. |
+| [#0050](ready/0050-desktop-share-sidebar-tab-id.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Один ID вкладки на строку и только имя папки в подсказке; 768 сравнений со стендом, без GPUI. |
+| [#0051](ready/0051-modules-saturate-provider-usage.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Общее насыщающее преобразование токенов OpenAI и Anthropic; 6 целевых тестов на синтетических ответах. |
+| [#0052](ready/0052-core-borrow-inactive-model-groups.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Неактивные модели группируются один раз; 288 совпадений JSON и порядка чтения кэша, 6042 → 3303 вызова аллокатора на синтетике, без HTTP. Совместим с #0003 и #0037. |
+| [#0053](ready/0053-desktop-retain-tree-animation-key.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Ключ анимации строится при переключении, не на кадре; 240 → 0 повторных форматирований за 60 моделируемых кадров. |
+| [#0054](ready/0054-extensions-plan-select-owned-options.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Один источник ID и без повторной сериализации параметров; 3 теста, одинаковые JSON и на 4 вызова аллокатора меньше на страницу на стенде. |
+| [#0055](ready/0055-desktop-stable-vendor-test-projection.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Порядок ключей больше не переписывает тестовый Cargo.toml; 5 изолированных тестов, без Cargo и CI. |
 
 Патчи ready/0001 и ready/0005 применяются в указанном порядке; прочие готовы независимо. В соответствующей чистой рабочей копии: `git apply --check <patch>`, затем `git apply <patch>`. Для проверки: `cargo test --locked -p extension-model` или `cargo test --locked -p model-pack --lib adapters::openai::go::tests::existing_worker_can_encode_a_discovered_model_before_describe -- --exact`. Папки candidates и diagnostics не входят в набор для интеграции.
 
