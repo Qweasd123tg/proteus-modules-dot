@@ -202,6 +202,11 @@
 | #0165 | Extensions | [Патч](ready/0165-extensions-preserve-files-document-highlight.patch): Переключение папки не стирает подсветку открытого файла. 35/35 офлайн, вместе с #0152 — 36/36. |
 | #0166 | Modules | [Патч](ready/0166-modules-opencode-label-fallback.patch): Пустое имя модели JS OpenCode заменяется ID, как в Rust. 3/3 Node, 324 синтетических сравнения. |
 | #0167 | Desktop | [Патч](ready/0167-desktop-clarify-portable-pin-scope.patch): Подсказки `--pinned` явно различают три закреплённых компонента и текущий Desktop. 36/36 тестов; пины не изменены. |
+| #0168 | Desktop | [Патч](ready/0168-desktop-clear-unresolved-model-choice.patch): «Не выбрано» и «Наследовать» очищают ссылку на исчезнувшую модель. 5/5 изолированных тестов; совместимо с #0162. |
+| #0169 | Core | [Патч](ready/0169-core-keep-one-catalog-preview-candidate.patch): У превью остаётся один вариант заголовка. 19/19 тестов и 66 969 совпавших сценариев; не замер ОЗУ приложения. |
+| #0170 | Desktop | [Патч](ready/0170-desktop-thread-visibility-uses-current-row-index.patch): Видимость и нижняя подпись используют позицию в текущем фрагменте истории. 86 016 сравнений; отдельно проверен устаревший индекс. |
+| #0171 | Extensions | [Патч](ready/0171-extensions-model-preview-per-view.patch): Демо выбора модели хранит состояние по окнам, обычный селектор не меняется. 27/27 офлайн. |
+| #0172 | Desktop | [Патч](ready/0172-desktop-retain-hook-sdk-source-on-partial-update.patch): Манифест сохраняет фактическую ревизию hook SDK, даже когда обновили только Core. 38/38 отдельно и с #0167. |
 
 ### Перед интеграцией
 
