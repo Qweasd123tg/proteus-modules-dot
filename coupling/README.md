@@ -301,6 +301,12 @@
 ### Совместная проверка до #0239
 
 [Реестр 235 файлов](reports/wave49-ready-235-ledger.md): 124 уже отражены, 3 исторические. Все 108 оставшихся точно наложились и откатились на своих базах: [Desktop 56](reports/wave49-desktop-cumulative.md), [Core 17](reports/core-wave49-stack-check.md), [Modules 19](reports/wave49-modules-stack-check.md), [Extensions 16](reports/wave49-extensions-stack-checkpoint.md). [Совместная проба #0236 + #0237](reports/wave49-joined-git-history.md) прошла 9/9 в отдельном Git-репозитории. Это не проверка сетевого API, полного Portable или GUI; основные ветки не менялись.
+| #0240 | Desktop | [Патч](ready/0240-desktop-keep-settings-enum-choice-owned.patch): Клик по варианту сверяется с текущей схемой. 6/6, применено поверх 56. |
+| #0241 | Core | [Патч](ready/0241-core-distinguish-configured-hooks-in-topology-map.patch): Карта не отрицает настроенную цепочку хуков; альтернативы не дублируют подключённые. 6/6. |
+| #0242 | Desktop | [Патч](ready/0242-desktop-sidebar-search-hover-uses-canonical-preview.patch): Наведение в поиске показывает исходное превью, а не обрезанную строку списка. 3/3. |
+| #0243 | Modules | [Патч](ready/0243-modules-explain-nonblank-instructions.patch): Подсказка объясняет существующее правило непустого текста. Только описание, 3/3. |
+
+[Штатные локальные тесты представления команд](reports/wave50-standalone-test-coverage.md): 14/14 на 56 патчах Desktop, отрицательный контроль ловит #0213. [Уточнение документации вкладок JSON Render](docs/wave50-json-render-named-tabs-guide.patch) не меняет код.
 
 ### Перед интеграцией
 
