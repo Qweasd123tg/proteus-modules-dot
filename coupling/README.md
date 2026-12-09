@@ -207,6 +207,12 @@
 | #0170 | Desktop | [Патч](ready/0170-desktop-thread-visibility-uses-current-row-index.patch): Видимость и нижняя подпись используют позицию в текущем фрагменте истории. 86 016 сравнений; отдельно проверен устаревший индекс. |
 | #0171 | Extensions | [Патч](ready/0171-extensions-model-preview-per-view.patch): Демо выбора модели хранит состояние по окнам, обычный селектор не меняется. 27/27 офлайн. |
 | #0172 | Desktop | [Патч](ready/0172-desktop-retain-hook-sdk-source-on-partial-update.patch): Манифест сохраняет фактическую ревизию hook SDK, даже когда обновили только Core. 38/38 отдельно и с #0167. |
+| #0173 | Desktop | [Патч](ready/0173-desktop-preserve-sibling-mcp-editors.patch): Удаление MCP-записи сохраняет черновики соседних. 2/2 изолированных теста. |
+| #0174 | Core | [Патч](ready/0174-core-move-owned-latest-usage-model.patch): В сводке расхода одноразовый снимок отдаёт две строки без копирования. 3/3 теста и 2 925 сравнений. |
+| #0175 | Desktop | [Патч](ready/0175-desktop-remeasure-retained-leading-chat-row.patch): Перемеряет высоту строки, у которой поменялся верхний отступ при подгрузке. 19 800 сценариев. |
+| #0176 | Extensions | [Патч](ready/0176-extensions-plan-cache-accepted-update.patch): Текущий план и кэш смотрят на последнее принятое обновление. 22/22 офлайн. |
+| #0177 | Modules | [Патч](ready/0177-modules-share-usable-catalog-label.patch): Codex и Rust OpenCode Go используют одно правило подписи модели. 4/4 теста и 144 сравнения. |
+| #0178 | Desktop | [Патч](ready/0178-desktop-test-allocate-ready-base-on-demand.patch): Тест создаёт готовую базу только там, где она нужна; затем `--full` проверяется без неё. 44/44; значимого ускорения не видно. |
 
 ### Перед интеграцией
 
