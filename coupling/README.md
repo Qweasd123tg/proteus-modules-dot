@@ -164,6 +164,12 @@
 | [#0141](ready/0141-extensions-name-detached-git-commit.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` после #0066 | Detached HEAD отображается как Commit, не как Branch. 3 теста и 216 сравнений; требует #0066, без Git/GUI. |
 
 [Сверка #0127–#0136](reports/wave25-ready-0127-0136-check.md): все десять легли поверх 119. Всего 129 из 132 до #0136; подтверждён порядок #0019 перед #0132. Для следующих #0139 и #0141 нужны #0046 и #0066 соответственно. Полная сборка не запускалась.
+| [#0142](ready/0142-desktop-distinguish-missing-role-model.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Недоступный явно выбранный пресет роли не выглядит как наследование. 2 теста и 432 варианта, совместим с #0127. |
+| [#0143](ready/0143-desktop-share-displayed-project-chat-count.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Карточка проекта и список считают одни и те же чаты. 204 изолированных случая, без GUI. |
+| [#0144](ready/0144-core-distinguish-init-preset-label.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Сообщение init отличает пресет от имени профиля. 12 проверок; конфиги прежние, CLI не запускался. |
+| [#0145](ready/0145-modules-clarify-hot-tool-budget-help.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Подсказка называет базовый бюджет, не жёсткий потолок. 7 тестов; при совместном применении сначала #0082. |
+| [#0146](ready/0146-extensions-clarify-unmeasured-context-hint.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Нет обещания индикатора, если неизвестен расход или размер окна. 5 инертных тестов в стеке #0013/#0089. |
+| [#0147](ready/0147-desktop-defer-release-debug-fixture.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Тесты метаданных релиза не строят ELF-фикстуру зря. 17 тестов до/после с инертными копиями, без сборки Desktop. |
 
 ### Перед интеграцией
 
