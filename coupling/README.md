@@ -314,6 +314,13 @@
 | #0248 | Modules | [Патч](ready/0248-modules-sqlite-memory-empty-path-help.patch): Подсказка SQLite различает пропущенный путь и явно пустой путь временной базы. 2/2; поведение не менялось. |
 
 [Точные штатные тесты выбора модели](reports/wave51-settings-model-tests-offline-blocker.md) не запущены: в офлайн-кэше нет закреплённых версий serde/serde_json. Зависимости не подменялись.
+| #0249 | Desktop | [Патч](ready/0249-desktop-keep-picker-pointer-on-live-option.patch): Клик сверяет выбранный вариант с актуальным списком. 4/4. |
+| #0250 | Core | [Патч](ready/0250-core-distinguish-unusable-workspace-metadata.patch): doctor различает отсутствующий путь, файл вместо папки и ошибку чтения метаданных. 2/2. |
+| #0251 | Desktop | [Патч](ready/0251-desktop-text-selection-reproject-partial-copy-before-paint.patch): Копирование до перерисовки берёт выделенный диапазон, не весь текст. 4/4, совместимо с #0190. |
+| #0252 | Extensions | [Патч](ready/0252-extensions-usage-cache-rate-endpoints.patch): Частичное попадание в кэш не округляется до точных 0%/100%. 9/9; 10/10 с #0132. |
+| #0253 | Desktop | [Патч](ready/0253-desktop-cache-stage-module-inventory.patch): Переиспользует манифесты и SHA-256 одного ELF в приватном staging. 93/93 со стеком; финальные проверки прежние. |
+
+[Уточнение документации по уплотнению JSONL](docs/wave52-archive-compaction-not-a-backup.patch) отделяет изменение на месте от резервной копии; код хранения не менялся.
 
 ### Перед интеграцией
 
