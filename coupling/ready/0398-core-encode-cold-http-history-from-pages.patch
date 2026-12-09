@@ -1,0 +1,284 @@
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index c3e4c1e45f81e95b664368361b3a557be0e91920..b14f598425037754d052ce6f257b805eaf976c8f 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -7,6 +7,7 @@ use std::{
+ 
+ use anyhow::{Result, anyhow};
+ use hyper::StatusCode;
++use serde::{Serializer, ser::SerializeSeq};
+ 
+ use crate::core::{
+     SessionStore, canonicalize_session_dir_path, config_store_root, list_display_session_summaries,
+@@ -15,7 +16,7 @@ use crate::core::{
+ use super::{
+     HttpAppState, HttpResponse,
+     query::{query_params, required_session_query},
+-    responses::json_response,
++    responses::{error_response, json_response, response_with_body},
+     state::session_key_ref as canonical_session_key,
+ };
+ use crate::app_server::{
+@@ -155,13 +156,39 @@ pub(super) async fn history_response(
+     }
+ 
+     let storage = state.storage_service()?;
+-    let history = tokio::task::spawn_blocking(move || {
++    tokio::task::spawn_blocking(move || {
+         let store = SessionStore::open(storage, session_dir)?;
+-        crate::app_server::read_model::current_transcript(&store)
++        if let Some(body) = cached_history_body(&store) {
++            return Ok(match body {
++                Ok(body) => response_with_body(StatusCode::OK, "application/json", body.into()),
++                Err(error) => {
++                    error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"))
++                }
++            });
++        }
++        let rows = crate::app_server::read_model::rebuild_current_transcript(&store)?;
++        Ok(json_response(StatusCode::OK, &rows))
+     })
+     .await
+-    .map_err(|error| anyhow!("cold history task failed: {error}"))??;
+-    Ok(json_response(StatusCode::OK, &history))
++    .map_err(|error| anyhow!("cold history task failed: {error}"))?
++}
++
++fn cached_history_body(store: &SessionStore) -> Option<serde_json::Result<Vec<u8>>> {
++    let mut body = Vec::with_capacity(128);
++    let mut serializer = serde_json::Serializer::new(&mut body);
++    let mut seq = serializer.serialize_seq(None).ok()?;
++    let mut error = None;
++    // Encode as pages are decoded, but make no bytes observable until all
++    // pages and the final source identity check have succeeded.
++    store.visit_fresh_transcript(|row| {
++        if error.is_none() {
++            error = seq.serialize_element(row).err();
++        }
++    })?;
++    Some(match error {
++        Some(error) => Err(error),
++        None => seq.end().map(|()| body),
++    })
+ }
+ 
+ impl serde::Serialize for FullTranscript {
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+index 7c375dbd31692814f2175c0c81b70ca32c687a8b..1467d8df3329ea8cb6cf3636e0543ea391c39778 100644
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -263,6 +263,87 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
+     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+ }
+ 
++#[tokio::test]
++async fn cold_full_history_keeps_exact_bytes_after_the_last_cached_page_goes_missing() {
++    let cwd = tempfile::tempdir().unwrap();
++    let config_root = tempfile::tempdir().unwrap();
++    let config_path = config_root.path().join("config.toml");
++    let store = crate::core::SessionStore::new(
++        crate::test_support::storage(std::path::Path::new(".")),
++        config_root.path(),
++        cwd.path(),
++        crate::domain::new_session_id(),
++    )
++    .unwrap();
++    use crate::model_standard::{CanonicalMessage, MessageRole};
++    let messages: Vec<_> = (0..121)
++        .map(|i| {
++            let role = if i % 2 == 0 {
++                MessageRole::User
++            } else {
++                MessageRole::Assistant
++            };
++            CanonicalMessage::text(role, format!("{i}: escaped \" \\ \n and Unicode Ж"))
++        })
++        .collect();
++    store
++        .append_history(crate::domain::new_thread_id(), None, &messages)
++        .await
++        .unwrap();
++    let journal = std::fs::read(store.journal_path()).unwrap();
++    let faults = crate::app_server::read_model::faults::CacheFaults::default();
++    let server = AgentAppServer::launch_http_draft(
++        crate::test_model::config().into(),
++        cwd.path().into(),
++        Some(&config_path),
++        Some(faults.wrap(store.service.clone())),
++        None,
++    )
++    .await
++    .unwrap();
++    let (shutdown, _) = broadcast::channel(1);
++    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
++    let url = format!("/history?session_dir={}", store.session_dir().display());
++    let request = || authed_get_request(&url);
++    let response = route_request(state.clone(), request()).await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(
++        response.headers()[hyper::header::CONTENT_TYPE],
++        "application/json"
++    );
++    let rebuilt = response_bytes(response).await;
++    let typed: Vec<proteus_contracts::app_protocol::AppTranscriptMessage> =
++        serde_json::from_slice(&rebuilt).unwrap();
++    assert_eq!(typed.len(), messages.len());
++    assert_eq!(rebuilt.as_ref(), serde_json::to_vec(&typed).unwrap());
++
++    let before = faults.content_reads();
++    let before_journal_reads = faults.journal_reads();
++    let response = route_request(state.clone(), request()).await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(response_bytes(response).await, rebuilt);
++    let leaves = faults.content_reads() - before;
++    assert!(leaves >= 3);
++    let journal_reads = faults.journal_reads();
++    let warm_journal_reads = journal_reads - before_journal_reads;
++    faults.corrupt_nth_content_read(leaves);
++    let response = route_request(state.clone(), request()).await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(response_bytes(response).await, rebuilt);
++    assert!(
++        faults.journal_reads() - journal_reads > warm_journal_reads,
++        "must recover after a late miss"
++    );
++    assert!(
++        state
++            .server_for_session_dir(store.session_dir())
++            .await
++            .is_none()
++    );
++    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
++    server.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn route_history_can_read_requested_cold_session_without_changing_live_registry() {
+     let cwd = tempfile::tempdir().expect("cwd");
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 5ed05f78ace8fc93f6ec0de66970ea5e6a6d6f27..b33bebc88008015af5ea587c849b2cbc9d9cd127 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -173,12 +173,18 @@ pub(super) fn current_transcript(
+ ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
+     match store.fresh_read_transcript() {
+         Some(transcript) => Ok(transcript),
+-        None => store
+-            .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
+-            .map(|(_, transcript)| transcript),
++        None => rebuild_current_transcript(store),
+     }
+ }
+ 
++pub(super) fn rebuild_current_transcript(
++    store: &SessionStore,
++) -> anyhow::Result<Vec<AppTranscriptMessage>> {
++    store
++        .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
++        .map(|(_, transcript)| transcript)
++}
++
+ pub(super) fn project_committed_transcript(
+     store: &SessionStore,
+     committed: Option<crate::core::CommittedDisplay>,
+diff --git a/crates/proteus-core/src/app_server/read_model/faults.rs b/crates/proteus-core/src/app_server/read_model/faults.rs
+index 0bc1de9c774c2e64a139d27442e6326e5011ec3d..7891d8dae8f4175cd9767e9f0a42b246d9eb252d 100644
+--- a/crates/proteus-core/src/app_server/read_model/faults.rs
++++ b/crates/proteus-core/src/app_server/read_model/faults.rs
+@@ -17,6 +17,8 @@ use std::sync::{
+ pub(crate) struct CacheFaults {
+     mode: Arc<AtomicU8>,
+     journal_reads: Arc<AtomicUsize>,
++    content_reads: Arc<AtomicUsize>,
++    corrupt_at: Arc<AtomicUsize>,
+ }
+ impl CacheFaults {
+     pub(crate) fn set(&self, name: &str) {
+@@ -35,6 +37,14 @@ impl CacheFaults {
+     pub(crate) fn journal_reads(&self) -> usize {
+         self.journal_reads.load(Ordering::SeqCst)
+     }
++    pub(crate) fn content_reads(&self) -> usize {
++        self.content_reads.load(Ordering::SeqCst)
++    }
++    pub(crate) fn corrupt_nth_content_read(&self, nth: usize) {
++        assert!(nth > 0);
++        self.corrupt_at
++            .store(self.content_reads() + nth, Ordering::SeqCst);
++    }
+     pub(crate) fn wrap(&self, inner: StorageService) -> StorageService {
+         Arc::new(FaultStorage {
+             inner,
+@@ -61,6 +71,14 @@ impl FaultStorage {
+         ) {
+             self.faults.journal_reads.fetch_add(1, Ordering::SeqCst);
+         }
++        if let Request::ReadCache { key, .. } = request
++            && key.starts_with("display-data-")
++        {
++            let index = self.faults.content_reads.fetch_add(1, Ordering::SeqCst) + 1;
++            if self.faults.corrupt_at.load(Ordering::SeqCst) == index {
++                return Some(Response::Metadata { document: None });
++            }
++        }
+         match (self.faults.mode.load(Ordering::SeqCst), request) {
+             (1 | 4, Request::ReadCache { .. }) => Some(Response::Metadata { document: None }),
+             (2, Request::ReadCache { .. }) => Some(Response::Metadata {
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index e94e58c4b99341ccb8cfe99c4409be6cf29ac7d9..a4497d2d4eaf6422eb09e0d84c33fc62cea78f43 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -268,6 +268,14 @@ impl RemoteSessionStore {
+         cache::load_transcript(self)
+     }
+ 
++    /// A projection is usable only if this returns Some after the final source check.
++    pub(crate) fn visit_fresh_transcript(
++        &self,
++        visit: impl FnMut(&AppTranscriptMessage),
++    ) -> Option<()> {
++        cache::visit_transcript(self, visit)
++    }
++
+     #[cfg(test)]
+     pub(crate) fn project_read_model(
+         &self,
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index bda279a479fc09ebc55470719680beb62df31bde..9d01ba0098b1cd2f7afb2093bc673599109fd936 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -472,6 +472,25 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
+ }
+ 
+ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTranscriptMessage>> {
++    project_transcript(store, |section| section.read_full(store))
++}
++
++pub(super) fn visit_transcript(
++    store: &RemoteSessionStore,
++    mut visit: impl FnMut(&AppTranscriptMessage),
++) -> Option<()> {
++    project_transcript(store, |section| {
++        section.visit_full(store, |row: AppTranscriptMessage| {
++            visit(&row);
++            Some(())
++        })
++    })
++}
++
++fn project_transcript<T>(
++    store: &RemoteSessionStore,
++    project: impl FnOnce(CheckedSection<'_>) -> Option<T>,
++) -> Option<T> {
+     load_cached(store, |checked| {
+         // Verify the same typed rows and pages, but keep neither unused output vector.
+         let message_count = checked
+@@ -480,7 +499,7 @@ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTrans
+         checked
+             .context()
+             .validate_full::<ModelContextObservation>(store)?;
+-        Some((checked.transcript().read_full(store)?, message_count))
++        Some((project(checked.transcript())?, message_count))
+     })
+ }
+ 

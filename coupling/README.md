@@ -448,7 +448,7 @@
 - [Выбор проекта](candidates/desktop-remove-absent-project-filter.patch), Desktop `f4c129e9`: убран фильтр по активному проекту, который единственный вызов всегда оставлял пустым. Строгое применение и откат, 269 синтетических сравнений, #0154 совместим в обоих порядках.
 - [Композер](candidates/desktop-composer-copy-only-colors.patch), Desktop `f4c129e9`: сохраняет только цвета, не копирует тему целиком. Строгое наложение и откат на чистой базе и после 95 патчей; #0232 совместим в обоих порядках.
 - [Markdown](candidates/markdown-borrow-unchanged-renderer-languages.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477` после #0278: при попадании в кэш цельного документа не создаётся список языков. С #0299 совместим в обоих порядках, 1 095 120 совпадений в Python-модели.
-- [Каталог сессий](candidates/modules-catalog-load-facts-before-fresh-descriptor.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: хранение возвращает факты отдельно, список передаёт уже имеющийся дескриптор без лишней копии. Формат, границы проверок и fallback сохранены по исходникам; 3 проверки исходников и 600 синтетических сценариев JSONL/SQLite.
+- Исторический кандидат каталога сессий прошёл нативную проверку и переведён в [#0394](ready/0394-modules-catalog-load-facts-before-fresh-descriptor.patch). Это один патч, не применять оба файла.
 
 Пять кандидатов выше не собирались на Rust и не входят в набор интеграции.
 ### #0321 и отдельные кандидаты
@@ -733,6 +733,16 @@
 - [#0390 Манифесты плагинов](ready/0390-core-manifest-snapshot-unknown-only.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: для обработки копируются только неизвестные ключи. [4/4 нативных теста](reports/wave104-core-manifest-snapshot-unknown-only.md), 145 совпавших случаев; порядок диагностики и правила допуска сохранены.
 - [#0391 Иконки файлов](ready/0391-extensions-sdk-compile-file-icon-catalog.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: SDK не разбивает заново каталог расширений. [1 524 совпавших имени](reports/wave104-extensions-sdk-file-icons.md), сохранены Unicode и приоритет специальных имён.
 - [#0392 OpenAI Compact](ready/0392-modules-openai-compact-skip-discarded-schema.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: не копирует схему, которую запрос всё равно удалит. [80 совпавших тел или ошибок](reports/wave104-modules-openai-compact-skip-schema.md), порядок JSON-полей и Complete не изменились.
+
+
+### Пачка #0393–#0398
+
+- [#0393 Черновики вопросов](ready/0393-desktop-group-question-drafts.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: состояние одного запроса собрано в одной карте, тёплый поиск поля не копирует ключи. [3/3 до и после](reports/wave105-desktop-group-question-drafts.md) в изолированном тесте с подстановками GPUI; окно не проверялось.
+- [#0394 Каталог сессий](ready/0394-modules-catalog-load-facts-before-fresh-descriptor.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: меньше копий дескриптора на попадании в дисковый индекс. [153/153 нативных тестов](reports/wave105-modules-catalog-load-facts.md) до, после и в серии. Если уже применены #0363, #0370, #0385, #0388, используйте [адаптацию](diagnostics/wave105-catalog-load-facts/over-0363-0370-0385-0388.patch) **вместо** обычного патча.
+- [#0395 Завершение потока Anthropic](ready/0395-modules-anthropic-no-terminal-retain.patch), Modules на той же базе: не ищет вызовы инструментов в списке, где их не может быть. [39 проверок и 336 сравнений](reports/wave105-modules-anthropic-terminal.md), без запросов к провайдеру.
+- [#0396 Символы Portable](ready/0396-desktop-readelf-original-once.patch), Desktop на той же базе: один вызов `readelf` вместо двух на исходный ELF. [7/7 проверок](reports/wave105-desktop-readelf-original-once.md) отдельно и поверх #0343, итоговые байты ELF и файла символов совпали.
+- [#0397 Контейнеры SDK](ready/0397-extensions-sdk-move-owned-controls.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: передают готовые виджеты без повторной сборки вложенного JSON. [103/103 тестов, 104/104 поверх #0157](reports/wave105-extensions-sdk-move-owned-controls.md), 90 побайтных сравнений.
+- [#0398 Полная история по HTTP](ready/0398-core-encode-cold-http-history-from-pages.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: собирает JSON из проверенных страниц без второго полного представления истории. [54 целевых проверки прошли](reports/wave105-core-encode-cold-http-history.md); два существующих сбоя `/resume/stream` совпали с точной чистой базой.
 
 
 ### Перед интеграцией
