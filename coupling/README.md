@@ -170,6 +170,13 @@
 | [#0145](ready/0145-modules-clarify-hot-tool-budget-help.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Подсказка называет базовый бюджет, не жёсткий потолок. 7 тестов; при совместном применении сначала #0082. |
 | [#0146](ready/0146-extensions-clarify-unmeasured-context-hint.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Нет обещания индикатора, если неизвестен расход или размер окна. 5 инертных тестов в стеке #0013/#0089. |
 | [#0147](ready/0147-desktop-defer-release-debug-fixture.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Тесты метаданных релиза не строят ELF-фикстуру зря. 17 тестов до/после с инертными копиями, без сборки Desktop. |
+| [#0148](ready/0148-desktop-distinguish-missing-model-in-menus.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` после #0142 | Оба меню отличают отсутствующий явный пресет от наследования. 2 теста и 1728 изолированных случаев. После #0142, совместим с #0127. |
+| [#0149](ready/0149-desktop-separate-client-and-catalog-status.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Карточка не подменяет живое состояние клиента сведениями каталога. 180 синтетических сценариев; без GUI. |
+| [#0150](ready/0150-core-doctor-avoid-promising-defaults.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Диагностика недоступного конфига не обещает подстановку дефолта. 11 сценариев, загрузка прежняя. |
+| [#0151](ready/0151-modules-git-avoid-false-clean-timeout-output.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Пустой результат после таймаута не утверждает отсутствие изменений. 48 сравнений, статус и ошибка прежние, Git не запускался. |
+| [#0152](ready/0152-extensions-distinguish-complete-empty-file-list.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Неполный список Files не выдаётся за пустую папку. 34 офлайн-теста, 35 в стеке #0036/#0071/#0125; без HTTP. |
+
+[Сверка #0137–#0147](reports/wave27-ready-0137-0147-check.md): все 11 легли поверх 129. Всего 140 из 143 до #0147; подтверждён порядок #0139 после #0046, #0141 после #0066 и совместимость #0145 после #0082. #0148–#0152 проверены отдельно, #0148 требует #0142. Полная сборка не запускалась.
 
 ### Перед интеграцией
 
