@@ -284,6 +284,12 @@
 | #0227 | Extensions | [Патч](ready/0227-extensions-git-history-ahead-branch-scope.patch): Число коммитов впереди удалённой ветки относится ко всей ветке, не к первым строкам истории. 7/7. |
 | #0228 | Modules | [Патч](ready/0228-modules-jsonl-memory-read-line-diagnostic.patch): Ошибка чтения JSONL содержит номер строки и исходную причину. 2/2, 128 сравнений. |
 | #0229 | Desktop | [Патч](ready/0229-desktop-test-require-successful-release-smoke.patch): Тест проверяет, что failed smoke не пропускается при совпадении хеша и манифеста. 5/5; проверка релиза прежняя. |
+| #0230 | Desktop | [Патч](ready/0230-desktop-keep-settings-checkbox-edits.patch): Быстрые клики по разным флажкам применяются к текущему черновику. 4/4, совместимо с #0133. |
+| #0231 | Core | [Патч](ready/0231-core-report-applied-profile-files.patch): Список файлов профиля в /config берётся из снимка применённой конфигурации. 2/2. |
+| #0232 | Desktop | [Патч](ready/0232-desktop-label-saved-history-before-snapshot.patch): Подписывает сохранённую историю, пока нет первого серверного снимка. 2/2. |
+| #0233 | Extensions | [Патч](ready/0233-extensions-context-map-mark-estimated-categories.patch): Карта помечает оценочные данные, не меняя итог провайдера. 4/4, 5/5 с #0146 и #0200. |
+| #0234 | Modules | [Патч](ready/0234-modules-sqlite-recall-result-diagnostic.patch): Различает ошибку разбора ответа и ошибку чтения базы. 2/2 и 96 точных сравнений. |
+| #0235 | Desktop | [Патч](ready/0235-desktop-test-core-offline-cli-failure.patch): Ловит неверный код успеха после сбоя Cargo и проверяет отсутствие новой поставки. 45/45, 46/46 в группе. |
 
 ### Перед интеграцией
 
