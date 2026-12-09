@@ -213,6 +213,12 @@
 | #0176 | Extensions | [Патч](ready/0176-extensions-plan-cache-accepted-update.patch): Текущий план и кэш смотрят на последнее принятое обновление. 22/22 офлайн. |
 | #0177 | Modules | [Патч](ready/0177-modules-share-usable-catalog-label.patch): Codex и Rust OpenCode Go используют одно правило подписи модели. 4/4 теста и 144 сравнения. |
 | #0178 | Desktop | [Патч](ready/0178-desktop-test-allocate-ready-base-on-demand.patch): Тест создаёт готовую базу только там, где она нужна; затем `--full` проверяется без неё. 44/44; значимого ускорения не видно. |
+| #0179 | Desktop | [Патч](ready/0179-desktop-show-profile-navigation-guard.patch): Показывает предупреждение о несохранённом профиле также во внешнем виде и расширениях. 3/3 изолированных теста. |
+| #0180 | Core | [Патч](ready/0180-core-use-known-session-list-update-time.patch): Обновление списка не подменяет время изменения чата временем опроса. 2/2, 80 сравнений. |
+| #0181 | Desktop | [Патч](ready/0181-desktop-markdown-hide-obsolete-render-line.patch): Скрывает устаревший Markdown при замене исходного текста; сохраняет готовый префикс при дописывании. 3/3, 1 600 сценариев. |
+| #0182 | Extensions | [Патч](ready/0182-extensions-git-commit-tree-folder-ids.patch): ID папок в дереве коммита не совпадают с путями файлов. 6/6 офлайн. |
+| #0183 | Modules | [Патч](ready/0183-modules-context-search-parameter-help.patch): Подсказка описывает фактический лимит результатов для каждого профиля. 4/4; поведение не менялось. |
+| #0184 | Desktop | [Патч](ready/0184-desktop-test-check-exact-workspace-flag.patch): Проверяется точный флаг `--choose-workspace`; подмена теперь выявляется. 2/2; код лаунчера без изменений. |
 
 ### Перед интеграцией
 
