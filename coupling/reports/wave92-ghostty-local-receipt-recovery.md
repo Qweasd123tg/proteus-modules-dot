@@ -1,0 +1,11 @@
+# Ghostty toolchain preparation recovers from a malformed local receipt
+
+Exact Desktop `Proteus-harness/Proteus-desktop@f4c129e9fefeb143a3ff568445f532fd6d0ec19b`; duplicate check on Dot `Qweasd123tg/proteus-modules-dot@4b34dd2a0b625e5d6c9b5509d902af0bb68cff99`. Two source blobs and modes checked against the exact Desktop tree.
+
+A syntactically valid JSON receipt of the wrong shape crashed cache preparation with `AttributeError` rather than becoming a cache miss. Both a top-level list (`.get`) and a truthy `files` list (`.items`) failed in the stock inert fixture. `receipt_valid` now checks the expected maps at those two boundaries. A malformed receipt still cannot be reused; it proceeds through the existing version/fingerprint/package checks and is replaced only after the normal successful preparation. No hash, executable identity, cache path, download, or policy logic changed.
+
+RED: two expected fixture errors. GREEN: **13/13** exact stock `test_release_terminal_toolchain` tests. New test uses a synthetic explicit Zig path, mocks the Zig subprocess calls and uses a no-package fixture; both malformed inputs take `version → env` revalidation, emit one valid receipt, and a second use needs only `version`. Actual download not invoked by that fixture. The existing suite retains checked-archive and fingerprint regressions, including verifying the final file after rename.
+
+Native scope: during the initial isolated environment probe the exact Rust tools and dependency caches were absent, despite ample disk space. The parent lane subsequently installed exact Rust 1.95.0 and 1.100.1 from the official source and fetched locked Core dependencies. Those were not used here; this Desktop patch has stock Python evidence only. No additional native build, actual Zig, network download, or CI was invoked in this lane.
+
+Patch `desktop-rebuild-malformed-ghostty-cache-receipt.patch`: SHA-256 `888e61c6a5e601f628bd003f8c963f950d4f07ec00d2e4e6fc7a557402937925`, Git blob `3f4606740ab2e9c6fa704124ee715adff5643d55`. Strict apply/reverse restores exact two-file baseline tree `e92df6b07309136c759249ca0f31b4722f6bc1ed` after candidate `1bc736a2b11a1bfe16ac042e5272fea9222c0049`. RED/GREEN and tree logs adjacent.
