@@ -622,6 +622,15 @@
 
 Эти готовые файлы заменяют прежние одноимённые кандидаты и диагностические патчи для этих трёх изменений. Старые файлы не прибавлять.
 
+### Wave 93: состояние потока, граф Git и подсчёт FileRef
+
+- [#0339 OpenAI Responses](ready/0339-modules-openai-share-stream-text-position.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: фаза и последний непустой фрагмент хранятся вместе. [Нативное сравнение](reports/wave93-native-openai-stream.md) на исходном lock, без сети и модели. Применять вместо одноимённого кандидата.
+- [#0340 Git Graph](ready/0340-extensions-git-graph-lane-occupancy.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: последняя занятая строка заменяет поиск по старым коммитам. [Точная раскладка](reports/wave93-extensions-git-graph-lanes.md) совпала в 3 075 сценариях; 5/5 штатных тестов изолированного модуля до и после.
+- [#0341 FileRef](ready/0341-modules-codex-count-file-ref-text-without-copy.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: при подсчёте длины не создаётся копия вложения. [Нативный A/B](reports/wave93-modules-codex-fileref-count.md): 58/58 до и 60/60 после; на восьми вложениях по 1 МиБ 24 → 0 запросов памяти именно в операции подсчёта. Применять вместо одноимённого кандидата.
+- [#0342 Config Builder](ready/0342-core-config-builder-native-target-path.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: путь к overlay вычисляется из исходного пути, а не из его отображаемой строки. [Нативный A/B](reports/wave93-core-native-profile-target.md): до патча терялся `config-builder.toml` у не-UTF‑8 каталога; после 4/4, в том числе HTTP. Применение проверено на чистом Core и после +33.
+- [#0343 Символы расширений](ready/0343-desktop-extension-only-symbol-inventory.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: упаковщик больше не перебирает общую папку `bin` для выбранных Extensions. [49/49 штатных тестов](reports/wave93-extension-split-symbols.md) отдельно и после #0253. Побайтное сравнение ELF/символов выполнено на синтетическом стенде; полный Portable не собирался.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
