@@ -235,6 +235,11 @@
 | #0191 | Modules | [Патч](ready/0191-modules-tool-selection-always-include-help.patch): Уточняет действие настройки «Всегда доступные», не меняя правила отбора. 3/3; совместимо с #0145. |
 
 [Проверка офлайн-стенда](reports/wave37-offline-portable-feasibility.md): обязательных зависимостей для полного Portable здесь не хватает, семь целевых тестов JS SDK прошли.
+| #0192 | Desktop | [Патч](ready/0192-desktop-show-reset-for-explicit-badge-place.patch): Позволяет убрать ручное расположение, даже если оно совпадает с умолчанием расширения. 4/4. |
+| #0193 | Desktop | [Патч](ready/0193-desktop-readonly-show-active-tail-read.patch): При повторном чтении показывает активную загрузку, не старую ошибку. 2/2, 192 сценария. |
+| #0194 | Extensions | [Патч](ready/0194-extensions-quota-positive-remainder-label.patch): Положительный остаток меньше 0,1% не выглядит как исчерпанная квота. 13 офлайн-тестов и три проверки отображения. |
+| #0195 | Modules | [Патч](ready/0195-modules-fake-advertise-instance-streaming.patch): Тестовый Fake с включёнными дельтами объявляет стриминг; проверены четыре режима. |
+| #0196 | Desktop | [Патч](ready/0196-desktop-log-modules-hook-sdk-phase.patch): Отметка начала упаковки hook SDK отличает этот сбой от сборки воркеров. 45/45 отдельно, 82/82 с предыдущими правками. |
 
 ### Перед интеграцией
 
