@@ -226,6 +226,11 @@
 
 [План сверки к 200 файлам](reports/wave35-checkpoint-200-plan.md) фиксирует базу на #0184 и отличает продуктовые, упаковочные и тестовые патчи. [Документация JSON Render](docs/wave35-json-render-svg-viewport-guide.patch) объясняет размер области SVG без изменения кода; в ready не посчитана.
 
+
+### Совместная проверка до #0188
+
+Все 57 ожидающих патчей логично разделены на четыре независимые серии; каждая наложилась на свою точную базу и откатилась побайтно и по правам файлов. [Desktop 28](reports/wave36-desktop-pending-stack.md), [Core 11](reports/wave36-core-stack-check.md), [Modules 9](reports/wave36-modules-stack-check.md), [Extensions 9](reports/wave36-extensions-stack-check.md). Отдельно: [совместное поведение пяти правок чата](reports/wave36-client-visible-review.md) и [план Portable с четырьмя свежими исходниками](reports/wave36-four-source-portable-candidate.md), без патчей Dot и без изменения Rust-зависимостей. Полная сборка, smoke и нативный GUI не запускались.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
