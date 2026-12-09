@@ -219,6 +219,12 @@
 | #0182 | Extensions | [Патч](ready/0182-extensions-git-commit-tree-folder-ids.patch): ID папок в дереве коммита не совпадают с путями файлов. 6/6 офлайн. |
 | #0183 | Modules | [Патч](ready/0183-modules-context-search-parameter-help.patch): Подсказка описывает фактический лимит результатов для каждого профиля. 4/4; поведение не менялось. |
 | #0184 | Desktop | [Патч](ready/0184-desktop-test-check-exact-workspace-flag.patch): Проверяется точный флаг `--choose-workspace`; подмена теперь выявляется. 2/2; код лаунчера без изменений. |
+| #0185 | Desktop | [Патч](ready/0185-desktop-drop-removed-catalog-selection.patch): Убирает выбор и детали записи, исчезнувшей после успешного обновления её источника. 3/3. |
+| #0186 | Core | [Патч](ready/0186-core-ignore-fully-covered-reasoning-delta.patch): Полученный повтор не возвращает завершённую строку в состояние стриминга. 2/2. |
+| #0187 | Desktop | [Патч](ready/0187-desktop-codex-footer-requires-unclipped-tail.patch): На обрезанной границе истории Codex нет ложного времени завершения и копирования ответа. 320 сценариев, совместимо с #0170. |
+| #0188 | Modules | [Патч](ready/0188-modules-context-summary-retained-chunks.patch): Сводка различает настроенные источники и фактически оставленные фрагменты. 2/2, 72 сравнения; меняется только summary. |
+
+[План сверки к 200 файлам](reports/wave35-checkpoint-200-plan.md) фиксирует базу на #0184 и отличает продуктовые, упаковочные и тестовые патчи. [Документация JSON Render](docs/wave35-json-render-svg-viewport-guide.patch) объясняет размер области SVG без изменения кода; в ready не посчитана.
 
 ### Перед интеграцией
 
