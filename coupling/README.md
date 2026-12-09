@@ -97,6 +97,13 @@
 | [#0092](ready/0092-desktop-share-tab-status-snapshot.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Подсказка и значок вкладки делят один снимок. 308 изолированных сравнений; без GUI. |
 | [#0093](ready/0093-core-write-eval-report-directly.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Отчёт пишется в итоговый буфер. 128 побайтовых сравнений; на 1024 путях пик ниже, но суммарный объём выделений выше; без запуска CLI. |
 | [#0094](ready/0094-extensions-rebase-model-catalog-fallback.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Замена #0001 и #0005 на текущей базе, не применять поверх них. 25 офлайн-тестов и 26 со стеком #0039; без Desktop и сети. |
+| [#0095](ready/0095-desktop-project-extension-tool-rows-once.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Статус зависимости и наличие строки настроек используют один lookup. 512 изолированных совпадений; без GUI. |
+| [#0096](ready/0096-desktop-use-panel-catalog-snapshot.patch) | Desktop `aab8b2fb20d961ccbf0bfcbcedccbe44c9ec1366` | Кнопки боковой панели используют уже выбранный снимок каталога. 160 случаев и проверка смены снимка; без GUI. |
+| [#0097](ready/0097-core-index-only-unsettled-analysis-turns.patch) | Core `d02b36f3b468cf8e90e38e2b1eb7b6d25f6ad74c` | Индекс /analysis хранит только незавершённые ходы. 11 совпадений, три контроля валидатора, 16384 → 16 записей на стенде; без HTTP. |
+| [#0098](ready/0098-modules-catalog-category-from-export.patch) | Modules `6b19a3db78afaacb778c90e023cb818f0a28f121` | Категория одиночного известного экспорта не зависит от папки реализации. 9 тестов, текущий JSON всех 20 пакетов побайтно прежний; без сборки. |
+| [#0099](ready/0099-extensions-share-mode-option-label.patch) | Extensions `3b1141183d29c7ba24ef91b8a4daff7e73023c25` | Одна подпись для бейджа и меню: имя либо объявленное значение. 6 офлайн-тестов; действия не менялись. |
+
+[Сверка ревизий Core в релизе и тестах Modules](reports/wave16-release-core-revision-boundary.md): исходники хоста и отдельно компилируемые зависимости модулей используют разные закреплённые ревизии. Сверка по манифестам и исходникам, не результат сборки.
 
 ### Перед интеграцией
 
