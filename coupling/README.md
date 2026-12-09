@@ -257,6 +257,11 @@
 ### Рубеж 200 файлов: совместная проверка до #0206
 
 [Реестр](reports/wave41-ready-202-checkpoint.md): 202 файла, из 199 актуальных 177 продуктовых, 13 упаковка/релиз/каталог, 9 тесты или замеры. 124 отражены в main, 3 исторические. Все 75 оставшихся теперь проверены совместным наложением и побайтным откатом: [Desktop 38](reports/wave41-desktop-200-stack.md), [Core 13](reports/wave41-core-stack-check.md), [Modules 12](reports/wave41-modules-200-checkpoint.md), [Extensions 12](reports/wave41-extensions-checkpoint-200.md). #0206 после #0132. Отдельно: [пробы взаимодействия Desktop и сценарии smoke](reports/wave41-desktop-interaction-smoke.md). Полного GUI/Portable-прогона не было, ни одна исходная ветка не менялась.
+| #0207 | Desktop | [Патч](ready/0207-desktop-ignore-old-catalog-refresh-ticket.patch): Старый ответ удалённого источника не меняет новый каталог. После #0185; 4/4. |
+| #0208 | Core | [Патч](ready/0208-core-normalize-unknown-hosted-tool-card-status.patch): Неизвестный статус в карточке нейтрален, исходное значение сохранено. После #0198; 3/3, 36 сочетаний. |
+| #0209 | Desktop | [Патч](ready/0209-desktop-tool-card-hide-superseded-patch-diff.patch): Карточка не показывает старый diff после смены параметров. 3/3, 768 сценариев. |
+| #0210 | Modules | [Патч](ready/0210-modules-read-many-source-budget-help.patch): Объясняет различие между лимитом исходного текста и общим выводом; числа из констант. Только описание, 2/2. |
+| #0211 | Desktop | [Патч](ready/0211-desktop-test-portable-relative-link-relocation.patch): Тест распаковки ловит подмену относительной ссылки обычным файлом. 10/10 на неизменённом упаковщике. |
 
 ### Перед интеграцией
 
