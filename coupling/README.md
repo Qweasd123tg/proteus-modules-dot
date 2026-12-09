@@ -689,6 +689,13 @@
 
 Отдельно: [кандидат пустого результата поиска](candidates/desktop-session-search-skip-no-hit-forest.patch) не строит дерево чатов, если заголовки не совпали; сначала нужен #0316. [Изолированные проверки](reports/wave99-desktop-empty-session-search.md) прошли, Desktop и окно не запускались.
 
+### Wave 100: выбор модели и ранняя проверка сборки
+
+- [#0367 Node для Portable](ready/0367-desktop-preflight-hook-node-before-portable-work.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: требование Node для Modules проверяется до получения исходников, копирования и сборки. [118/118 Python-тестов](reports/wave100-portable-node-preflight.md), 119/119 после #0196/#0253/#0343; CI и Cargo не запускались.
+- [#0368 Список моделей](ready/0368-extensions-model-picker-lazy-reasoning-options.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: список не перебирает все настройки рассуждения, если их не показывает. [26/26 штатных тестов](reports/wave100-extensions-model-picker-lazy-reasoning.md), 27/27 вместе с #0171, 8 192 совпавших ответа JSON.
+
+Отдельно: [чтение поколения в Modules](candidates/modules-open-storage-control-head.patch) валидирует квитанции, но не строит из них карту ([доказательство](reports/wave100-modules-open-control-head.md)); [проекция `/usage/latest` в Core](candidates/core-latest-usage-serialize-borrowed-row.patch) сериализует заимствованную строку, для применения нужен #0174 ([доказательство](reports/wave100-core-latest-usage-borrow.md)). Обе правки пока ждут нативных проверок пакета.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
