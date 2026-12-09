@@ -193,9 +193,15 @@
 
 ### Сверка с новыми main
 
-Из 156 прежних файлов патчей 124 уже отражены в интеграциях, 29 ещё не вошли, 3 исторические. Сверка содержимого, а не список оригинальных коммитов. Перед применением ориентируйтесь на списки в отчётах: [Desktop](reports/wave30-desktop-reconcile.md), [Core](reports/wave30-core-reconcile.md), [Modules](reports/wave30-modules-reconcile.md), [Extensions](reports/wave30-extensions-reconcile.md). #0161 сделан уже на новом Desktop и в эту статистику не входит.
+Из 156 прежних файлов патчей 124 уже отражены в интеграциях, 29 ещё не вошли, 3 исторические. Сверка содержимого, а не список оригинальных коммитов. Перед применением ориентируйтесь на списки в отчётах: [Desktop](reports/wave30-desktop-reconcile.md), [Core](reports/wave30-core-reconcile.md), [Modules](reports/wave30-modules-reconcile.md), [Extensions](reports/wave30-extensions-reconcile.md). С #0161 патчи на новых базах: Desktop `f4c129e9`, Core `0cfcafd8`, Modules `34051698`, Extensions `9b9334bd`; в эту статистику они не входят.
 
 [Пины Portable](reports/wave30-portable-pins.md): штатная сборка Desktop `f4c129e9` по-прежнему закрепляет прежние Core, Modules и Extensions. Новые main и состав готовой сборки надо проверять отдельно.
+| #0162 | Desktop | [Патч](ready/0162-desktop-rebuild-provider-model-buffers.patch): Сбрасывает поля и старую ошибку бюджета только у агента, сменившего провайдера. RED/GREEN на изолированном тесте; с 13 ожидающими правками одинаковое дерево. |
+| #0163 | Core | [Патч](ready/0163-core-share-transcript-reset-predicate.patch): Одно правило сброса видимой истории для чтения и отрисовки. 43 275 синтетических последовательностей; проверено с шестью ожидающими правками. |
+| #0164 | Desktop | [Патч](ready/0164-desktop-scroller-shares-frame-anchors.patch): Два чтения якоря вместо пяти в неподвижном кадре; 36 864 синтетических трёхкадровых сценария совпали. FPS не измерялся. |
+| #0165 | Extensions | [Патч](ready/0165-extensions-preserve-files-document-highlight.patch): Переключение папки не стирает подсветку открытого файла. 35/35 офлайн, вместе с #0152 — 36/36. |
+| #0166 | Modules | [Патч](ready/0166-modules-opencode-label-fallback.patch): Пустое имя модели JS OpenCode заменяется ID, как в Rust. 3/3 Node, 324 синтетических сравнения. |
+| #0167 | Desktop | [Патч](ready/0167-desktop-clarify-portable-pin-scope.patch): Подсказки `--pinned` явно различают три закреплённых компонента и текущий Desktop. 36/36 тестов; пины не изменены. |
 
 ### Перед интеграцией
 
