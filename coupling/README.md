@@ -653,6 +653,13 @@
 
 Дополнительно проверены [совместимость наложения пяти патчей Modules](reports/wave95-modules-five-patch-apply.md) и [графические зависимости Desktop](reports/wave95-desktop-gui-preflight.md): 14/14 `pkg-config` на отдельном стенде, не полный Portable и не проверка окна.
 
+### Wave 96: подготовка данных локальной модели и статистики
+
+- [#0353 Локальная Fake-модель](ready/0353-modules-fake-select-latest-input-once.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: один поиск последнего входа без лишней копии текста. [7/7 изолированных нативных тестов](reports/wave96-fake-latest-input.md) до и после, 222 222 ответа совпали после нормализации случайных ID; совместимость с #0195 проверена.
+- [#0354 Usage](ready/0354-extensions-usage-summary-by-snapshot.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: итоги считаются один раз для того же снимка. [8/8 штатных тестов и проверка SDK](reports/wave96-extensions-usage-summary-by-snapshot.md), 15 кадров JSON совпали побайтно. **#0132 пересекается**: переносите его подписи в новую функцию `render_summary`, как проверено в отчёте.
+
+Отдельно: [кандидат Core](candidates/core-config-dont-group-active-as-inactive.patch) исключает активного провайдера до группировки неактивных. [Изолированное сравнение](reports/wave96-core-config-inactive-groups.md) прошло, нативный Core не собран. [Нативный план Desktop](reports/wave96-desktop-codex-clipboard-acceptance.md) разделяет синтетический Codex и вставку в обычном чате; это не отчёт о запуске.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
