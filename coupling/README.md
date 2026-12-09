@@ -696,6 +696,15 @@
 
 Отдельно: [чтение поколения в Modules](candidates/modules-open-storage-control-head.patch) валидирует квитанции, но не строит из них карту ([доказательство](reports/wave100-modules-open-control-head.md)); [проекция `/usage/latest` в Core](candidates/core-latest-usage-serialize-borrowed-row.patch) сериализует заимствованную строку, для применения нужен #0174 ([доказательство](reports/wave100-core-latest-usage-borrow.md)). Обе правки пока ждут нативных проверок пакета.
 
+### Wave 101: подтверждение поиска и узкие проверки метаданных
+
+- [#0369 Пустой результат поиска](ready/0369-desktop-session-search-skip-no-hit-forest.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b` **после #0316**: не строит дерево при отсутствии совпадений. [21/21 нативных проверок до и после](reports/wave100-desktop-no-hit-native-ab.md), включая путь к найденному потомку и архив. Чистое построение списка, не нативное окно. Вместо одноимённого кандидата.
+- [#0370 Поколение сессии](ready/0370-modules-open-storage-control-head.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: квитанции удаления проверяются без построения карты. [47/47 нативных тестов](reports/wave101-modules-open-control-head-native.md) на каждой стороне; проверки формата и поколения прежние. Вместо одноимённого кандидата.
+- [#0371 Последний расход](ready/0371-core-latest-usage-serialize-borrowed-row.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b` **после #0174**: ответ сериализует одну заимствованную запись. [2/2 нативных теста](reports/wave101-core-latest-usage-borrow-native.md), включая HTTP. Вместо одноимённого кандидата.
+- [#0372 Ошибка панели](ready/0372-extensions-panel-borrow-visual-error.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: сериализатор получает текст по ссылке, соседняя панель его не видит. [103/103 штатных тестов](reports/wave101-extensions-panel-visual-error.md) отдельно и после #0361; кадры JSON совпадают.
+- [#0373 Версия Desktop](ready/0373-desktop-run-version-without-ready-runtime.patch), Desktop на указанной выше базе: отдельный `--version` не требует готового Core, обычный запуск прежний. [65/65 тестов раннера](reports/wave101-run-version-without-portable.md), 69/69 после #0332/#0333/#0359; настоящий Cargo для этого гейта не запускался.
+- [#0374 Подсказки расхода](ready/0374-modules-defer-opaque-estimate-decoding.patch), Modules на указанной выше базе: метаданные разбираются только при первом непрозрачном сообщении. [10/10 нативных тестов до и после](reports/wave101-opaque-usage-hints.md), 93 620 совпавших снимков.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
