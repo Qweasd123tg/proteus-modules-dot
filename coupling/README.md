@@ -327,7 +327,7 @@
 | #0257 | Extensions | [Патч](ready/0257-extensions-plan-unknown-step-status.patch): Неизвестный статус шага показывается явно вместо «ожидает». 22/22 с #0176. |
 | #0258 | Modules | [Патч](ready/0258-modules-journal-version-expected-diagnostic.patch): Сообщение о несовместимом JSONL указывает найденную и поддерживаемую версии. 1/1, пять входов. |
 
-**Связка Core #0245 → [#0259](ready/0259-core-use-explicit-cold-context-log-in-stock-test.patch):** ссылка на удалённый метод в штатном тесте холодного `/context` устранена. Именованный штатный тест прошёл 1/1 офлайн с фиксированными зависимостями и локальными тестовыми воркерами; это не прогон всех 22 патчей и не проверка исторической телеметрии после смены пути.
+**Связка Core #0245 → [#0259](ready/0259-core-use-explicit-cold-context-log-in-stock-test.patch):** ссылка на удалённый метод в штатном тесте холодного `/context` устранена. На узкой связке штатный тест прошёл 1/1. На [стеке из 22 патчей](reports/wave55-core-full-stack-no-run.md) тестовый бинарник собрался офлайн с Cargo.lock, но тесты на этом стеке не запускались. Историческая телеметрия после смены пути не проверялась.
 
 [Сверка оставшихся ссылок в штатных тестах](reports/wave54-exact-stock-call-sites.md) и [наблюдение об interrupted update_plan](reports/wave54-plan-interrupted-timeline.md). Во втором случае код не менялся: срез требует согласованной правки Core и Extensions.
 
@@ -336,6 +336,10 @@
 | #0260 | Desktop | [Патч](ready/0260-desktop-keep-discard-confirm-on-own-settings-form.patch): Старое подтверждение не сбрасывает черновик другой страницы или его новую версию. 4/4. |
 | #0261 | Desktop | [Патч](ready/0261-desktop-readonly-tab-title-from-exact-child-catalog.patch): Название сохранённого чата берётся из каталога только при совпадении UUID и пути. 3/3. |
 | #0262 | Modules | [Патч](ready/0262-modules-compactor-retry-default-ownership.patch): Форма и код используют общие константы повторов и показывают отдельный серверный предел. 2/2, 16 сценариев. |
+| #0263 | Core | [Патч](ready/0263-core-index-only-confirmed-plan-updates.patch): Сохранённый план принимает только успешное обновление; при старом кэше восстанавливает предыдущий. 3 штатных теста; пара с #0264. |
+| #0264 | Extensions | [Патч](ready/0264-extensions-plan-interrupted-update-selection.patch): Прерывание возвращает подтверждённый план, running остаётся в предпросмотре. 24/24; после #0176, пара с #0263. |
+| #0265 | Desktop | [Патч](ready/0265-desktop-expose-reset-for-invalid-group-input.patch): Ошибочное поле само по себе делает сброс группы доступным. Соседние черновики не меняются; 3/3. |
+| #0266 | Desktop | [Патч](ready/0266-desktop-snapshot-do-not-borrow-clock-across-different-attachments.patch): Без подтверждённого ID время переносится лишь при совпадении вложений. 3/3. |
 
 ### Перед интеграцией
 
