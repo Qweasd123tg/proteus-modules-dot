@@ -725,6 +725,16 @@
 - [#0386 Сохранение профиля](ready/0386-core-config-save-borrow-model-presets.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: проверки сравнивают каталог моделей без промежуточной копии. [54/54 нативных тестов](reports/wave103-core-config-save-borrow-model-presets.md) на точном совместном стеке #0286/#0342; самостоятельное наложение тоже проверено.
 
 
+### Wave 104: меньше копий в навигации, хранилище и проверках
+
+- [#0387 Навигация в дереве](ready/0387-desktop-tree-navigation-one-direction.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: вторая сторона проверяется только при промахе в выбранном направлении. [73 725 нативных сравнений](reports/wave104-desktop-tree-navigation.md) на каждой версии; проверка чистого метода, не окно.
+- [#0388 Снимок хранилища](ready/0388-modules-move-owned-fold-snapshots.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: Current и DisplayResume передают готовый буфер наблюдений вместо копии. [153/153 штатных нативных тестов](reports/wave104-modules-move-owned-fold-snapshots.md) до и после.
+- [#0389 Стенд сборки](ready/0389-desktop-stream-build-cost-log.patch), Desktop на той же базе: лог анализируется за один проход уже после остановки таймера. [Контрольный тест и синтетический лог](reports/wave104-desktop-stream-build-cost-log.md); настоящая сборка Portable не измерялась.
+- [#0390 Манифесты плагинов](ready/0390-core-manifest-snapshot-unknown-only.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: для обработки копируются только неизвестные ключи. [4/4 нативных теста](reports/wave104-core-manifest-snapshot-unknown-only.md), 145 совпавших случаев; порядок диагностики и правила допуска сохранены.
+- [#0391 Иконки файлов](ready/0391-extensions-sdk-compile-file-icon-catalog.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: SDK не разбивает заново каталог расширений. [1 524 совпавших имени](reports/wave104-extensions-sdk-file-icons.md), сохранены Unicode и приоритет специальных имён.
+- [#0392 OpenAI Compact](ready/0392-modules-openai-compact-skip-discarded-schema.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: не копирует схему, которую запрос всё равно удалит. [80 совпавших тел или ошибок](reports/wave104-modules-openai-compact-skip-schema.md), порядок JSON-полей и Complete не изменились.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
