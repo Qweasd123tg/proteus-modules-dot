@@ -669,6 +669,16 @@
 
 Отдельно: [проверка заглушки окна Codex](reports/wave97-desktop-codex-window-gate.md) готова, но изолированное окно не запустилось. Кандидат меню в готовую серию не включён.
 
+### Wave 98: снимок SQLite, каталог Core и нативный обмен
+
+- [#0357 SQLite](ready/0357-modules-sqlite-snapshot-move-decoded-records.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: холодный снимок забирает разобранные сообщения вместо глубокого копирования. [4/4 до и после](reports/wave98-modules-sqlite-owned-snapshot-native.md); страницы, отпечатки и приоритет ошибок сохранены. Применять вместо одноимённого кандидата.
+- [#0358 Каталог Core](ready/0358-core-config-dont-group-active-as-inactive.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: активный провайдер исключается раньше из списка остальных. [5/5 с исправлением](reports/wave98-core-config-inactive-groups-native.md), включая два HTTP-сценария. Применять вместо одноимённого кандидата.
+- [#0359 Тесты расширений с `-j`](ready/0359-desktop-keep-extension-conformance-with-jobs.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: лимит параллельных задач больше не снимает проверку протокола. [65/65 Python-тестов](reports/wave98-extension-conformance-jobs.md) и 66/66 после #0333; Cargo и CI не запускались.
+- [#0360 Pi](ready/0360-modules-isolate-pi-response-metadata.patch), Modules на указанной выше базе: преобразование ответа вынесено из адаптера и не создаёт временные метаданные для уже непрозрачного блока. [Node A/B и 88 572 совпадения](reports/wave98-pi-response-metadata.md), не целый Pi runtime.
+- [#0361 SDK бейджей](ready/0361-extensions-sdk-badge-borrow-error-lines.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: строки ошибок передаются сериализатору без копии. [103/103 штатных тестов SDK](reports/wave98-extensions-sdk-badge-error-lines.md), три общих кадра JSON совпали.
+
+Отдельно: [кандидат проверок пустого поля](candidates/desktop-borrow-rope-for-empty-input-checks.patch) читает только длину буфера, [изолированная проверка](reports/wave98-desktop-borrow-input-size.md) не заменяет тест событий в окне. [Отчёт сборки приложения и попытки Xvfb](reports/wave97-desktop-app-and-xvfb.md) фиксирует готовый ELF; меню не проверено на этом стенде.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
