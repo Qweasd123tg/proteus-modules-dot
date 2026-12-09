@@ -715,6 +715,16 @@
 - [#0380 Контекстная телеметрия](ready/0380-core-share-known-session-telemetry-scope.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b` **после #0245 и #0259**: при известном UUID подсказка каталога не дублирует разбор того же неизменного журнала. [6/6 нативных проверок](reports/wave102-core-known-session-telemetry.md); разные журналы, UUID и путь без UUID остаются раздельными.
 
 
+### Wave 103: меньше временных данных при выборе и чтении
+
+- [#0381 Пустая панель](ready/0381-desktop-tab-placeholder-one-walk.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: правило выбора обходит дерево панелей один раз. [79/79 прямых нативных тестов](reports/wave103-desktop-tab-placeholder-one-walk.md) до и после, 2 560 решений совпали.
+- [#0382 OpenCode Go](ready/0382-modules-go-scan-catalog-modalities-in-place.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: поддержка изображений определяется без временного списка, ошибки не пропускаются. [6/6 тестов и 1 155 совпавших каталогов](reports/wave103-modules-go-catalog-modalities.md).
+- [#0383 Проверка расширений](ready/0383-desktop-preflight-extension-wire-contract.patch), Desktop на той же базе: несовместимая пачка отклоняется до Cargo при автоматической проверке протокола. [58/58 Python-тестов](reports/wave103-desktop-preflight-extension-wire.md), 69/69 на проверенном стеке; финальный wire-тест остался.
+- [#0384 Quota](ready/0384-extensions-quota-borrow-labels.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: текст тарифа и баланса заимствуется до сборки подписи. [13/13 прямых нативных тестов](reports/wave103-extensions-quota-borrow.md) до и после, 288 совпавших представлений.
+- [#0385 Каталог сессий](ready/0385-modules-catalog-fixed-file-stamps.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: три отметки файлов имеют фиксированный размер, временные сравнения не выделяют буфер. [153/153 до и после](reports/wave103-modules-catalog-fixed-file-stamps.md); четыре чтения V1-кэша между версиями сохранили байты и ответ на JSONL/SQLite.
+- [#0386 Сохранение профиля](ready/0386-core-config-save-borrow-model-presets.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: проверки сравнивают каталог моделей без промежуточной копии. [54/54 нативных тестов](reports/wave103-core-config-save-borrow-model-presets.md) на точном совместном стеке #0286/#0342; самостоятельное наложение тоже проверено.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
