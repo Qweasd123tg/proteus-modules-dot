@@ -705,6 +705,16 @@
 - [#0373 Версия Desktop](ready/0373-desktop-run-version-without-ready-runtime.patch), Desktop на указанной выше базе: отдельный `--version` не требует готового Core, обычный запуск прежний. [65/65 тестов раннера](reports/wave101-run-version-without-portable.md), 69/69 после #0332/#0333/#0359; настоящий Cargo для этого гейта не запускался.
 - [#0374 Подсказки расхода](ready/0374-modules-defer-opaque-estimate-decoding.patch), Modules на указанной выше базе: метаданные разбираются только при первом непрозрачном сообщении. [10/10 нативных тестов до и после](reports/wave101-opaque-usage-hints.md), 93 620 совпавших снимков.
 
+### Wave 102: меньше проходов по строкам и историям
+
+- [#0375 Diff Desktop](ready/0375-desktop-diff-project-rows-once.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: четыре обхода строк сведены в один. [15/15 прямых нативных тестов](reports/wave102-desktop-diff-project-rows-once.md) до и после, 19 531 совпавшая проекция.
+- [#0376 Фильтр Anthropic](ready/0376-modules-anthropic-dsml-suffix-once.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: на границе фрагмента проверяется один возможный хвост маркера. [26 956 сравнений и 8 918 потоковых сценариев](reports/wave102-anthropic-dsml-suffix.md) совпали, сетевой слой и диспетчеризация не менялись.
+- [#0377 Страница истории](ready/0377-modules-display-forward-cursor-reuse-reader.patch), Modules на той же базе: при скачке вперёд по неизменной временной истории чтение не начинается заново. [4 штатных и 2 диагностических теста](reports/wave102-modules-display-forward-cursor.md) до и после, 211 → 11 разборов в одном контрольном сценарии.
+- [#0378 Публикация Portable](ready/0378-desktop-preflight-pending-package-backup.patch), Desktop на той же базе: если остался `Proteus.previous`, упаковщик сообщает об этом до сборки. [34/34 теста](reports/wave102-desktop-pending-package-backup.md), 35/35 на проверенном стеке; финальная проверка сохранена.
+- [#0379 Git-граф](ready/0379-extensions-git-free-lane-lower-bound.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: поиск свободной дорожки больше не идёт с нуля. [5/5 тестов в четырёх сборках](reports/wave102-extensions-git-free-lane.md) и 3 075 одинаковых раскладок с #0340 и без него.
+- [#0380 Контекстная телеметрия](ready/0380-core-share-known-session-telemetry-scope.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b` **после #0245 и #0259**: при известном UUID подсказка каталога не дублирует разбор того же неизменного журнала. [6/6 нативных проверок](reports/wave102-core-known-session-telemetry.md); разные журналы, UUID и путь без UUID остаются раздельными.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
