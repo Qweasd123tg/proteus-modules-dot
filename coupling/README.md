@@ -230,6 +230,11 @@
 ### Совместная проверка до #0188
 
 Все 57 ожидающих патчей логично разделены на четыре независимые серии; каждая наложилась на свою точную базу и откатилась побайтно и по правам файлов. [Desktop 28](reports/wave36-desktop-pending-stack.md), [Core 11](reports/wave36-core-stack-check.md), [Modules 9](reports/wave36-modules-stack-check.md), [Extensions 9](reports/wave36-extensions-stack-check.md). Отдельно: [совместное поведение пяти правок чата](reports/wave36-client-visible-review.md) и [план Portable с четырьмя свежими исходниками](reports/wave36-four-source-portable-candidate.md), без патчей Dot и без изменения Rust-зависимостей. Полная сборка, smoke и нативный GUI не запускались.
+| #0189 | Desktop | [Патч](ready/0189-desktop-keep-project-chooser-agent.patch): Открытие проекта сохраняет агента, выбранного до загрузки списка чатов. 5/5 изолированных тестов. |
+| #0190 | Desktop | [Патч](ready/0190-desktop-selectable-text-refresh-owned-copy.patch): Копирование полностью выделенной строки с прежним ID берёт текущий текст. 3/3, 432 сценария. |
+| #0191 | Modules | [Патч](ready/0191-modules-tool-selection-always-include-help.patch): Уточняет действие настройки «Всегда доступные», не меняя правила отбора. 3/3; совместимо с #0145. |
+
+[Проверка офлайн-стенда](reports/wave37-offline-portable-feasibility.md): обязательных зависимостей для полного Portable здесь не хватает, семь целевых тестов JS SDK прошли.
 
 ### Перед интеграцией
 
