@@ -279,6 +279,11 @@
 | #0222 | Extensions | [Патч](ready/0222-extensions-git-changes-document-partial-scope.patch): Обрезанный Git Diff отмечает неполный список и число загруженных файлов. 14/14 офлайн. |
 | #0223 | Modules | [Патч](ready/0223-modules-context-provider-source-help.patch): Подсказка различает ID провайдера и включённые источники Context Pack. После #0183; 5/5 отдельно. |
 | #0224 | Desktop | [Патч](ready/0224-desktop-test-launcher-use-fixture-python.patch): Тесты используют свой Python, а не случайный из PATH. После #0218; 18/18. |
+| #0225 | Desktop | [Патч](ready/0225-desktop-separate-mcp-advanced-disclosure.patch): Ключи раскрытия строки MCP и её дополнительных параметров больше не пересекаются. 6/6, совместимо с #0153 и #0173. |
+| #0226 | Desktop | [Патч](ready/0226-desktop-readonly-explain-archived-retry.patch): Подсказка объясняет, где повторить загрузку истории; условия повтора прежние. После #0193; 2/2. |
+| #0227 | Extensions | [Патч](ready/0227-extensions-git-history-ahead-branch-scope.patch): Число коммитов впереди удалённой ветки относится ко всей ветке, не к первым строкам истории. 7/7. |
+| #0228 | Modules | [Патч](ready/0228-modules-jsonl-memory-read-line-diagnostic.patch): Ошибка чтения JSONL содержит номер строки и исходную причину. 2/2, 128 сравнений. |
+| #0229 | Desktop | [Патч](ready/0229-desktop-test-require-successful-release-smoke.patch): Тест проверяет, что failed smoke не пропускается при совпадении хеша и манифеста. 5/5; проверка релиза прежняя. |
 
 ### Перед интеграцией
 
