@@ -1,0 +1,9 @@
+# Preserve Desktop extension conformance with Cargo's short release flag
+
+Exact Desktop `Proteus-harness/Proteus-desktop@f4c129e9fefeb143a3ff568445f532fd6d0ec19b`. Exact Dot `Qweasd123tg/proteus-modules-dot@452a61a57a52645ae4278c6e009f685faa4488bd`.
+
+`scripts/test.py --extensions -r` did the same release-profile workspace selection as `--extensions --release` ([Cargo test compilation options](https://doc.rust-lang.org/cargo/commands/cargo-test.html#compilation-options)), but only the long flag entered `conformance_args`. The actual wire test in exact `src/declarative/protocol.rs:740–742` is ignored in the first workspace pass; missing the explicit follow-up loses its coverage. Add the single exact alias `-r` to the existing allowlist, preserving the raw argv, explicit package/filter and libtest scope rules, and both checked return codes. No broader parser or new profile/flag policy.
+
+RED stock `RunnerTests` sets mocked subprocess statuses `[0, 102]`: the wrapper returned 0 on the first call and never propagated the intended conformance failure. GREEN verifies both exact argument vectors, directed native `--ignored --exact` follow-up, and return status 102. **29/29** stock `test_release_runner_selection` tests after exact corrected #0320 (blob `e3f3d9fb8839fbf54cc5c1458543b814aada746b`). No real Cargo, build, native test, source fetch, or CI executed.
+
+`desktop-keep-extension-conformance-for-short-release-flag.patch`, SHA-256 `b1096d288567a9e42265a10e7c9d7f6648e4fa2748013104b1f8432068017e57`, Git blob `0a9f4a8964d3371b7dd462a2561df57e3573a535`. Strict apply/reverse pristine thin `0a68a6447743f548c192cfa4ff44f1b8e88536c1` → `2cacf3324a5e030b1e6cf0d9109d9467db49d36b`; #0320 thin `5a98ab8a32c47b3c0e1d76402e4bb515a6140e9c` → `536e44ea6b06e75179032bf20ff41c7eaf2c06fc`. Both return to their exact byte/mode tree. `scripts/test.py` stayed `100755`. Logs `red.log`, `green.log`, `trees.log`.
