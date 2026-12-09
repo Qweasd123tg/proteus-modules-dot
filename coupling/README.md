@@ -679,6 +679,16 @@
 
 Отдельно: [кандидат проверок пустого поля](candidates/desktop-borrow-rope-for-empty-input-checks.patch) читает только длину буфера, [изолированная проверка](reports/wave98-desktop-borrow-input-size.md) не заменяет тест событий в окне. [Отчёт сборки приложения и попытки Xvfb](reports/wave97-desktop-app-and-xvfb.md) фиксирует готовый ELF; меню не проверено на этом стенде.
 
+### Wave 99: счётчики, ключи каталога и поток событий
+
+- [#0362 JS OpenCode](ready/0362-modules-opencode-read-usage-counters-once.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: счётчики разбираются один раз с теми же отказами. [322 109 совпадений и целевой Node A/B](reports/wave99-opencode-usage-counters.md), Rust Go не затронут.
+- [#0363 Кэш каталога](ready/0363-modules-share-catalog-cache-locators.patch), Modules на той же базе: таблица и очередь делят ключ, порядок вытеснения прежний. [20/20 нативных тестов до и после](reports/wave99-modules-catalog-locators.md); удерживаемые запросы памяти уменьшились на синтетических данных.
+- [#0364 TPS](ready/0364-extensions-tps-compare-finish-before-model.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: старая ветка сначала отсеивает строки по времени, затем читает модель. [10/10 штатных, 2/2 процессных и 12 288 совпадений](reports/wave99-extensions-tps-winner.md); текущий одно-строчный API не менялся.
+- [#0365 Ревизии сборки](ready/0365-desktop-preflight-exact-source-pins.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: незакреплённые или неверные `rev` в pinned-сборке отклоняются до Git. [68/68 тестов](reports/wave99-exact-source-pin-preflight.md), 70/70 поверх #0323/#0331/#0334, без внешнего CI.
+- [#0366 SSE Core](ready/0366-core-sse-release-session-after-start.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: после подключения поток удерживает только нужную подписку, а не сессию. [4/4 нативных тестов](reports/wave99-core-sse-retired-session-owner.md); изначальное удержание воспроизведено, кадр Shutdown и EOF остались прежними.
+
+Отдельно: [кандидат пустого результата поиска](candidates/desktop-session-search-skip-no-hit-forest.patch) не строит дерево чатов, если заголовки не совпали; сначала нужен #0316. [Изолированные проверки](reports/wave99-desktop-empty-session-search.md) прошли, Desktop и окно не запускались.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
