@@ -397,7 +397,14 @@
 | #0299 | Extensions | [Патч](ready/0299-extensions-markdown-defer-absent-inline-slot-storage.patch): Пустой массив слотов Markdown не удерживает память под формулы из неиспользуемых сносок. 66/66; с #0278 — 67/67. |
 | #0300 | Modules | [Патч](ready/0300-modules-lsp-hide-blank-text-labels.patch): Текст Rust LSP-диагностики не показывает пустые скобки, структурированные данные прежние. 5/5. |
 
-**[Кандидат Core](candidates/core-format-text-usage-from-borrowed-snapshot.patch), не применять в серии:** текстовый /usage форматирует заимствованный снимок без копии, 16 равных выводов на изолированном стенде. Нужен прямой штатный тест текстовой команды; соседние HTTP-тесты не проверяют изменённую ветку.
+**Core /usage:** кандидат заменён готовым #0305 с прямым тестом команды. Версию из `candidates` поверх #0305 не накладывайте.
+| #0301 | Desktop | [Патч](ready/0301-desktop-reuse-formatted-default-in-parameter-editor.patch): Поле и подсказка делят один форматированный текст умолчания. 1 521 равный вывод; после #0238. |
+| #0302 | Desktop | [Патч](ready/0302-desktop-workspace-announce-selected-session-once.patch): Одновременная смена области и чата ставит в очередь одно SessionOpened вместо двух. 3/3 изолированно. |
+| #0303 | Extensions | [Патч](ready/0303-extensions-sdk-disambiguate-session-picker-labels.patch): Совпадающие подписи чатов в Usage получают различимые номера, значения и порядок прежние. 4/4; после #0292. |
+| #0304 | Modules | [Патч](ready/0304-modules-context-manifest-activation-help.patch): Подсказка файлов проекта объясняет источник manifest и относительные пути. 7/7, с #0183 → #0223 — 11/11. |
+| #0305 | Core | [Патч](ready/0305-core-format-text-usage-from-borrowed-snapshot-with-witness.patch): Текстовый /usage форматирует снимок без глубокой копии. Прямой штатный тест без модели и две соседние проверки прошли; заимствованный снимок дополнительно проверен изолированно. |
+
+[Проверка Core #0305](reports/wave65-core-text-usage-stock.md): штатная сборка точного набора из 29 патчей, 3/3. Сохранённый журнал команда не меняла.
 
 ### Перед интеграцией
 
