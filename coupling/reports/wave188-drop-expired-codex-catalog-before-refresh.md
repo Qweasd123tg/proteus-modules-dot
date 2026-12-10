@@ -1,0 +1,14 @@
+# Release an expired Codex model list before starting its refresh
+
+Modules `88752e1cf65040e5c4753a39fc2e8d2ee151ebba`, Core contract pin `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`, Dot dedup `e9d3a036baf1da1587dbeca683b3925419f4b31c`. Applies independently and after #0607 (client-version parsing). No upstream writes.
+
+The only production reader of the private catalog cache (`openai/codex_catalog.rs`) treats a value as usable only while its monotonic age is **strictly below 300 s**. The cache contains only the timestamp and model list, not conditional-request metadata. Once expired, the old value never serves a caller, including on a refresh error, but remained allocated while waiting, decoding, validating and publishing its replacement. On failure it could stay there until another request or until the adapter was dropped. Clear the expired slot under the existing mutex before the await. The lock still serializes readers through refresh. Hits, retry cadence, the timeout, returned errors and the point of publishing a *valid* new list are unchanged. This does not invalidate copies already returned to callers.
+
+One assertion added to the existing stale-on-error integration test, not a new suite. In this pass the assertion was exercised on a network-free transport equivalent, not via the full HTTP/OAuth integration. The delivery does not change authentication or any request header.
+
+## Evidence
+
+- rustc 1.95.0 direct test binary: actual pinned catalog module, catalog DTO, validate and Tokio mutex/timeout; fake local metadata transport injecting values, errors, and an explicitly suspended refresh. The test tracked the deallocation of the *exact pointer* behind the old valid entry's 262,144-byte description. While refresh was suspended: old implementation still held those **256 KiB**; patched implementation had released them before entering transport. The failed request no longer retained that old description. No whole-process PSS, provider latency, or typical catalog size claim.
+- Success; simulated transport failure then success; schema decode error then retry; invalid duplicate entry then retry. The four observable first results (including full error context) serialize to SHA-256 `8cda9f9107a1e4f533f5b23d42894fde9b56aa045e0fbcb5f227b5acb76519b3` on all four builds.
+- With a blocked leader, a follower stays pending: one transport call after leader success, two after leader cancellation or error; the follower sees only the newly validated list. Monotonic ages 299/300/301 s: hit/miss/miss. Fresh hit does not request metadata; absent provider returns None. Network/authentication/real model calls: none.
+- Isolated suite (two pinned catalog-label tests plus one multi-scenario ownership/behavior test) **3/3** independently on stock, patched, prior stack and patched stack. Forward/reverse applicability and rustfmt checked. No full Cargo/portable/HTTP suite.
