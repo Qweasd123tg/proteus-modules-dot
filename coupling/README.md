@@ -1241,6 +1241,15 @@
 - [#0700 Anthropic одинаково проецирует подписанные блоки в JSON и SSE](ready/0700-modules-share-anthropic-signed-thinking-projection.patch), Modules `da2899f32b4f`: Подписанный текст сохраняется как есть без лишней проверки пробелов. [498 сравнений и 5 ошибок, 29/29 отдельно и 30/30 в стеке](reports/wave157-anthropic-signed-projection.md).
 - [#0701 Core находит строку рассуждения и место вставки за один проход](ready/0701-core-find-reasoning-row-and-anchor-in-one-pass.patch), Core `7d39b05719c2`: 8192 → 4096 сравнений на длинной истории. [Вариант после #0663](diagnostics/wave157-reasoning-rows-after-0663.patch). [55980 состояний, 49/49 отдельно и в стеке](reports/wave157-core-reasoning-row.md).
 
+### Пачка #0702–#0707
+
+- [#0702 Упаковщик не заменяет файл на месте каталога релиза](ready/0702-desktop-reject-file-in-release-output-slot.patch), Desktop `97b0cf76ef8d`: Отказ до замены, повторная проверка перед публикацией; обычный откат сохранён. [21/21 отдельно и в стеке, локальная публикация и откат](reports/wave158-desktop-release-output-type.md).
+- [#0703 Бейдж модели не пересчитывает уже отклонённый уровень рассуждения](ready/0703-extensions-skip-rejected-model-effort-recalculation.patch), Extensions `6f23f0b9a586`: При повторных обновлениях 16770 → 129 проверок записей каталога. [28/28 и 59 одинаковых кадров P4](reports/wave158-extensions-model-fallback.md).
+- [#0704 Диагностика Git не декодирует отброшенный поток](ready/0704-core-decode-git-stdout-only-for-fallback.patch), Core `7d39b05719c2`: При непустом stderr лишний stdout не декодируется; сообщения и fallback прежние. [85264 совпадения и 3/3 теста](reports/wave158-core-git-diagnostics.md).
+- [#0705 Повторная страница истории Codex не перестраивает видимый список](ready/0705-desktop-keep-codex-window-for-overlapping-history-pages.patch), Desktop `97b0cf76ef8d`: Для полностью знакомой страницы из 200 строк 20824 → 0 запрошенных байт, новые строки добавляются как раньше. [73/73 и 7775 сценариев](reports/wave158-desktop-codex-history-overlap.md).
+- [#0706 OpenAI Responses меньше перечитывает ID при восстановлении финала](ready/0706-modules-read-responses-restoration-ids-once.patch), Modules `da2899f32b4f`: На синтетическом неполном финале 512+512 строк 370 → 119 мс только в функции сборки. [2401 комбинация и 288 трасс, 20/20 в стеке](reports/wave158-responses-finalization.md).
+- [#0707 Слишком большой индекс сессий не отправляется на хеширование](ready/0707-modules-check-catalog-envelope-budget-before-digest.patch), Modules `da2899f32b4f`: На границе 4 МиБ исключены лишнее хеширование и удвоение буфера; формат и штатные аллокации прежние. [14/14 отдельно и в стеке](reports/wave158-storage-index-over-budget.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
