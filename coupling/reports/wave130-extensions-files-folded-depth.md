@@ -1,0 +1,11 @@
+# Files: open the last folder in a fully folded row
+
+Extensions `ae71d632df28529516de7e886ac72f80bac494a1`; Dot reviewed through `cb5a916078760d7029d2d6dd77a934cf876f93e6`. This is ordinary click/Enter/expand in the Files panel, separate from the earlier “expand all” subtree work.
+
+The folded tree follows at most 32 child *edges*, so a row can represent 33 *folders*. Expanding marked only 32 folders open. The visible row then stayed closed, even after another click. Mark the terminal folder too, keeping at most 32 listing steps during expand. As for other folders, forget any cached failure at that terminal so rendering may retry. There is no extra speculative listing; the following render performs the normal necessary read to show the children. IDs, short-row behavior and the fold/lookahead/expand-all limits are unchanged.
+
+- Stock native Files tests: **59/59 → 60/60**; the new regression alone fails against the unmodified source (expected open row; got closed). Pinned Rust 1.95.0, actual Files and SDK sources, locked prebuilt dependencies. Production binary compiled with warnings denied before and after; in the test build an unrelated existing pointer-comparison lint in `tree_tests.rs` remains. Apply check against the clean exact export with `--whitespace=error-all` passed.
+- Real Files action handler, synthetic directory listings: with 33 nested directories the expansion changed from **still closed, 2 rows** to **open, 4 rows** (root, folded folder, both leaf files). With 34 directories it now exposes the next still-collapsed folder, rather than silently failing or expanding it too. The regression also covers a stale failed listing, closing back to the original rows, and refuses any listing during a warm click itself.
+- For lengths **1–32**: **864 byte-identical full tree widget JSONs** across ASCII/Unicode/dotted names, real `open`/`select`/`expand` actions, initial/expanded/collapsed state and a preselected file. Includes exact IDs, labels, menu payloads, highlights and icons. 4,382,640 bytes; SHA-256 `b7d2e5bd3c66e56465d764bc45db0f28be0318f02ec6d422239267276a217485`. No external filesystem service, GUI, whole-app performance or portable result claimed.
+
+Patch SHA-256: `825342dfcf16eb9c56554b5cbd35cf5b7b0f3490ebb9719aa4f511c126056f41`. Stock package command: `cargo test --locked -p extension-files`.

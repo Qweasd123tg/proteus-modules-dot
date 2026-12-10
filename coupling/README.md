@@ -978,6 +978,16 @@
 - [#0533 Префикс кадра RecordStore](ready/0533-modules-read-canonical-record-frame-in-place.patch), Modules на той же базе: проверяет канонический заголовок без временной строки на кадр. [5 нативных проверок и побайтно прежний JSONL](reports/wave129-modules-recordstore-frame-prefix.md), отдельно и с #0526.
 
 
+### Пачка #0534–#0539
+
+- [#0534 JSON в результатах инструментов Pi](ready/0534-modules-pi-project-tool-json-as-text.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: проецирует структурированный JSON в текстовый блок вместо отказа следующего хода. [400 историй на локальном стенде](reports/wave130-modules-pi-tool-json.md), без провайдера.
+- [#0535 Порядок строк при перетаскивании](ready/0535-desktop-reuse-reorder-layout-order.patch), Desktop `c7d1e8f25cb938d6b2b8dcf01446498ead173aa5`: неизменный порядок не копируется перед раскладкой. [16 тестов и 24 576 совпадений](reports/wave130-desktop-reuse-reorder-layout.md), без замера FPS.
+- [#0536 Граница раскрытия цепочки Files](ready/0536-extensions-files-open-maximum-folded-chain.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: щелчок открывает последний каталог 33-уровневой свёрнутой цепочки. [60 тестов и 864 неизменных дерева для меньших глубин](reports/wave130-extensions-files-folded-depth.md), без запуска окна.
+- [#0537 Лимиты архива настроек](ready/0537-desktop-align-settings-archive-size-budgets.patch), Desktop на той же базе: экспорт и восстановление считают размеры по одним правилам. [20 тестов, включая точный граничный размер](reports/wave130-desktop-settings-archive-budgets.md).
+- [#0538 Превью запроса в анализе](ready/0538-core-move-compact-analysis-turn-previews.patch), Core `c9c2834229c548115a03c3abc55b3483a4ed6d70`: переносит короткий плотный буфер, если исходная запись отбрасывается. [3/3 нативных HTTP-теста и 902 совпавших сценария](reports/wave130-core-analysis-turn-previews.md).
+- [#0539 Буфер выражения поиска в SQLite Memory](ready/0539-modules-fts-size-first-accepted-phrase.patch), Modules на той же базе: резервирует место под первую принятую фразу, не меняя выражение. [15 нативных проверок и 2 197 совпадений](reports/wave130-modules-memory-fts-first-phrase.md); два альтернативных подхода не прошли критерий пользы.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
