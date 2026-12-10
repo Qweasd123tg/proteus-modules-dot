@@ -1318,6 +1318,14 @@
 - [#0747 Хранилище не копирует отпечаток валидного дискового каталога](ready/0747-modules-borrow-admitted-disk-catalog-prefix.patch), Modules `da2899f32b4f`: Минус два выделения на попадании с диска, ценой одного поиска в индексе. [Вариант после #0616](diagnostics/wave165-disk-prefix-after-0616.patch). [4/4 на обеих базах, включая заполненный кэш](reports/wave165-storage-disk-catalog-prefix.md).
 - [#0748 Portable smoke проверяет событие хука, а не совпадение текста](ready/0748-desktop-verify-hook-smoke-records-by-fields.patch), Desktop `97b0cf76ef8d`: Ложные успехи 4/5 → 0/5 на синтетических журналах. [36/36 и 38/38 со стеком](reports/wave165-desktop-hook-smoke-records.md).
 
+### Пачка #0749–#0753
+
+- [#0749 Core освобождает старую историю после снятия блокировки](ready/0749-core-release-old-history-after-unlock.patch), Core `7d39b05719c2`: Читатель уже видит целый новый снимок, пока освобождается старый. [96 сценариев и 2/2 отдельно и после #0730](reports/wave166-core-unlock-before-history-drop.md).
+- [#0750 Обвязка распознаёт Ghostty в объединённых флагах Cargo](ready/0750-desktop-detect-combined-cargo-ghostty-feature-flags.patch), Desktop `97b0cf76ef8d`: Пять допустимых способов запуска перестали ошибочно пропускать Zig. [Cargo 5/5, 102/102 и 104/104 в стеке](reports/wave166-desktop-ghostty-feature-flags.md).
+- [#0751 Хвост истории не ищет записи уже исчерпанного типа](ready/0751-modules-stop-display-tail-class-filters-when-exhausted.patch), Modules `da2899f32b4f`: На 1024 записях без истории 1024 → 0 проверок типа во втором проходе, заголовки всё ещё проверяются. [39389 результатов, 6/6](reports/wave166-storage-display-tail-filters.md).
+- [#0752 Markdown не закрывает потоковый блок по строке с неверным отступом или пробелом](ready/0752-extensions-reject-false-streaming-fence-close.patch), Extensions `6f23f0b9a586`: Буквальная последняя строка сохраняется, дочерний рендерер не запускается преждевременно. [68/68 и 834 кадра P4](reports/wave166-markdown-stream-fence.md).
+- [#0753 Поле ввода сохраняет три цвета вместо копии темы](ready/0753-desktop-capture-composer-colours-before-child-render.patch), Desktop `97b0cf76ef8d`: Сохраняет прежний момент считывания цвета даже если тема меняется внутри callback. [Вариант после #0683](diagnostics/wave166-composer-colors-after-0683.patch). [8224 совпадения и GPUI metadata](reports/wave166-desktop-composer-colors.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
