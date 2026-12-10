@@ -1,0 +1,12 @@
+# Markdown: consume reusable prose in document order after a leading edit
+
+Exact Proteus-desktop-extensions `ae71d632df28529516de7e886ac72f80bac494a1`; checked ready inventory through Dot `d04e271c5a3ba06a00efd047d62bf4042601156c`. This is the in-process Markdown render cache, not the plain-text autolink parser.
+
+Editing near the start invalidates a cached prefix, but most following prose still has the same ID and source. The fallback kept the old segments in a Vec, repeatedly searching from the beginning across old code widgets (which cannot match prose), then shifting all later slots on each removal. Convert the existing candidate vector to a deque. Drop leading non-prose candidates once and consume matches from the front without shifting the rest. Retain exact ID/source comparisons and the existing broader search for insertions or skipped IDs. This does not promise linear lookup for arbitrary rearrangements. Display order, code/embedded widgets and ownership of already mounted roots do not change.
+
+## Verification
+
+- Direct Rust 1.95.0 with original native SDK and Markdown parser, production and tests compiled at `-Dwarnings`. Stock **67/67**, patched **68/68**, stacked with #0584 **69/69**. New test edits the first paragraph and asserts that the other two retain their original widget allocations and the serialized root matches a cold render.
+- Instrumented native helper: edit the first paragraph in a synthetic document with 512 alternating prose/fence pairs. Old-segment candidate predicate calls **131,841 → 513**, plus 512 front removals of ineligible code segments after the patch. Element slots shifted by matched removals **262,656 → 0** (derived at the actual removal indices, not allocator statistics). 64 fences: **2,145 → 65** inspected and **4,160 → 0** shifted. Each resulting root equals independent full rendering.
+- Two original, uninstrumented protocol-4 processes, 138 frames across LF/CRLF, insertion, removal, new references, changed renderer registrations, plain-text transitions, two view IDs and 512-fence histories: output matched byte-for-byte, **845,950 bytes** (SHA256 `6d714fa9df5aa9067b938f5d2e1b2c43faeb7ae316423430efa87394fad1ad4f`). Same wire comparison passed stacked with #0584. No network, model, GUI, GPU, FPS or PSS measurement.
+- Forward/reverse `git apply --check --whitespace=error-all` on the pin passed. The same diff applies on top of the earlier plain-text patch without modification. No full Cargo/portable build.
