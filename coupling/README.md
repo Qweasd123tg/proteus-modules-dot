@@ -1391,6 +1391,15 @@
 - [#0794 Проверяем ярлык из самого Portable-архива](ready/0794-desktop-verify-relocated-menu-shortcut-in-portable-smoke.patch), Desktop `97b0cf76`: реальная установка и удаление ярлыка в отдельном XDG без запуска окна. [40/40 отдельно, 45/45 в проверенной серии](reports/wave173-desktop-relocated-menu-shortcut.md).
 - [#0795 Git-панель не переносит состояние Undo Commit между коммитами](ready/0795-extensions-bind-git-parent-status-to-matching-head.patch), Extensions `6f23f0b`: ответ журнала с другим или отсутствующим SHA не сохраняется под текущим HEAD. [82/82 Rust и 10 снимков в каждом варианте протокола](reports/wave173-extensions-git-matching-head.md).
 
+### Пачка #0796–#0801
+
+- [#0796 Решённый вопрос не держит очередь до таймаута](ready/0796-core-release-user-input-timer-with-settled-request.patch), Core `df14dcf`: таймер живёт внутри наблюдателя запроса и снимается при ответе или закрытии; очередь подтверждений не меняется. [7/7 целевых проверок, три сценария освобождения очереди](reports/wave174-core-user-input-timer.md).
+- [#0797 JSONL сверяет единственный чанк за один проход](ready/0797-modules-verify-single-chunk-journal-body-in-one-pass.patch), Modules `88752e1`: один расчёт SHA-256 на те же байты, оба размера и оба отпечатка по-прежнему проверяются; после #0650 берите [вариант для серии](diagnostics/wave174-single-chunk-after-0650.patch). [10/10 тестов, 19 совпадений с исходным путём](reports/wave174-modules-single-chunk-journal.md).
+- [#0798 Fake-модель собирает ответ одним конструктором](ready/0798-modules-unify-fake-tool-call-response-shape.patch), Modules `88752e1`: четыре одинаковых места сведены к одному; если уже применён #0688, берите [вариант для серии](diagnostics/wave174-fake-tool-call-after-0688.patch). [4 480 совпадений, 10/10 отдельно и 11/11 в серии](reports/wave174-modules-fake-tool-call-response.md).
+- [#0799 Карточка Codex не копирует очередь вопросов](ready/0799-desktop-capture-only-codex-question-ids-on-submit.patch), Desktop `97b0cf76`: кнопка хранит только исходные ID и читает свежие ответы при нажатии. [5 460 сравнений, 5/5 Rust до, после и в серии](reports/wave174-desktop-codex-question-ids.md).
+- [#0800 Ghostty перепроверяет восстановленный кэш](ready/0800-desktop-detect-restored-ghostty-cache-using-file-identity.patch), Desktop `97b0cf76`: метка кэша замечает замену или правку пакета с теми же размером и mtime, обычный тёплый путь не читает пакеты повторно. [54/54 отдельно, 58/58 в серии, настоящий Zig на локальных пакетах](reports/wave174-desktop-ghostty-cache-stamp.md).
+- [#0801 Инспектор Git не выдаёт ожидание за ошибку](ready/0801-extensions-show-git-commit-inspector-loading-not-error.patch), Extensions `6f23f0b`: при ожидании ответа показана загрузка, настоящий 404 остаётся ошибкой. [81/81 Rust и шесть запусков расширения с локальным HTTP](reports/wave174-extensions-git-inspector-loading.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

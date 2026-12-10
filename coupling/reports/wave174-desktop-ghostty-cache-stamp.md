@@ -1,0 +1,11 @@
+# W174 — Detect changed Ghostty packages after an ordinary cache restore
+
+Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`, deduplicated against Dot `8a6140c4572b6af7733f833ff44c0d827c832b8c`.
+
+**Problem.** The developer build preflight trusted its warm receipt when each remembered file still had the same length and modification timestamp. Restoring a different same-length normalized dependency archive while preserving mtime made the preparer report success without rechecking the pinned Zig package. We reproduced this with two valid, different gzip/tars, not corrupted archives.
+
+**Fix.** Include the inode and nanosecond status-change time in the existing file fingerprint. A clean hit still uses the same one stat per recorded path, no file-content scan and no Zig fetch. An old two-integer receipt misses once, takes the ordinary checked path, then becomes reusable. This is a local cache-change detector for the Linux build environment, not an immutable-content proof; metadata-only changes can conservatively cause an extra verification. The existing source/package pin comparison, lock and failure behavior are unchanged.
+
+**Verified using the real entry point and installed Zig 0.17.0**, offline with two local 162-byte synthetic archives containing different package text, the same length and identical mtime. A normal atomic replacement and an overwrite preserving the inode both returned success on the stock source after only `zig version`. Patched standalone and stacked detected both changes: `zig env` and real `zig fetch` returned the other package hash and the existing pin check rejected it. Restoring the correct archive passed and the following warm call again invoked only `version`. A two-field legacy receipt revalidated once, then hit. Base, standalone and stacked observations were also checked with an inert subprocess fixture. No outside downloads and no application build.
+
+**Suite.** `PYTHONPATH=scripts python3 -m unittest test_release_terminal_toolchain test_release_desktop_toolchain test_release_runner_selection`: base and standalone 54/54 each; 58/58 with #0555, #0647, the published #0697 variant for #0647 and #0750. Patched checkout passes diff whitespace and cached-index apply checks. The patch affects build tooling only; not measured as app RAM/FPS/startup.
