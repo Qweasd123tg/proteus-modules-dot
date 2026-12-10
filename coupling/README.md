@@ -998,6 +998,16 @@
 - [#0545 Подпись почти полного лимита](ready/0545-extensions-quota-show-almost-full-label.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: отличает уже начатый расход от ровно 100% остатка. [16 модульных и 9 процессных тестов, локальный stdio/HTTP](reports/wave131-extensions-quota-nearly-full-label.md). Расчёт не меняется.
 
 
+### Пачка #0546–#0551
+
+- [#0546 Индекс выбранных тегов](ready/0546-desktop-index-selected-tag-suggestions.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: подсказки не перечитывают весь набор выбранных тегов для каждого кандидата. [4 нативные проверки и 27 000 совпадений](reports/wave132-desktop-tag-suggestions-index.md).
+- [#0547 Разделители текста в потоке Pi](ready/0547-modules-pi-separate-visible-stream-parts.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: видимые части не склеиваются, результат совпадает с сохранённым текстом. [1 000 потоков и 20 нестриминговых контролей](reports/wave132-modules-pi-visible-stream-parts.md); не запрос к реальной модели.
+- [#0548 Ключ кэша сохранённого плана](ready/0548-extensions-plan-key-only-effective-arguments.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: не перечитывает план при изменении замещённых аргументов. [29 тестов и 38 совпавших кадров локального процесса](reports/wave132-extensions-plan-effective-arguments.md).
+- [#0549 Git-версия распакованного Desktop](ready/0549-desktop-dont-stamp-untracked-source-with-parent-commit.patch), Desktop на той же базе: не выдаёт коммит чужого родителя за версию исходников. [7 проверок Cargo и Git на мини-крейте](reports/wave132-desktop-build-source-metadata.md).
+- [#0550 Ошибка slash-команды](ready/0550-core-borrow-slash-command-error-output.patch), Core `c843285f2ecb83f71fc816ba6f5fc04bb5cfca85`: заимствует выход до форматирования ошибки, не делая лишнюю копию. [840 A/B и штатная нативная HTTP-проверка](reports/wave132-core-slash-command-error-output.md); исполнение команд не меняется.
+- [#0551 Обычные метки фактов JSONL](ready/0551-modules-jsonl-write-plain-memory-tags-once.patch), Modules на той же базе: пропускает повторный разбор уже типизированной записи с простыми метками. [9 нативных проверок с каждой стороны и 511 сравнений файлов/ошибок](reports/wave132-modules-jsonl-memory-plain-tags.md); сложные случаи остаются на прежнем пути.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
