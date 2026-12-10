@@ -1,0 +1,11 @@
+# Model: keep preview and live picker navigation with the current surface
+
+Target: Proteus-desktop-extensions `ae71d632df28529516de7e886ac72f80bac494a1`. Checked Dot through `dee7743f3ec5b362247a743ca746d9a4fa054ec3`; #0171 covers independent preview IDs and explicit close. This case does **not** receive close: SDK protocol 4 updates an existing view's surface before invoking render.
+
+The Model package retained a preview's synthetic Host, including its selected model, and a common “models list open” flag when the same view was reassigned. A demo left on its model list could open the live selector directly on the list, and vice versa; revisiting a former demo after a live badge/popup restored an obsolete test model. On rebind, release that view's synthetic Host and forget its previous navigation. Same-surface redraw and sibling views retain their existing selections. The real session config, model commands/permissions, SDK ABI and host routing are unchanged.
+
+- Native production and unit builds with Rust 1.95.0 / pinned SDK, warnings denied. Stock 27/27, patched 28/28; new regression alone against unchanged source fails (retained preview owner). Forward and reverse apply checks pass with whitespace errors rejected.
+- Real standalone package receiving protocol-4 stdin. **10** transition fixtures (five cases, grouped and legacy pickers) confirm the stale list becomes a fresh summary; an expired demo selection B/low returns to A/high, while the real badge stays on the actual session model. Repeated same-surface render, normal selection, back, close/open and independent live/preview siblings: **80 matched output frames byte-for-byte**. No session command or network request.
+- Isolated lifetime check: 64 rendered previews held 64 synthetic Hosts before. After reassigning 63 views to badges and the last to a popup, the baseline retains **64 → 64 → 64** configs; patched **64 → 1 → 0**. Compact JSON size of those configs is **56320 → 880 → 0 bytes** on patched code. This counts documents, not PSS or heap bytes. No GUI run or assertion that a specific shipping screen currently recycles these IDs.
+
+Patch SHA-256: `8df41ee3a01203971e265f33064bd4500e0ffe5bdc9cec5e47a480b8b008b8a7`. Normal package test: `cargo test --locked -p extension-model`.
