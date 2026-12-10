@@ -775,6 +775,16 @@
 - [#0416 Граф Mermaid](ready/0416-core-mermaid-dedup-edges-before-format.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: отбрасывает дубли рёбер до форматирования. [9/9 нативных проверок, 8/8 с #0160](reports/wave108-core-mermaid-dedup-edges.md). Меньше временных строк, но ключи коротких графов могут суммарно занимать больше байтов.
 
 
+### Пачка #0417–#0422
+
+- [#0417 Поиск настроек](ready/0417-desktop-settings-search-reuse-description-buffer.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: использует общий буфер описаний с прежней Unicode-обработкой. [50 626 совпавших результатов](reports/wave109-desktop-settings-search-buffer.md).
+- [#0418 Чтение вложений](ready/0418-modules-small-object-read-size-hint.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: заранее резервирует место для небольших файлов, не меняя проверки. [153/153 тестов и 24 одинаковых ответа](reports/wave109-modules-small-object-read.md).
+- [#0419 Portable smoke](ready/0419-desktop-reuse-portable-smoke-client.patch), Desktop на той же базе: локальная проверка использует один HTTP-клиент на запуск. [6/6 проверок и 7 одинаковых запросов](reports/wave109-desktop-reuse-smoke-client.md).
+- [#0420 Кэш Mermaid](ready/0420-extensions-mermaid-cache-count-evictions-once.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: суммирует размеры один раз перед несколькими вытеснениями, не меняя порядок и пределы. [13/13 тестов](reports/wave109-extensions-mermaid-cache-evictions.md).
+- [#0421 Запросы Anthropic](ready/0421-modules-anthropic-move-tool-schema.patch), Modules на той же базе: переносит схему инструмента, вместо того чтобы её копировать. [641 совпавший случай на каждом наборе](reports/wave109-modules-anthropic-move-tool-schema.md). Если уже наложены #0352 и #0410, используйте [вариант для серии](diagnostics/wave109-anthropic-schema/stacked-after-0352.patch) **вместо** обычного патча.
+- [#0422 CLI Core](ready/0422-core-repl-write-borrowed-answer-chunks.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: печатает заимствованные фрагменты ответа, сохраняя границы и паузы. [5/5 нативных тестов](reports/wave109-core-repl-borrowed-chunks.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
