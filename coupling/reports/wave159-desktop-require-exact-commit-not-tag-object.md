@@ -1,0 +1,13 @@
+# Desktop: distinguish the SHA of an annotated tag from a pinned commit
+
+Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`; checked Dot `15be734a698304e1d058e4fadb70f319b9f8fd4a`. Earlier #0365 checked the *spelling* of a full 40-lowercase-hex revision. An ordinary annotated tag, including a tag of a tag, also has a 40-hex object ID but is not the commit the checkout will use.
+
+**Effect:** Portable's pinned resolver and release `prepare` could report success with HEAD at a different SHA from `repositories.json`. The later release `check` already compares HEAD and detects this, so this was **not** evidence of an incorrectly published release. The error mattered for pinned local assembly and for CI checkout paths that `prepare` had declared ready before the later gate.
+
+**Fix:** use the Git object's actual type when resolving a pinned revision: fetch missing objects, then require a commit before detaching or publishing the staged checkout. Warm cached pinned resolution replaces one Git presence command with one type command. A freshly fetched pin requires one extra local Git check. Development resolution still allows refs that peel to commits; unpinned overrides and sibling checkouts are untouched. No remote, rollback or dirty-worktree checks were removed.
+
+**Evidence**
+- Regression reproduced on stock and passes after (0/1 → 1/1). CLI release/source targeted suites `python3 -m unittest test_release test_release_source_resolution test_release_source_record test_release_pin_report`: **42/42**, and **44/44** after Dot #0604, #0619, #0675. Existing tests cover exact historical/non-default pins, shallow checkouts, missing pins, previous source markers and local dirty inputs.
+- Independent A/B with real local Git repos and file URLs. Cartesian matrix of Portable pinned resolver / release prepare, new checkout / previously valid checkout at a different commit, ordinary annotated tag ID / nested annotated tag ID: **8/8 wrong object IDs accepted before, 0/8 after**. Each former success materialized the underlying commit instead of the declared SHA. After the patch, the existing HEAD stayed unchanged (warm), or no target checkout appeared (cold); rejected release preparation did not append CI environment entries. A fetch may still populate Git objects/FETCH_HEAD, which is expected.
+- All eight cases subsequently succeeded when given the actual commit ID. Unpinned developer resolution of an annotated tag also retained its former behavior. No external fetch, full build, packaging or remote publication was performed.
+- `git diff --check` and `git apply --cached --check ready.patch` passed. Patch SHA-256: `fad851551609401cedccc41b558124750c026120765b822a1114b7ab94b410f5`.

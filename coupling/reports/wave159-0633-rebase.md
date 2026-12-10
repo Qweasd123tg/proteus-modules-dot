@@ -1,0 +1,5 @@
+# Compatibility note for existing #0633 (not a new patch)
+
+On Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`, #0633 as originally published (SHA-256 `a944fb6b7deb5d186b21af50e4b263fc20335fb2c1d9f8ee8ea1f71995f72a89`) fails the **test context** hunk at old line 228 in popup/width.rs: upstream added a separate test for text and non-legend cell grids at that insertion point. The old hidden-caption issue is still present; it was not fixed by the upstream grid width change.
+
+`0633-rebased.patch` SHA-256 `b5f15f9e07dc3b13543a1a970e74c88da7be4ed65ecb21f8a5237b1196db96ee` contains the same #0633 behavior and test, adjusting context to preserve upstream code and its new test. Use this version **instead of** the original on that Desktop base. Do not count twice. Isolated index `git apply --cached --check --whitespace=error` and rustfmt passed. Exact production node width method with deterministic inert font metrics and a local widget fixture: stock 1/3, rebased 4/4. Includes the current grid-width arithmetic and mixed control slack, 24 caption cases and four short vs long hidden-caption pairs; this is not a real window or font measurement.

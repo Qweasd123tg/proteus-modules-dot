@@ -1250,6 +1250,17 @@
 - [#0706 OpenAI Responses меньше перечитывает ID при восстановлении финала](ready/0706-modules-read-responses-restoration-ids-once.patch), Modules `da2899f32b4f`: На синтетическом неполном финале 512+512 строк 370 → 119 мс только в функции сборки. [2401 комбинация и 288 трасс, 20/20 в стеке](reports/wave158-responses-finalization.md).
 - [#0707 Слишком большой индекс сессий не отправляется на хеширование](ready/0707-modules-check-catalog-envelope-budget-before-digest.patch), Modules `da2899f32b4f`: На границе 4 МиБ исключены лишнее хеширование и удвоение буфера; формат и штатные аллокации прежние. [14/14 отдельно и в стеке](reports/wave158-storage-index-over-budget.md).
 
+### Пачка #0708–#0713
+
+- [#0708 Usage перестаёт опрашивать после перехода последнего бейджа к настройкам](ready/0708-extensions-stop-usage-poll-after-static-rebind.patch), Extensions `6f23f0b9a586`: Последний подтверждённый итог сохраняется, соседний активный бейдж продолжает обновляться. [14/14 и реальные P4-сценарии](reports/wave159-extensions-stop-usage-poll-after-static-rebind.md).
+- [#0709 Копирование ответа Codex не удерживает чужую строку](ready/0709-desktop-release-non-answer-codex-copy-anchor.patch), Desktop `97b0cf76ef8d`: После закрытия истории посторонний текст освобождается, байты самого ответа проверяются как раньше. [77/77 и 18 сценариев](reports/wave159-desktop-release-non-answer-codex-copy-anchor.md).
+- [#0710 Закреплённая сборка требует SHA коммита, а не тега](ready/0710-desktop-require-exact-commit-not-tag-object.patch), Desktop `97b0cf76ef8d`: Восемь несовпадающих ревизий теперь отклоняются до переключения checkout. [42/42 и 44/44 в стеке](reports/wave159-desktop-require-exact-commit-not-tag-object.md).
+- [#0711 Хранилище отпускает дерево JSON до публикации кэша](ready/0711-modules-release-written-cache-before-publish.patch), Modules `da2899f32b4f`: На фикстуре из 4096 объектов этап удерживает на 3,61 МиБ меньше, проверки и формат прежние. [192 исхода, 16/16 отдельно, 18/18 в стеке](reports/wave159-modules-release-written-cache-before-publish.md).
+- [#0712 Настройки не ищут отсутствующий экспорт инструмента дважды](ready/0712-core-insert-missing-tool-with-one-map-lookup.patch), Core `7d39b05719c2`: На двух каталогах по 1024 разных имени 52771 → 26897 сравнений; диагностика совпадает. [4099 каталогов и 4/4 теста](reports/wave159-core-insert-missing-tool-with-one-map-lookup.md).
+- [#0713 OpenCode не проверяет повторно тип потокового события](ready/0713-modules-opencode-classify-stream-chunk-once.patch), Modules `da2899f32b4f`: Проверки фрагмента 4 → 2, завершения блока 5 → 1. [Вариант после #0613](diagnostics/wave159-opencode-stream-after-0613.patch). [3882 сценария совпали, 2/2 в стеке](reports/wave159-opencode-stream-kind.md).
+
+- Совместимость без прибавки к счётчику: [#0633 на Desktop `97b0cf76`](diagnostics/wave159-0633-on-97b0cf76.patch) применяется вместо старого варианта. [Проверки](reports/wave159-0633-rebase.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
