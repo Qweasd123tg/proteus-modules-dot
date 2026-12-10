@@ -958,6 +958,16 @@
 - [#0521 Ссылочные определения Markdown](ready/0521-extensions-copy-literal-markdown-reference-prefix.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: копирует неизменяемое начало строки целиком, остальное экранирует как прежде. [68 нативных тестов и 720 совпавших деревьев](reports/wave127-extensions-markdown-reference-prefix.md).
 
 
+### Пачка #0522–#0527
+
+- [#0522 Проверка Extensions с флагами Cargo](ready/0522-desktop-preserve-extension-conformance-with-relative-jobs.patch), Desktop `c7d1e8f25cb938d6b2b8dcf01446498ead173aa5`: `--jobs=default` и знаковые числа не пропускают дополнительный тест. [34 теста и проверка выбора с настоящим Cargo](reports/wave128-desktop-cargo-jobs-conformance.md), без запуска полного обмена Extensions.
+- [#0523 Последняя запись в кэше контекста](ready/0523-core-promote-hot-context-cache-entry.patch), Core `c9c2834229c548115a03c3abc55b3483a4ed6d70`: повторное чтение начинает с самой свежей записи; порядок LRU прежний. [5 штатных проверок и 16 384 совпавших состояния](reports/wave128-core-context-cache-hot-entry.md).
+- [#0524 Навыки дополнений Desktop](ready/0524-desktop-stream-addon-skills.patch), Desktop на той же базе: считает и ищет по итератору, не собирая список ссылок. [4 681 вход и 46 812 совпавших решений статуса](reports/wave128-desktop-stream-addon-skills.md), без GUI.
+- [#0525 Строки таблиц SDK](ready/0525-extensions-sdk-compact-table-strings.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: сокращает лишнюю ёмкость без безусловной копии; компактный результат прежний. [132 нативных теста и 270 совпавших JSON-значений](reports/wave128-extensions-sdk-table-strings.md).
+- [#0526 Сверка заголовка RecordStore](ready/0526-modules-recordstore-read-seal-without-heap.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: читает заголовок JSONL в фиксированный буфер и сохраняет побайтную сверку. [5 нативных тестов](reports/wave128-modules-recordstore-seal.md).
+- [#0527 Фаза сообщения с изображением](ready/0527-modules-preserve-assistant-phase-for-image-first.patch), Modules на той же базе: исходящий JSON сохраняет фазу, если изображение идёт первым. [162 запроса и 15/15 тестов изолированного кодировщика](reports/wave128-modules-responses-image-first-phase.md); часть вспомогательных типов из стенда, не полный новый Cargo и не запрос к провайдеру.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
