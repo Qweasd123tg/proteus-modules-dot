@@ -1473,6 +1473,15 @@
 - [#0847 Проверка лицензий сообщает о недоступных исходниках](ready/0847-desktop-fail-license-check-on-unreadable-source-tree.patch), Desktop `97b0cf76`: не признаёт проверенным каталог, который не удалось прочитать; исключения сохранены. [13/13 отдельно, 14/14 в серии на Python 3.12 и 3.13](reports/wave182-desktop-unreadable-license-tree.md).
 - [#0848 Git-панель сразу собирает нужные пути](ready/0848-extensions-select-git-section-paths-in-one-pass.patch), Extensions `6f23f0b`: чекбокс секции не хранит промежуточный список строк, действия и порядок прежние. [81/81 и 40 960 сравнений с локальными ответами](reports/wave182-extensions-git-section-paths.md).
 
+### Пачка #0849–#0854
+
+- [#0849 Core хэширует профиль без полного промежуточного JSON](ready/0849-core-stream-profile-json-fingerprint-into-digest.patch), Core `df14dcf`: тот же отпечаток при меньшем пике выделений; мелкие фрагменты в микротесте медленнее. [5/5 Rust, проверки байтов и ограничения памяти](reports/wave183-core-stream-profile-fingerprint.md).
+- [#0850 SQLite переиспользует запросы к памяти, не сохраняя их результаты](ready/0850-modules-cache-sqlite-memory-recall-statements.patch), Modules `88752e1`: два постоянных SQL-запроса готовятся один раз; новые данные видны сразу. [15/15 в четырёх конфигурациях, 30 выдач совпали](reports/wave183-modules-sqlite-recall-statements.md).
+- [#0851 Pi принимает уже вложенный текст файла](ready/0851-modules-accept-materialized-file-text-in-pi.patch), Modules `88752e1`: текст обрабатывается как обычное сообщение; путь не читается и не пересылается. [256 корректных случаев и 256 прежних отказов, 6/6 в серии](reports/wave183-modules-pi-materialized-file-text.md).
+- [#0852 Горячая клавиша ищет незакреплённую вкладку без сортировки панелей](ready/0852-desktop-find-unpinned-keyboard-close-target-in-place.patch), Desktop `97b0cf76`: сначала текущая панель, затем прежний порядок остальных; закреплённые не закрываются. [80/80, 4 480 сравнений](reports/wave183-desktop-keyboard-tab-close.md).
+- [#0853 Подготовка релиза обнаруживает локальные правки до обновления исходников](ready/0853-desktop-check-dirty-prepared-release-sources-before-fetch.patch), Desktop `97b0cf76`: все три кэша проверяются до обновления любого репозитория, игнорируемые файлы не мешают. [25/25 отдельно, 27/27 в серии, настоящий локальный Git](reports/wave183-desktop-release-source-preflight.md).
+- [#0854 SDK нумерует одинаковые названия без второй копии строк](ready/0854-extensions-number-duplicate-session-names-without-second-string-catalog.patch), Extensions `6f23f0b`: сохраняет номера вместо второго полного набора строк; логика коллизий не изменилась. [106/106 SDK, 256 побайтно совпавших списков](reports/wave183-extensions-duplicate-session-names.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

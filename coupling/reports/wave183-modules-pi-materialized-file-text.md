@@ -1,0 +1,9 @@
+# Pi: use already-materialized file text, without opening the file
+
+Modules 88752e1cf65040e5c4753a39fc2e8d2ee151ebba; checked against Dot 3aa144625380ff42f07b9fdf44445a02eb728862. Source SHA-256 a8dc207fb12615ee7e05a867a8ee2b258f9b9e24c9f6b3d787f695f48d8a3deb.
+
+The canonical FileRef has a path and an optional text body. The Pi bridge used to reject even a materialized body (“Unsupported Pi message part: FileRef”). The OpenCode JS bridge already projects that body as ordinary text while advertising no native file-input support. Pi now does the same for a string body, including an empty string. It does not forward the path, resolve it, or open it. A missing, null or non-string body still follows the existing error path. The Pi descriptor still reports supports_file_input=false. No changes to the portable format, permissions, or filesystem access.
+
+Node v24.22.3, exact public modelExport.invoke stream/describe plus direct projector. For each of four roles and sixteen before/after neighbor combinations (text, skipped opaque part, inline image, empty), compared four bodies (empty, ASCII, multiline Unicode and 8 KiB) with an equivalent ordinary Text block. Before: 0/256 accepted. After: 256/256 requests delivered exactly the same native layout as the Text control. In 256 missing/null/wrong-shaped cases the same error remained and no stub stream was called. All inputs remained unchanged. Additional checked-in projector/context tests: 3/3 on stock, 6/6 after #0531, #0534, #0547, #0577 (published after-0547 context), #0781, #0827 and #0833. Forward and reverse patch checks passed on both trees.
+
+Reproduction in the audit stand: bash run.sh ../modules ../dot. The external Pi runtime, normalization, stream, and proxy imports were inert local fixtures. No real providers, filesystem attachments, live workflows, GUI or network were exercised. This is a compatibility fix, not a speed or whole-application memory claim.
