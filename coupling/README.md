@@ -1057,6 +1057,17 @@
 - [#0580 Загрузка страницы при переходе в истории](ready/0580-desktop-stop-refetching-same-seek-page.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: при неполном ответе повторяет запрос только на изменившейся границе. [97 изолированных Rust-тестов и 360 сценариев, без окна](reports/wave137-desktop-seek-identical-history-page.md).
 - [#0581 Владение сессией во время запроса статистики](ready/0581-core-release-live-owner-before-session-usage-read.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: чтение ждёт только с выбранным хранилищем, не удерживает закрытый AppServer. [два нативных прогона трёх HTTP-адресов и два соседних теста; журнал без изменений](reports/wave137-core-session-usage-owner.md).
 
+### Пачка #0582–#0587
+
+- [#0582 Источник hook SDK в замере сборки Modules](ready/0582-desktop-record-hook-sdk-source-in-module-bench.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: записывает коммит Core, из которого взят SDK, не добавляя Core в сборку. [47 связанных тестов и два локальных Git-коммита с разным SDK](reports/wave138-desktop-modules-build-sdk-source.md).
+- [#0583 Превью многострочного поля](ready/0583-desktop-use-editor-rope-preview-metrics.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: берёт готовые метрики Rope и не строит строку, если превью не показывается. [12 изолированных Rust-тестов и 6 144 совпавших сравнений без окна](reports/wave138-desktop-editor-rope-preview.md).
+- [#0584 Поиск ссылок Markdown при CRLF](ready/0584-extensions-limit-crlf-markdown-autolink-scan.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: ограничивает распознавание ссылок областью вокруг URL вместо всего документа. [68 тестов, 2 646 сравнений диапазонов и 126 одинаковых ответов процесса](reports/wave138-extensions-markdown-crlf-link-scan.md).
+- [#0585 Путь к файлу вложения](ready/0585-modules-build-attachment-object-path-once.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: строит путь в одном буфере без повторов; проверки и операции с файлом прежние. [4 изолированных Rust-теста и 6 720 совпадений, чтение на временных файлах](reports/wave138-modules-attachment-path-buffer.md).
+- [#0586 Восстановление ответа Responses из потока](ready/0586-modules-stream-reconstructed-responses-items.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: обрабатывает недостающие записи по одной, сохраняя буферы для повторного восстановления. [19 изолированных Rust-тестов и 288 сравнений двух завершений, без сети](reports/wave138-modules-responses-lazy-reconstructed-items.md).
+- [#0587 Один ключ каталога при показе списка моделей](ready/0587-core-lookup-display-catalog-key-once.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: не пересчитывает составной ключ при промахе или устаревшей записи; выбор модели и discovery прежние. [25 штатных тестов и 9 случаев со счётчиком; совместим с #0565](reports/wave138-core-display-catalog-key-once.md).
+
+[Связка #0569 → #0580](reports/wave138-desktop-seek-disclosure-stack.md): после #0569 используйте вариант #0580 для серии вместо основного. 98 изолированных тестов, не полная сборка.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
