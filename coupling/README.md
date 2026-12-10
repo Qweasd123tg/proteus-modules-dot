@@ -883,6 +883,14 @@
 - [#0480 Просмотр analysis](ready/0480-core-analysis-drop-unshown-journal-payloads.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: освобождает невидимые записи после полной проверки журнала. [3 нативных теста и точный A/B](reports/wave119-core-analysis-unshown-journal.md), формат выдачи и ревизия прежние.
 
 
+### Пачка #0481–#0484
+
+- [#0481 Подсказки параметров инструментов](ready/0481-desktop-tool-tooltip-borrow-json-keys.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: заимствованные JSON-ключи, без временных строк для флагов. [6/6 изолированных тестов и 159 000 сравнений](reports/wave120-desktop-tool-tooltip.md).
+- [#0482 Каталог Codex](ready/0482-modules-codex-catalog-project-visibility.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: парсит обязательную строку видимости сразу в флаг. [1 204 сравнения и Rust-проверки](reports/wave120-codex-visibility.md); если уже наложен #0177, используйте [вариант для него](diagnostics/wave120-codex-visibility-after-0177.patch) **вместо** основного.
+- [#0483 Стенд Terminal](ready/0483-desktop-terminal-trace-write-on-change.patch), Desktop на той же базе: не перезаписывает неизменный промежуточный trace.json. [8/8 тестов, 102 → 3 записи трассы](reports/wave120-terminal-trace.md); не ускорение приложения.
+- [#0484 Дедупликация поиска для контекста](ready/0484-modules-context-pack-inline-search-bucket.patch), Modules на той же базе: хранит первый индекс без отдельного Vec, сохраняя точное сравнение при совпадении хешей. [43/43 и 48/48 на проверенном стеке, 600 сравнений](reports/wave120-context-search-bucket.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
