@@ -455,7 +455,7 @@
 
 - **#0321 Desktop**, точный `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: [проверка SDK берёт два бинарника из ответа Cargo](ready/0321-desktop-use-emitted-sdk-conformance-binaries.patch), не угадывает путь `target/debug`. Без требуемого результата или при неверном манифесте сценарий прекращается вместо запуска старого файла. Остались два вызова Cargo, исходный lock, флаг conformance и обязательный smoke. Штатные Python-тесты проверили конфигурации с target triple и неверным артефактом: 48/48 целевых; дополнительная сверка 71/71 на точном наборе скриптов. Реальный Cargo, smoke с воркерами и весь релиз не запускались. С #0147 наложение и откат проверены.
 - **#0320**: в заголовке diff исправлен только режим `scripts/test.py` на `100755`. Код, тестовые изменения и порядковый номер прежние. Строгое наложение и откат без предупреждений; 28/28 тестов сценария.
-- [Core: меню режимов после освобождения блокировки](candidates/core-format-behavior-choice-from-captured-modes.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`. Форматтер получает снимок определений и выбранный ID вместо живого профиля. Порядок чтения и сохранение прежние. Тест добавлен, не запускался.
+- Core: кандидат про освобождение блокировки меню режимов прошёл нативную проверку. Применяйте [готовый #0496](ready/0496-core-render-behavior-menu-after-config-unlock.patch), а не оба варианта.
 - [Desktop: повторный выбор уже выбранного режима](candidates/desktop-skip-noop-default-mode-invalidation.patch), `f4c129e9`. Не перерисовывает все настройки и не сбрасывает сообщение о сохранении. 398/436 → 436/436 синтетических сравнений; с #0297 оба порядка. Реальная смена режима проверяется как прежде.
 - [Desktop: визуальный ключ панели активности](candidates/desktop-activity-key-single-format.patch), `f4c129e9`. Один проход форматирования. 12 120 сравнений с побайтным совпадением, строгое наложение на чистую базу и после 96 патчей. Ключи свежести и подтверждения не меняются.
 - Кандидат SDK для готовых вариантов выбора проверен и перенесён в [#0462](ready/0462-extensions-sdk-metric-badge-move-owned-choices.patch). Старый файл вместе с ним не применять.
@@ -899,6 +899,16 @@
 - [#0488 Отпечатки резидентного хранилища](ready/0488-modules-compare-resident-fingerprint-without-string.patch), Modules на той же базе: два читателя сравнивают SHA-256 без временной строки. [153 теста на чистой базе и поверх проверенного стека #0479](reports/wave121-modules-resident-fingerprint.md), тот же самостоятельный патч.
 - [#0489 Подсчёт ходов в eval](ready/0489-core-eval-count-validated-turns.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: счётчики вместо второго дерева после полной валидации журнала. [2/2 штатных теста, 289 сравнений и 6 отказов](reports/wave121-core-eval-turns.md).
 - [#0490 Визуальные настройки SDK](ready/0490-extensions-sdk-move-visual-preferences-into-message.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: переносит готовую карту настроек в сообщение. [91/91 SDK и побайтное сравнение 240 кадров protocol-4 stdio](reports/wave121-extensions-sdk-visual-preferences.md).
+
+
+### Пачка #0491–#0496
+
+- [#0491 Геометрия скроллбара](ready/0491-desktop-scrollbar-reuse-resident-geometry.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: рост истории вне той же открытой страницы не перевыделяет буферы высот. [19 тестов, 4 096 сравнений](reports/wave122-desktop-scrollbar-geometry.md), также после #0399.
+- [#0492 Изображения Responses](ready/0492-modules-openai-share-inline-image-builder.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: общий построитель локальных вложений и изображений из результатов инструментов, URL строится в одном буфере. [5/5 штатных тестов, 1 152 сравнения и проверенный стек](reports/wave122-modules-openai-inline-image.md).
+- [#0493 Манифест для сравнения SVG](ready/0493-desktop-svg-stand-check-and-parse-same-manifest.patch), Desktop на той же базе: хеширует и разбирает одни байты. [15 целевых проверок и CLI-паритет на 34 синтетических записях](reports/wave122-desktop-svg-stand-manifest.md).
+- [#0494 Подсветка превью Files](ready/0494-extensions-files-preview-match-language-extension.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: больше не разбирает строковый список до определения языка. [56/56 штатных и 4 064 одинаковых превью](reports/wave122-extensions-files-preview-language.md).
+- [#0495 Выдача результатов инструментов](ready/0495-modules-display-tool-content-move-owned-payload.patch), Modules на той же базе: переносит компактные строки вместо временной копии в JSON. [1 620 сравнений и нативные stdio-проверки JSONL/SQLite](reports/wave122-modules-tool-content-reply.md).
+- [#0496 Меню режимов поведения](ready/0496-core-render-behavior-menu-after-config-unlock.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: строит меню после освобождения блокировки конфигурации, без изменений правил. [11 штатных тестов, 150 A/B-сценариев, HTTP-проверка](reports/wave122-core-behavior-menu-config-unlock.md).
 
 
 ### Перед интеграцией
