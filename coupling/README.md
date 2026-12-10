@@ -534,7 +534,7 @@
 - [Общая фикстура манифеста](reports/wave83-desktop-shared-catalog-manifest-conformance.md): обе правки прошли 69/69 штатных Python-тестов, строгое наложение и откат. Готовый Rust-пример разделяет исходную папку `demo` и установленную `catalog-demo`. Обе Python-проверки ещё пропускают неверное **установленное** имя папки; в проверке готового пакета также ещё проходит `4.0`. Это подтверждённые расхождения, не исправления.
 - [Core: пассивное чтение профиля не держит чат](candidates/core-profile-watch-observe-without-retaining-session.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: уже допущенное чтение всё ещё может завершиться после закрытия, но следующая проверка и публикация требуют живого владельца. 12 синтетических сравнений, строгое наложение и откат. [Границы и будущий Rust-тест](reports/wave83-profile-watch-lifetime.md).
 - [Desktop: недоступный источник каталога](candidates/desktop-distinguish-unknown-catalog-source-from-empty.patch), `f4c129e9`: не показывает «пусто», пока нужный источник не загрузился. 6/9 → 9/9 на модели, строгое наложение и откат.
-- [Desktop Launcher: пропустить неизменённые настройки](candidates/desktop-launcher-skip-unchanged-preferences.patch), `f4c129e9`: при повторном совпадении текущего агента и первой недавней папки нет двух копий объекта настроек; реальные изменения идут прежним путём. 98 301 + 16 сравнений модели, наложение также проверено после серии. Не замер запуска или ОЗУ.
+- Кандидат Launcher проверен на точной модели истории папок и опубликован как [#0477](ready/0477-desktop-launcher-skip-unchanged-preferences.patch). Старый файл вместе с ним не применять; реальное окно не проверялось.
 - Кандидат Extensions Git для неполного списка веток проверен и перенесён в [#0456](ready/0456-extensions-git-branch-inventory-truncated-display.patch); старый файл вместе с ним не применять.
 - [Modules DCP: не нормализовать первые настройки дважды](candidates/modules-dcp-normalize-first-binding-once.patch), `34051698018278e1601defaf248d81fecbdf92c1`: сохраняет проверку равенства настроек hook/tool и ответы. 3/3 Node-проверки с заглушкой, 364 сравнения ответов. Экспериментальный DCP полностью не запускался.
 
@@ -872,6 +872,15 @@
 - [#0473 Текст для компактации](ready/0473-modules-compactor-reuse-projected-user-text.patch), Modules на той же базе: локальная выборка не строит текст второй раз. [4 608 сравнений и 57/57 штатных тестов](reports/wave118-modules-compactor-projected-user-text.md).
 - [#0474 Обновление Files](ready/0474-extensions-files-refresh-while-git-pending.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: строки обновляются, пока ответ Git ожидается. [12 прогонов нативного процесса, 57/57 отдельно и 59/59 в серии](reports/wave118-extensions-files-refresh-while-git.md). Это проверенная замена прежнего кандидата, не второй патч.
 - [#0475 Текстовая карта топологии](ready/0475-core-topology-map-bound-module-scans.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: ищет модули в пределах отсортированной группы. [9/9 нативных проверок отдельно, 11/11 в серии](reports/wave118-core-topology-map-module-scans.md). После #0241/#0289 используйте [адаптацию](diagnostics/wave118-topology-map/after-0241-and-0289.patch) **вместо** основного патча.
+
+
+### Пачка #0476–#0480
+
+- [#0476 Поиск бейджа при перетаскивании](ready/0476-desktop-drag-use-borrowed-badge-lookup.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: ищет в существующем каталоге без двух временных списков. [50 000 сравнений поиска и 5 000 списков](reports/wave119-desktop-borrowed-badge-lookup.md).
+- [#0477 Восстановление Launcher](ready/0477-desktop-launcher-skip-unchanged-preferences.patch), Desktop на той же базе: пропускает копирование настроек при неизменном выборе. [98 325 сравнений и 4/4 изолированных Rust-проверок](reports/wave119-desktop-launcher-unchanged-preferences.md), GUI не запускался.
+- [#0478 Видимый текст Anthropic](ready/0478-modules-anthropic-reuse-display-sanitize-buffer.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: переиспользует буфер при тех же проходах и правилах очистки. [29/29 тестов и 5 134 сравнения](reports/wave119-modules-anthropic-display-buffer.md).
+- [#0479 SQLite close](ready/0479-modules-defer-sqlite-cache-rebind-copy.patch), Modules на той же базе: копирует сводку только когда после закрытия нужен обновлённый индекс. [153/153 тестов и оба сценария SQLite](reports/wave119-modules-sqlite-rebind-copy.md); для уже наложенного стека используйте [адаптированный вариант](diagnostics/wave119-sqlite-rebind/over-previous-stack.patch) **вместо** основного.
+- [#0480 Просмотр analysis](ready/0480-core-analysis-drop-unshown-journal-payloads.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: освобождает невидимые записи после полной проверки журнала. [3 нативных теста и точный A/B](reports/wave119-core-analysis-unshown-journal.md), формат выдачи и ревизия прежние.
 
 
 ### Перед интеграцией
