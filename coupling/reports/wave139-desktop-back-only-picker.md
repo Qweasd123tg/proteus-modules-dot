@@ -1,0 +1,9 @@
+# Desktop: show Back in a compact untitled picker
+
+Applies to `Proteus-harness/Proteus-desktop@14b8c88787dfa804b3173440926ede92b866e7eb`. Compared against ready patches in Dot `architecture/reduce-coupling@5f9c1d41342004909a92a31045da9f2aaa7dea84`. Separate from search, option identity, header-width and popup-navigation policies.
+
+The declarative Picker already accepts an optional Back action independently of the optional title and search switch. The field preparation code binds that action, but the renderer did not mount the header at all when search was off and no title was supplied. On such a nested page an extension could provide Back correctly and the user would see no button. The header now mounts whenever it has *any* content: search, a title, or Back. The existing callback is used; removing the action removes the button. No placeholders, labels, action routing, focus rules or wire fields change. This does not claim the configuration occurs in a particular bundled plugin.
+
+Direct Rust 1.100.1 check: exact picker module, genuine prebuilt GPUI/GPUI Kit test window, entity updates, list, input, Button and synthesized pointer input. Outside picker.rs the harness substitutes the host decoration, preference, search and selection helpers; no OS window, extension process, full Desktop build, or frame metric. The only baseline differences were the test and the identical debug selector for observation. Baseline **4/5** (compact Back absent); candidate **5/5**. The new regression renders a compact untitled picker, locates Back by its debug bounds, clicks its center, confirms one callback, then removes the action and confirms the button disappears. Existing selection, row and Unicode search checks pass. Rustfmt, git diff --check and git apply --cached --check against the target index passed.
+
+Patch SHA-256: `f49fcddb6e73eb8a31693368f6e20e2fe63fb13721c9e79c40bd18bdafab3158`.

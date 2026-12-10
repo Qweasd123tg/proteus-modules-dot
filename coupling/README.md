@@ -1068,6 +1068,15 @@
 
 [Связка #0569 → #0580](reports/wave138-desktop-seek-disclosure-stack.md): после #0569 используйте вариант #0580 для серии вместо основного. 98 изолированных тестов, не полная сборка.
 
+### Пачка #0588–#0593
+
+- [#0588 UUID при открытии сессии только для чтения](ready/0588-modules-skip-unused-generation-on-readonly-session-open.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: не генерирует UUID, который не записывается; создание поколения для записи оставлено. [5 изолированных Rust-тестов на двух бекендах, 64 сессии на стенде](reports/wave139-modules-readonly-session-generation.md).
+- [#0589 Обрыв служебного блока Anthropic](ready/0589-modules-hide-incomplete-anthropic-dsml-suffix.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: скрывает незавершённый служебный хвост и сохраняет обычные символы вне блока. [30 изолированных Rust-тестов и 12 292 сравнения без провайдера](reports/wave139-modules-anthropic-dsml-suffix.md).
+- [#0590 Подсчёт размеров Portable](ready/0590-desktop-inventory-portable-with-one-stat.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: один запрос метаданных на файл вместо трёх; итоговый состав и ссылки прежние. [3 штатных теста, 5 вместе с #0574 и #0582, 4 096 файлов на стенде](reports/wave139-desktop-portable-inventory-one-stat.md).
+- [#0591 Кнопка «Назад» у компактного списка расширения](ready/0591-desktop-show-back-only-picker-header.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: отображается без заголовка и поля поиска, отправляет прежнее действие. [5 изолированных тестов GPUI, включая один callback от клика, без системного окна](reports/wave139-desktop-back-only-picker.md).
+- [#0592 Опрос Quota на статической странице настроек](ready/0592-extensions-stop-quota-tick-on-static-settings.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: незавершённый запрос не запускает повторные кадры после закрытия последнего попапа, живые отчёты обновляются. [16 модульных и 10 процессных тестов; 13 → 0 кадров при одном и том же GET](reports/wave139-extensions-quota-settings-idle.md).
+- [#0593 Обход файлов рабочего каталога вне Git](ready/0593-core-reuse-filename-in-nongit-workspace-walk.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: использует уже полученное имя вместо его копии, сохраняет порядок и границу обхода. [9 штатных тестов и 6 сравнений на реальных временных деревьях, включая 50 001 файл](reports/wave139-core-nongit-workspace-filename.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
