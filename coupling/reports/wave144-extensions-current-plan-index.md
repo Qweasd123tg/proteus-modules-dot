@@ -1,0 +1,13 @@
+# Plan: share the latest current-turn tool position across mounted views
+
+Base Proteus-desktop-extensions `ae71d632df28529516de7e886ac72f80bac494a1`; ready inventory checked at Dot `a5ba423d127fce4d1b944da614b84cca0db34ace`. Applies standalone and stacked with #0548. Only the Plan package changes.
+
+In current-turn mode, the badge and each popup independently walked backward through the same resident entries to find an eligible plan update, even for repeated explicit renders of an unchanged chat and even when there was no plan. A session-local cache now stores only the optional **index** (including confirmed misses) together with the SDK event epoch and running-state flag. Rendering still borrows the selected tool directly from current entries; the cache owns no ID, text, tool result or authoritative plan. Snapshots and entry/state updates advance the SDK epoch, and a session change clears the lookup. The scan still stops at the latest user entry and only accepts a running draft while execution is active. The separate whole-chat/HTTP mode does not consult this cache.
+
+## Evidence
+
+- Native direct Rust 1.95.0 with original SDK, production and test targets at `-Dwarnings`: stock **28/28**, patched **29/29**, and **30/30** after #0548. New test covers running/done eligibility, same-length replacement and invalidation of a cached miss.
+- Genuine unmodified protocol-4 host and native Plan executables: 32 independent badge/popup mounts on the same unchanged input; 4096 unrelated rows after a candidate. Instrumenting just the visited-row predicate in separate binaries: **131,104 → 4,097** on a hit; **131,136 → 4,098** on a miss. No new memory proportional to transcript size. One view on a changed input still pays for its normal scan.
+- Ordered mutations and session routing: a running draft, idle fallback, same-length entry replacement, insertion of a new user boundary, adding a plan after that boundary, settlement, two different chat sessions, clearing/repopulating previously nonempty sessions. **47** frames; the fixture explicitly checks the expected titles/empty panels. Combined with the two 32-frame cases, all **111 frames / 23,922 bytes** matched stock byte-for-byte, including after #0548.
+- Test of unchanged whole-chat mode using a read-only loopback API: 38 identical frames. Standalone old and new each made 37 GETs; with #0548 the fixture made five, retaining that earlier patch's independent behavior.
+- Forward and reverse `git apply --check --whitespace=error-all` pass at the pin. The numbers count rows visited inside this extension; no live model, Desktop, GPU/FPS, PSS or full workspace measurements.
