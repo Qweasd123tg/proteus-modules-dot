@@ -1,0 +1,11 @@
+# W208 Modules: context builders take a task, not an RPC envelope
+
+Verified Modules main da7b5949fea15e1ce89d961e13f71bfa892040e7; Dot checked through 299831dd87e637d9dfd13e859a256fc3d7a2d691. In the simple, repo-aware and Codex context builders, the SDK boundary still deserializes the entire input, including mandatory execution attribution and config. The boundary now gives each builder the owned AgentTask + its decoded profile config instead of passing a mutable wire envelope with the config replaced by null. Retrieval gets the task; six workspace projections (project instructions, manifest, environment, Git status/diff and file tree) get only cwd and their relevant settings. Host callbacks and execution attribution remain owned by the SDK/host. No public schema, data format, permission or sandbox change. No claim of faster execution or lower PSS; this removes a structural dependency, and shortens internal test fixtures without deleting tests.
+
+48 stock tests + 2 focused tests = 50/50 in each of 4 native Rust builds: clean, candidate, #0919 only, #0919+candidate. The three actual build_json entrypoints on 384 fixtures produced byte-identical bundles and callback requests/errors (191,370 bytes; SHA256 a0fbca3c713eb697a22384c947192d95c8798f691af60b80fdaa0c4f1ec77385). 12 invalid envelope/attribution/task/config fixtures returned identical errors without invoking the host (SHA256 c67e34b1a0525c2a4b93b5791104e9dcdd3b4675484016635ac0facd8ef2419a). The original allocation identity test still shows the first retained task chunk owns the original text buffer. Exact context crate sources linked with cached compatible contracts, real directories and local Git in the stock tests, inert host for provider callbacks; no live model, worker or Desktop. Forward/reverse apply and rustfmt verified.
+
+Apply exactly one variant:
+- ready.patch, stock da7b5949: SHA256 baefb3a367834a410bfd8c9d137b88949771084bba905f95da53936873760521.
+- after-0919.patch, when #0919 already applied: SHA256 3096043daac47429f90da53d0d81cc06fdecef0b155524c197a8982b85ee4b96. This preserves the existing single use-case attribution for search and is not another patch.
+
+Reproduce: bash run.sh. cases.rs and verified.log included. No upstream write.

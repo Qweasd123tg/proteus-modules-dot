@@ -41,3 +41,8 @@
 ## Проверенная связка: кэш Codex
 
 Для Modules `da7b5949`: **#0879 → [вариант #0982 после #0879](diagnostics/w207-codex-metadata-after-0879.patch)**. Не добавляйте основной #0982 поверх варианта. Каталог освобождает просроченную запись до запроса, квота сохраняет прежнее правило. [Проверки ошибки, отмены и параллельного чтения](reports/w207-codex-metadata-stack.md).
+
+## Проверенные сочетания: Context Pack и Mode
+
+- Для Modules `da7b5949` поверх #0919 использовать [вариант #1000](diagnostics/w208-context-task-after-0919.patch) вместо основного патча. [Проверки построителей контекста](reports/w208-modules-narrow-context-builder-input-to-task.md).
+- Для Extensions `35aa975a` поверх #0931 использовать [вариант #1003](diagnostics/w208-mode-selector-after-0931.patch), а не основной #1003. Допустимые значения по-прежнему проверяет объявленный контрол. [Проверки селектора Mode](reports/w208-extensions-own-mode-action-description.md).
