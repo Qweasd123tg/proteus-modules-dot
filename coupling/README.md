@@ -1214,6 +1214,15 @@
 - [#0682 OpenAI разбирает два вида поиска без временного дерева](ready/0682-modules-openai-parse-hosted-search-types-directly.patch), Modules `da2899f32b4f`: Аллокации для обоих видов 2 → 1, порядок и диагностика не меняются. [14025 профилей и 14/14 тестов в двух режимах](reports/wave154-openai-search-types.md).
 - [#0683 Короткий сохранённый чат тоже помечается как предварительный](ready/0683-desktop-label-complete-saved-chat-preview.patch), Desktop `14b8c88787df`: Подпись зависит от источника истории, а не от наличия более старой страницы. [107/107, 512 состояний и два локальных HTTP-прогона](reports/wave154-desktop-saved-preview.md).
 
+### Пачка #0684–#0689
+
+- [#0684 SDK не копирует ID уже активного окна](ready/0684-extensions-reuse-active-window-routing.patch), Extensions `ae71d632df28`: Три обработчика используют общий маршрут, 4096 → 0 выделений на повторной адресации. [106/106, 18 stdio-трасс и 711 одинаковых кадров](reports/wave155-sdk-active-window.md).
+- [#0685 Старый крестик не закрывает новое уведомление](ready/0685-desktop-close-only-the-rendered-chat-notice.patch), Desktop `14b8c88787df`: Закрытие сверяет номер показанного уведомления, а не только тип. [9330 синтетических проверок, 3/3 теста и проверка типов GPUI](reports/wave155-desktop-notice-close.md).
+- [#0686 Portable проверяет основные файлы лицензий по одному правилу](ready/0686-desktop-unify-portable-core-license-checks.patch), Desktop `14b8c88787df`: Сборка, повторная упаковка и smoke используют один набор имён; явная замена Core по-прежнему восстанавливает комплект. [95/95 отдельно, 98/98 в стеке](reports/wave155-portable-license-checks.md).
+- [#0687 Индекс снимков и очередь вытеснения используют один ключ](ready/0687-modules-share-snapshot-index-keys-with-eviction-queue.patch), Modules `da2899f32b4f`: 64 → 32 выделения на 32 открытиях. [Вариант поверх #0598](diagnostics/wave155-snapshot-key-after-0598.patch). [43008 совпадений, 4/4 отдельно и в стеке](reports/wave155-storage-snapshot-key.md).
+- [#0688 Локальная Fake-модель не разбирает один текст повторно](ready/0688-modules-fake-borrow-tool-arguments-and-trim-once.patch), Modules `da2899f32b4f`: Одна обрезка пробелов для распознавания вместо четырёх, исходный текст ответа прежний. [4480 одинаковых последовательностей, 10/10 тестов](reports/wave155-fake-borrowed-arguments.md).
+- [#0689 Карточка инструмента не сериализует короткие строки дважды](ready/0689-core-skip-redundant-short-tool-preview-json.patch), Core `7d39b05719c2`: Промежуточный JSON не нужен, когда строка гарантированно влезает даже с экранированием; для 128 ASCII-байт 4 → 1 выделение. [31921 сравнение и 50/50 проверок](reports/wave155-core-tool-card-preview.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

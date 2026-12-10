@@ -1,0 +1,11 @@
+# Close the notice the user saw, not its replacement
+
+Desktop base `14b8c88787dfa804b3173440926ede92b866e7eb`; Dot dedup `5a679ba2d46b2570c94195b01e2b283c5bca9be4`. Patch `desktop-close-only-the-rendered-chat-notice.patch`, SHA-256 `e003a8b47b7fdc3f3c682b0beecf26830634eb205f24d121117c59e24eedc2e6`. Applies to the exact pinned index with `git apply --cached --check --whitespace=error`.
+
+**Issue.** The chat close button captured only the notice kind. If a newer error replaced the old one before the retained listener was invoked, the old button dismissed the new error. The same applied to informational notices (including their hide timer) and delayed cancellation banners. Two cancellation banners can even have identical text for different runs.
+
+**Change.** The close callback now carries the sequence already used to distinguish rendered notices. It dismisses only a matching notice in that slot: activity in a different slot does not invalidate a valid close. The render and dismiss paths share the slot lookup. No new protocol, stored state, timer, or change to run cancellation. The in-tree regression replaces an error, adds an unrelated info row, then verifies both the stale and current close.
+
+**Verification (Rust 1.100.1).** One small native differential test retained the exact old/new listener closures and exercised them against the original message/clear/dismiss methods with a counting notification context and inert timer handles. Enumerated replacements and clears in all three kinds up to four transitions, then clicked the retained callback twice: 9,330 observations. Stock lost the expected row in 1,821 observations; the info-timer presence differed in 607, and redraw count in 2,769 (overlapping counts). Patched: zero mismatches, with unrelated rows and cancellation ownership preserved. This is synthetic event ordering, not an estimate of real-world incidence.
+
+The complete updated notice module and all three in-tree tests also type-checked against the real GPUI, Button, Context::listener and contract crates (`rustc --test --emit=metadata`, small app/style facade). Those three GUI tests were not executed; no live window, timer scheduling, display, or FPS measurements were claimed.
