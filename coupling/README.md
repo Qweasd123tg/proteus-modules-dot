@@ -1019,6 +1019,17 @@
 
 [Сверка предыдущих 47 патчей](reports/wave133-apply-preflight-547.md): 44 накладываются на проверенные main, трём Modules нужен перенос на текущую базу. Это проверка наложения, не сборка.
 
+### Пачка #0558–#0563
+
+- [#0558 Одна проверка при склейке потоковых событий](ready/0558-desktop-validate-stream-append-once.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: проверяет совместимость пары только один раз, не поглощая разделители. [4 изолированных Rust-теста, 16 116 коротких и 2 550 граничных сравнений](reports/wave134-desktop-stream-append-once.md).
+- [#0559 Описание модели OpenCode](ready/0559-modules-opencode-describe-without-execution-settings.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: не собирает исполнительные настройки ради списка возможностей. [3 штатных Node-теста и 150 сравнений; SDK стенда, без сети](reports/wave134-modules-opencode-describe-settings.md).
+- [#0560 Версии зависимостей vendor-тестов](ready/0560-desktop-refresh-vendor-tests-from-client-lock.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: подхватывает изменения Cargo.lock приложения, сохраняя тестовый граф на обычном повторном запуске. [7 тестов, обновление и откат с настоящим Cargo офлайн](reports/wave134-desktop-vendor-test-lock.md).
+- [#0561 Жизненный цикл отчёта Usage](ready/0561-extensions-release-idle-usage-snapshot.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: последний закрытый отчёт освобождает снимок и останавливает таймер; открытые отчёты обновляются. [11 нативных тестов и отдельная проверка stdio/HTTP](reports/wave134-extensions-idle-usage-snapshot.md).
+- [#0562 Чтение плана Core](ready/0562-core-borrow-published-inspect-plan.patch), Core `c843285f2ecb83f71fc816ba6f5fc04bb5cfca85`: сериализует опубликованный план без полного клона и вне блокировки. [2 HTTP-теста до и после и 72 изолированных случая; байты ответа совпали](reports/wave134-core-inspect-plan-borrow.md).
+- [#0563 Отмена поиска кандидатов сессий](ready/0563-modules-cancel-cold-candidate-discovery.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: передаёт отмену воркера в обход каталога и не выдаёт частичный список как успех. [3 нативных изолированных теста с каждой стороны, JSONL и SQLite; без RPC](reports/wave134-modules-cancel-cold-candidates.md).
+
+[Сверка всех 553 предыдущих патчей](reports/wave134-apply-all-553.md): 50 накладываются вперёд, 357 только обратно, 146 требуют разбора. Наложение проверено без сборки.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
