@@ -1,0 +1,138 @@
+diff --git a/crates/proteus-core/src/app_server/http/sse.rs b/crates/proteus-core/src/app_server/http/sse.rs
+index f9019cbc56581cf4028165c245d0c3c65d884009..a35e21dd0b48242a5444394f414f4e2988caf020 100644
+--- a/crates/proteus-core/src/app_server/http/sse.rs
++++ b/crates/proteus-core/src/app_server/http/sse.rs
+@@ -74,7 +74,7 @@ pub(super) async fn sse_response(
+                 event = activity_events.recv() => {
+                     match event {
+                         Ok(event) => {
+-                            let bytes = encode_sse_event(&event);
++                            let bytes = event.sse_frame(encode_sse_event);
+                             drop(event);
+                             yield Ok(Frame::data(bytes));
+                         }
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index c08b528666e1f893b55d24dac664a2f900ec27f2..be63628e91b978eaf40d07618163363b63ce4182 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -2,10 +2,11 @@ use std::{
+     borrow::Cow,
+     collections::{HashMap, HashSet},
+     path::{Path, PathBuf},
+-    sync::{Arc, Mutex as StdMutex},
++    sync::{Arc, Mutex as StdMutex, OnceLock},
+     time::Duration,
+ };
+ 
++use bytes::Bytes;
+ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
+ 
+ use crate::{core::AppConfig, path_gates::PathGates};
+@@ -31,7 +32,7 @@ pub(super) struct HttpAppState {
+     // Owners/waiters keep gates alive; the registry keeps only weak references.
+     session_lifecycle: Arc<StdMutex<PathGates>>,
+     pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
+-    activity_events: broadcast::Sender<Arc<AppServerEvent>>,
++    activity_events: broadcast::Sender<Arc<PublishedActivity>>,
+     watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
+     pub(super) shutdown: broadcast::Sender<()>,
+     pub(super) security: HttpSecurity,
+@@ -92,7 +93,7 @@ impl HttpAppState {
+         state
+     }
+ 
+-    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<AppServerEvent>> {
++    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<PublishedActivity>> {
+         self.activity_events.subscribe()
+     }
+ 
+@@ -294,15 +295,31 @@ async fn read_session_activity(server: &AppServerHandle) -> AppSessionActivity {
+         .await
+ }
+ 
++/// One publication is shared by all SSE subscriptions. It needs no wire
++/// buffer unless a receiver actually polls it.
++pub(super) struct PublishedActivity {
++    event: AppServerEvent,
++    frame: OnceLock<Bytes>,
++}
++
++impl PublishedActivity {
++    pub(super) fn sse_frame(&self, encode: impl FnOnce(&AppServerEvent) -> Bytes) -> Bytes {
++        self.frame.get_or_init(|| encode(&self.event)).clone()
++    }
++}
++
+ async fn publish_activity(
+-    activity_events: &broadcast::Sender<Arc<AppServerEvent>>,
++    activity_events: &broadcast::Sender<Arc<PublishedActivity>>,
+     server: &AppServerHandle,
+     session_dir: PathBuf,
+ ) {
+     let activity = read_session_activity(server).await;
+-    let _ = activity_events.send(Arc::new(AppServerEvent::SessionActivityUpdated {
+-        session_dir,
+-        activity,
++    let _ = activity_events.send(Arc::new(PublishedActivity {
++        event: AppServerEvent::SessionActivityUpdated {
++            session_dir,
++            activity,
++        },
++        frame: OnceLock::new(),
+     }));
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/http/tests/sse.rs b/crates/proteus-core/src/app_server/http/tests/sse.rs
+index 0c8f92684af919528912120ff57a3ea8497da6fe..c24ab7d040f31f4f4efda3487e073e6e075bbb80 100644
+--- a/crates/proteus-core/src/app_server/http/tests/sse.rs
++++ b/crates/proteus-core/src/app_server/http/tests/sse.rs
+@@ -29,22 +29,35 @@ fn sse_output_wraps_protocol_output_as_json_data() {
+ #[tokio::test]
+ async fn activity_subscribers_share_the_same_event_bytes() {
+     let (state, server, _root) = test_state().await;
+-    let mut first = state.subscribe_activity();
+-    let mut second = state.subscribe_activity();
++    let mut receivers: Vec<_> = (0..8).map(|_| state.subscribe_activity()).collect();
+     state.emit_session_activity_for_server(&server).await;
+-    let first = first.try_recv().unwrap();
+-    let second = second.try_recv().unwrap();
+-    assert!(std::sync::Arc::ptr_eq(&first, &second));
+-    assert!(
+-        matches!(&*first, AppServerEvent::SessionActivityUpdated { session_dir, .. }
+-        if Some(session_dir) == server.session_dir_path().as_ref())
+-    );
+-    assert_eq!(
+-        super::super::sse::encode_sse_event(&first),
+-        encode_sse_output(&StdioOutput::Event {
+-            event: Box::new((*second).clone()),
++    let encodes = std::cell::Cell::new(0);
++    let encode = |event: &AppServerEvent| {
++        encodes.set(encodes.get() + 1);
++        super::super::sse::encode_sse_event(event)
++    };
++    let frames: Vec<_> = receivers
++        .iter_mut()
++        .map(|receiver| receiver.try_recv().unwrap().sse_frame(encode))
++        .collect();
++    let expected = encode_sse_output(&StdioOutput::Event {
++        event: Box::new(AppServerEvent::SessionActivityUpdated {
++            session_dir: server.session_dir_path().unwrap(),
++            activity: state.activity_for_server(&server).await,
+         }),
+-    );
++    });
++    assert_eq!(encodes.get(), 1);
++    for frame in &frames {
++        assert_eq!(frame, &expected);
++        assert_eq!(frame.as_ptr(), frames[0].as_ptr());
++    }
++
++    // Cache only this publication, not later events on the same channel.
++    state.emit_session_activity_for_server(&server).await;
++    let next = receivers[0].try_recv().unwrap().sse_frame(encode);
++    assert_eq!(encodes.get(), 2);
++    assert_eq!(next, expected);
++    assert_ne!(next.as_ptr(), frames[0].as_ptr());
+     server.shutdown().await;
+ }
+ 

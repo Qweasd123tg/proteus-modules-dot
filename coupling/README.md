@@ -805,6 +805,16 @@
 - [#0434 Одиночная оценка контекста](ready/0434-core-context-single-estimate-no-history-index.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: одна оценка не требует строить индекс истории; несколько работают как прежде. [14/14 нативных проверок](reports/wave111-core-context-single-estimate.md).
 
 
+### Пачка #0435–#0440
+
+- [#0435 Подпись инструмента](ready/0435-desktop-tool-headline-skip-hidden-long-line.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: не читает скрытый хвост, когда видимый префикс уже определён. [32 040 сравнений, совместимость с #0213 и #0429](reports/wave112-desktop-tool-headline.md).
+- [#0436 Карта вложений истории](ready/0436-modules-share-display-snapshot-blob-inventory.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: передаёт уже собранную карту после записи каталога, не клонируя её. [153/153 штатных тестов отдельно и в серии](reports/wave112-modules-display-snapshot-inventory.md); [вариант для #0363/#0370/#0385/#0388/#0394](diagnostics/wave112-display-snapshot/over-0363-0370-0385-0388-0394.patch) применяется **вместо** основного.
+- [#0437 Проверка диагностического снимка](ready/0437-desktop-stream-native-copy-receipt.patch), Desktop на той же базе: сравнивает файл и считает SHA-256 блоками, не загружая целиком. [Три целевые проверки, синтетические отчёты совпали](reports/wave112-desktop-native-copy-receipt.md).
+- [#0438 Строка Files](ready/0438-extensions-files-row-exact-absolute-path.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: собирает готовый путь за одно выделение. [1 100 сравнений, 56/56 отдельно и 58/58 в серии](reports/wave112-extensions-files-row-path.md).
+- [#0439 Метаданные Responses](ready/0439-modules-responses-build-final-metadata-map.patch), Modules на той же базе: объединяет профиль и запрос сразу в итоговый JSON. [647 совпавших случаев](reports/wave112-modules-responses-metadata.md); за #0347/#0392 используйте [вариант для серии](diagnostics/wave112-responses-metadata/stacked-after-0347-0392.patch) **вместо** основного.
+- [#0440 События активности SSE](ready/0440-core-sse-share-session-activity-frame.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: читатели одной публикации делят её сериализованный буфер. [5/5 нативных тестов](reports/wave112-core-sse-share-activity-frame.md); JSON создаётся только при чтении.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

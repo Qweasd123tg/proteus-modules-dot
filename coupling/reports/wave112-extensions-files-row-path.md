@@ -1,0 +1,19 @@
+# Files: assemble the row's absolute display path in one allocation
+
+**Production source:** [Extensions 9b9334bd](https://github.com/Proteus-harness/Proteus-desktop-extensions/commit/9b9334bd89178befdd56abb57e3757fe5f511477), exact Files `src` tree `5aeab7662cccf5792be240a4e6ab1e7d772bb261` (nine individually fetched and hash-verified source files). Only `packages/files/src/paths.rs`, Git blob `5c2825ff69157dc6a0e0dc67becac1cb204e291c` → `7f50ee44b61e89002d110c922b313c1f829fb290`. Checked against [Dot 0a299512](https://github.com/Qweasd123tg/proteus-modules-dot/commit/0a299512fb1fbd53cf71ddf2b8c8b56a3e67740c). #0125's preview-language suffix handling is already present in the exact baseline and unaffected.
+
+The Files panel derives a lexical display path for the hint and copy-menu payload on every newly built row. The former formatting grew a temporary buffer as each path fragment was appended. Reserve exactly the bytes needed and copy the same fragments once. Empty cwd with or without trailing slashes, root-only rows, double slashes, Unicode, and literal relative components retain their old output. No canonicalization, filesystem lookup, clipboard invocation, path validation or permission behavior changed.
+
+**Native verification:** Rust 1.95.0 with locked dependencies (original Extensions lock SHA-256 `321ab2dd5866021789c9d825e1e637ef98ad192e7212ddadf01747a22bd234e6`). Files package stock **56/56** pristine and patched, **58/58** on both sides after stacking #0152, #0165 and #0349. The one pre-existing dangling-pointer-from-temporary lint in `tree_tests.rs` (pointer comparison only) was allowed for the package test binaries; unchanged test sources and production compilation with `-Dwarnings`. Strict forward/reverse application on both bases and Rustfmt clean.
+
+**Parity:** **1,100** lexical path outputs, **36** exact Files row projections and a real production Files panel stdout frame matched byte-for-byte within each pair. The latter ran the four native Files fixture executables with the same inert loopback HTTP responses and exercised nonempty Unicode cwd, plain file, symlink and both path fields; no OS clipboard, workspace access, public network, GUI or product launch. Path, row and live-frame checksums respectively `8d4b3ba97d515cc4a6edcc2b61cc7d5668f90888198906826ba592c4a111810f`, `1b8d31009fbb55c9985a2469115a75971a807f033a4e0c31c29751bbcbdc127b`, `cfa032580bec9cb51c271e80096a139b53927297f734ba3ae37387960d55b3cd`.
+
+**Isolated allocator counts:** a representative workspace-row path **3→1** allocations/reallocations, **133→45** requested bytes across those calls. Unicode example **3→1**, **147→44**; deep path **2→1**, **165→97**; root-only examples unchanged. Final output capacity equals its visible UTF-8 length for every measured case. The old code failed the after-only allocation check exactly as expected. Counts are for the path-builder call, not whole-panel or Desktop RAM/FPS.
+
+**Repeat:** prepare the exact pristine and patched Files source directories, plus stacked copies by applying #0152 → #0165 → #0349 before the new patch. Set `DEPS` to same-toolchain locked SDK artifacts and run `DEPS=... bash run-probe.sh` and `DEPS=... bash run-live-panel.sh`. All temporary fixture content is synthetic.
+
+- Patch SHA-256 `9fa2a30f22e4ed99c5f4cabdcc4bdf6b5a9f443851163ce6ff4c9a29171bfe4c`.
+- `paths-fixture.rs` `7cfb45888a6681379dc175cd058a3c482e56b9c86f66e3a68feadc6a1816483d`; `panel-fragment.rs` `59078992c74c96785c7fcfb4359e5b8867b7104e32bb5bcbca98de9efc92322b`; `run-probe.sh` `0a710ca272827b344f128bcdeceff02faf30ecfe87e6348d534b6beb410190bf`.
+- `live-panel.py` `52ebf48c0da73889a121f7569009861682bf489878fea1472c53051831a42354`; `run-live-panel.sh` `8cfb3de33c30c7f96c73bc3a500eb8778153d197071e7268ece1c633d5b118b3`.
+
+[Локальная проверка путей](../diagnostics/wave112-files-row-path/run-probe.sh) · [Изолированный тест панели](../diagnostics/wave112-files-row-path/run-live-panel.sh).
