@@ -1289,6 +1289,15 @@
 
 - Совместимость без прибавки к счётчику: [#0720 после #0589 и #0673](diagnostics/wave162-anthropic-markup-after-0589-0673.patch) применяется вместо прежнего варианта в общей серии. [Проверки](reports/wave162-anthropic-markup-stack.md).
 
+### Пачка #0731–#0736
+
+- [#0731 Сводка контекста не кодирует пустой JSON ради длины](ready/0731-core-count-empty-context-json-without-encoding.patch), Core `7d39b05719c2`: На 1024 синтетических строках с пустыми аргументами 45,1 → 28,5 мкс; для непустых выигрыш не подтверждён. [6724 одинаковых сводки и 5/5 тестов](reports/wave163-core-empty-context-json.md).
+- [#0732 Упаковщик проверяет содержимое .debug, а не только build ID](ready/0732-desktop-require-actual-debug-symbol-content.patch), Desktop `97b0cf76ef8d`: Файл без символов отклоняется, исправный выпуск совпадает побайтно. [104/104 отдельно и 107/107 в стеке](reports/wave163-desktop-debug-content.md).
+- [#0733 Anthropic использует один тип причины завершения для JSON и SSE](ready/0733-modules-share-anthropic-stop-reason-type.patch), Modules `da2899f32b4f`: Поток не держит строковую копию, метаданные и ошибки прежние. [1728 одинаковых результатов, 30/30 и 33/33 в стеке](reports/wave163-modules-anthropic-stop-reason.md).
+- [#0734 Хранилище не переносит отметку проверки на новую версию файла](ready/0734-modules-bind-history-verification-to-observed-source-version.patch), Modules `da2899f32b4f`: Допустимое дописывание читается как прежде, но новое состояние не считается уже проверенным. [9/9 на реальном файловом JSONL-reader](reports/wave163-storage-observed-source-version.md).
+- [#0735 Копирование ответа Codex собирает ID одним проходом](ready/0735-desktop-gather-copied-item-identities-in-one-table-pass.patch), Desktop `97b0cf76ef8d`: На 256 строках 32896 → 256 проверок именно этой стадии, результат прежний. [79/79 и 80/80 с #0709](reports/wave163-desktop-codex-copy-identities.md).
+- [#0736 Markdown ограничивает поиск экранирования участком с формулой](ready/0736-extensions-limit-inline-math-escape-scan.patch), Extensions `6f23f0b9a586`: На смешанных абзацах 54336 → 192 итерации этой стадии, у плотных формул без изменений. [67/67, 236 идентичных P4 кадров и 38416 сравнений](reports/wave163-markdown-math-escape-scan.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

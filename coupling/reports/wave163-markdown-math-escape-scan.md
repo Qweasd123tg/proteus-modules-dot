@@ -1,0 +1,15 @@
+# Extensions: restrict Markdown escape bookkeeping to the span containing dollar candidates
+
+Target: Proteus-desktop-extensions `6f23f0b9a5869b7169700625abc564a4984efad1`, Dot inventory `fdb0e8015ae267211fdeb3b0d859b5cb0a33f070`. Only `packages/markdown-render/src/inlines.rs::collect_text_dollars`. This is the ordinary GFM text-node classification **before** the optional math parse. #0666 bounds later accepted-slot collection in a different function; this patch also applies after #0666. No public API, dependencies, packet shape, new cache or parser changes.
+
+For a Markdown document requiring a mixed-text math parse, stock maintained escape state byte by byte through every ordinary text span, including long passages completely outside possible delimiters. Use the standard string searcher to locate the first and last literal dollar of each existing parser text node. If present, keep the backslashes immediately preceding the first candidate and the original full span for both neighboring characters. Escapes, whitespace, currency, node boundaries, UTF-8 byte offsets, existing exclusions and limits are unchanged. A document containing no dollars already bypassed this parser; that whole-document path does **not** gain here.
+
+Native Rust 1.95.0: stock Markdown tests **67/67 before and after**; shipped protocol smoke 2/2 messages in each. Additionally **236 real local protocol-4 render frames byte-identical**, 146,478 bytes, SHA-256 `43bfe4aa93f95aa62e9ffdbf208bec7a7f1131c5527b3e23afd82154af61fa1f`, covering registered/unregistered math, escaped delimiters, Unicode, literal code, image alt, footnotes, currency, and >256 slots. Exact classifier produced identical ordered (byte offset, open, close) events for **38,416** combinations parsed by the real markdown-rs GFM parser, plus all seven stress cases. Strict forward/reverse git apply passed; cumulative check after #0666 passed (not a full stacked build).
+
+Isolated deterministic work counts, stock → patched (explicit byte-by-byte escape-loop iterations, **not** total bytes accessed; the standard library still searches the literal portions):
+
+- ~67.6 kB prose with a single formula at the start / end: 67,587 / 67,588 → **3**. A formula in the middle of a ~61.4 kB paragraph: 61,444 → **3**.
+- 64 mixed paragraphs with sparse marked-up formulas: **54,336 → 192**. A plain text node in an otherwise math-containing document: 67,583 → 0.
+- Dense formulas: **8,191 → 8,191**; escape-heavy fixture: **20,478 → 20,478**. There is no expectation of an improvement when essentially every byte lies between delimiters.
+
+Uninstrumented release probe, exact collector against a real pre-parsed GFM tree, six alternating pairs of **512 calls**: mixed-paragraph median 19.87 → 3.45 ms per batch. Dense formulas had overlapping 7.90–17.02 / 10.60–15.02 ms ranges; escape-heavy median 16.59 → 17.42 ms. This work trades cheap boundary searches for less stateful scanning on mixed prose; not a universal speedup. No full-render, GUI, FPS or PSS claim.
