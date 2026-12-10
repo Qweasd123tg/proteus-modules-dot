@@ -785,6 +785,16 @@
 - [#0422 CLI Core](ready/0422-core-repl-write-borrowed-answer-chunks.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: печатает заимствованные фрагменты ответа, сохраняя границы и паузы. [5/5 нативных тестов](reports/wave109-core-repl-borrowed-chunks.md).
 
 
+### Пачка #0423–#0428
+
+- [#0423 Боковая панель](ready/0423-desktop-sidebar-stop-at-row-budget.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: останавливает подсчёт строк на превышении нужного лимита. [12 800 совпавших переходов](reports/wave110-desktop-sidebar-row-budget.md).
+- [#0424 Контекст до хода](ready/0424-modules-stop-prior-context-projection-at-turn.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: перестаёт собирать выдачу на нужной границе, продолжая проверять весь журнал. [153/153 тестов, парный прогон JSONL/SQLite](reports/wave110-modules-prior-context-projection.md).
+- [#0425 Замер терминала](ready/0425-desktop-split-terminal-rollup-once.patch), Desktop на той же базе: один раз разбивает `smaps_rollup` на строки для PSS и Swap. [4 целевые проверки](reports/wave110-desktop-terminal-rollup.md); полный тест очистки не считался пройденным.
+- [#0426 Ошибки OpenAI](ready/0426-modules-lazy-openai-error-fallback.patch), Modules на той же базе: не строит запасной текст, если сообщение уже есть; переносит готовый запасной текст вместо копирования. [148 сравнений диагностики](reports/wave110-modules-openai-error-fallback.md).
+- [#0427 Подпись Context](ready/0427-extensions-context-format-footer-directly.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: формирует одну подпись без промежуточного списка строк. [480 совпавших виджетов, 5/5 отдельно и 9/9 в серии](reports/wave110-extensions-context-footer.md).
+- [#0428 Снимок каталога Core](ready/0428-core-share-model-catalog-snapshot.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: кэш и запись делят неизменяемый снимок, внешний API сохраняет владение. [10/10 нативных тестов](reports/wave110-core-model-catalog-share-snapshot.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

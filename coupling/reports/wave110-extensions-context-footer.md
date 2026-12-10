@@ -1,0 +1,16 @@
+# Context: format the footer once, where its note is built
+
+**Production source:** [Extensions 9b9334bd](https://github.com/Proteus-harness/Proteus-desktop-extensions/commit/9b9334bd89178befdd56abb57e3757fe5f511477). Exact Context subtree `246ed4486c979d9dd27b11116f30398bb9847d41`; only `packages/context/src/view.rs` changes, Git blob `8f07239d845a4391834e0cb7b6bdbfbb02ddba7a` → `231d2c2296df0ca6a5e7e23a4ced9101592b3c41`. Checked against [Dot ab4349aa](https://github.com/Qweasd123tg/proteus-modules-dot/commit/ab4349aa1abe5905481aacb3b446497cac39573a).
+
+The Context footer first formatted separate free-space/autocompaction captions, collected them into a vector, joined them and then gave the resulting string to a note. Format directly into the note formatter using the pinned Rust toolchain's `std::fmt::from_fn`. Either caption may appear alone, the separator is only emitted between two captions, and absent limits still omit the note. No state, widget API, display text, ratio, counts, settings or scope changes.
+
+**Native verification:** Rust 1.95.0, exact Context sources, original locked SDK artifacts (lock SHA-256 `321ab2dd5866021789c9d825e1e637ef98ad192e7212ddadf01747a22bd234e6`). Pristine and patched package suites **5/5**. Behind Dot **#0146, #0200, #0233, #0285, #0348**, **9/9** before and after. Strict forward and reverse application on both bases, Rustfmt clean. **480** complete projected widget payloads matched byte-for-byte within each pair across missing/negative/ordinary/large counters, both legend capabilities, and all combinations of available labels; hashes `1fc90428ee2f6d520892518528bcd1b9cb188e4436c4de726f90c08d03d3ce3f` pristine/patched and `4882f3e9b0ace2164ea144d9312ec348f581e4a665ac2b28738219c6cdcc6e67` for the stack. In real Context processes, three synthetic render/open/reopen preview frames per variant also matched (exact pair `25136b0c05ddffc04323e648df12e6ed32c9ad59e3a9e059d9a5c1dddff41cf1`, stack pair `0e9fe678c68a247395b731ce9e8769c6aa07aaa1dc309536fa0215e23f5e8dce`).
+
+In the synthetic **whole view render**, the single missing intermediate allocation showed up for every nonempty footer: maximum-only **76→75**, trigger-only **63→62**, both **90→89**, absent **46→46**. Cumulative allocator request bytes fell by **98–117 bytes** in these rendered inputs (including realloc sizes; not retained memory). The stacked pair shows the same deltas. This removes a small redundant step, not a noticeable GUI FPS or PSS claim. No Cargo, HTTP service, real user data or graphical window.
+
+**Reproduce:** prepare temporary `before`, `after`, `stack-before`, `stack-after` sources with `packages/context/src`; for stacked before apply the stated Dot patches in order; for after variants apply this patch last. Point `DEPS` to the exact lock's dependency directory and run `DEPS=... bash run-probe.sh` then `DEPS=... bash run-preview.sh`.
+
+- Patch SHA-256 `78287e71dcd48a2c65d9baeb581f4e5f0f97e01dfbcf4ce59a26b11b9acf4a07`.
+- Fixture `1c8d9403315dad14973f462b4a3a0e764ad5596dcc8834ab7710a63d1ed956ae`; probe script `8397f01bf3bfa480c3d78977b05cd091011a1f68cfa2f672f02f38443d566245`; preview script `43f3ffaefdf587372e9668f65c9a01844ecda50857855513511f72b0c4b22d06`.
+
+[Сравнение виджетов](../diagnostics/wave110-context-footer/run-probe.sh) · [Сравнение кадров](../diagnostics/wave110-context-footer/run-preview.sh).
