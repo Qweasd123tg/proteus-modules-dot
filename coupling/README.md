@@ -755,6 +755,16 @@
 - [#0404 Поток модели](ready/0404-core-model-stream-present-only-visible-turn.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: упаковка событий включается только для видимого хода и не удерживает привязку модели целиком. [37/37 нативных тестов](reports/wave106-core-model-stream-visible-turn.md).
 
 
+### Пачка #0405–#0410
+
+- [#0405 Панель действий](ready/0405-desktop-dock-skip-unneeded-fresh-request-scan.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: поиск нового запроса пропускается, когда текущий остаётся открыт. [1 395 372 совпавших перехода](reports/wave107-desktop-dock-fresh-scan.md).
+- [#0406 Строка JSONL](ready/0406-modules-jsonl-reuse-inline-buffer.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: повторно использует выделенный буфер при записи inline. [153/153 тестов; 40 файлов совпали побайтно](reports/wave107-modules-jsonl-inline-buffer.md).
+- [#0407 Справка тестов](ready/0407-desktop-cargo-help-without-setup.patch), Desktop на той же базе: отдельные `-h` и `--help` не подготавливают сборку. [28/28 отдельно, 34/34 в серии](reports/wave107-desktop-cargo-help.md).
+- [#0408 Статистика Usage](ready/0408-extensions-usage-lazy-price-counter.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: счётчик записи кэша считывается только при известном тарифе. [568 совпавших сводок; 8/8 и 9/9 тестов](reports/wave107-extensions-usage-lazy-price-counter.md).
+- [#0409 Список и поиск файлов](ready/0409-core-workspace-borrow-row-basename.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: имя строки заимствуется из уже имеющегося пути. [15/15 нативных проверок](reports/wave107-core-workspace-borrow-row-name.md), JSON не меняется.
+- [#0410 HTTP-ответ Anthropic](ready/0410-modules-anthropic-drop-http-wire-body.patch), Modules на той же базе: после разбора освобождает исходный текст до сборки результата. [328 совпавших ответов и ошибок](reports/wave107-modules-anthropic-http-wire-body.md); вариант для SSE сознательно отклонён.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

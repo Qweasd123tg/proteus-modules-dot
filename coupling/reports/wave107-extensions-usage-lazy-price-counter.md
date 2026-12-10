@@ -1,0 +1,18 @@
+# Usage: read cache-write tokens only for known tariffs
+
+**Production source:** [Extensions 9b9334bd](https://github.com/Proteus-harness/Proteus-desktop-extensions/commit/9b9334bd89178befdd56abb57e3757fe5f511477), exact `packages/usage/src` tree `aaea5bab736b4c72818b26518907fe1dc52a591d`. The patch changes only `report.rs`: Git blob `af4c08154ef8506765aade5eb96aac23c406fd40` → `853be332fcc32259a1134d0c17517cbb161be65d`. Compared against [Dot 915234f](https://github.com/Qweasd123tg/proteus-modules-dot/commit/915234f7dc3e640b383458a1c27503fad7120c15).
+
+Usage totals always account for reported input/output, cache read tokens, and coverage, even when a model has no known tariff. The cache-write token counter is only used by the tariff calculation, but was read eagerly before deciding whether the model had a tariff. Pass its existing read as a closure and call it only after a known tariff is selected. Price arithmetic, rates, rounding, invalid counters, ordering, coverage and UI labels are unchanged. This is independent of #0354's cache for repeated use of the *same* snapshot: the saving applies when a snapshot really is summarized.
+
+**Verified:** direct native Rust 1.95.0 with the existing locked SDK and dependencies. Stock Usage crate tests **8/8** on pristine and patched; **9/9** on both sides with #0252 cache-rate endpoint labels and #0354 snapshot cache already applied. Rustfmt and strict forward/reverse application passed on pristine and stacked variants. **568** typed summary outputs matched byte-for-byte within each A/B pair across unknown and known models, missing/negative/fractional counters, overlarge counters and long-context threshold. The same three **full production summary widget outputs** also matched byte-for-byte in the operation-count fixture. No external model or service was called.
+
+Explicit instrumentation on three separate 4,096-request snapshots shows price-only counter reads: no known tariffs **4,096 → 0**; 25% known **4,096 → 1,024**; all known **4,096 → 4,096**. All three retain every request and the existing reported/price coverage. The baseline fails the after-only count assertion as intended. These are local operation counts, not a promise about whole-app speed, FPS or RAM.
+
+**Repeat:** place the full pristine, patched, stack-before (apply #0252 then #0354), and stack-after (add this patch) copies with their `packages/usage/src` paths in a temp directory. Point `DEPS` to the locked Rust 1.95.0 SDK artifact directory (Extensions lock SHA-256 `321ab2dd5866021789c9d825e1e637ef98ad192e7212ddadf01747a22bd234e6`). Run `DEPS=... bash run-probe.sh` for stock tests and the typed totals oracle, then `DEPS=... bash run-instrument.sh` for the counter and real widget comparison. No Cargo invocation, graphical window, installed release or Portable build is part of this check.
+
+- Patch SHA-256: `249d788160ad8d19f7163c332ff2b8fd41c240e29b609810b0d3be72dba86ebd`.
+- `fixture.rs`: `47a7db8a8bdc3bf0d23245224b28b33d30965114e8edda7a4b55bd478ddaa369`; `run-probe.sh`: `4cd62885ea205743ed42cb42c1660b9057a7ff9f501afa96a5f121dde9b0d869`.
+- `instrument.py`: `a6540675db3f1d6a57aed9fa170acf4ef836cfbcc3fe502ed1c5abbca2bfb9ca`; `run-instrument.sh`: `93be66aa5ce6f1e73c2c0cfa0c98b43e25f4e65c123c814f6dbc10f144c953cd`.
+- Typed totals output SHA-256 (pristine/stack): `941a726e23c58509d73787a5d4ace7e83019626d390e49597dd3f89376821733` / `d6bf03312a02fa249c5fcdc9a66d688f0d4080f59ef908d2e30e29e7503a0f63`; summary widgets `62d5ce40e520808937b66281802edc4ac5ac2eed8512180e8dde34e7537ad93d`.
+
+[Тест равенства выдачи](../diagnostics/wave107-usage-lazy-price/run-probe.sh) · [Счётчик чтений](../diagnostics/wave107-usage-lazy-price/run-instrument.sh).
