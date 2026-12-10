@@ -1,0 +1,9 @@
+# Borrow dynamic hook configuration at registration
+
+Pinned Modules main da7b5949fea15e1ce89d961e13f71bfa892040e7 (original blob 843794649bcc5319f5a8763307abe8276ca69f60). Dot dedup through 0373d9acf0e2344dfda13c2999e03207623fb154; existing #0145/#0191 describe the config schema/help, not its runtime decoder. Patch SHA256 d6dd00cbf8ae133d267d0313728ae1892f92cafa1efec232361fbbf33c49efd2.
+
+The module registry already lends the hook its config as a JSON Value. Decode directly from that borrow, like the ordinary hook pack, rather than first duplicating the complete JSON tree. Accepted strings still belong to the hook and outlive deserialization; malformed/unknown values that never become config need not be copied. The fields, defaults, strict field checking, validation and ToolSelection implementation are untouched.
+
+Checks: all 20 stock native tests plus 2 focused checks pass on each version; 188 A/B invocations of the real register_modules path with an inert registry, including map and positional representations, defaults, Unicode, duplicates in always_include, invalid numbers, types and unknown settings. Acceptance, effective values, exact errors and registration calls all match. Transcript SHA256 4e1e535524d4cb3da73c781cdfefbd6ce895643eeafde32ab0352e8b30ad5d9b. Forward/reverse application and targeted rustfmt pass.
+
+At the registration boundary, 128 configured names: requested bytes 22,678 → 17,923, allocator calls 139 → 135. A rejected extra field containing a 1 MiB fixture: 1,049,758 → 508 bytes, 10 → 6 calls. Empty config: 227 bytes, 6 calls on both. Synthetic allocation traffic only; not resident memory or turn latency, and no actual tool execution. Native ELF compiled from pinned module source with compatible cached contracts and lower dependencies, not a full pinned Cargo workspace build. Reproduce: bash run.sh. No policy/authorization/isolation changes.

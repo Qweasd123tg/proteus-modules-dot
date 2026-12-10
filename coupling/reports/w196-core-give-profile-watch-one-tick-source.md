@@ -1,0 +1,9 @@
+# Core — controlled profile-watch polls no longer construct a real timer
+
+Core main f274f531d8b9a5412cfb65a19e4f67d5b0c92201; checked submitted material at Dot 0373d9acf0e2344dfda13c2999e03207623fb154. #0336 tests that a pending observation doesn't retain the session and introduces the before-observation gate; it neither removes the unwanted timer nor tests a timerless runtime. The upstream base already contains that gate.
+
+In test configurations, Polling always allocated a Tokio interval, even when the requested tick source was a fully deterministic receive channel. It could not be constructed outside an entered runtime. Replace the "interval plus optional override" state with an interval OR the test-only channel. The production variant still constructs exactly the same 300-ms interval with missed-tick Skip; the sender, observation gate, completion reports, and receiver shutdown remain unchanged. This improves test isolation, not production speed or PSS. The patch includes a small regression that constructs the channel outside every Tokio runtime and consumes it using a timerless current-thread runtime.
+
+git apply --check and reverse succeed at the pinned source. Compiled the exact poll module on each side with rustc 1.95.0 and real Tokio, in test and non-test configurations. The one unrelated config-input reader was represented by an inert boolean. Both production configurations produced a tick and retained Interval's size; stock code failed specifically at constructor without reactor (2/3 test functions pass), candidate 3/3. One targeted check runs 64 controlled polls FIFO with distinct timestamps and verifies forced-current state, gating, scan/refresh reports, and disconnect, independently of the initially entered timer. No full workspace tests, GUI, filesystem watcher integration or PSS benchmarks.
+
+SHA256 ready.patch ef9b635d265feb243129f8d543d8be4de1244c013b1832cd9f4d238a0de87f7c. verify.py and run.log included.
