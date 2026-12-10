@@ -447,7 +447,7 @@
 - [Core doctor](candidates/core-doctor-count-tools-without-specs.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: число инструментов берётся из реестра без сборки и сортировки полных схем. Строго на чистой базе и +30, 28 синтетических сценариев.
 - [Выбор проекта](candidates/desktop-remove-absent-project-filter.patch), Desktop `f4c129e9`: убран фильтр по активному проекту, который единственный вызов всегда оставлял пустым. Строгое применение и откат, 269 синтетических сравнений, #0154 совместим в обоих порядках.
 - [Композер](candidates/desktop-composer-copy-only-colors.patch), Desktop `f4c129e9`: сохраняет только цвета, не копирует тему целиком. Строгое наложение и откат на чистой базе и после 95 патчей; #0232 совместим в обоих порядках.
-- [Markdown](candidates/markdown-borrow-unchanged-renderer-languages.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477` после #0278: при попадании в кэш цельного документа не создаётся список языков. С #0299 совместим в обоих порядках, 1 095 120 совпадений в Python-модели.
+- Исторический кандидат Markdown заменён [проверенным #0452](ready/0452-extensions-markdown-borrow-unchanged-renderer-languages.patch) с поправкой тестовых вызовов. Не применять прежний файл вместе с ним.
 - Исторический кандидат каталога сессий прошёл нативную проверку и переведён в [#0394](ready/0394-modules-catalog-load-facts-before-fresh-descriptor.patch). Это один патч, не применять оба файла.
 
 Пять кандидатов выше не собирались на Rust и не входят в набор интеграции.
@@ -823,6 +823,16 @@
 - [#0444 Подпись TPS](ready/0444-extensions-tps-localize-decimal-in-place.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: локализует разделитель в уже отформатированной строке. [300 090 чисел и 179 виджетов совпали](reports/wave113-extensions-tps-decimal.md).
 - [#0445 Поля Responses include](ready/0445-modules-openai-include-from-tool-encoding.patch), Modules на той же базе: выставляет признаки при кодировании инструментов без временного дерева. [1 344 совпавших сценария](reports/wave113-modules-openai-include-flags.md); за #0347/#0392/#0439 используйте [вариант для серии](diagnostics/wave113-openai-include/stacked-after-0347-0392-0439.patch) **вместо** основного.
 - [#0446 Список веток Git](ready/0446-core-git-branches-encode-borrowed-metadata.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: кодирует JSON из заимствованных строк. [11/11 нативных тестов в обеих формах](reports/wave113-core-git-branches-borrowed-metadata.md). Если наложен #0346, используйте [адаптацию](diagnostics/wave113-core-git-branches/stacked-after-0346.patch) **вместо** основного патча.
+
+
+### Пачка #0447–#0452
+
+- [#0447 Бюджет страницы истории](ready/0447-desktop-history-stop-charging-over-budget-page.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: прекращает подсчёт после превышения лимита, сохраняет число строк. [20 000 совпавших переходов](reports/wave114-desktop-history-bounded-charge.md).
+- [#0448 Сводки Codex](ready/0448-modules-compactor-borrow-summary-prefix.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: распознаёт префикс без создания строки. [57/57 отдельно и 59/59 в серии](reports/wave114-modules-compactor-summary-prefix.md).
+- [#0449 Проверка smoke-отчёта](ready/0449-desktop-preflight-release-smoke-digest.patch), Desktop на той же базе: отбрасывает некорректный формат SHA-256 до копирования архива. [4/4 проверки, сверка реального хеша сохранена](reports/wave114-desktop-release-smoke-digest.md).
+- [#0450 Бюджеты OpenCode Go](ready/0450-modules-go-project-budget-rows-while-parsing.patch), Modules на той же базе: преобразует записи по одной, не удерживая весь промежуточный список. [879 совпавших результатов и ошибок](reports/wave114-modules-go-budget-rows.md).
+- [#0451 Отчёт prompt replay](ready/0451-core-cli-format-human-replay-in-one-buffer.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: только текстовое форматирование в одном буфере. [192 сравнения и 3/3 нативных тестов](reports/wave114-core-cli-human-replay.md); JSON и запуск не менялись.
+- [#0452 Кэш Markdown](ready/0452-extensions-markdown-borrow-unchanged-renderer-languages.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477` **после #0278** (совместим с #0299): для неизменного текста сравнивает список языков без копии. [66/66 и 67/67 в серии, совпали результаты и кадры](reports/wave114-extensions-markdown-renderer-languages.md).
 
 
 ### Перед интеграцией
