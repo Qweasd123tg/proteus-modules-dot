@@ -1178,6 +1178,15 @@
 - [#0658 Список сессий не перепроверяет полностью совпавший снимок](ready/0658-core-stop-scanning-matched-session-roster.patch), Core `7d39b05719c2`: Для 4096 уже учтённых активных сессий второй обход не выполняется. [1440 сравнений отдельно и поверх #0602](reports/wave150-core-session-roster.md).
 - [#0659 Files забывает режим просмотра удалённых путей](ready/0659-extensions-clear-deleted-file-view-modes.patch), Extensions `ae71d632df28`: Новый файл по старому пути больше не наследует режим diff; соседние пути не затронуты. [8 целевых stdio-прогонов и 59/59 штатных тестов](reports/wave150-files-clear-view-modes.md).
 
+### Пачка #0660–#0665
+
+- [#0660 SDK пишет стандартный значок без временного JSON](ready/0660-extensions-stream-default-badge-face.patch), Extensions `ae71d632df28`: На отправку 1 запрос к аллокатору вместо 7, пользовательские лица не меняются. [106/106 и 432 одинаковых кадра stdio](reports/wave151-sdk-default-badge-face.md).
+- [#0661 Упаковщик проверяет сохранённые метаданные Desktop](ready/0661-desktop-validate-retained-build-receipt.patch), Desktop `14b8c88787df`: Повреждённая запись больше не проходит упаковку, явная пересборка её восстанавливает. [14 случаев отказа, 79/79 тестов отдельно, 82/82 в связке](reports/wave151-desktop-build-receipt.md).
+- [#0662 SQLite сверяет UUID журнала без копии строки](ready/0662-modules-borrow-sqlite-journal-identity-text.patch), Modules `da2899f32b4f`: 256 проверок обычного UUID не выделяют Rust-память вместо одного выделения на каждую. [520 сравнений, 5/5 и проверка WAL](reports/wave151-storage-sqlite-identity.md).
+- [#0663 Core не обходит пробельный хвост непустого текста](ready/0663-core-short-circuit-blank-display-text.patch), Core `7d39b05719c2`: Проекции живых и сохранённых сообщений останавливают проверку на первом непробельном символе. [38/38 штатных проверок и три целевых](reports/wave151-core-blank-display-text.md).
+- [#0664 Desktop обновляет высоту всех строк, связанных с карточкой дочерней сессии](ready/0664-desktop-remeasure-updated-child-card-results.patch), Desktop `14b8c88787df`: Строки, которые появляются после привязки, больше не остаются со старой высотой. [71/74 → 74/74 нативных тестов и 10277 конфигураций](reports/wave151-desktop-child-layout.md).
+- [#0665 OpenCode кодирует ключи один раз при сортировке](ready/0665-modules-opencode-kv-scan-cache-key-bytes.patch), Modules `da2899f32b4f`: 17886 → 1024 преобразований на синтетической странице без курсора, ключи временно удерживаются до конца сортировки. [1260 одинаковых страниц и 4/4 проверки отдельно и с #0559](reports/wave151-opencode-kv-scan.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
