@@ -1,0 +1,13 @@
+# Desktop build preflight: resolve extension commands from their package
+
+Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`; deduped against Dot `990b073443d05f1d8930c7ea96c2aac2bca8b896`. Patch: `ready.patch`.
+
+The dev runner checked a bare extension command using the Python launcher's current directory when PATH contained a relative entry. The actual Linux Desktop process launcher (src/declarative/process.rs) runs it in the extension package directory. With an innocuous `PATH=tool-bin`, the development preflight rejected a worker present in the package or pronounced a missing worker ready when only the checkout had it. Through actual `run.options` and `run.configure_runtime` (real Desktop protocol, temporary local package), the two wrong readiness decisions are now correct. No Cargo/application startup is needed for that probe.
+
+Only the ready-extension check is changed. A name without `/` searches each PATH entry from the package working directory, including an empty entry. Names containing `/` use normal literal path resolution. No user-shell expansion is applied. Entries are kept separate, so a package directory containing ':' does not introduce extra search entries. The CLI does not run the program. Extension runtime spawning, module/backend selection, packaged-extension validation, permissions, manifest ID, feature/protocol gates and file/executable checks remain unchanged.
+
+**Differential check:** a minimal native Rust 1.100.1 executable using the Desktop's Linux Command path selection, current_dir and process group launched only test-owned exit-0 scripts. Eight command spellings × ten PATH layouts covered absolute and relative paths, no matches, non-executable and wrongly located files, spaces, colon in package path, trailing directory suffix, literal tilde and backslash. Before: 23/80 preflight decisions disagreed with the child; after: 0/80 standalone and 0/80 on the stack. This is a process lookup fixture, not the GUI/extension protocol exchange.
+
+**Tests:** stock runtime paths suite with the additional regression: four of its six subcases fail before, all 38 tests pass after. 83/83 runtime paths + Portable compatibility tests pass with prior #0574, #0578, #0608 and #0661 applied. `git diff --check`, exact-base index apply and stacked apply pass. Checked the actual ready-path entry point; no full Desktop build, release workflow or network service used. No FPS, time or PSS claim.
+
+To reproduce the regression: `python3 -m unittest discover -s scripts -p test_release_runtime_paths.py`. Local supporting checks: `python3 runner-witness.py .`; `rustc -C strip=symbols launcher.rs -o fixture-launcher && python3 witness.py .`.

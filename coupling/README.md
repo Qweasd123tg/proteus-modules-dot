@@ -1411,6 +1411,15 @@
 
 [Сверка на 800 патчах и машинный каталог](reports/milestone-800.md).
 
+### Пачка #0808–#0813
+
+- [#0808 Холодное чтение расхода не подключает состояние записи](ready/0808-core-read-cold-context-usage-without-writer-state.patch), Core `df14dcf`: достаточно проверенного описателя сессии и её рабочей папки; storage Open и ошибки прежние. [2/2 до и после, настоящий журнал и локальная замена транспорта хранилища](reports/wave176-core-cold-context-usage.md).
+- [#0809 Упаковка журнала повторно использует готовый SHA-256](ready/0809-modules-reuse-journal-payload-digest-on-pack.patch), Modules `88752e1`: один проход SHA для одного блока, на обычном многоблочном пути устранена лишняя аллокация. [46 сравнений, 11/11 отдельно, 12/12 с соседними](reports/wave176-modules-journal-pack-digest.md).
+- [#0810 Квоты OpenCode Go собирают подписи за один проход](ready/0810-modules-collect-opencode-budget-coverage-during-validation.patch), Modules `88752e1`: проверка списка одновременно собирает имена для подписи; порядок и ошибки прежние. [8 640 сравнений, 2/2 штатных теста до и после](reports/wave176-modules-opencode-budget-coverage.md).
+- [#0811 Повторный выбор источника списка не сбрасывает соседнюю правку](ready/0811-desktop-keep-mode-revision-on-list-source-reselection.patch), Desktop `97b0cf76`: повтор ничего не меняет; реальная смена источника по-прежнему отклоняет старый обработчик. [2/6 → 6/6, 6/6 поверх #0805, 288 сравнений](reports/wave176-desktop-mode-list-reselection.md).
+- [#0812 Проверка расширения ищет команду там же, где запуск](ready/0812-desktop-preflight-relative-extension-path-from-package.patch), Desktop `97b0cf76`: относительный PATH считается от папки пакета, права и запуск продукта не меняются. [80 сравнений с Rust Command, 38/38 отдельно и 83/83 в серии](reports/wave176-desktop-extension-relative-path.md).
+- [#0813 SDK не копирует пути видов при ожидании HTTP](ready/0813-extensions-borrow-views-for-pending-http-dependency.patch), Extensions `6f23f0b`: отмечает заинтересованные виды без копий их путей и повторных обходов. [106/106 SDK с HTTP, 92/92 без него, восемь пар сценариев протокола](reports/wave176-extensions-http-pending-views.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
