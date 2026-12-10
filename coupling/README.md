@@ -1279,6 +1279,16 @@
 - [#0724 Кэш истории не учитывает заменённый узел дважды](ready/0724-modules-account-shared-history-cache-on-node-refresh.patch), Modules `da2899f32b4f`: 25 обращений после замены требуют одного полного чтения вместо 25. [Вариант после #0520 и #0626](diagnostics/wave161-history-cache-after-0520-0626.patch). [7/7 и 8/8 с дополнительной проверкой](reports/wave161-modules-account-shared-history-cache-on-node-refresh.md).
 - [#0725 Релизная проверка требует, чтобы тест протокола действительно прошёл](ready/0725-desktop-require-wire-check-to-run.patch), Desktop `97b0cf76ef8d`: Ноль выполненных тестов больше не считается успехом, повторной сборки нет. [72/72 и 74/74 в стеке плюс настоящий Cargo/libtest](reports/wave161-desktop-release-wire-gate.md).
 
+### Пачка #0726–#0730
+
+- [#0726 Desktop не перечитывает историю для каждого скрытого результата](ready/0726-desktop-share-progress-lookup-for-hidden-tail.patch), Desktop `97b0cf76ef8d`: На 64 скрытых результатах 64064 → 2002 проверок позиций, видимый хвост без индекса. [111151 комбинация и 76/76 тестов](reports/wave162-desktop-share-progress-lookup-for-hidden-tail.md).
+- [#0727 Бейдж Context не показывает предупреждение при нулевом пороге](ready/0727-extensions-ignore-zero-context-compaction-trigger.patch), Extensions `6f23f0b9a586`: Бейдж и окно подробностей теперь одинаково трактуют порог 0. [9/9 и 168 пар кадров](reports/wave162-extensions-ignore-zero-context-compaction-trigger.md).
+- [#0728 Хранилище заранее выделяет буфер для малого файла состояния](ready/0728-modules-size-ordinary-session-control-ledger-reads.patch), Modules `da2899f32b4f`: 416 → 128 выделений на 32 чтениях 13 КиБ. [Вариант после #0588](diagnostics/wave162-control-ledger-after-0588.patch). [236 результатов, 7/7 отдельно, 10/10 в связке](reports/wave162-modules-size-ordinary-session-control-ledger-reads.md).
+- [#0729 Стенд останавливает сборку при сбое первого замера](ready/0729-desktop-stop-build-on-first-sample-error.patch), Desktop `97b0cf76ef8d`: Два синтетических процесса оставались работать до правки, после ни одного. [3/3 и 11/11 в стеке](reports/wave162-desktop-build-initial-sample.md).
+- [#0730 Core не копирует текущий ход, когда история читается с диска](ready/0730-core-skip-provisional-history-turn-copy.patch), Core `7d39b05719c2`: На четырёх синтетических строках 3 МиБ → 0 лишних копий, живой подписчик получает прежние строки. [180 одинаковых результатов и ошибок](reports/wave162-core-provisional-history.md).
+
+- Совместимость без прибавки к счётчику: [#0720 после #0589 и #0673](diagnostics/wave162-anthropic-markup-after-0589-0673.patch) применяется вместо прежнего варианта в общей серии. [Проверки](reports/wave162-anthropic-markup-stack.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
