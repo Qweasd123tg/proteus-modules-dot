@@ -765,6 +765,16 @@
 - [#0410 HTTP-ответ Anthropic](ready/0410-modules-anthropic-drop-http-wire-body.patch), Modules на той же базе: после разбора освобождает исходный текст до сборки результата. [328 совпавших ответов и ошибок](reports/wave107-modules-anthropic-http-wire-body.md); вариант для SSE сознательно отклонён.
 
 
+### Пачка #0411–#0416
+
+- [#0411 Открытие вкладок](ready/0411-desktop-open-tab-reuse-pane-snapshot.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: маршрутизация переиспользует ссылки на панели и один снимок их геометрии. [78/78 штатных тестов и 20 480 сравнений](reports/wave108-desktop-open-tab-snapshot.md).
+- [#0412 Префикс снимка](ready/0412-modules-adopt-validated-snapshot-records.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: временная свёртка получает декодированные записи без глубоких копий. [153/153 тестов и точный A/B JSONL и SQLite](reports/wave108-modules-snapshot-prefix-ownership.md).
+- [#0413 Подготовка vendor-тестов](ready/0413-desktop-batch-vendor-host-manifest.patch), Desktop на той же базе: в `--prepare-only` манифест Desktop читается один раз на команду, не на пакет. [7/7 проверок](reports/wave108-desktop-vendor-host-manifest.md).
+- [#0414 Числовые подписи](ready/0414-extensions-sdk-exact-number-caption.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: меньше временных строк при форматировании чисел. [21 128 совпавших подписей, 6 кадров реальных процессов](reports/wave108-extensions-sdk-exact-number-caption.md).
+- [#0415 Каталог OpenCode Go](ready/0415-modules-open-code-go-own-validated-catalog.patch), Modules на той же базе: сохраняет валидированный каталог, вместо того чтобы копировать и выбрасывать его при открытии локального снимка. [A/B тесты и компромисс в ветке обновления](reports/wave108-modules-go-own-catalog.md). За #0177 и #0382 используйте [адаптацию](diagnostics/wave108-go-own-catalog/stacked-after-0177-0382.patch) **вместо** обычного патча.
+- [#0416 Граф Mermaid](ready/0416-core-mermaid-dedup-edges-before-format.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: отбрасывает дубли рёбер до форматирования. [9/9 нативных проверок, 8/8 с #0160](reports/wave108-core-mermaid-dedup-edges.md). Меньше временных строк, но ключи коротких графов могут суммарно занимать больше байтов.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

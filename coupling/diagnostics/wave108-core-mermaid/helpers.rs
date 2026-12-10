@@ -1,0 +1,81 @@
+use std::borrow::Cow;
+use std::fmt::{self, Display, Write as _};
+
+use crate::core::{SlotTopology, TopologySnapshot};
+
+pub(super) fn ordered_slots(snapshot: &TopologySnapshot) -> Vec<&SlotTopology> {
+    let mut slots = snapshot.slots.iter().collect::<Vec<_>>();
+    slots.sort_by_key(|slot| slot.order);
+    slots
+}
+
+pub(super) fn active_module_source(
+    snapshot: &TopologySnapshot,
+    slot_id: &str,
+    module_id: &str,
+) -> &'static str {
+    snapshot
+        .modules
+        .iter()
+        .find(|module| module.slot == slot_id && module.id == module_id)
+        .map(|module| module.source.kind())
+        .unwrap_or("unknown")
+}
+
+pub(super) fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+pub(super) fn mermaid_label(value: &str) -> Cow<'_, str> {
+    let mut escapes = value.match_indices(['\\', '"']);
+    let Some(first) = escapes.next() else {
+        return Cow::Borrowed(value);
+    };
+    let mut escaped = String::with_capacity(value.len() + 1);
+    let mut start = 0;
+    for (index, matched) in std::iter::once(first).chain(escapes) {
+        escaped.push_str(&value[start..index]);
+        escaped.push('\\');
+        escaped.push_str(matched);
+        start = index + matched.len();
+    }
+    escaped.push_str(&value[start..]);
+    Cow::Owned(escaped)
+}
+
+pub(super) fn plain_text(value: &str) -> impl Display + '_ {
+    struct PlainText<'a>(&'a str);
+
+    impl Display for PlainText<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut words = self.0.split_whitespace();
+            if let Some(first) = words.next() {
+                formatter.write_str(first)?;
+                for word in words {
+                    formatter.write_str(" ")?;
+                    formatter.write_str(word)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    PlainText(value)
+}
+
+pub(super) fn write_ordered_hooks(out: &mut String, hooks: &[String]) {
+    out.push_str("hooks (ordered): ");
+    for (index, hook) in hooks.iter().enumerate() {
+        if index != 0 {
+            out.push_str(" -> ");
+        }
+        write!(out, "{}", plain_text(hook)).expect("writing to String cannot fail");
+    }
+    out.push('\n');
+}
+
+pub(super) fn finish_plain_text(mut text: String) -> String {
+    text.truncate(text.trim_end().len());
+    text.shrink_to_fit();
+    text
+}
