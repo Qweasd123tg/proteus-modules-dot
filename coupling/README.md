@@ -1223,6 +1223,15 @@
 - [#0688 Локальная Fake-модель не разбирает один текст повторно](ready/0688-modules-fake-borrow-tool-arguments-and-trim-once.patch), Modules `da2899f32b4f`: Одна обрезка пробелов для распознавания вместо четырёх, исходный текст ответа прежний. [4480 одинаковых последовательностей, 10/10 тестов](reports/wave155-fake-borrowed-arguments.md).
 - [#0689 Карточка инструмента не сериализует короткие строки дважды](ready/0689-core-skip-redundant-short-tool-preview-json.patch), Core `7d39b05719c2`: Промежуточный JSON не нужен, когда строка гарантированно влезает даже с экранированием; для 128 ASCII-байт 4 → 1 выделение. [31921 сравнение и 50/50 проверок](reports/wave155-core-tool-card-preview.md).
 
+### Пачка #0690–#0695
+
+- [#0690 Миграция профиля один раз разбирает исходный TOML](ready/0690-desktop-reuse-source-toml-in-storage-migration.patch), Desktop `14b8c88787df`: Повторная проверка результата и чтение подключённых профилей сохранены. [135 сравнений, 24/24 отдельно, 26/26 в связке](reports/wave156-desktop-toml-migration.md).
+- [#0691 Markdown переиспользует таблицу ссылок при правке адреса](ready/0691-extensions-reuse-markdown-link-table-allocation.patch), Extensions `ae71d632df28`: 16 → 0 выделений на 16 правках, если число меток не меняется. [67/67 и 80 одинаковых кадров P4](reports/wave156-markdown-link-table.md).
+- [#0692 OpenCode Go не копирует временные поля каталога моделей](ready/0692-modules-opencode-go-borrow-model-catalog-tags.patch), Modules `da2899f32b4f`: 2048 выделений убраны на 1024 моделях, готовый кэш того же размера. [Вариант поверх #0519](diagnostics/wave156-opencode-tags-after-0519.patch). [259 входов через два API, 3/3 в четырёх вариантах](reports/wave156-opencode-go-model-tags.md).
+- [#0693 Панель активностей и вопросы читают цвет без копии темы](ready/0693-desktop-read-activity-color-without-cloning-theme.patch), Desktop `14b8c88787df`: Один цвет 16 байт вместо клона структуры темы 15336 байт; окно не запускалось. [6/6, проверка реальных типов GPUI](reports/wave156-desktop-activity-ink.md).
+- [#0694 Каталог заранее выделяет память под небольшой индекс](ready/0694-modules-size-small-catalog-sidecar-reads.patch), Modules `da2899f32b4f`: При 32 чтениях индекса 4716 байт суммарные запросы памяти 864832 → 492480 байт; лимит чтения 4 МиБ сохранён. [6/6 и проверка изменения файла после stat](reports/wave156-storage-small-index.md).
+- [#0695 Core не извлекает превью повторно из пустых пользовательских строк](ready/0695-core-skip-already-checked-user-preview-rows.patch), Core `7d39b05719c2`: В фикстуре с 512 пробельными строками 1025 → 513 извлечений; результат и порядок прежние. [37449 историй, 20/20 отдельно и с #0556](reports/wave156-core-session-preview.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
