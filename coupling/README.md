@@ -458,7 +458,7 @@
 - [Core: меню режимов после освобождения блокировки](candidates/core-format-behavior-choice-from-captured-modes.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`. Форматтер получает снимок определений и выбранный ID вместо живого профиля. Порядок чтения и сохранение прежние. Тест добавлен, не запускался.
 - [Desktop: повторный выбор уже выбранного режима](candidates/desktop-skip-noop-default-mode-invalidation.patch), `f4c129e9`. Не перерисовывает все настройки и не сбрасывает сообщение о сохранении. 398/436 → 436/436 синтетических сравнений; с #0297 оба порядка. Реальная смена режима проверяется как прежде.
 - [Desktop: визуальный ключ панели активности](candidates/desktop-activity-key-single-format.patch), `f4c129e9`. Один проход форматирования. 12 120 сравнений с побайтным совпадением, строгое наложение на чистую базу и после 96 патчей. Ключи свежести и подтверждения не меняются.
-- [SDK: готовые варианты настроек Context и Quota](candidates/sdk-metric-badge-move-owned-choices.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`. Идут в существующий `select_owned`; публичный API прежний, 120 сравнений JSON.
+- Кандидат SDK для готовых вариантов выбора проверен и перенесён в [#0462](ready/0462-extensions-sdk-metric-badge-move-owned-choices.patch). Старый файл вместе с ним не применять.
 - [Standalone Context Pack](candidates/modules-context-standalone-register-selected.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`. Регистрирует запрошенный builder вместо трёх. Агрегатный режим, манифест и конфигурация прежние. Три проверки и оба порядка с #0188.
 
 Запуск Rust не проводился. Пять кандидатов не входят в серию интеграции.
@@ -843,6 +843,15 @@
 - [#0456 Частичный список веток](ready/0456-extensions-git-branch-inventory-truncated-display.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: использует существующий флаг `truncated`, точнее сообщает о неполной выдаче. [72/72 и 75/75 в серии](reports/wave115-extensions-truncated-branch-inventory.md). Это проверенная версия прежнего кандидата, не второй патч.
 - [#0457 Итоговый текст обычного хода](ready/0457-modules-single-loop-retain-rendered-output.patch), Modules на той же базе: до подтверждения сохранения держит только видимый текст, а не копию полного ответа. [140/140 тестов и 20 точных сценариев](reports/wave115-modules-single-loop-rendered-output.md).
 - [#0458 Предупреждения CLI](ready/0458-core-cli-config-warning-no-extra-stats-or-strings.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: фильтрует имена до проверки метаданных и пишет сразу в итоговую строку. [9/9 нативных проверок отдельно и после #0144](reports/wave115-core-cli-config-warning.md).
+
+
+### Пачка #0459–#0463
+
+- [#0459 Применение темы](ready/0459-desktop-theme-skip-unused-contrast-report.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: не считает невостребованный отчёт о контрасте. [21 тема и 276 записей отчёта совпали](reports/wave116-desktop-theme-contrast.md).
+- [#0460 Поиск по JSONL-памяти](ready/0460-modules-jsonl-memory-borrow-unmatched-text.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: заимствует текст до совпадения, сохраняя проверку и ошибки. [51 сравнение и 6/6 штатных тестов](reports/wave116-modules-jsonl-memory-recall.md).
+- [#0461 Подготовка Zig](ready/0461-desktop-skip-unneeded-ghostty-manifest.patch), Desktop на той же базе: не читает манифест для пустого набора возможностей. [5 324 одинаковых решения, 33/33 тестов](reports/wave116-desktop-ghostty-manifest.md).
+- [#0462 Настройки SDK](ready/0462-extensions-sdk-metric-badge-move-owned-choices.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: передаёт готовые варианты выбора без копирования. [103/103 и 104/104 в серии, 1 184 кадра совпали](reports/wave116-extensions-sdk-metric-settings.md). Это проверенный прежний кандидат.
+- [#0463 Список модулей CLI](ready/0463-core-cli-move-module-manifests.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: переносит манифесты из одноразового каталога без клона. [2/2 нативных проверки, включая CLI без запуска модулей](reports/wave116-core-cli-module-manifests.md).
 
 
 ### Перед интеграцией
