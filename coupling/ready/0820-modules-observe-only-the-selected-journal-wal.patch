@@ -1,0 +1,131 @@
+diff --git a/storage/session-storage/src/backend/mod.rs b/storage/session-storage/src/backend/mod.rs
+index bd518372da06ba7eac5bcef95072480b3e88d896..3a43917c66d8c1586671f592901a47cc2586159e 100644
+--- a/storage/session-storage/src/backend/mod.rs
++++ b/storage/session-storage/src/backend/mod.rs
+@@ -47,6 +47,13 @@ impl BackendKind {
+         })
+     }
+ 
++    pub(crate) fn wal_file_name(self) -> Option<&'static str> {
++        match self {
++            Self::Jsonl => None,
++            Self::Sqlite => Some("journal.sqlite-wal"),
++        }
++    }
++
+     pub(crate) fn backend(self) -> Box<dyn JournalBackend> {
+         match self {
+             Self::Jsonl => Box::new(Jsonl::new()),
+diff --git a/storage/session-storage/src/service/catalog/tests.rs b/storage/session-storage/src/service/catalog/tests.rs
+index 7410e15ee456136ea2d554c8cfc4921fb9184ae6..1521d7354916a6ccd2ba80b9ee592318aa43b85f 100644
+--- a/storage/session-storage/src/service/catalog/tests.rs
++++ b/storage/session-storage/src/service/catalog/tests.rs
+@@ -2,6 +2,44 @@
+ use super::*;
+ use crate::tests::{Fixture, backends, text};
+ 
++#[test]
++fn catalog_and_recency_observe_only_the_selected_backend_wal() {
++    use std::{fs, time::Duration};
++    for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
++        let tmp = tempfile::tempdir().unwrap();
++        let workspace = tmp.path().canonicalize().unwrap();
++        let session_id = Uuid::from_u128(17);
++        let dir = workspace
++            .join(workspace_dir::encode_workspace_path(&workspace).unwrap())
++            .join(identity::short_session_directory_name(session_id));
++        fs::create_dir_all(&dir).unwrap();
++        identity::ensure_writable_identity(&dir, session_id, None, &workspace, true).unwrap();
++        let journal = kind.description_path(&dir);
++        let file = fs::File::create(&journal).unwrap();
++        let old = UNIX_EPOCH + Duration::from_secs(100_000);
++        file.set_modified(old).unwrap();
++        let mut sidecar = journal.clone().into_os_string();
++        sidecar.push("-wal");
++        let before = source_stamp(&dir, kind).unwrap();
++        for len in [0, 8] {
++            let file = fs::File::create(&sidecar).unwrap();
++            file.set_len(len).unwrap();
++            let newer = old + Duration::from_secs(10);
++            file.set_modified(newer).unwrap();
++            drop(file);
++            let real_wal = matches!(kind, BackendKind::Sqlite) && len != 0;
++            assert_eq!(!source_matches(&dir, kind, &before).unwrap(), real_wal);
++            let descriptor = sessions::open(kind, &dir).unwrap();
++            assert_eq!(
++                descriptor.updated_at_ms,
++                if real_wal { 100_010_000 } else { 100_000_000 }
++            );
++        }
++        fs::remove_file(sidecar).unwrap();
++        assert!(source_matches(&dir, kind, &before).unwrap());
++    }
++}
++
+ #[test]
+ fn metadata_survives_refreshing_the_descriptor_without_reinterpreting_history() {
+     use proteus_contracts::{
+diff --git a/storage/session-storage/src/service/catalog.rs b/storage/session-storage/src/service/catalog.rs
+index 5fdce601b3fa44ba93f2473fb70bf593ccaa8037..3097a5f2c63f71b2728f9a70d14cc010009f359c 100644
+--- a/storage/session-storage/src/service/catalog.rs
++++ b/storage/session-storage/src/service/catalog.rs
+@@ -54,7 +54,7 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
+         changed,
+     })
+ }
+-// Every source observation covers the journal, its sidecar and session.json.
++// Every observation covers the journal, its backend-specific WAL (if any) and session.json.
+ pub(super) type SourceStamp = [Option<FileStamp>; 3];
+ 
+ pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp) -> Result<bool> {
+@@ -62,24 +62,18 @@ pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp
+ }
+ 
+ pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp> {
+-    let mut journal = kind.description_path(dir);
+-    let journal_stamp = stamp(&journal)?;
+-    let wal = if journal.capacity() - journal.as_os_str().len() >= "-wal".len()
+-        && journal.to_str().is_some()
+-    {
+-        journal.as_mut_os_string().push("-wal");
+-        stamp(&journal)?
++    let mut path = kind.description_path(dir);
++    let journal_stamp = stamp(&path)?;
++    let wal = if let Some(name) = kind.wal_file_name() {
++        path.set_file_name(name);
++        // Opening a read-only SQLite snapshot may create an empty WAL; it
++        // carries no committed data and is equivalent to a missing WAL.
++        stamp(&path)?.filter(|stamp| stamp.len != 0)
+     } else {
+-        // Preserve the lossy sidecar name for non-UTF-8 paths.
+-        stamp(Path::new(&format!("{}-wal", journal.to_string_lossy())))?
++        None
+     };
+-    Ok([
+-        journal_stamp,
+-        // Opening a read-only SQLite snapshot may create an empty WAL. It
+-        // carries no committed data and is equivalent to a missing WAL.
+-        wal.filter(|stamp| stamp.len != 0),
+-        stamp(&dir.join("session.json"))?,
+-    ])
++    path.set_file_name("session.json");
++    Ok([journal_stamp, wal, stamp(&path)?])
+ }
+ 
+ /// History-derived list fields, independent of the current descriptor.
+diff --git a/storage/session-storage/src/service/sessions.rs b/storage/session-storage/src/service/sessions.rs
+index e291120e2883fe08040e8fd331bb69f05c791fd0..35ff4d45efaf4e7affb8d44a9278123705e341c3 100644
+--- a/storage/session-storage/src/service/sessions.rs
++++ b/storage/session-storage/src/service/sessions.rs
+@@ -45,8 +45,9 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
+         .or_else(|_| meta.modified())?;
+     // Read-only SQLite snapshots can create an empty WAL without any change
+     // to the session. Like source stamps, recency ignores that empty WAL.
+-    if let Ok(wal) = std::fs::metadata(PathBuf::from(format!("{}-wal", journal.to_string_lossy())))
+-        && (!matches!(kind, BackendKind::Sqlite) || wal.len() != 0)
++    if let Some(name) = kind.wal_file_name()
++        && let Ok(wal) = std::fs::metadata(path.join(name))
++        && wal.len() != 0
+         && let Ok(wal_modified) = wal.modified()
+     {
+         modified = modified.max(wal_modified);

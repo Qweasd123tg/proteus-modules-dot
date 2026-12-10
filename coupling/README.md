@@ -1409,7 +1409,7 @@
 - [#0806 Миграция профилей не игнорирует переданный путь](ready/0806-desktop-reject-unscoped-migration-positional-argument.patch), Desktop `97b0cf76`: неподдерживаемый аргумент останавливает миграцию до записи, штатный пакетный путь прежний. [19/19 отдельно и 22/22 в серии, настоящий Python CLI](reports/wave175-desktop-policy-migration-cli-args.md).
 - [#0807 Скрытый завершённый план не строит список строк](ready/0807-extensions-skip-idle-completed-plan-projection.patch), Extensions `6f23f0b`: нулевой временный список на завершённом плане; смешанный в микротесте медленнее на 5–11%; после #0618 берите [вариант для серии](diagnostics/wave175-idle-plan-after-0618.patch). [254 совпавших кадра протокола, 28/28 отдельно и 29/29 с #0618](reports/wave175-extensions-idle-completed-plan.md).
 
-[Сверка на 800 патчах и машинный каталог](reports/milestone-800.md).
+[Сверка на 800 патчах и машинный каталог](reports/milestone-800.md). [Разбор изменившихся статусов](reports/milestone-800-followup.md).
 
 ### Пачка #0808–#0813
 
@@ -1427,6 +1427,15 @@
 - [#0816 Anthropic и OpenAI используют одну выборку изображений](ready/0816-modules-share-inline-image-iterator-between-adapters.patch), Modules `88752e1`: общий итератор отбирает только изображения, правила провайдеров остаются раздельными. [20/20 в четырёх конфигурациях, 1 872 совпадения запросов и ошибок](reports/wave177-modules-inline-image-iterator.md).
 - [#0817 Объединение окон не копирует историю активации вкладок](ready/0817-desktop-park-tab-visit-history-while-merging-windows.patch), Desktop `97b0cf76`: временно забирает историю, восстанавливает её перед следующим выбором вкладки. [82/82 до и после, 4 096 пар, проверка следующего выбора](reports/wave177-desktop-tab-visit-history.md).
 - [#0818 Сборка сохраняет занятую точку отката](ready/0818-desktop-preserve-dangling-rollback-slot.patch), Desktop `97b0cf76`: не принимает за свободное место ссылку резервной копии, даже если её цель недоступна. [15/15 отдельно и 53/53 в серии, четыре сценария упаковки](reports/wave177-desktop-rollback-slot.md).
+
+### Пачка #0819–#0824
+
+- [#0819 Поиск вне Git находит пустые папки](ready/0819-core-include-empty-folders-in-nongit-search.patch), Core `df14dcf`: сохраняет обычную сортировку и лимит выдачи, поиск Git не меняется. [7/7 отдельно, 8/8 со смежными, настоящие файлы и Git](reports/wave178-core-nongit-empty-folders.md).
+- [#0820 JSONL не следит за несуществующим служебным WAL](ready/0820-modules-observe-only-the-selected-journal-wal.patch), Modules `88752e1`: посторонний файл больше не сбрасывает кэш и не меняет сортировку; после #0677 берите [вариант для серии](diagnostics/wave178-journal-wal-after-0677.patch). [7/7 на двух базах, реальный SQLite WAL и файловые каталоги](reports/wave178-modules-journal-wal-scope.md).
+- [#0821 OpenCode строже проверяет причину завершения](ready/0821-modules-validate-opencode-finish-reason-as-enum.patch), Modules `88752e1`: разбирает только известные строковые значения, не преобразует другие JSON-типы в статус. [396 контрольных сценариев, 2/2 отдельно и 3/3 с соседними](reports/wave178-modules-opencode-finish-reason.md).
+- [#0822 Перетаскивание вкладки ищет позицию за один проход](ready/0822-desktop-hit-test-tab-drag-in-one-pass.patch), Desktop `97b0cf76`: позиция вставки и граница закреплённых вкладок определяются вместе. [82 800 сравнений, 3/3 целевых Rust](reports/wave178-desktop-tab-drag-hit-test.md).
+- [#0823 Сбой записи не уничтожает прошлые замеры сборки](ready/0823-desktop-publish-build-cost-checkpoints-atomically.patch), Desktop `97b0cf76`: отчёт пишется во временный файл и заменяется только после полной записи. [реальный файловый лимит, 13/13 тестов в серии](reports/wave178-desktop-build-cost-checkpoint.md).
+- [#0824 Отложенный HTTP обновляет ожидающий вид](ready/0824-extensions-deliver-deferred-http-to-the-owning-render.patch), Extensions `6f23f0b`: вид обновляется и без периодического опроса; для запросов из действий сохранена прежняя доставка; после #0813 берите [вариант серии](diagnostics/wave178-deferred-http-after-0813.patch). [107/107 с HTTP, 92/92 без него, отдельные проверки действий и смешанной очереди](reports/wave178-extensions-deferred-http-view.md).
 
 ### Перед интеграцией
 
