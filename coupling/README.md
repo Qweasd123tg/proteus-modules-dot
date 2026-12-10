@@ -891,6 +891,16 @@
 - [#0484 Дедупликация поиска для контекста](ready/0484-modules-context-pack-inline-search-bucket.patch), Modules на той же базе: хранит первый индекс без отдельного Vec, сохраняя точное сравнение при совпадении хешей. [43/43 и 48/48 на проверенном стеке, 600 сравнений](reports/wave120-context-search-bucket.md).
 
 
+### Пачка #0485–#0490
+
+- [#0485 Карточки источников](ready/0485-desktop-catalog-count-source-entries-directly.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: число записей берётся из собственного каталога вместо обхода всех элементов. [3 теста и 10 000 шагов](reports/wave121-desktop-catalog-source-count.md).
+- [#0486 Бюджеты OpenCode Go](ready/0486-modules-open-code-go-borrow-budget-fields.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: четыре временных поля без отдельных строк для обычного JSON. [987 точных сравнений и проверка после #0450](reports/wave121-modules-go-borrow-budget-fields.md), #0450 не обязателен.
+- [#0487 Проверка ELF в стенде SVG](ready/0487-desktop-svg-stand-stream-elf-digest.patch), Desktop на той же базе: считает SHA-256 без загрузки всего ELF в Python. [Восемь размеров и шесть отказов](reports/wave121-desktop-svg-stand-digest.md), измерен помощник, не GPU или Desktop.
+- [#0488 Отпечатки резидентного хранилища](ready/0488-modules-compare-resident-fingerprint-without-string.patch), Modules на той же базе: два читателя сравнивают SHA-256 без временной строки. [153 теста на чистой базе и поверх проверенного стека #0479](reports/wave121-modules-resident-fingerprint.md), тот же самостоятельный патч.
+- [#0489 Подсчёт ходов в eval](ready/0489-core-eval-count-validated-turns.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: счётчики вместо второго дерева после полной валидации журнала. [2/2 штатных теста, 289 сравнений и 6 отказов](reports/wave121-core-eval-turns.md).
+- [#0490 Визуальные настройки SDK](ready/0490-extensions-sdk-move-visual-preferences-into-message.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: переносит готовую карту настроек в сообщение. [91/91 SDK и побайтное сравнение 240 кадров protocol-4 stdio](reports/wave121-extensions-sdk-visual-preferences.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
