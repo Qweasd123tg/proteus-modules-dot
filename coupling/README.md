@@ -1270,6 +1270,15 @@
 - [#0718 ACP не создаёт промежуточные строки для ID карточки](ready/0718-core-acp-avoid-intermediate-tool-card-ids.patch), Core `7d39b05719c2`: 16-байтовый ID: 4 → 2 выделения при открытии, 3 → 1 при повторе. [65536 последовательностей, 6/6 отдельно и в стеке](reports/wave160-core-acp-tool-card-ids.md).
 - [#0719 Создание сессии проверяет квитанции без временной карты](ready/0719-modules-read-reservation-state-without-retaining-delete-receipts.patch), Modules `da2899f32b4f`: На 4096 завершённых поколениях 726 → 45 выделений для нового пути, полный журнал проверяется. [236 исходов, 6/6 отдельно и 7/7 в стеке](reports/wave160-storage-create-reservation-state.md).
 
+### Пачка #0720–#0725
+
+- [#0720 Anthropic не накапливает уже распознанную служебную разметку](ready/0720-modules-discard-recognized-anthropic-markup-fragments.patch), Modules `da2899f32b4f`: На фрагментированных 256 КиБ буфер незакрытого тега 256 КиБ → 0, обычный текст не затронут. [Вариант после #0589](diagnostics/wave161-anthropic-markup-after-0589.patch). [44473 сравнения и 29/29 со стеком](reports/wave161-modules-discard-recognized-anthropic-markup-fragments.md).
+- [#0721 Core не сравнивает модель заведомо старых запросов](ready/0721-core-skip-stale-usage-model-comparisons.patch), Core `7d39b05719c2`: 4096 → 1 сравнений на упорядоченном журнале, при отсутствии модели выигрыша нет. [5125 сравнений и 5/5](reports/wave161-core-skip-stale-usage-model-comparisons.md).
+- [#0722 Смена Markdown на обычный текст раньше освобождает кэш разбора](ready/0722-extensions-release-parser-cache-before-plain-render.patch), Extensions `6f23f0b9a586`: Синтетический локальный пик 2 → 1 МиБ, итоговая память та же. [67/67 и 32 одинаковых кадра](reports/wave161-extensions-release-parser-cache-before-plain-render.md).
+- [#0723 Таймер уведомления не обходит длинный текст целиком](ready/0723-desktop-bound-chat-notice-deadline-work.patch), Desktop `97b0cf76ef8d`: После 800 байт нижней оценки времени уже хватает, сам текст не обрезается. [8200 длительностей, 3/3 и GPUI metadata](reports/wave161-desktop-bound-chat-notice-deadline-work.md).
+- [#0724 Кэш истории не учитывает заменённый узел дважды](ready/0724-modules-account-shared-history-cache-on-node-refresh.patch), Modules `da2899f32b4f`: 25 обращений после замены требуют одного полного чтения вместо 25. [Вариант после #0520 и #0626](diagnostics/wave161-history-cache-after-0520-0626.patch). [7/7 и 8/8 с дополнительной проверкой](reports/wave161-modules-account-shared-history-cache-on-node-refresh.md).
+- [#0725 Релизная проверка требует, чтобы тест протокола действительно прошёл](ready/0725-desktop-require-wire-check-to-run.patch), Desktop `97b0cf76ef8d`: Ноль выполненных тестов больше не считается успехом, повторной сборки нет. [72/72 и 74/74 в стеке плюс настоящий Cargo/libtest](reports/wave161-desktop-release-wire-gate.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
