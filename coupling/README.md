@@ -535,7 +535,7 @@
 - [Core: пассивное чтение профиля не держит чат](candidates/core-profile-watch-observe-without-retaining-session.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: уже допущенное чтение всё ещё может завершиться после закрытия, но следующая проверка и публикация требуют живого владельца. 12 синтетических сравнений, строгое наложение и откат. [Границы и будущий Rust-тест](reports/wave83-profile-watch-lifetime.md).
 - [Desktop: недоступный источник каталога](candidates/desktop-distinguish-unknown-catalog-source-from-empty.patch), `f4c129e9`: не показывает «пусто», пока нужный источник не загрузился. 6/9 → 9/9 на модели, строгое наложение и откат.
 - [Desktop Launcher: пропустить неизменённые настройки](candidates/desktop-launcher-skip-unchanged-preferences.patch), `f4c129e9`: при повторном совпадении текущего агента и первой недавней папки нет двух копий объекта настроек; реальные изменения идут прежним путём. 98 301 + 16 сравнений модели, наложение также проверено после серии. Не замер запуска или ОЗУ.
-- [Extensions Git: список веток может быть обрезан](candidates/extensions-git-branch-inventory-truncated-display.patch), `9b9334bd89178befdd56abb57e3757fe5f511477`: использует уже возвращаемый `truncated` в меню и поиске. Шесть статических сценариев и проверка наложения после 31 патча.
+- Кандидат Extensions Git для неполного списка веток проверен и перенесён в [#0456](ready/0456-extensions-git-branch-inventory-truncated-display.patch); старый файл вместе с ним не применять.
 - [Modules DCP: не нормализовать первые настройки дважды](candidates/modules-dcp-normalize-first-binding-once.patch), `34051698018278e1601defaf248d81fecbdf92c1`: сохраняет проверку равенства настроек hook/tool и ответы. 3/3 Node-проверки с заглушкой, 364 сравнения ответов. Экспериментальный DCP полностью не запускался.
 
 Новых готовых патчей нет. Rust/GUI/Cargo и CI не запускались.
@@ -833,6 +833,16 @@
 - [#0450 Бюджеты OpenCode Go](ready/0450-modules-go-project-budget-rows-while-parsing.patch), Modules на той же базе: преобразует записи по одной, не удерживая весь промежуточный список. [879 совпавших результатов и ошибок](reports/wave114-modules-go-budget-rows.md).
 - [#0451 Отчёт prompt replay](ready/0451-core-cli-format-human-replay-in-one-buffer.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: только текстовое форматирование в одном буфере. [192 сравнения и 3/3 нативных тестов](reports/wave114-core-cli-human-replay.md); JSON и запуск не менялись.
 - [#0452 Кэш Markdown](ready/0452-extensions-markdown-borrow-unchanged-renderer-languages.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477` **после #0278** (совместим с #0299): для неизменного текста сравнивает список языков без копии. [66/66 и 67/67 в серии, совпали результаты и кадры](reports/wave114-extensions-markdown-renderer-languages.md).
+
+
+### Пачка #0453–#0458
+
+- [#0453 Строки в настройках](ready/0453-desktop-settings-format-lines-without-slice-vector.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: формирует текст списка без промежуточного вектора ссылок. [12 676 совпавших сравнений](reports/wave115-desktop-settings-format-lines.md).
+- [#0454 Кандидаты DisplayTail](ready/0454-modules-cap-retained-display-tail-candidates.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: хранит только кандидатов, которых может использовать выборка. Проверки всего окна сохранены. [153/153 отдельно и в серии](reports/wave115-modules-display-tail-candidates.md).
+- [#0455 Лог стенда истории](ready/0455-desktop-stream-native-history-traces.patch), Desktop на той же базе: разбирает итоговый trace потоково. [18/18 тестов, 19/19 после #0431](reports/wave115-desktop-native-history-traces.md).
+- [#0456 Частичный список веток](ready/0456-extensions-git-branch-inventory-truncated-display.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: использует существующий флаг `truncated`, точнее сообщает о неполной выдаче. [72/72 и 75/75 в серии](reports/wave115-extensions-truncated-branch-inventory.md). Это проверенная версия прежнего кандидата, не второй патч.
+- [#0457 Итоговый текст обычного хода](ready/0457-modules-single-loop-retain-rendered-output.patch), Modules на той же базе: до подтверждения сохранения держит только видимый текст, а не копию полного ответа. [140/140 тестов и 20 точных сценариев](reports/wave115-modules-single-loop-rendered-output.md).
+- [#0458 Предупреждения CLI](ready/0458-core-cli-config-warning-no-extra-stats-or-strings.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: фильтрует имена до проверки метаданных и пишет сразу в итоговую строку. [9/9 нативных проверок отдельно и после #0144](reports/wave115-core-cli-config-warning.md).
 
 
 ### Перед интеграцией
