@@ -1196,6 +1196,15 @@
 - [#0670 Стенд берёт измеритель только из указанного Core](ready/0670-desktop-bind-build-cost-sampler-to-core-source.patch), Desktop `14b8c88787df`: Неверный источник останавливает прогон до создания отчёта; для корректного фиксируется SHA. [Версия для стека после #0637](diagnostics/wave152-build-cost-sampler-after-0637.patch). [2/2 отдельно, 9/9 в стеке, три пары CLI A/B](reports/wave152-desktop-build-cost-sampler.md).
 - [#0671 Desktop передаёт курсор истории без лишних копий](ready/0671-desktop-move-history-page-cursor-through-worker.patch), Desktop `14b8c88787df`: Проверка границы заимствует курсор, фоновое чтение возвращает его без копии. [120/120 и 12 локальных HTTP-обменов A/B](reports/wave152-desktop-history-cursor.md).
 
+### Пачка #0672–#0677
+
+- [#0672 Files переиспользует запись режима просмотра](ready/0672-extensions-reuse-file-view-mode-slots.patch), Extensions `ae71d632df28`: Три обработчика используют общий путь записи; при 4096 повторных выборах 8192 → 0 выделений, новый путь требует дополнительного поиска. [59/59, 67 одинаковых кадров P4](reports/wave153-files-view-mode.md).
+- [#0673 Anthropic SSE добавляет сразу реальные блоки](ready/0673-modules-anthropic-sse-append-real-block.patch), Modules `da2899f32b4f`: Пустые блоки остаются только при пропусках индекса; 128 лишних записей убраны, аллокации не изменились. [1568 трасс, 29/29 отдельно, 31/31 в стеке](reports/wave153-anthropic-sse-blocks.md).
+- [#0674 Редактор профиля не копирует ненужные настройки модели](ready/0674-core-read-profile-editor-config-only.patch), Core `7d39b05719c2`: В обычном чтении три выделения убраны, снимок конфигурации берётся под прежним замком. [192 совпадения JSON и проверка смены поколения](reports/wave153-core-profile-editor.md).
+- [#0675 Выпускной CI находит все тесты упаковки до компиляции](ready/0675-desktop-run-all-packaging-tests-before-build.patch), Desktop `14b8c88787df`: 301 тест вместо 270: добавились пропущенные проверки переноса настроек и лицензий. [31/31 ранее пропущенных, 51/51 по целевой связке](reports/wave153-desktop-packaging-gate.md).
+- [#0676 Меню закладок выполняет именно выбранное действие](ready/0676-desktop-honor-bookmark-menu-action.patch), Desktop `14b8c88787df`: Повторное «Добавить» не удаляет закладку, а повторное «Убрать» не создаёт её заново. [регрессия GPUI TestApp и 32/32 сценария](reports/wave153-desktop-bookmark-action.md).
+- [#0677 Каталог переиспользует буфер пути при сверке файлов](ready/0677-modules-reuse-path-buffer-for-catalog-source-stamps.patch), Modules `da2899f32b4f`: На 256 сверках 1024 → 512 выделений, все три проверки файлов и их порядок сохранены. [432 совпадения и 6/6 тестов](reports/wave153-storage-stamp-path.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

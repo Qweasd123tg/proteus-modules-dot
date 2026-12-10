@@ -1,0 +1,11 @@
+# Files: reuse the existing mode entry for an open path
+
+Extensions base `ae71d632df28529516de7e886ac72f80bac494a1`, Dot dedup `a98ac8fedbec6f3b8a4e86bef9e0cb703dadcb02`. The earlier cleanup of modes on deletion (#0659) is separate and applies cleanly on top.
+
+Tree selection, explicit document opening and the document-mode action previously each created an owned path and mode before replacing their map entry. All three now use the same writer: unchanged entries are left alone; a changed value replaces only the mode; the first visit still stores both strings. This retains the exact file/diff/arbitrary labels, including empty strings, and keeps the original rule that a moved mode takes precedence over a destination mode. Explicit file entries are **not** dropped. Changing to a shorter mode releases the old buffer. First-time insertion now probes the map twice; no speedup is claimed for an unseen path. No changes to cache eviction, file reads, commands, selected path, focus, protocol, or UI primitives.
+
+Verification with Rust 1.95.0 and pinned dependencies, direct isolated Files crate:
+- **59/59** stock package tests each side. One existing warning in an unrelated tree test on both sides; both production binaries compiled with `-Dwarnings`. Stock package protocol harness: **39 real messages** checked each.
+- Separate serverless protocol-4 production stdin/stdout dispatch: 67 frames byte-identical (10,787 bytes; SHA-256 `d2bb417c4451d67bef19e9c6e82edb1913927acbeea28a4effc0c36143909297`), with 21 open/preview/focus effects asserted. Native state probe: all three mode writers, 32 rename collisions including explicit file, diff, arbitrary Unicode, and empty label.
+- Exact repeated document-mode action on one already tracked 210-byte synthetic path; prebuilt action input, 4,096 iterations: same mode **8,192 → 0** allocation/reallocation requests, **876,544 → 0** cumulative requested bytes. Alternating file/diff **8,192 → 4,096** requests, **876,544 → 16,384** bytes. These figures concern the individual action handler, not all actions, PSS, frame time, disk or GUI.
+- Forward/reverse patch checks passed with whitespace errors prohibited. No actual user files, model or remote service were opened.
