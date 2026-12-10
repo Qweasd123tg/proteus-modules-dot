@@ -1169,6 +1169,15 @@
 - [#0652 Подготовка шкал внутри полей настроек](ready/0652-desktop-prepare-settings-steppers-in-field-pass.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: общий проход полей теперь обрабатывает разрешённую шкалу внутри строки; отдельный проход удалён. [35 изолированных тестов, реальный валидатор и проверка типов GPUI; [вариант для серии](diagnostics/wave149-settings-steppers-after-0620.patch) после #0620, не оба](reports/wave149-desktop-settings-stepper-field-pass.md).
 - [#0653 Выбор темпа вывода REPL](ready/0653-core-use-byte-bounds-to-select-repl-output-pace.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: не считает символы, когда длины в байтах достаточно для выбора темпа. [5 изолированных тестов до и после и 14 970 ответов с одинаковыми порциями и паузами](reports/wave149-core-repl-chunk-pacing.md).
 
+### Пачка #0654–#0659
+
+- [#0654 Проверка релиза сверяет версию целиком](ready/0654-desktop-release-smoke-exact-version.patch), Desktop `14b8c88787df`: Сборка `alpha.30` больше не проходит проверку для `alpha.3`. [4 проверки на локальных архивах, 3/3 штатных теста](reports/wave150-desktop-release-smoke-version.md).
+- [#0655 Anthropic выбирает место метки кэша один раз](ready/0655-modules-anthropic-choose-cache-marker-once.patch), Modules `da2899f32b4f`: На 22 строки меньше; сформированные запросы не меняются. [3840 сравнений и 11/11 проверок](reports/wave150-anthropic-cache-marker.md).
+- [#0656 Хранилище переиспользует разбор заголовка сессии](ready/0656-modules-share-session-identity-parser-on-writer-reopen.patch), Modules `da2899f32b4f`: При открытии на запись обычный `session.json` больше не превращается в промежуточное JSON-дерево. [2268 совпадений, 6/6 тестов включая блокировку](reports/wave150-storage-writer-identity.md).
+- [#0657 Боковая панель делит путь проекта между действиями](ready/0657-desktop-share-rendered-project-path.patch), Desktop `14b8c88787df`: Подготовка заголовка и кнопки захватывает один путь вместо серии копий. [3/3 изолированных теста и проверка типов GPUI](reports/wave150-desktop-project-path.md).
+- [#0658 Список сессий не перепроверяет полностью совпавший снимок](ready/0658-core-stop-scanning-matched-session-roster.patch), Core `7d39b05719c2`: Для 4096 уже учтённых активных сессий второй обход не выполняется. [1440 сравнений отдельно и поверх #0602](reports/wave150-core-session-roster.md).
+- [#0659 Files забывает режим просмотра удалённых путей](ready/0659-extensions-clear-deleted-file-view-modes.patch), Extensions `ae71d632df28`: Новый файл по старому пути больше не наследует режим diff; соседние пути не затронуты. [8 целевых stdio-прогонов и 59/59 штатных тестов](reports/wave150-files-clear-view-modes.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
