@@ -1,0 +1,328 @@
+diff --git a/crates/proteus-core/src/core/bound_model.rs b/crates/proteus-core/src/core/bound_model.rs
+index bb455661278d7c19e75a1eab5b4635dcb8ac97ba..00a89a4779c71a055d0ce377f58b6f6aafcc3b6d 100644
+--- a/crates/proteus-core/src/core/bound_model.rs
++++ b/crates/proteus-core/src/core/bound_model.rs
+@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
+ use anyhow::{Result, anyhow};
+ use async_trait::async_trait;
+ #[cfg(test)]
+-use futures_util::StreamExt;
++use {crate::domain::Event, futures_util::StreamExt};
+ 
+ #[path = "bound_model/hooks.rs"]
+ mod hooks;
+@@ -24,8 +24,7 @@ use crate::{
+     },
+     core::{ModelService, model_call_scope::current_model_call_origin},
+     domain::{
+-        Event, EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId,
+-        new_exchange_id,
++        EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId, new_exchange_id,
+     },
+     model_standard::{CanonicalModelRequest, ModelCapabilities, ModelOperation, ModelStreamEvent},
+ };
+@@ -219,29 +218,6 @@ impl ModelExecutionBinding {
+         bind_reserved_id(request, "turn_id", turn.turn_id)?;
+         Ok(())
+     }
+-
+-    async fn emit_delta(&self, event: Event) {
+-        let Some(turn) = &self.turn else {
+-            return;
+-        };
+-        let context = EventContext::new(turn.session_id, turn.thread_id, Some(turn.turn_id));
+-        // A failed presentation sink must not fail a model call.
+-        let _ = turn.events.emit(context, event).await;
+-    }
+-
+-    async fn emit_delta_before_deadline(
+-        &self,
+-        event: Event,
+-        deadline: Option<tokio::time::Instant>,
+-        cancellation: &crate::contracts::CancellationToken,
+-    ) -> bool {
+-        tokio::select! {
+-            biased;
+-            _ = cancellation.cancelled() => false,
+-            _ = wait_for_deadline(deadline), if deadline.is_some() => false,
+-            _ = self.emit_delta(event) => true,
+-        }
+-    }
+ }
+ 
+ /// A model capability bound immutably to one `ExecutionScope`.
+@@ -401,13 +377,18 @@ impl Model for BoundModel {
+                 .and_then(|value| value.as_bool())
+                 .unwrap_or(false);
+         let stream = self.stream_with_deadline(request, deadline).await?;
+-        if auxiliary {
++        // Recording is independent of UI. Only a visible turn needs a presenter.
++        let Some(turn) = self
++            .binding
++            .turn
++            .as_ref()
++            .filter(|_| !auxiliary && !suppress)
++        else {
+             return Ok(stream.into_inner());
+-        }
++        };
+         Ok(presentation::present_stream(
+             stream,
+-            self.binding.clone(),
+-            suppress,
++            turn.clone(),
+             deadline,
+             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation),
+         ))
+diff --git a/crates/proteus-core/src/core/bound_model/presentation.rs b/crates/proteus-core/src/core/bound_model/presentation.rs
+index 7daf201ada715540cedb694bc5ef860786ba2c35..fcb6ff5b3aada4b98af68161f7a4732bfca86f3a 100644
+--- a/crates/proteus-core/src/core/bound_model/presentation.rs
++++ b/crates/proteus-core/src/core/bound_model/presentation.rs
+@@ -1,14 +1,18 @@
+ use super::{
+-    Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent, RecordedModelStream,
++    ModelEventStream, ModelStreamEvent, ModelTurnAttribution, RecordedModelStream,
++    wait_for_deadline,
++};
++use crate::{
++    contracts::CancellationToken,
++    domain::{Event, EventContext},
+ };
+ use futures_util::StreamExt;
+ 
+ pub(super) fn present_stream(
+     stream: RecordedModelStream,
+-    binding: ModelExecutionBinding,
+-    suppress_stream_deltas: bool,
++    turn: ModelTurnAttribution,
+     deadline: Option<tokio::time::Instant>,
+-    cancellation: crate::contracts::CancellationToken,
++    cancellation: CancellationToken,
+ ) -> ModelEventStream {
+     let mut stream = stream.into_inner();
+     Box::pin(async_stream::try_stream! {
+@@ -21,14 +25,12 @@ pub(super) fn present_stream(
+             let event = event?;
+             match &event {
+                 ModelStreamEvent::Response { response } => {
+-                    if !suppress_stream_deltas {
+-                        for message in &response.messages {
+-                            if !binding
+-                                .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
+-                                .await
+-                            {
+-                                break;
+-                            }
++                    for message in &response.messages {
++                        if !turn
++                            .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
++                            .await
++                        {
++                            break;
+                         }
+                     }
+                 }
+@@ -36,11 +38,11 @@ pub(super) fn present_stream(
+                     message_id,
+                     phase,
+                     text,
+-                } if !suppress_stream_deltas => {
++                } => {
+                     let cursor = text_offsets.entry(*message_id).or_insert(0);
+                     let offset = *cursor;
+                     *cursor += text.len();
+-                    binding
++                    turn
+                         .emit_delta_before_deadline(
+                             Event::AssistantTextDelta {
+                                 offset,
+@@ -53,12 +55,12 @@ pub(super) fn present_stream(
+                         )
+                         .await;
+                 }
+-                ModelStreamEvent::ReasoningDelta { message_id, text } if !suppress_stream_deltas => {
++                ModelStreamEvent::ReasoningDelta { message_id, text } => {
+                     let cursor = reasoning_offsets.entry(*message_id).or_insert(0);
+                     let offset = *cursor;
+                     *cursor += text.len();
+                     completed.entry(*message_id).or_insert_with(CompletedMessage::default).reasoning_streamed = true;
+-                    binding
++                    turn
+                         .emit_delta_before_deadline(
+                             Event::AssistantReasoningTextDelta {
+                                 message_id: *message_id,
+@@ -70,8 +72,8 @@ pub(super) fn present_stream(
+                         )
+                         .await;
+                 }
+-                ModelStreamEvent::MessageCompleted { message } if !suppress_stream_deltas => {
+-                    binding
++                ModelStreamEvent::MessageCompleted { message } => {
++                    turn
+                         .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
+                         .await;
+                 }
+@@ -79,8 +81,8 @@ pub(super) fn present_stream(
+                     call_id,
+                     args_delta,
+                     ..
+-                } if !suppress_stream_deltas => {
+-                    binding
++                } => {
++                    turn
+                         .emit_delta_before_deadline(
+                             Event::AssistantToolArgsDelta {
+                                 call_id: call_id.clone(),
+@@ -91,8 +93,8 @@ pub(super) fn present_stream(
+                         )
+                         .await;
+                 }
+-                ModelStreamEvent::ReasoningSummaryDelta { text } if !suppress_stream_deltas => {
+-                    anonymous_summary_published |= binding
++                ModelStreamEvent::ReasoningSummaryDelta { text } => {
++                    anonymous_summary_published |= turn
+                         .emit_delta_before_deadline(
+                             Event::AssistantReasoningDelta { text: text.clone() },
+                             deadline,
+@@ -114,14 +116,34 @@ struct CompletedMessage {
+     reasoning_streamed: bool,
+ }
+ 
+-impl ModelExecutionBinding {
++impl ModelTurnAttribution {
++    async fn emit_delta(&self, event: Event) {
++        let context = EventContext::new(self.session_id, self.thread_id, Some(self.turn_id));
++        // A failed presentation sink must not fail a model call.
++        let _ = self.events.emit(context, event).await;
++    }
++
++    async fn emit_delta_before_deadline(
++        &self,
++        event: Event,
++        deadline: Option<tokio::time::Instant>,
++        cancellation: &CancellationToken,
++    ) -> bool {
++        tokio::select! {
++            biased;
++            _ = cancellation.cancelled() => false,
++            _ = wait_for_deadline(deadline), if deadline.is_some() => false,
++            _ = self.emit_delta(event) => true,
++        }
++    }
++
+     async fn emit_message(
+         &self,
+         message: &crate::model_standard::CanonicalMessage,
+         completed: &mut std::collections::HashMap<crate::domain::MessageId, CompletedMessage>,
+         anonymous_summary_published: bool,
+         deadline: Option<tokio::time::Instant>,
+-        cancellation: &crate::contracts::CancellationToken,
++        cancellation: &CancellationToken,
+     ) -> bool {
+         let state = completed.entry(message.id).or_default();
+         // Anonymous summaries have already been published as progress, but cannot
+diff --git a/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs b/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
+index 94b014e0f5bb94002a526f03bb0f9847aba0cd97..643837d969ce9f89eea95acde3bc2019b90d3acb 100644
+--- a/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
++++ b/crates/proteus-core/src/core/bound_model_tests/failure_progress.rs
+@@ -92,6 +92,100 @@ fn recording_model(
+     (BoundModel::new(service, binding, 0), recorder)
+ }
+ 
++#[tokio::test]
++async fn presentation_keeps_only_turn_attribution_and_preserves_recorded_stream() {
++    struct UnusedConversation;
++    #[async_trait]
++    impl crate::contracts::ConversationReader for UnusedConversation {
++        async fn read(&self) -> Result<crate::contracts::ConversationSnapshot> {
++            panic!("presentation must not read conversation state");
++        }
++    }
++
++    for (turn_scoped, suppress) in [(false, false), (true, true), (true, false)] {
++        let sink = Arc::new(CollectingSink::default());
++        let recorder = Arc::new(CollectingExecutionRecorder::default());
++        let scope = ExecutionScope::fresh(CancellationToken::new());
++        let binding = if turn_scoped {
++            ModelExecutionBinding::for_turn(
++                scope,
++                Arc::new(EventEmitter::new(sink.clone())),
++                new_session_id(),
++                new_thread_id(),
++                new_turn_id(),
++                recorder.clone(),
++            )
++        } else {
++            ModelExecutionBinding::with_recorder(scope, recorder.clone())
++        };
++        let conversation = Arc::new(UnusedConversation);
++        let witness = Arc::downgrade(&conversation);
++        let answer = completed("да 🦀", MessagePhase::FinalAnswer);
++        let adapter = ProgressAdapter::new(vec![
++            ModelStreamEvent::TextDelta {
++                message_id: answer.id,
++                phase: answer.phase,
++                text: "да ".into(),
++            },
++            ModelStreamEvent::TextDelta {
++                message_id: answer.id,
++                phase: answer.phase,
++                text: "🦀".into(),
++            },
++            ModelStreamEvent::MessageCompleted {
++                message: answer.clone(),
++            },
++            ModelStreamEvent::Response {
++                response: CanonicalModelResponse::new(answer.clone(), vec![], FinishReason::Stop),
++            },
++        ]);
++        let model = BoundModel::new(
++            Arc::new(ModelService::new(Arc::new(adapter))),
++            binding.with_conversation(conversation),
++            0,
++        );
++        let request = request("failure-progress", "visible projection")
++            .with_metadata(serde_json::json!({"suppress_stream_deltas": suppress}));
++        let items = model.stream(request).await.unwrap();
++        drop(model);
++        assert!(
++            witness.upgrade().is_none(),
++            "the stream kept an unused conversation reader"
++        );
++        let items = items.collect::<Vec<_>>().await;
++        assert!(matches!(
++            &items[..],
++            [
++                Ok(ModelStreamEvent::TextDelta { text: first, .. }),
++                Ok(ModelStreamEvent::TextDelta { text: second, .. }),
++                Ok(ModelStreamEvent::MessageCompleted { message }),
++                Ok(ModelStreamEvent::Response { response }),
++            ] if first == "да " && second == "🦀" && message == &answer && response.messages == [answer.clone()]
++        ));
++        let facts = recorder.facts.lock().await;
++        assert!(facts.errors.is_empty());
++        assert_eq!(facts.requests.len(), 1);
++        assert_eq!(facts.responses.len(), 1);
++        assert_eq!(facts.requests[0].0, facts.responses[0].0);
++        assert_eq!(facts.responses[0].1.messages, [answer.clone()]);
++
++        let events = sink.events.lock().await;
++        if turn_scoped && !suppress {
++            assert!(matches!(
++                &events.iter().map(|envelope| &envelope.event).collect::<Vec<_>>()[..],
++                [
++                    Event::AssistantTextDelta { offset: 0, text: first, .. },
++                    Event::AssistantTextDelta { offset, text: second, .. },
++                    Event::AssistantMessageCompleted { message_id, text, .. },
++                ] if first == "да " && *offset == "да ".len() && second == "🦀"
++                  && *message_id == answer.id && text == "да 🦀"
++            ));
++        } else {
++            assert!(events.is_empty());
++        }
++    }
++}
++
+ #[tokio::test]
+ async fn terminal_output_cannot_revise_or_omit_an_accepted_completed_item() {
+     let accepted = completed("authoritative item", MessagePhase::Commentary);

@@ -745,6 +745,16 @@
 - [#0398 Полная история по HTTP](ready/0398-core-encode-cold-http-history-from-pages.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: собирает JSON из проверенных страниц без второго полного представления истории. [54 целевых проверки прошли](reports/wave105-core-encode-cold-http-history.md); два существующих сбоя `/resume/stream` совпали с точной чистой базой.
 
 
+### Пачка #0399–#0404
+
+- [#0399 Кэш высот](ready/0399-desktop-height-map-reuse-single-span-join.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: вместо временного дерева на каждый диапазон использует существующее объединение. [13/13 штатных проверок до и после; 2500 сравнений операций](reports/wave106-desktop-height-map-single-span.md).
+- [#0400 SQLite](ready/0400-modules-sqlite-compare-final-digest.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: та же проверка отпечатка снимка без временной строки. [153/153 тестов до и после](reports/wave106-modules-sqlite-final-digest.md).
+- [#0401 Сводка контекста](ready/0401-modules-codex-summary-drop-wire-before-render.patch), Modules на той же базе: освобождает исходный JSON до сборки сводки. [309 совпавших ответов и ошибок](reports/wave106-modules-summary-drop-wire.md).
+- [#0402 Архив Portable](ready/0402-desktop-portable-reuse-archive-version.patch), Desktop на той же базе: берёт версию из уже проверенного манифеста. [46/46 проверок, 48/48 в серии](reports/wave106-desktop-portable-archive-version.md), без полной поставки.
+- [#0403 Кадр clipboard](ready/0403-extensions-sdk-borrow-clipboard-text.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: передаёт текст в сериализатор без копирования. [103/103 тестов и 10 идентичных кадров stdout](reports/wave106-extensions-sdk-borrow-clipboard.md).
+- [#0404 Поток модели](ready/0404-core-model-stream-present-only-visible-turn.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: упаковка событий включается только для видимого хода и не удерживает привязку модели целиком. [37/37 нативных тестов](reports/wave106-core-model-stream-visible-turn.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
