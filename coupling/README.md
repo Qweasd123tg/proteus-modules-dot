@@ -1491,6 +1491,16 @@
 - [#0859 Portable не публикуется без помощника переноса настроек](ready/0859-desktop-reject-portable-stage-without-settings-helper.patch), Desktop `97b0cf76`: частичное обновление не сохраняет сломанный помощник; явное обновление Desktop может его восстановить. [104/104 отдельно, 108/108 в серии](reports/wave184-desktop-portable-settings-helper.md).
 - [#0860 Файловое дерево не ищет один ключ дважды](ready/0860-extensions-avoid-repeated-listing-key-probes-in-files.patch), Extensions `6f23f0b`: готовый список читается одним поиском, ожидающий ответ не сохраняется как ошибка. [59/59 отдельно, 60/60 с #0536, 864 дерева побайтно совпали](reports/wave184-extensions-files-cache-probes.md).
 
+### Пачка #0861–#0865
+
+- [#0861 Core освобождает поток адаптера до выдачи последнего события](ready/0861-core-release-adapter-before-delivering-terminal-event.patch), Core `df14dcf`: не держит адаптер и валидатор до следующего чтения; ответ, ошибки и порядок прежние. [5/5 Rust, четыре варианта завершения](reports/wave185-core-terminal-adapter-lifetime.md).
+- [#0862 Точный повтор записи возвращает уже проверенную квитанцию](ready/0862-modules-reuse-verified-aggregate-record-on-retry.patch), Modules `88752e1`: не сериализует одну запись повторно; ошибки, формат и журнал прежние. [3 920 совпадений, 5/5 в четырёх конфигурациях, реальные JSONL и SQLite](reports/wave185-modules-verified-aggregate-retry.md).
+- [#0863 Responses строит выбор инструмента из готовой декларации](ready/0863-modules-derive-responses-tool-choice-from-encoded-declaration.patch), Modules `88752e1`: не обходит инструменты повторно и не дублирует правила формата; после #0554 берите [вариант серии](diagnostics/wave185-responses-tool-selector-after-0554.patch). [20/20 на двух базах, 640 сравнений](reports/wave185-modules-responses-tool-selector.md).
+- [#0864 Анимация панелей читает координаты по порядку](ready/0864-desktop-sample-pane-glide-origins-in-target-order.patch), Desktop `97b0cf76`: не ищет исходные координаты по ID для каждой панели, после остановки берёт точную цель. [2 304 сравнения, 7/7 после #0858](reports/wave185-desktop-pane-motion-sampling.md).
+- [#0865 Архив исходников распаковывает один репозиторий за раз](ready/0865-desktop-stage-one-source-repository-at-a-time.patch), Desktop `97b0cf76`: готовый gzip побайтно прежний, при поздней ошибке существующий архив остаётся. [30/30 отдельно, 32/32 в серии, настоящий git archive](reports/wave185-desktop-source-archive-staging.md).
+
+[Plan «Всегда»: диагностика блокирующего чтения](reports/wave185-extensions-plan-blocking-diagnostic.md). Прототип не принят и не входит в счётчик.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
