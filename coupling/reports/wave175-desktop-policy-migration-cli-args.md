@@ -1,0 +1,11 @@
+# Desktop: reject a single-profile argument for a whole-tree settings upgrade
+
+Desktop snapshot: `97b0cf76ef8d664cb888bf399030db1a493a71ac`. Dot dedup: `dedaf9bb3d1803386c0af28cc332396aa99ed65d`. Ready patch: `ready.patch`.
+
+The packaged Python helper shares an optional positional archive/profile argument between subcommands. `upgrade-stock-tool-policies one.toml` used to silently ignore that argument, rewrite every eligible profile under the config root, make a backup and consume the one-time marker. Its sibling commands `upgrade-storage` and `upgrade-startup` do accept a specific profile. There is just one production caller of the stock-policy operation in this Desktop tree: the portable launcher passes only `--agent-config DIR`. The patch rejects the misleading positional argument during CLI parsing, explains the actual scope and leaves that launcher path unchanged. It does not implement a partial stock migration or change any format, permission or backup behavior.
+
+**Independent CLI fixture**: copied the actual Python helper beside two synthetic eligible profiles and a third locally edited one. An explicit path to the first profile used to exit 0, rewrite both eligible profiles, create the backup and mark the directory done. Now it exits 2 with no changes, no backup and no marker. Adding `--dry-run` to the same invalid command previously previewed two updates, and now also rejects it. Without the positional operand, the normal migration still updates both, retains the edited third profile and writes its marker/backup; the valid dry-run still previews both without writing. Same result on a repeat witness with the three adjacent Dot patches applied.
+
+**Tests**: full local `test_settings_migration` module with the new regression: unpatched 18/19; patched 19/19. Stacked on #0537, #0540 and #0690: 22/22. The existing integration test runs the real portable shell launcher with an inert fixture proxy, then checks its valid full-tree migration. No personal settings, GUI, actual release bundle or full Cargo/CI run. No runtime performance claim. `git diff --check`, baseline apply check and stacked apply check passed.
+
+**Reproduce**: `python3 -m unittest discover -s scripts -p test_settings_migration.py`. Local differential fixture: `python3 witness.py orig . stack` (generated temporary profiles only).

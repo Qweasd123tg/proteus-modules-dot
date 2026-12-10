@@ -1400,6 +1400,17 @@
 - [#0800 Ghostty перепроверяет восстановленный кэш](ready/0800-desktop-detect-restored-ghostty-cache-using-file-identity.patch), Desktop `97b0cf76`: метка кэша замечает замену или правку пакета с теми же размером и mtime, обычный тёплый путь не читает пакеты повторно. [54/54 отдельно, 58/58 в серии, настоящий Zig на локальных пакетах](reports/wave174-desktop-ghostty-cache-stamp.md).
 - [#0801 Инспектор Git не выдаёт ожидание за ошибку](ready/0801-extensions-show-git-commit-inspector-loading-not-error.patch), Extensions `6f23f0b`: при ожидании ответа показана загрузка, настоящий 404 остаётся ошибкой. [81/81 Rust и шесть запусков расширения с локальным HTTP](reports/wave174-extensions-git-inspector-loading.md).
 
+### Пачка #0802–#0807
+
+- [#0802 SSE не догоняет пропущенные служебные сигналы](ready/0802-core-skip-missed-sse-heartbeat-ticks.patch), Core `df14dcf`: после паузы отправляется один просроченный heartbeat, данные сессии не отбрасываются. [3/3 в обоих вариантах на настоящем Tokio/Hyper с локальной шиной](reports/wave175-core-skip-missed-sse-heartbeats.md).
+- [#0803 Чтение хвоста SQLite не создаёт лишний курсор](ready/0803-modules-separate-sqlite-projected-head-from-history-cursor.patch), Modules `88752e1`: курсор создаётся только для чтения снимка; кэш, отмена и консистентность сохранены. [3/3 в каждой из трёх конфигураций, настоящий файловый SQLite/WAL](reports/wave175-modules-sqlite-projected-history-cursor.md).
+- [#0804 OpenCode JS не упаковывает скрытые фрагменты текста](ready/0804-modules-skip-hidden-opencode-text-delta-envelopes.patch), Modules `88752e1`: при `stream:false` конверты текста и рассуждений не нужны; после #0541/#0613/#0713 берите [вариант для серии](diagnostics/wave175-opencode-hidden-deltas-after-0713.patch). [5 400 совпадений на чистой базе и в целевой серии](reports/wave175-modules-opencode-hidden-deltas.md).
+- [#0805 Редактор тегов копирует только оставшиеся значения](ready/0805-desktop-materialize-only-surviving-tag-edits.patch), Desktop `97b0cf76`: ненужные правки не копируют все JSON-теги, удаляемый тег больше не клонируется. [4/4 Rust и 87 682 сравнения двух обработчиков](reports/wave175-desktop-tag-edit-materialization.md).
+- [#0806 Миграция профилей не игнорирует переданный путь](ready/0806-desktop-reject-unscoped-migration-positional-argument.patch), Desktop `97b0cf76`: неподдерживаемый аргумент останавливает миграцию до записи, штатный пакетный путь прежний. [19/19 отдельно и 22/22 в серии, настоящий Python CLI](reports/wave175-desktop-policy-migration-cli-args.md).
+- [#0807 Скрытый завершённый план не строит список строк](ready/0807-extensions-skip-idle-completed-plan-projection.patch), Extensions `6f23f0b`: нулевой временный список на завершённом плане; смешанный в микротесте медленнее на 5–11%; после #0618 берите [вариант для серии](diagnostics/wave175-idle-plan-after-0618.patch). [254 совпавших кадра протокола, 28/28 отдельно и 29/29 с #0618](reports/wave175-extensions-idle-completed-plan.md).
+
+[Сверка на 800 патчах и машинный каталог](reports/milestone-800.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
