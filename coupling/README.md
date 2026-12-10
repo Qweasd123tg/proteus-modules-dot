@@ -1232,6 +1232,15 @@
 - [#0694 Каталог заранее выделяет память под небольшой индекс](ready/0694-modules-size-small-catalog-sidecar-reads.patch), Modules `da2899f32b4f`: При 32 чтениях индекса 4716 байт суммарные запросы памяти 864832 → 492480 байт; лимит чтения 4 МиБ сохранён. [6/6 и проверка изменения файла после stat](reports/wave156-storage-small-index.md).
 - [#0695 Core не извлекает превью повторно из пустых пользовательских строк](ready/0695-core-skip-already-checked-user-preview-rows.patch), Core `7d39b05719c2`: В фикстуре с 512 пробельными строками 1025 → 513 извлечений; результат и порядок прежние. [37449 историй, 20/20 отдельно и с #0556](reports/wave156-core-session-preview.md).
 
+### Пачка #0696–#0701
+
+- [#0696 Files не копирует ключ при обновлении открытой панели](ready/0696-extensions-reuse-files-panel-snapshot-key.patch), Extensions `ae71d632df28`: 4096 → 0 выделений на 4096 заменах уже существующего снимка. [59/59 и 12 одинаковых кадров P4](reports/wave157-files-panel-snapshot.md).
+- [#0697 Неудачная загрузка Ghostty не оставляет временные архивы](ready/0697-desktop-clean-failed-ghostty-staging-downloads.patch), Desktop `14b8c88787df`: В трёх искусственных сбоях суммарный остаток 2097599 → 0 байт. [Вариант после #0647](diagnostics/wave157-ghostty-staging-after-0647.patch). [15/15 и 16/16 в связке](reports/wave157-desktop-ghostty-staging.md).
+- [#0698 Чат подсвечивает перетаскивание только когда может принять изображение](ready/0698-desktop-show-image-drop-target-only-when-available.patch), Desktop `14b8c88787df`: После отключения старый обработчик также не открывает диалог. [16 состояний, 3/3 штатных, проверка типов GPUI](reports/wave157-desktop-image-drop.md).
+- [#0699 Хранилище отпускает снимки до расчёта etag](ready/0699-modules-release-cache-source-handles-after-prefix-comparison.patch), Modules `da2899f32b4f`: Меньше удерживаемой памяти после проверки префикса, обычный общий пик не изменился. [8/8, 10/10 с проверкой гонки, 11/11 в стеке](reports/wave157-storage-source-lifetime.md).
+- [#0700 Anthropic одинаково проецирует подписанные блоки в JSON и SSE](ready/0700-modules-share-anthropic-signed-thinking-projection.patch), Modules `da2899f32b4f`: Подписанный текст сохраняется как есть без лишней проверки пробелов. [498 сравнений и 5 ошибок, 29/29 отдельно и 30/30 в стеке](reports/wave157-anthropic-signed-projection.md).
+- [#0701 Core находит строку рассуждения и место вставки за один проход](ready/0701-core-find-reasoning-row-and-anchor-in-one-pass.patch), Core `7d39b05719c2`: 8192 → 4096 сравнений на длинной истории. [Вариант после #0663](diagnostics/wave157-reasoning-rows-after-0663.patch). [55980 состояний, 49/49 отдельно и в стеке](reports/wave157-core-reasoning-row.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

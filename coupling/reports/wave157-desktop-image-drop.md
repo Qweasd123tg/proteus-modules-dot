@@ -1,0 +1,9 @@
+# Only offer image dropping while the chat can accept a new attachment
+
+Desktop 14b8c88787dfa804b3173440926ede92b866e7eb; Dot 2dbf849802ab69283ca4fd8f2cf868ee6682f422. Patch desktop-show-image-drop-target-only-when-available.patch (SHA-256 cdaef0bed6b70995ed446e19c3902da39297aaef73179ddbb84592ddc44bde34). Pinned standalone apply passed, also after #0544, #0683, #0685 and #0693.
+
+The chat highlighted incoming file drags even in a read-only chat, a disconnected chat, text-only Codex or while loading other images. The drop would do nothing or show a refusal. Separately, an attachment-button listener from before disconnection could open a system picker despite the chat no longer accepting input.
+
+The button, hover cue and click-time guard now use the same Core composer readiness. Non-Core composers no longer construct a hidden attachment button. The real drop callback still handles unsupported drops as before so the explanation is preserved. Attachment validation, budgets, generation checks, in-flight reads, clipboard and file permissions do not change.
+
+Rust 1.100.1: over 16 combinations of Core, read-only, connected and loading flags the exact old/new projection expressions gave 15 wrong hover cues versus zero. A retained, previously enabled listener produced seven unwanted file-picker requests versus zero. No button state or caption change. This native harness used stand-ins for controls and counted picker requests; it did not open a window. Three stock reader tests passed (including a real temporary PNG). Both UI projections and the complete async chooser were type-checked against GPUI, ExternalPaths, button and platform prompt APIs with an isolated Chat facade. The in-tree shutdown test now checks a stale click does not queue a path prompt; the complete headless GUI target and Desktop were not executed. No FPS or RSS measurements.
