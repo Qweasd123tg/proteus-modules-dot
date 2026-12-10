@@ -1187,6 +1187,15 @@
 - [#0664 Desktop обновляет высоту всех строк, связанных с карточкой дочерней сессии](ready/0664-desktop-remeasure-updated-child-card-results.patch), Desktop `14b8c88787df`: Строки, которые появляются после привязки, больше не остаются со старой высотой. [71/74 → 74/74 нативных тестов и 10277 конфигураций](reports/wave151-desktop-child-layout.md).
 - [#0665 OpenCode кодирует ключи один раз при сортировке](ready/0665-modules-opencode-kv-scan-cache-key-bytes.patch), Modules `da2899f32b4f`: 17886 → 1024 преобразований на синтетической странице без курсора, ключи временно удерживаются до конца сортировки. [1260 одинаковых страниц и 4/4 проверки отдельно и с #0559](reports/wave151-opencode-kv-scan.md).
 
+### Пачка #0666–#0671
+
+- [#0666 Markdown останавливает поиск формул после заполнения слотов](ready/0666-extensions-stop-inline-math-slot-traversal-at-limit.patch), Extensions `ae71d632df28`: На размеченном хвосте 10757 → 515 посещённых узлов только при поиске формул; весь текст рендерится. [67/67, 24 кадра протокола идентичны](reports/wave152-markdown-inline-math.md).
+- [#0667 Core не пересчитывает журналы при обновлении известного пути](ready/0667-core-skip-known-telemetry-journal-recount.patch), Core `7d39b05719c2`: 131072 → 0 повторных посещений на 1024 обновлениях, первичный поиск остаётся. [16384 сравнения очереди, 11/11 отдельно и с #0523](reports/wave152-core-telemetry-recount.md).
+- [#0668 OpenAI Responses не сортирует уже упорядоченные метаданные](ready/0668-modules-responses-skip-redundant-metadata-sort.patch), Modules `da2899f32b4f`: При единственном источнике или полном перекрытии порядок известен заранее; расход памяти в тесте не изменился. [8192 тела и 5 ошибок, 13/13 отдельно и с #0554](reports/wave152-responses-metadata-order.md).
+- [#0669 Хранилище проверяет кэш без промежуточной карты квитанций](ready/0669-modules-validate-locator-without-owning-delete-receipts.patch), Modules `da2899f32b4f`: Обе полные проверки сохранены; при 4096 квитанциях 1454 → 92 выделения. [192 сравнения, 7/7 целевых и 8/8 в связке](reports/wave152-storage-read-cache-receipts.md).
+- [#0670 Стенд берёт измеритель только из указанного Core](ready/0670-desktop-bind-build-cost-sampler-to-core-source.patch), Desktop `14b8c88787df`: Неверный источник останавливает прогон до создания отчёта; для корректного фиксируется SHA. [Версия для стека после #0637](diagnostics/wave152-build-cost-sampler-after-0637.patch). [2/2 отдельно, 9/9 в стеке, три пары CLI A/B](reports/wave152-desktop-build-cost-sampler.md).
+- [#0671 Desktop передаёт курсор истории без лишних копий](ready/0671-desktop-move-history-page-cursor-through-worker.patch), Desktop `14b8c88787df`: Проверка границы заимствует курсор, фоновое чтение возвращает его без копии. [120/120 и 12 локальных HTTP-обменов A/B](reports/wave152-desktop-history-cursor.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
