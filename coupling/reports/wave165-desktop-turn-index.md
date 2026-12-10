@@ -1,0 +1,13 @@
+# Desktop: keep layout notifications out of the chat turn index
+
+Base Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`; checked Dot through `cd65afe2a8216d113459f8268cffe34db0b122f3`. #0012 already separates disclosure clicks, but not these notifications. #0726 looks up hidden progress at the tail; #0739 transports the saved index request. This change is independent of both.
+
+The chat remeasures an existing row when its Markdown or diff view changes height, the activity caption moves, or the end-of-turn footer settles. These callbacks do not rewrite transcript roles. They were using the generic row-update method, which invalidates both the physical layout and the logical list of user turns. In a live chat without a saved turn index, Timeline can consequently search the resident transcript again just to rediscover the same turn markers.
+
+The callbacks now use the existing geometry-only path, generalized from streamed text. The same scrollbar ranges and list rows are invalidated, with the same notifications. Actual transcript splices and generic in-place row updates still invalidate navigation. No new cache, wire field or scheduling behavior.
+
+**Evidence.** Rust 1.100.1, isolated native fixtures using the pinned Transcript, turn-marker indexer and extracted Chat/ChatScroller methods, with inert UI context, list and scrollbar sinks. Before/after: 71/71 checks on each version. Compared no saved index, full saved index, certified saved prefix, and index request in flight. Four changes of an existing external item's role, preserving its stable row key, updated the turn list in both versions. Genuine GPUI Entity/Context metadata for the extracted methods also typechecked; this was not a full Desktop build or a rendered window.
+
+In a separate counting build with 4,096 synthetic resident rows, 32 renderer notifications plus two footer changes, with a Timeline update after each, both versions invalidated the same 34 row ranges. Role predicate visits after initial index construction: **139,264 → 0**; turn-revision bumps **34 → 0**. An unchanged footer and a missing row did no layout work. The strict stable-revision assertion fails before and passes after. An independent real role edit still rebuilds the marks. This is a fallback-index work count, not FPS, bytes saved or guaranteed wall-clock improvement; the app may coalesce notifications and a fully saved index need not scan resident rows.
+
+The patch passed `git apply --cached --check --whitespace=error` against the exact base and applied on an isolated index after #0726 + #0739. No upstream or Dot writes. Patch SHA-256: `39ce1d2f8285a8ab686ca528e50f74391240c8d79f17cd92e77c77dd5cfcc675`.

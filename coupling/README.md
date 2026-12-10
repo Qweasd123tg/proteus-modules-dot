@@ -1309,6 +1309,15 @@
 
 - Совместимость без прибавки к счётчику: [#0735 после #0705](diagnostics/wave164-0735-after-0705.patch), вместо исходного варианта. [Проверки](reports/wave164-0735-stack.md).
 
+### Пачка #0743–#0748
+
+- [#0743 Core выделяет списки меню нужного размера сразу](ready/0743-core-size-model-menu-options-once.patch), Core `7d39b05719c2`: Для одного пользовательского пункта на одно выделение и 216 запрошенных байт меньше. [1376 одинаковых ответов и 7/7 тестов](reports/wave165-core-menu-capacity.md).
+- [#0744 Git предупреждает, когда список файлов коммита неполный](ready/0744-extensions-show-incomplete-commit-file-list.patch), Extensions `6f23f0b9a586`: Отдельный файл не наследует предупреждение, число запросов прежнее. [81/81 и 12 сценариев P4](reports/wave165-extensions-commit-file-limit.md).
+- [#0745 Переизмерение высоты не перестраивает список ходов](ready/0745-desktop-preserve-turn-index-on-chat-layout.patch), Desktop `97b0cf76ef8d`: 139264 → 0 повторных проверок ролей; все 34 переизмерения и обновление при смене ролей сохранены. [71/71 и проверка типов GPUI](reports/wave165-desktop-turn-index.md).
+- [#0746 Fake-модель не держит вторую копию одноблочного ответа](ready/0746-modules-stream-single-fake-text-without-copy.patch), Modules `da2899f32b4f`: На синтетике в потоке удерживается на 426037 байт меньше, пик создания почти тот же. [11/11 отдельно и с #0688, 240 сравнений](reports/wave165-fake-single-text-stream.md).
+- [#0747 Хранилище не копирует отпечаток валидного дискового каталога](ready/0747-modules-borrow-admitted-disk-catalog-prefix.patch), Modules `da2899f32b4f`: Минус два выделения на попадании с диска, ценой одного поиска в индексе. [Вариант после #0616](diagnostics/wave165-disk-prefix-after-0616.patch). [4/4 на обеих базах, включая заполненный кэш](reports/wave165-storage-disk-catalog-prefix.md).
+- [#0748 Portable smoke проверяет событие хука, а не совпадение текста](ready/0748-desktop-verify-hook-smoke-records-by-fields.patch), Desktop `97b0cf76ef8d`: Ложные успехи 4/5 → 0/5 на синтетических журналах. [36/36 и 38/38 со стеком](reports/wave165-desktop-hook-smoke-records.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
