@@ -1,0 +1,247 @@
+diff --git a/model/model-pack/src/adapters/openai.rs b/model/model-pack/src/adapters/openai.rs
+index 8771b94..f7fa49c 100644
+--- a/model/model-pack/src/adapters/openai.rs
++++ b/model/model-pack/src/adapters/openai.rs
+@@ -4,6 +4,7 @@ use anyhow::Result;
+ use async_trait::async_trait;
+ use eventsource_stream::Eventsource;
+ use futures_util::stream as futures_stream;
++use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
+ use serde_json::Value;
+ #[cfg(test)]
+ use serde_json::json;
+@@ -29,6 +30,7 @@ mod codex_catalog;
+ #[cfg(test)]
+ mod codex_catalog_tests;
+ mod codex_config;
++mod codex_metadata;
+ mod codex_quota;
+ mod compaction;
+ pub(super) use compaction::default_support as default_compaction_support;
+@@ -81,8 +83,8 @@ pub struct OpenAiResponsesClient {
+     secret_config: Value,
+     codex_auth: Option<CodexAuth>,
+     go: Option<Arc<go::Go>>,
+-    catalog_cache: Arc<codex_catalog::CatalogCache>,
+-    quota_cache: Arc<codex_quota::QuotaCache>,
++    catalog_cache: Arc<codex_metadata::Cache<ModelCatalog>>,
++    quota_cache: Arc<codex_metadata::Cache<ModelQuotaSnapshot>>,
+     quota_url: Option<String>,
+     base_url: String,
+     /// Включает SSE-стрим на `/responses`. Управляется через поле
+@@ -232,14 +234,14 @@ impl Model for OpenAiResponsesClient {
+         Ok(Some(input_estimate::estimate(&request)?))
+     }
+ 
+-    async fn quota(&self) -> Result<Option<proteus_contracts::contracts::ModelQuotaSnapshot>> {
++    async fn quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
+         if let Some(go) = &self.go {
+             return Ok(Some(go.quota(&self.secret_config).await?));
+         }
+         self.codex_quota().await
+     }
+ 
+-    async fn catalog(&self) -> Result<Option<proteus_contracts::contracts::ModelCatalog>> {
++    async fn catalog(&self) -> Result<Option<ModelCatalog>> {
+         if let Some(go) = &self.go {
+             return Ok(Some(go.catalog().await?));
+         }
+diff --git a/model/model-pack/src/adapters/openai/codex_catalog.rs b/model/model-pack/src/adapters/openai/codex_catalog.rs
+index 84dfa86..40f91ee 100644
+--- a/model/model-pack/src/adapters/openai/codex_catalog.rs
++++ b/model/model-pack/src/adapters/openai/codex_catalog.rs
+@@ -1,6 +1,6 @@
+ //! Codex /models metadata stays inside the provider; no remote instructions
+ //! or capabilities are imported into the configured Proteus assembly.
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use anyhow::{Context, Result, bail};
+ use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
+@@ -10,7 +10,6 @@ use serde_json::Value;
+ use super::OpenAiResponsesClient;
+ use crate::adapters::{codex_auth::CODEX_CLIENT_VERSION, usable_catalog_label};
+ 
+-pub(super) type CatalogCache = tokio::sync::Mutex<Option<(Instant, ModelCatalog)>>;
+ const CACHE_TTL: Duration = Duration::from_secs(300);
+ 
+ /// Accepts a plain `MAJOR.MINOR.PATCH` version, as upstream sends it.
+@@ -99,41 +98,37 @@ impl OpenAiResponsesClient {
+         let Some(auth) = &self.codex_auth else {
+             return Ok(None);
+         };
+-        tokio::time::timeout(Duration::from_secs(30), async {
+-            // The caller's total budget includes coalescing behind another
+-            // reader, not only the HTTP request after acquiring the cache.
+-            let mut cache = self.catalog_cache.lock().await;
+-            if let Some((fetched, catalog)) = &*cache {
+-                if fetched.elapsed() < CACHE_TTL {
+-                    return Ok(Some(catalog.clone()));
+-                }
+-                // Refresh errors never serve stale metadata. Release it before waiting for the replacement.
+-                *cache = None;
+-            }
+-            let response = super::transport::send_metadata_request(auth, "model catalog", || {
+-                self.http
+-                    .get(format!("{}/models", self.base_url))
+-                    .query(&[("client_version", self.catalog_client_version())])
+-            })
+-            .await?;
+-            let mut response: ModelsResponse = response
+-                .json()
+-                .await
+-                .context("invalid ChatGPT model catalog response")?;
+-            response.models.sort_by_key(|model| model.priority);
+-            let catalog = ModelCatalog {
+-                models: response
+-                    .models
+-                    .into_iter()
+-                    .map(RemoteModel::into_catalog_entry)
+-                    .collect(),
+-            };
+-            catalog.validate().map_err(anyhow::Error::msg)?;
+-            *cache = Some((Instant::now(), catalog.clone()));
+-            Ok(Some(catalog))
+-        })
++        super::codex_metadata::get_or_refresh(
++            &self.catalog_cache,
++            CACHE_TTL,
++            super::codex_metadata::ExpiredEntry::DropBeforeRefresh,
++            "ChatGPT model catalog timed out",
++            async {
++                let response =
++                    super::transport::send_metadata_request(auth, "model catalog", || {
++                        self.http
++                            .get(format!("{}/models", self.base_url))
++                            .query(&[("client_version", self.catalog_client_version())])
++                    })
++                    .await?;
++                let mut response: ModelsResponse = response
++                    .json()
++                    .await
++                    .context("invalid ChatGPT model catalog response")?;
++                response.models.sort_by_key(|model| model.priority);
++                let catalog = ModelCatalog {
++                    models: response
++                        .models
++                        .into_iter()
++                        .map(RemoteModel::into_catalog_entry)
++                        .collect(),
++                };
++                catalog.validate().map_err(anyhow::Error::msg)?;
++                Ok(catalog)
++            },
++        )
+         .await
+-        .context("ChatGPT model catalog timed out")?
++        .map(Some)
+     }
+ }
+ 
+diff --git a/model/model-pack/src/adapters/openai/codex_metadata.rs b/model/model-pack/src/adapters/openai/codex_metadata.rs
+new file mode 100644
+index 0000000..42c0d22
+--- /dev/null
++++ b/model/model-pack/src/adapters/openai/codex_metadata.rs
+@@ -0,0 +1,38 @@
++//! Shared read-through cache discipline for Codex catalog and quota metadata.
++use std::time::{Duration, Instant};
++
++use anyhow::{Context, Result};
++
++pub(super) type Cache<T> = tokio::sync::Mutex<Option<(Instant, T)>>;
++
++pub(super) enum ExpiredEntry {
++    RetainUntilReplacement,
++    DropBeforeRefresh,
++}
++
++/// The timeout covers both the queue and the request. Only successful, verified
++/// loads publish fresh data; a stale result must never mask a refresh failure.
++pub(super) async fn get_or_refresh<T: Clone>(
++    cache: &Cache<T>,
++    ttl: Duration,
++    expired: ExpiredEntry,
++    timeout_message: &'static str,
++    load: impl Future<Output = Result<T>>,
++) -> Result<T> {
++    tokio::time::timeout(Duration::from_secs(30), async {
++        let mut slot = cache.lock().await;
++        if let Some((fetched, value)) = &*slot
++            && fetched.elapsed() < ttl
++        {
++            return Ok(value.clone());
++        }
++        if matches!(expired, ExpiredEntry::DropBeforeRefresh) {
++            *slot = None;
++        }
++        let value = load.await?;
++        *slot = Some((Instant::now(), value.clone()));
++        Ok(value)
++    })
++    .await
++    .context(timeout_message)?
++}
+diff --git a/model/model-pack/src/adapters/openai/codex_quota.rs b/model/model-pack/src/adapters/openai/codex_quota.rs
+index 6edd68f..7e2d78f 100644
+--- a/model/model-pack/src/adapters/openai/codex_quota.rs
++++ b/model/model-pack/src/adapters/openai/codex_quota.rs
+@@ -1,5 +1,5 @@
+ //! ChatGPT quota HTTP/DTO details stay inside the provider implementation.
+-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use anyhow::{Context, Result};
+ use proteus_contracts::contracts::{
+@@ -10,7 +10,6 @@ use serde::Deserialize;
+ use super::OpenAiResponsesClient;
+ 
+ pub(super) const DEFAULT_QUOTA_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+-pub(super) type QuotaCache = tokio::sync::Mutex<Option<(Instant, ModelQuotaSnapshot)>>;
+ const CACHE_TTL: Duration = Duration::from_secs(30);
+ 
+ #[derive(Deserialize)]
+@@ -121,26 +120,23 @@ impl OpenAiResponsesClient {
+             .quota_url
+             .as_ref()
+             .context("ChatGPT quota endpoint is not configured")?;
+-        tokio::time::timeout(Duration::from_secs(30), async {
+-            // Serialize readers of this configured export; expiry never serves stale data.
+-            let mut cache = self.quota_cache.lock().await;
+-            if let Some((fetched, snapshot)) = &*cache {
+-                if fetched.elapsed() < CACHE_TTL {
+-                    return Ok(Some(snapshot.clone()));
+-                }
+-            }
+-            let response =
+-                super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
+-                    .await?;
+-            let response: QuotaResponse = response
+-                .json()
+-                .await
+-                .map_err(|_| anyhow::anyhow!("invalid ChatGPT quota response"))?;
+-            let snapshot = response.into_snapshot()?;
+-            *cache = Some((Instant::now(), snapshot.clone()));
+-            Ok(Some(snapshot))
+-        })
++        super::codex_metadata::get_or_refresh(
++            &self.quota_cache,
++            CACHE_TTL,
++            super::codex_metadata::ExpiredEntry::RetainUntilReplacement,
++            "ChatGPT quota timed out",
++            async {
++                let response =
++                    super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
++                        .await?;
++                let response: QuotaResponse = response
++                    .json()
++                    .await
++                    .map_err(|_| anyhow::anyhow!("invalid ChatGPT quota response"))?;
++                response.into_snapshot()
++            },
++        )
+         .await
+-        .context("ChatGPT quota timed out")?
++        .map(Some)
+     }
+ }
