@@ -1,0 +1,11 @@
+# Core – unify final-text reconciliation for both ACP text streams
+
+Base: Proteus-harness/Proteus-core f274f531d8b9a5412cfb65a19e4f67d5b0c92201, checked against Dot 07b11d3b13cc3b6b26ca16232ce90113f548b00b (933 ready patch files). No ready Core patch for the assistant/reasoning completion prefix checks. The existing append_delta handles chunk overlap, not final replacement.
+
+The assistant and the identified reasoning channels independently checked the published prefix, produced the remaining text, and stored the full incoming string. One private complete_text now owns that rule for both channels. An invalid prefix returns without mutating the published text; the public channel-specific errors remain distinct. An accepted final value keeps the complete bytestream for future retries, but not the spare capacity of its producer's String. Text/reasoning maps and message presentation still remain independent. The prompt driver can receive either moved or cloned events via Arc::unwrap_or_clone; input slack is workload-dependent.
+
+Checks: clean forward and reverse git apply --check. Exact immutable projection.rs, ACP schema, text_delta.rs, tool_updates.rs and domain types compiled natively in /tmp with rustc 1.95.0. 5/5 before and after, including three original tests. 296 fixtures, 2,664 serialized output, error and fallback comparisons matched byte-for-byte (same-message answer and reasoning, duplicated finals, invalid prefixes, errors then recovery, multiple IDs, byte offsets inside Unicode scalars, incomplete deltas). Oracle SHA256: 3a32e394eaa791ab4139c280cf84d1334ec3c2b425c99f1116d8a7a1dcbb1aee.
+
+Synthetic capacity fixture: 32 message IDs, two channels, each completed by submitting a 2-byte string with 64 KiB capacity. Across the 64 retained String values capacity dropped from 4,194,304 to 128 bytes for this turn. For tightly sized inputs no capacity improvement is expected. Shrinking a slack input may reallocate it at completion; CPU was not benchmarked. No model requests, ACP sockets, GUI, allocator or PSS benchmark; this is not a whole-app memory claim.
+
+Patch SHA256 efaf3678c8d302129243bedce4992487d3659d71dde9c58b33c59259c5313e55. Companion runnable verification: verify.py / run.log.
