@@ -1,0 +1,9 @@
+# W186 · Hold just one journal snapshot in the Portable release smoke
+
+Base Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`; dedup Dot `75be91a1dbf92ad1f006502c019e53a67c7ece17`.
+
+The release smoke keeps the initial journal to prove that cold resume reads without changing its bytes and a subsequent turn only appends. The previous runner also materialized an entire second copy for each comparison and retained the final copy until probe exit. Compare the original snapshot against 64 KiB file reads instead: reject changed/truncated prefixes, require an exact EOF before submission, require strictly more bytes afterwards, and continue reading that added suffix so an I/O failure cannot pass. No hashes, metadata-only shortcut, weakened check, or product change.
+
+* 13,534 A/B outcomes across exact files, truncations, appends, and individual changed bytes match the original predicates. A separate native-file test covers empty input, both sides of 64/128 KiB boundaries, changes in each chunk, and >1-chunk appended tails. An injected read error beyond the preserved prefix still fails.
+* Python tracemalloc with a pre-existing **4 MiB** synthetic original snapshot excluded from the measurement: peak additional bytes during an unchanged comparison **4,199,266 → 136,366**; with a 1,245,184-byte suffix **5,444,450 → 136,366**. This is bounded scratch in the smoke runner, not application RAM. Reads still traverse the entire successful file, and no broad speed claim is made.
+* `python3 -m unittest test_release_smoke_report test_release test_release_shortcut`: 40/40 on standalone patch, 43/43 after #0529, #0654, #0748, #0767, #0794 and #0829. #0419 is already integrated in the exact checkout (complete reverse-apply check passed against its index). Clean and stacked apply, whitespace check passed. Local Python/Git/shortcut fixtures, no new product build, running backend or full relocated Portable.
