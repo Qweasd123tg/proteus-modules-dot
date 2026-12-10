@@ -1,0 +1,244 @@
+diff --git a/model/model-pack/src/adapters/openai/compaction.rs b/model/model-pack/src/adapters/openai/compaction.rs
+index 9dcbc1f..46b5c4c 100644
+--- a/model/model-pack/src/adapters/openai/compaction.rs
++++ b/model/model-pack/src/adapters/openai/compaction.rs
+@@ -1,5 +1,5 @@
+ //! Opaque Responses checkpoints and strict V2 compaction output collection.
+-use anyhow::{Result, anyhow, bail};
++use anyhow::{Result, anyhow, bail, ensure};
+ use serde_json::Value;
+ 
+ pub(crate) const FORMAT: &str = "openai.responses.compaction.v1";
+@@ -73,18 +73,46 @@ fn normalize_checkpoint(mut item: Value) -> Value {
+ /// duplicate output array on response.completed. Nothing is published before
+ /// that terminal event, and a terminal output array cannot repair a missing
+ /// output_item.done checkpoint.
+-pub(super) fn completed_checkpoint(items: &mut [Value]) -> Result<Value> {
+-    let mut checkpoints = items
+-        .iter()
+-        .enumerate()
+-        .filter_map(|(index, item)| is_checkpoint(item).then_some(index));
+-    let index = checkpoints.next().ok_or_else(|| {
+-        anyhow!("OpenAI compaction expected exactly one completed checkpoint, got 0")
+-    })?;
+-    if checkpoints.next().is_some() {
+-        bail!("OpenAI compaction expected exactly one completed checkpoint, got multiple");
++#[derive(Default)]
++pub(super) enum Checkpoint {
++    #[default]
++    Missing,
++    One(Value),
++    Multiple,
++}
++
++impl Checkpoint {
++    pub(super) fn record(&mut self, item: Value) {
++        *self = match self {
++            Self::Missing => Self::One(item),
++            _ => Self::Multiple,
++        };
++    }
++
++    pub(super) fn finish(&mut self, envelope: &mut Value) -> Result<()> {
++        let item = match self {
++            Self::Missing => {
++                bail!("OpenAI compaction expected exactly one completed checkpoint, got 0")
++            }
++            Self::Multiple => {
++                bail!("OpenAI compaction expected exactly one completed checkpoint, got multiple")
++            }
++            Self::One(item) => item.take(),
++        };
++        *self = Self::Missing;
++        validate_checkpoint(&item, true)?;
++        let response = envelope
++            .get_mut("response")
++            .filter(|v| v.is_object())
++            .ok_or_else(|| anyhow!("OpenAI compaction terminal response is missing"))?;
++        ensure!(
++            response
++                .get("status")
++                .and_then(Value::as_str)
++                .is_none_or(|s| s == "completed"),
++            "OpenAI compaction terminal response was not completed"
++        );
++        response["output"] = Value::Array(vec![normalize_checkpoint(item)]);
++        Ok(())
+     }
+-    let item = items[index].take();
+-    validate_checkpoint(&item, true)?;
+-    Ok(normalize_checkpoint(item))
+ }
+diff --git a/model/model-pack/src/adapters/openai/stream_state.rs b/model/model-pack/src/adapters/openai/stream_state.rs
+index 95d5cf0..123ca0f 100644
+--- a/model/model-pack/src/adapters/openai/stream_state.rs
++++ b/model/model-pack/src/adapters/openai/stream_state.rs
+@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
+ use serde_json::{Value, json};
+ 
+ use super::{
++    compaction::Checkpoint,
+     response::{item_key, parse_message_phase, parse_output_item},
+     stream::{finalize_completed_event, translate_non_message_event, translate_tool_call_delta},
+ };
+@@ -20,20 +21,34 @@ struct TextPosition {
+     last_visible_part: Option<u64>,
+ }
+ 
++enum Completed {
++    Response(Vec<Value>),
++    Compact(Checkpoint),
++}
++
++impl Default for Completed {
++    fn default() -> Self {
++        Self::Response(Vec::new())
++    }
++}
++
+ #[derive(Default)]
+ pub(super) struct OpenAiStreamState {
+-    compact: bool,
+     call_ids: HashMap<String, String>,
+     ids: HashMap<String, MessageId>,
+     text_positions: HashMap<String, TextPosition>,
+-    completed_items: Vec<Value>,
++    completed: Completed,
+     streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
+ }
+ 
+ impl OpenAiStreamState {
+     pub(super) fn for_compaction(compact: bool) -> Self {
+         Self {
+-            compact,
++            completed: if compact {
++                Completed::Compact(Checkpoint::default())
++            } else {
++                Completed::default()
++            },
+             ..Self::default()
+         }
+     }
+@@ -57,13 +72,16 @@ impl OpenAiStreamState {
+                 let Some(item) = parsed.get_mut("item") else {
+                     return Vec::new();
+                 };
+-                // Ordinary responses can recover any item; compaction recovers only checkpoints.
+-                let item: &Value =
+-                    if done && (!self.compact || super::compaction::is_checkpoint(item)) {
+-                        self.completed_items.push_mut(item.take())
+-                    } else {
+-                        item
+-                    };
++                let item: &Value = match &mut self.completed {
++                    Completed::Response(items) if done => items.push_mut(item.take()),
++                    Completed::Compact(checkpoint)
++                        if done && super::compaction::is_checkpoint(item) =>
++                    {
++                        checkpoint.record(item.take());
++                        return Vec::new();
++                    }
++                    _ => item,
++                };
+                 if !matches!(
+                     item.get("type").and_then(Value::as_str),
+                     Some(
+@@ -125,7 +143,7 @@ impl OpenAiStreamState {
+                     Some(Value::String(key)) => key,
+                     _ => format!("output:{index}"),
+                 };
+-                if self.compact {
++                if matches!(self.completed, Completed::Compact(_)) {
+                     // Compact exposes only terminal responses/errors, and uses the
+                     // completed checkpoint, never text/refusal deltas, as output.
+                     // Keep the ID in case the terminal item resolves to this key.
+@@ -185,42 +203,19 @@ impl OpenAiStreamState {
+                 Vec::new()
+             }
+             "response.completed" => {
+-                if self.compact {
+-                    let checkpoint =
+-                        match super::compaction::completed_checkpoint(&mut self.completed_items) {
+-                            Ok(checkpoint) => checkpoint,
+-                            Err(error) => {
+-                                return vec![ModelStreamEvent::Error {
+-                                    failure: crate::model_standard::ModelFailure::other(
+-                                        error.to_string(),
+-                                    ),
+-                                }];
+-                            }
+-                        };
+-                    let Some(response) = parsed
+-                        .get_mut("response")
+-                        .filter(|response| response.is_object())
+-                    else {
+-                        return vec![ModelStreamEvent::Error {
+-                            failure: crate::model_standard::ModelFailure::other(
+-                                "OpenAI compaction terminal response is missing",
+-                            ),
+-                        }];
+-                    };
+-                    if response
+-                        .get("status")
+-                        .and_then(Value::as_str)
+-                        .is_some_and(|status| status != "completed")
+-                    {
+-                        return vec![ModelStreamEvent::Error {
+-                            failure: crate::model_standard::ModelFailure::other(
+-                                "OpenAI compaction terminal response was not completed",
+-                            ),
+-                        }];
++                let completed_items = match &mut self.completed {
++                    Completed::Response(items) => std::mem::take(items),
++                    Completed::Compact(checkpoint) => {
++                        if let Err(error) = checkpoint.finish(&mut parsed) {
++                            return vec![ModelStreamEvent::Error {
++                                failure: crate::model_standard::ModelFailure::other(
++                                    error.to_string(),
++                                ),
++                            }];
++                        }
++                        return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
+                     }
+-                    response["output"] = Value::Array(vec![checkpoint]);
+-                    return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
+-                }
++                };
+                 let streamed_items = || {
+                     self.streamed_items
+                         .values()
+@@ -245,7 +240,6 @@ impl OpenAiStreamState {
+                             item
+                         })
+                 };
+-                let completed_items = std::mem::take(&mut self.completed_items);
+                 finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
+             }
+             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+diff --git a/model/model-pack/src/adapters/openai/stream_state/tests.rs b/model/model-pack/src/adapters/openai/stream_state/tests.rs
+index 51374b4..a3a592c 100644
+--- a/model/model-pack/src/adapters/openai/stream_state/tests.rs
++++ b/model/model-pack/src/adapters/openai/stream_state/tests.rs
+@@ -8,10 +8,20 @@ fn compact_drops_completed_noncheckpoints_after_projecting_them() {
+     let done = |item| json!({"type":"response.output_item.done","item":item}).to_string();
+     assert!(matches!(state.translate(&done(text)).as_slice(),
+         [ModelStreamEvent::MessageCompleted { message }] if message.display_text() == "visible"));
+-    assert!(state.completed_items.is_empty());
++    assert!(matches!(
++        state.completed,
++        Completed::Compact(Checkpoint::Missing)
++    ));
+     let checkpoint = json!({"type":"compaction_summary","encrypted_content":"example"});
+     assert!(state.translate(&done(checkpoint.clone())).is_empty());
+-    assert_eq!(state.completed_items, [checkpoint]);
++    assert!(
++        matches!(&state.completed, Completed::Compact(Checkpoint::One(item)) if item == &checkpoint)
++    );
++    assert!(state.translate(&done(checkpoint)).is_empty());
++    assert!(matches!(
++        state.completed,
++        Completed::Compact(Checkpoint::Multiple)
++    ));
+ }
+ 
+ #[test]
