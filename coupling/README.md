@@ -948,6 +948,16 @@
 - [#0515 Ранний выход из поиска по виджетам](ready/0515-desktop-stop-resolved-widget-queries.patch), Desktop на той же базе: для готовности или фокуса хватает первого совпадения; полное посещение доступно как раньше. [3 584 изолированных сравнения](reports/wave126-desktop-stop-widget-traversal.md), без GUI и полного crate.
 
 
+### Пачка #0516–#0521
+
+- [#0516 Буфер пути при поиске файлов](ready/0516-core-reuse-workspace-search-path-buffer.patch), Core `afbc6f9443d2487b1e52d23d9ef2d70ae11b3a8a`: переиспользует путь при проверке существования кандидатов. [По 15 штатных тестов до и после, 162 совпадения](reports/wave127-core-workspace-rank-path-buffer.md), кандидат из предыдущей пачки.
+- [#0517 Вписывание графа](ready/0517-desktop-fit-graph-in-one-pass.patch), Desktop `e2613999c700290733060a9b447d72742e519c57`: границы вычисляются без временного вектора позиций. [3 прямых теста и 62 200 побитовых сравнений](reports/wave127-desktop-fit-graph-one-pass.md), не GUI/FPS.
+- [#0518 JSON Cargo в UTF-8](ready/0518-desktop-decode-cargo-json-as-utf8.patch), Desktop на той же базе: обвязка больше не зависит от локали для стандартного вывода JSON. [54 проверки и два процесса с разными локалями](reports/wave127-desktop-cargo-json-utf8.md).
+- [#0519 Разбор каталога OpenCode Go](ready/0519-modules-stream-open-code-go-catalog-projection.patch), Modules `929e7befdc0fbd6c03d545734dab87fd56c7da21`: строит итоговые списки по мере чтения, всё так же валидирует отбрасываемые строки. [149 сценариев по двум путям и пиковый расход разбора](reports/wave127-modules-go-catalog-stream-projection.md); несколько дополнительных запросов аллокатору при росте векторов.
+- [#0520 Путь блоков общей истории JSONL](ready/0520-modules-reuse-shared-history-node-path.patch), Modules на той же базе: один буфер пути вместо нового на каждый блок. [154 штатных теста и A/B кодека](reports/wave127-modules-shared-history-node-path.md); проверки целостности сохранены.
+- [#0521 Ссылочные определения Markdown](ready/0521-extensions-copy-literal-markdown-reference-prefix.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: копирует неизменяемое начало строки целиком, остальное экранирует как прежде. [68 нативных тестов и 720 совпавших деревьев](reports/wave127-extensions-markdown-reference-prefix.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
