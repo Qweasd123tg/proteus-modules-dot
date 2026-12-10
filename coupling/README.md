@@ -1482,6 +1482,15 @@
 - [#0853 Подготовка релиза обнаруживает локальные правки до обновления исходников](ready/0853-desktop-check-dirty-prepared-release-sources-before-fetch.patch), Desktop `97b0cf76`: все три кэша проверяются до обновления любого репозитория, игнорируемые файлы не мешают. [25/25 отдельно, 27/27 в серии, настоящий локальный Git](reports/wave183-desktop-release-source-preflight.md).
 - [#0854 SDK нумерует одинаковые названия без второй копии строк](ready/0854-extensions-number-duplicate-session-names-without-second-string-catalog.patch), Extensions `6f23f0b`: сохраняет номера вместо второго полного набора строк; логика коллизий не изменилась. [106/106 SDK, 256 побайтно совпавших списков](reports/wave183-extensions-duplicate-session-names.md).
 
+### Пачка #0855–#0860
+
+- [#0855 Core не копирует черновики при пустой проверке очереди](ready/0855-core-avoid-rebuilding-unchanged-steering-draft-snapshots.patch), Core `df14dcf`: снимок пересобирается только после реального изменения, доставка и лимиты прежние. [8/8 до и после, настоящий Tokio watch](reports/wave184-core-unchanged-draft-queue.md).
+- [#0856 Короткий журнал не резервирует полный буфер чтения](ready/0856-modules-size-sealed-frame-reader-to-pinned-extent.patch), Modules `88752e1`: буфер ограничен проверенным префиксом, чтение EOF сохранено. [3 интеграционных случая в четырёх конфигурациях, 11 идентичных файлов](reports/wave184-modules-sealed-frame-buffer.md).
+- [#0857 Pi сохраняет явный признак конца хода в ответе](ready/0857-modules-preserve-explicit-end-turn-in-pi-roundtrip.patch), Modules `88752e1`: значения true и false проходят через преобразование; неизвестное значение остаётся неизвестным. [288 сценариев, 3/3 отдельно и 7/7 с соседними](reports/wave184-modules-pi-end-turn.md).
+- [#0858 Начатая анимация панели останавливается при смене режима](ready/0858-desktop-stop-in-flight-pane-glide-when-motion-policy-changes.patch), Desktop `97b0cf76`: отключение движений или захват разделителя срабатывают сразу, даже если координаты ещё те же. [512 сочетаний, 96 → 0 неверных состояний](reports/wave184-desktop-stop-pane-motion.md).
+- [#0859 Portable не публикуется без помощника переноса настроек](ready/0859-desktop-reject-portable-stage-without-settings-helper.patch), Desktop `97b0cf76`: частичное обновление не сохраняет сломанный помощник; явное обновление Desktop может его восстановить. [104/104 отдельно, 108/108 в серии](reports/wave184-desktop-portable-settings-helper.md).
+- [#0860 Файловое дерево не ищет один ключ дважды](ready/0860-extensions-avoid-repeated-listing-key-probes-in-files.patch), Extensions `6f23f0b`: готовый список читается одним поиском, ожидающий ответ не сохраняется как ошибка. [59/59 отдельно, 60/60 с #0536, 864 дерева побайтно совпали](reports/wave184-extensions-files-cache-probes.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

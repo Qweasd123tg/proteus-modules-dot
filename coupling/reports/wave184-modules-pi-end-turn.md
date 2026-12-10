@@ -1,0 +1,9 @@
+# Pi: preserve the explicit end-of-turn hint in a completed reply
+
+Target Modules 88752e1cf65040e5c4753a39fc2e8d2ee151ebba. Dedup/source-stack baseline Dot f053637611e764778f1777ec7e46f1fae5636214. Patch SHA256 880b9c2021f1d281aee28b5ddd1a9f91867e082cb7cfc590947dac7cc03db36c.
+
+Pi's incoming canonicalAnswer reads native endTurn into end_turn; the stock provider-messages test explicitly covers false. In the other direction assistant(reply, model) dropped the field, including an explicit false, from the Pi message passed to finishedStream in the Pi workflow and compaction bridge. Forward a canonical boolean as-is, never infer it from stopReason or from an old journal header. Missing, null and nonboolean input still omit the native property. Stop reasons, loop policy, response content, token counts, model metadata, and timeline storage are not changed.
+
+Node 24.22.3; actual assistant/finishedStream/canonicalAnswer, synthetic fixtures, no provider SDK, subprocess worker, network or tool execution. Across 288 cases (three finish reasons, compatible text/thinking/redacted/tool data, conflicting or absent stored header, four canonical flag states), the baseline loses all 144 explicit flags; patched keeps 144/144. In 144 null/missing cases the property remains absent. Three out-of-contract shapes were also left out. Done event and result contain the same projected message; inputs remain unchanged. Full remaining fields matched before and after in each base, normalizing only the newly transported flag and nondeterministic part UUIDs.
+
+New regression was red with the old projector on both bases. Targeted suites: 3/3 on stock; 7/7 after #0531, #0534, #0781, #0827, #0833 and #0851. Same patch applies and reverses on both. Run via bash run.sh ../modules ../dot. This demonstrates preservation by the completed-reply bridge, not a change to Pi's own decision to continue, a full live agent turn, or a measurable speedup.
