@@ -1,0 +1,12 @@
+# Git commit details: keep both sides of a file ↔ directory change
+
+Extensions base: `ae71d632df28529516de7e886ac72f80bac494a1`; Dot reviewed through `95fe6d76de2c2d6376bf722e14f578b99c59740c`. Earlier #0182 changed the *emitted IDs* for folders; those IDs are already on the base. This change fixes the earlier *grouping* step: a Git diff can contain both a file named `doc/guide` and a descendant `doc/guide/start.md`. Using only the first path component folded both into one folder group. A collapsed folder then hid the independently selectable changed file.
+
+Group each component by its borrowed name **and** whether the relative path continues past a slash. The leaf and folder are independent rows, in deterministic leaf-then-folder order. The same split that chooses the group now supplies its kind, so the renderer no longer reclassifies group members. In ordinary commits the existing lexical order, file statistics, selected state, folder IDs, and action protocol stay unchanged. No Core, filesystem scanning, SDK, ABI or Git format changes. A correctness fix, not a measured FPS/RAM claim.
+
+- Local, ordinary Git fixture: a real two-commit `git diff-tree --name-status` produced `D doc/guide; A doc/guide/start.md`; reversing revisions produced the inverse statuses.
+- Folded-tree A/B, both revision directions: baseline IDs were `doc/`, `doc/guide/` (the picked leaf was missing); patched IDs are `doc/`, **`doc/guide`**, `doc/guide/`. Expanded patched output also includes `doc/guide/start.md`. New regression verifies both input orders, both revision directions, correct strikethrough, selection by file ID and collapse by folder ID without clearing the selected file.
+- Pinned Rust 1.95.0, exact Git extension and SDK with locked prebuilt dependencies, direct native tests: baseline **81/81**, patched **82/82**. On **3,072 ordinary synthetic commits**, byte-for-byte equality of complete commit-inspector widget JSON (tree IDs, row order, selected/highlighted states, folder expansion, action fields, summary and statistics), **8,016,923 bytes** total, SHA-256 `85994d8b552bc7ea71474a7b2a27c24d8c8322e0b77c8a123cb692df5d432878`. Includes duplicate leaves, multiple depths, Unicode names, partial counts, selected/missing files and collapsed folders. No Desktop process, GPU or portable-package run.
+- Apply check: `git apply --check --whitespace=error-all` on a fresh export. Stock Rust reproduction: `cargo test --locked -p extension-git`.
+
+Patch SHA-256: `4929367330e6fa6bccf54dab6168306d3ee0910539272995023c65ffc3994ab9`.

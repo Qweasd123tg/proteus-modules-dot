@@ -968,6 +968,16 @@
 - [#0527 Фаза сообщения с изображением](ready/0527-modules-preserve-assistant-phase-for-image-first.patch), Modules на той же базе: исходящий JSON сохраняет фазу, если изображение идёт первым. [162 запроса и 15/15 тестов изолированного кодировщика](reports/wave128-modules-responses-image-first-phase.md); часть вспомогательных типов из стенда, не полный новый Cargo и не запрос к провайдеру.
 
 
+### Пачка #0528–#0533
+
+- [#0528 Переразметка списка diff](ready/0528-desktop-remeasure-changed-diff-once.patch), Desktop `c7d1e8f25cb938d6b2b8dcf01446498ead173aa5`: при прежнем порядке файлов не сбрасывает высоты дважды. [17 тестов и 12 800 сравнений состояния](reports/wave129-desktop-remeasure-diff-once.md), без GUI.
+- [#0529 Публикация отчёта Portable](ready/0529-desktop-publish-complete-release-smoke-report.patch), Desktop на той же базе: обычный файл заменяется только после записи полного JSON. [19 целевых тестов и 3 проверки режима](reports/wave129-desktop-release-smoke-atomic-report.md), не гарантия на случай отключения питания.
+- [#0530 Файл и папка в дереве изменений Git](ready/0530-extensions-separate-git-file-and-directory-rows.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: при замене одного другим оба ряда видны и управляются отдельно. [82 теста, 3 072 обычных JSON-дерева без изменений](reports/wave129-extensions-git-file-dir-collision.md).
+- [#0531 Изображения и подписи Pi](ready/0531-modules-pi-pair-images-with-projected-blocks.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: привязывает локальное изображение к созданному блоку, а не к индексу до фильтрации. [216 проверок Node с локальными картинками](reports/wave129-modules-pi-projected-image-blocks.md), без провайдера.
+- [#0532 Статистика неотслеживаемых бинарников](ready/0532-core-stop-counting-untracked-binary-lines.patch), Core `c9c2834229c548115a03c3abc55b3483a4ed6d70`: останавливает чтение после обнаружения бинарных данных, полный размер всё так же учитывается в бюджете. [6 штатных и 147 519 сравнений потоков](reports/wave129-core-untracked-binary-lines.md).
+- [#0533 Префикс кадра RecordStore](ready/0533-modules-read-canonical-record-frame-in-place.patch), Modules на той же базе: проверяет канонический заголовок без временной строки на кадр. [5 нативных проверок и побайтно прежний JSONL](reports/wave129-modules-recordstore-frame-prefix.md), отдельно и с #0526.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
