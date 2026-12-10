@@ -1030,6 +1030,15 @@
 
 [Сверка всех 553 предыдущих патчей](reports/wave134-apply-all-553.md): 50 накладываются вперёд, 357 только обратно, 146 требуют разбора. Наложение проверено без сборки.
 
+### Пачка #0564–#0569
+
+- [#0564 Маршруты вкладок Git](ready/0564-extensions-borrow-git-view-route-arguments.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: определяет тип вкладки по заимствованному пути или хэшу, без копии. [81 штатный тест до и после, 8 524 сравнения и локальный protocol 4](reports/wave135-extensions-git-view-route-arguments.md).
+- [#0565 Уникальные провайдеры при загрузке конфига](ready/0565-core-borrow-provider-preload-keys.patch), Core `c843285f2ecb83f71fc816ba6f5fc04bb5cfca85`: собирает список по ссылкам в существующей фоновой задаче, без копии каждого имени. [7 штатных тестов до и после, включая HTTP, и 27 342 сравнения порядка](reports/wave135-core-provider-preload-keys.md).
+- [#0566 Одновременная чистка кэша истории](ready/0566-modules-count-peer-evictions-in-cache-quota.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: учитывает место, уже освобождённое соседним процессом, не удаляя следующую страницу зря. [3 проверки извлечённых функций и 6 на временных файлах; без полного Cargo](reports/wave135-modules-peer-cache-evictions.md).
+- [#0567 Один хеш ELF при обновлении модулей](ready/0567-desktop-reuse-module-elf-digest-in-release.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: два манифеста берут один свежий SHA после разделения символов. [63 штатных проверки и 64 поверх #0511; настоящие cc, readelf и objcopy](reports/wave135-desktop-module-release-digests.md).
+- [#0568 Холодный поиск модели OpenCode Go](ready/0568-modules-use-published-go-catalog-result.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: берёт результат из того же снимка, который опубликовал запрос, не перечитывая уже заменённый каталог. [80 последовательных случаев, два конкурентных порядка и 5 изолированных тестов, без сети](reports/wave135-modules-go-catalog-publication.md).
+- [#0569 Границы кэша высот истории](ready/0569-desktop-merge-disclosure-height-exclusions.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: раскрытая карточка учитывает затронутые строки и выше себя. [71 нативный тест и 111 111 сравнений без окна](reports/wave135-desktop-disclosure-height-ranges.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
