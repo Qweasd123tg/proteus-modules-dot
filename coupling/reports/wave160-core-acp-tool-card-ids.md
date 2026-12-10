@@ -1,0 +1,11 @@
+# W160: avoid copying call IDs in ACP display notifications
+
+Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`; Dot dedup `ef252f64784a6be3cb082eea0f54bdadb2e917aa`. Patch checks and applies unchanged both alone and after #0646; one patch, no alternate required.
+
+On a tool-requested event, the ACP pending set now receives the event's owned ID as a boxed string instead of making another String. The typed protocol ID copies directly from borrowed text into its required Arc<str>, without a throwaway String. The same direct conversion is used for display of an approval result and a finished event. If the input buffer has spare capacity, into_boxed_str discards the spare capacity. Draining unsettled entries still yields the corresponding failed card(s). Only display projection is touched; no caller, tool, permission decision or runtime execution path was changed.
+
+Native isolated Rust A/B: the actual pinned ACP projection, text-overlap and optional plan projection, error mapping and warmed ACP/contract types. 6/6 checks, repeated 6/6 after #0646. For 65,536 four-event sequences per comparison, wire notifications/errors matched byte-for-byte in emitted order (including the separate plan after the result); only the inherently unordered final pending-set drain was sorted to compare. Includes identical/different, empty/Unicode IDs, duplicate or missing requests, discarded peers, synthetic callback error, absent turn, repeated settlement, spare capacity. No real tools or network ran.
+
+Synthetic allocations counted across one projection event and an inert sink (input creation outside region) on x86-64, Rust 1.95, exact App protocol. For a tight 16-byte ID: first requested event 4 → 2 alloc/realloc requests (180 → 116 total requested bytes); repeated request 3 → 1 (64 → 32); approval status 2 → 1 (48 → 32); successful finished event 25 → 24 (2,185 → 2,169), including when no request was tracked. For a 4,096-byte ID: first requested 12,420 → 4,196 bytes. The pending table key type is 16 vs 24 bytes here. No claims about full-process PSS, end-to-end performance, live editor, or a complete workspace run.
+
+Replay with `python3 w160-core/verify-ids.py core w160-core/ready.patch w145-core/candidate.jsonl rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustc`; optionally append the path to the accepted #0646 patch for the stacked comparison.

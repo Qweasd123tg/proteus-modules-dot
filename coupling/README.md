@@ -1261,6 +1261,15 @@
 
 - Совместимость без прибавки к счётчику: [#0633 на Desktop `97b0cf76`](diagnostics/wave159-0633-on-97b0cf76.patch) применяется вместо старого варианта. [Проверки](reports/wave159-0633-rebase.md).
 
+### Пачка #0714–#0719
+
+- [#0714 Desktop прекращает мерить элементы после достижения ширины popup](ready/0714-desktop-stop-sizing-saturated-popup-stacks.patch), Desktop `97b0cf76ef8d`: При промахе кэша на синтетических 2000 подписях измерения 2000 → 1 или 2. [84240 совпадений и проверка типов GPUI](reports/wave160-desktop-stop-sizing-saturated-popup-stacks.md).
+- [#0715 Responses Compact удерживает только нужные элементы до финала](ready/0715-modules-retain-only-compact-checkpoint-during-stream.patch), Modules `da2899f32b4f`: Синтетика 96 × 32 КиБ: 3,10 МиБ → 7,3 КиБ удерживаемой памяти, обычный режим не меняется. [972 сравнения, 21/21 и проверка в стеке](reports/wave160-modules-retain-only-compact-checkpoint-during-stream.md).
+- [#0716 Portable не публикует Node-лаунчер без цели](ready/0716-desktop-require-bundled-node-launcher-target.patch), Desktop `97b0cf76ef8d`: Три повреждённых сборки отклонены без изменения установленного комплекта. [66/66 и 69/69 в стеке](reports/wave160-desktop-require-bundled-node-launcher-target.md).
+- [#0717 TPS прекращает повторные попытки, когда виджет становится статическим](ready/0717-extensions-stop-idle-tps-retry-after-static-rebind.patch), Extensions `6f23f0b9a586`: При пустом кэше 17 → 0 лишних кадров настроек, независимый сосед получает свои данные. [11/11 и реальный процесс 2/2 с обеих сторон](reports/wave160-extensions-stop-idle-tps-retry-after-static-rebind.md).
+- [#0718 ACP не создаёт промежуточные строки для ID карточки](ready/0718-core-acp-avoid-intermediate-tool-card-ids.patch), Core `7d39b05719c2`: 16-байтовый ID: 4 → 2 выделения при открытии, 3 → 1 при повторе. [65536 последовательностей, 6/6 отдельно и в стеке](reports/wave160-core-acp-tool-card-ids.md).
+- [#0719 Создание сессии проверяет квитанции без временной карты](ready/0719-modules-read-reservation-state-without-retaining-delete-receipts.patch), Modules `da2899f32b4f`: На 4096 завершённых поколениях 726 → 45 выделений для нового пути, полный журнал проверяется. [236 исходов, 6/6 отдельно и 7/7 в стеке](reports/wave160-storage-create-reservation-state.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
