@@ -1008,6 +1008,17 @@
 - [#0551 Обычные метки фактов JSONL](ready/0551-modules-jsonl-write-plain-memory-tags-once.patch), Modules на той же базе: пропускает повторный разбор уже типизированной записи с простыми метками. [9 нативных проверок с каждой стороны и 511 сравнений файлов/ошибок](reports/wave132-modules-jsonl-memory-plain-tags.md); сложные случаи остаются на прежнем пути.
 
 
+### Пачка #0552–#0557
+
+- [#0552 Глубина вложенной карточки](ready/0552-desktop-pass-visible-depth-to-tool-row.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: проверка видимости и отступ используют один обход родителей вместо двух. [3 изолированных теста Rust и 54 648 сравнений; без GUI](reports/wave133-desktop-tool-row-depth.md).
+- [#0553 Независимое демо «Файлов»](ready/0553-extensions-isolate-files-settings-preview.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: превью не читает живое дерево проекта и не меняет его выделение. [59 штатных тестов и новый процессный тест SDK; 129 → 5 строк на стенде](reports/wave133-extensions-files-settings-preview.md).
+- [#0554 Явный выбор инструмента Responses](ready/0554-modules-honor-named-tool-on-empty-responses-list.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: пустой список больше не подменяет обязательное имя режимом auto. [18 изолированных тестов Rust и 288 A/B-сценариев; без провайдера](reports/wave133-modules-responses-named-tool-empty.md).
+- [#0555 Кэш архивов Ghostty](ready/0555-desktop-key-ghostty-archives-by-source-pin.patch), Desktop `3cd3cb2e39b05fed7e12383100a6fc207d1c2c9d`: смена версии или зеркала больше не подхватывает старый архив того же пакета. [21 Python-тест; без полной Zig-сборки](reports/wave133-desktop-ghostty-archive-pin.md).
+- [#0556 Граница превью сессии](ready/0556-core-bound-session-preview-trimming.patch), Core `c843285f2ecb83f71fc816ba6f5fc04bb5cfca85`: не перечитывает пробельный хвост, когда 161-й видимый символ уже требует многоточия. [9 нативных тестов с каждой стороны и 11 050 сравнений Unicode](reports/wave133-core-session-preview-tail.md).
+- [#0557 Владение строкой поиска памяти](ready/0557-modules-move-recall-query-into-store-request.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: передаёт уже разобранный запрос в хранилище без копии. [3 нативных изолированных проверки на вариант, 69 входов, JSONL и SQLite FTS5](reports/wave133-modules-recall-query-ownership.md).
+
+[Сверка предыдущих 47 патчей](reports/wave133-apply-preflight-547.md): 44 накладываются на проверенные main, трём Modules нужен перенос на текущую базу. Это проверка наложения, не сборка.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
