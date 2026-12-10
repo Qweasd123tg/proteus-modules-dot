@@ -1353,6 +1353,17 @@
 - [#0770 Вставка рассуждения не обходит заведомо более ранние карточки инструментов](ready/0770-core-skip-tool-row-shifts-when-all-are-earlier.patch), Core `df14dcf05145`: 4096 → 0 проверок позиций, JSON и все три индекса совпадают. [31/31 отдельно и после #0663](reports/wave169-core-transcript-index-shift.md).
 - [#0771 Responses освобождает накопленные дельты до выдачи финального события](ready/0771-modules-drop-responses-accumulator-before-terminal-yield.patch), Modules `88752e1cf650`: На потоке с 1 МиБ текста до следующего чтения удерживается на 1050062 байта меньше. [18/18 и 78 побайтно одинаковых трасс](reports/wave169-responses-terminal-lifetime.md).
 
+### Пачка #0772–#0777
+
+- [#0772 Неглубокая Git-копия не загружает промежуточную историю между пинами](ready/0772-desktop-fetch-only-selected-revision-in-shallow-cache.patch), Desktop `97b0cf76ef8d`: 51 → 6 объектов на локальном примере, полные копии не меняются. [Вариант после #0710](diagnostics/wave170-shallow-fetch-after-0710.patch). [42/42 и 43/43 в связке](reports/wave170-desktop-fetch-only-selected-revision-in-shallow-cache.md).
+- [#0773 SQLite проверяет схему один раз внутри транзакции записи](ready/0773-modules-check-sqlite-writer-schema-once-per-projected-append.patch), Modules `88752e1cf650`: Дублирующий запрос убран, проверка при каждой записи и откаты сохраняются. [100 реальных транзакций и 16 дополнительных сценариев](reports/wave170-modules-check-sqlite-writer-schema-once-per-projected-append.md).
+- [#0774 Anthropic переносит одиночную инструкцию в JSON без копии](ready/0774-modules-move-owned-anthropic-system-instruction.patch), Modules `88752e1cf650`: На строке 1 МиБ с точной ёмкостью убрана одна полная копия. [Вариант после #0655](diagnostics/wave170-anthropic-system-after-0655.patch). [6720 сравнений и 12/12 в четырёх вариантах](reports/wave170-modules-move-owned-anthropic-system-instruction.md).
+- [#0775 Desktop передаёт выбранные пути без копий после проверки загрузки](ready/0775-desktop-move-picker-paths-after-attachment-admission.patch), Desktop `97b0cf76ef8d`: Занятая загрузка не собирает список путей, лимиты прежние. [72 сценария, 7/7 и GPUI metadata](reports/wave170-desktop-move-picker-paths-after-attachment-admission.md).
+- [#0776 Markdown разбирает только абзацы со ссылками в обычном тексте](ready/0776-extensions-restrict-plain-markdown-parsing-to-url-blocks.patch), Extensions `6f23f0b9a586`: На сообщении с тремя ссылками вход парсера 238199 → 117 байт, весь текст отображается. [68/68 и 180 побайтно одинаковых кадров](reports/wave170-markdown-plain-url-blocks.md).
+- [#0777 Core не собирает карточку, которая не поместится в экранный список](ready/0777-core-admit-background-display-card-before-allocating.patch), Core `df14dcf05145`: При 64 занятых слотах не копируется 1 МиБ синтетического описания; лимиты запуска агентов прежние. [144 сравнения, 47/47 отдельно и в связке](reports/wave170-core-background-card-admission.md).
+
+- [#0724 замещён в Modules `88752e1`: проверка на файловом кэше](reports/wave170-0724-upstream.md). Не переносить старый патч на эту базу; счётчик не меняется.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
