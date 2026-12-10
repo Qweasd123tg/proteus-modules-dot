@@ -1437,6 +1437,15 @@
 - [#0823 Сбой записи не уничтожает прошлые замеры сборки](ready/0823-desktop-publish-build-cost-checkpoints-atomically.patch), Desktop `97b0cf76`: отчёт пишется во временный файл и заменяется только после полной записи. [реальный файловый лимит, 13/13 тестов в серии](reports/wave178-desktop-build-cost-checkpoint.md).
 - [#0824 Отложенный HTTP обновляет ожидающий вид](ready/0824-extensions-deliver-deferred-http-to-the-owning-render.patch), Extensions `6f23f0b`: вид обновляется и без периодического опроса; для запросов из действий сохранена прежняя доставка; после #0813 берите [вариант серии](diagnostics/wave178-deferred-http-after-0813.patch). [107/107 с HTTP, 92/92 без него, отдельные проверки действий и смешанной очереди](reports/wave178-extensions-deferred-http-view.md).
 
+### Пачка #0825–#0830
+
+- [#0825 При переполнении Core не пересобирает профиль после каждого вытеснения](ready/0825-core-prune-model-selection-before-reencoding-profile.patch), Core `df14dcf`: лимит, порядок вытеснения и итоговые байты сохранены; обычный путь по-прежнему кодируется один раз. [156 сценариев до и после, 65 → 2 полные сериализации при 64 вытеснениях](reports/wave179-core-profile-eviction.md).
+- [#0826 SQLite сверяет отпечаток контрольной точки без временной строки](ready/0826-modules-verify-sqlite-checkpoint-digests-in-place.patch), Modules `88752e1`: хэшируется всё содержимое; старые и новые файлы читаются взаимно. [145 совпадений, 4/4 в трёх конфигурациях, файлы SQLite идентичны](reports/wave179-modules-sqlite-checkpoint-digests.md).
+- [#0827 Pi не перекладывает первую порцию блоков ответа](ready/0827-modules-reuse-first-pi-message-parts-when-joining.patch), Modules `88752e1`: вместо повторной вставки блоков берёт уже собранный список; одиночный ответ прежний. [3 375 совпадений, 2/2 отдельно и 4/4 в серии](reports/wave179-modules-pi-message-parts.md).
+- [#0828 Закрытие панели переносит вкладки группой](ready/0828-desktop-transfer-closed-pane-tab-groups.patch), Desktop `97b0cf76`: закреплённые вкладки переносятся вместе, без повторных сдвигов и копирования ID. [80/80 тестов tabs, 3 264 сравнения раскладки](reports/wave179-desktop-closed-pane-tab-groups.md).
+- [#0829 Проверка Portable проверяет перенос темы между профилями](ready/0829-desktop-smoke-test-packaged-settings-transfer.patch), Desktop `97b0cf76`: запускает поставляемый помощник в двух временных профилях и проверяет, что вкладки назначения остаются. [4 случая перестали давать ложный PASS, 31/31 в серии](reports/wave179-desktop-portable-settings-transfer.md).
+- [#0830 Файловая панель не принимает ожидание за ошибку](ready/0830-extensions-distinguish-file-refresh-wait-from-error.patch), Extensions `6f23f0b`: холодное открытие показывает загрузку, фоновое обновление не стирает уже показанный файл; настоящий 503 виден. [60/60 Rust, четыре пары сценариев на P4 отдельно и поверх #0824](reports/wave179-extensions-file-refresh-wait.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
