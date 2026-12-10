@@ -1086,6 +1086,17 @@
 - [#0598 Повторный поиск снимка истории](ready/0598-modules-reuse-checked-snapshot-on-read-fallback.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: резервное чтение использует тот же уже проверенный снимок, все проверки входа сохранены. [43 008 совпавших маршрутов и ошибок; изолированный Rust, не полный backend](reports/wave140-modules-checked-snapshot-fallback.md).
 - [#0599 Ключ сессии для события активности](ready/0599-core-reuse-session-key-for-activity-event.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: событие использует тот же путь, по которому нашли сессию; правила допуска прежние. [8 штатных тестов и точные SSE-байты на обычных путях](reports/wave140-core-session-activity-key.md).
 
+### Пачка #0600–#0605
+
+- [#0600 Временные строки при чтении квоты OpenCode Go](ready/0600-modules-borrow-opencode-go-quota-fields.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: читает строки из JSON без копии там, где не нужно декодировать экранирование. [6 тестов и 1 519 одинаковых результатов/ошибок, без сети](reports/wave141-modules-go-quota-borrowed-fields.md).
+- [#0601 Выбранная строка в списке расширения](ready/0601-desktop-keep-picker-rows-on-empty-caption-change.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: смена подписи пустого списка не пересобирает варианты и не сбрасывает выделение. [5 изолированных тестов GPUI и 6 поверх #0591, без системного окна](reports/wave141-desktop-picker-empty-caption-selection.md).
+- [#0602 Строка живого чата в списке сессий](ready/0602-core-borrow-store-for-live-chat-catalog-row.patch), Core `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: использует одну ссылку на хранилище вместо временной копии пути и повторного поиска. [5 штатных тестов до и после и 7 совпавших проекций](reports/wave141-core-live-chat-catalog-row.md).
+- [#0603 Обход файлов вложений в каталоге](ready/0603-modules-reuse-blob-inventory-walk-buffer.patch), Modules `da2899f32b4f15811c509d261d78d6f4717ea643`: переиспользует один буфер пути, сохраняет прежние отметки и отмену. [6 изолированных нативных тестов с каждой стороны и 586 сверок временных деревьев](reports/wave141-modules-blob-inventory-walk.md).
+- [#0604 Копирование одного пути при Git-конфликте](ready/0604-desktop-copy-unmerged-tracked-path-once.patch), Desktop `14b8c88787dfa804b3173440926ede92b866e7eb`: стенд Portable копирует рабочий файл один раз вместо трёх, не меняя содержимое и режимы. [102 штатных теста и реальный локальный merge двух веток; чистая сборка не ускоряется](reports/wave141-desktop-copy-unmerged-tracked-path-once.md).
+- [#0605 Распределение клеток на карте контекста](ready/0605-extensions-limit-context-cell-donor-scan.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: ищет свободную клетку только среди категорий, которые могут её отдать, визуальное распределение прежнее. [10 тестов, 132 574 совпавших распределения и 24 побайтно одинаковых ответа процесса](reports/wave141-extensions-context-cell-donors.md).
+
+[Рубеж 600: сверка 601 патча](reports/milestone-600.md). 98 накладываются в проверенном порядке на точные `main`, 357 только обратно; ещё 146 требуют разбора. Проверки наложения и целевые тесты, не полная сборка.
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
