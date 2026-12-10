@@ -1,6 +1,6 @@
 # Proteus: снижение связности
 
-Независимый пакет поверх трёх исходных репозиториев, не часть переезда P5–P9. Ничего не применять пачкой к этому репозиторию.
+Независимый аудит Core, Modules, Desktop и Extensions, не часть переезда P5–P9. В `ready/` ровно 500 проверенных патчей. [Памятка по выбору и применению](APPLY.md) отличает обязательные зависимости от проверенных сочетаний и альтернатив. Все патчи вместе как единый стек не проверялись; исходные репозитории этот пакет не меняет.
 
 | Файл | Исходный репозиторий / точная база | Проверка |
 |---|---|---|
@@ -919,6 +919,12 @@
 - [#0500 Короткий номер сессии](ready/0500-modules-share-canonical-short-session-parser.patch), Modules на той же базе: один канонический разбор вместо создания строки для сравнения. [153/153 и 11 501 сравнение](reports/wave123-modules-canonical-short-session-parser.md); правила, имена и ошибки прежние.
 - [#0501 Источник Extensions на release-проверке](ready/0501-desktop-release-gate-pin-extension-source.patch), Desktop на той же базе: передаёт дочернему тесту уже проверенный checkout. [29 целевых проверок](reports/wave123-desktop-release-extension-pin.md); для стека #0321/#0322/#0324/#0365/#0449 использовать [вариант для него](diagnostics/wave123-release-extension-pin-over-stack.patch) **вместо** основного.
 - [#0502 Отложенные HTTP-запросы SDK](ready/0502-extensions-sdk-iterate-deferred-query-pairs.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: перебирает уже имеющиеся пары без временного списка. [103/103 и 36 идентичных запросов к локальному стенду](reports/wave123-extensions-sdk-deferred-query.md).
+
+
+### Пачка #0503–#0504
+
+- [#0503 Язык подсветки diff](ready/0503-desktop-diff-borrow-highlight-language.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: заимствует алиасы и уже нормализованные суффиксы. [32 270 синтетических сравнений и 1 650 путей исходников](reports/wave124-desktop-diff-highlight-language.md); только определение языка, не отрисовка.
+- [#0504 Сборка текста ACP](ready/0504-core-acp-build-prompt-one-buffer.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: объединяет текст и ссылки без временного списка строк. [9/9 нативных ACP-тестов и 9 331 A/B-сравнение](reports/wave124-core-acp-prompt-one-buffer.md). Одиночный текст и проверки допустимых типов по-прежнему обрабатываются по прежним правилам.
 
 
 ### Перед интеграцией
