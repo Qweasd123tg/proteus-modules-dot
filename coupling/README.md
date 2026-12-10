@@ -1205,6 +1205,15 @@
 - [#0676 Меню закладок выполняет именно выбранное действие](ready/0676-desktop-honor-bookmark-menu-action.patch), Desktop `14b8c88787df`: Повторное «Добавить» не удаляет закладку, а повторное «Убрать» не создаёт её заново. [регрессия GPUI TestApp и 32/32 сценария](reports/wave153-desktop-bookmark-action.md).
 - [#0677 Каталог переиспользует буфер пути при сверке файлов](ready/0677-modules-reuse-path-buffer-for-catalog-source-stamps.patch), Modules `da2899f32b4f`: На 256 сверках 1024 → 512 выделений, все три проверки файлов и их порядок сохранены. [432 совпадения и 6/6 тестов](reports/wave153-storage-stamp-path.md).
 
+### Пачка #0678–#0683
+
+- [#0678 Git ищет по полям коммита без склейки строки](ready/0678-extensions-search-git-fields-without-joining.patch), Extensions `ae71d632df28`: Регистрозависимый запрос без пробелов не склеивает поля: 4096 → 0 строк на тестовом списке. [81/81, 557816 сравнений и 11 кадров P4](reports/wave154-git-search-fields.md).
+- [#0679 Каталог не копирует путь отсутствующего проекта](ready/0679-modules-borrow-workspace-path-on-catalog-resolution-miss.patch), Modules `da2899f32b4f`: Одно выделение меньше на поиск, формат и правила отбора сохранены. [400 совпадений и 5/5 тестов](reports/wave154-storage-workspace-miss.md).
+- [#0680 Дисковый снимок каталога останавливается на лимите 512 КиБ](ready/0680-core-bound-model-catalog-disk-snapshot-encoding.patch), Core `7d39b05719c2`: Синтетическое описание 8 МиБ: пик временных аллокаций около 16 → 0,5 МиБ; живой каталог не обрезается. [35 размеров, 6/6 отдельно, 7/7 с #0610](reports/wave154-core-model-catalog-cap.md).
+- [#0681 Ярлык Portable запускается из каталогов с процентом](ready/0681-desktop-portable-shortcut-literal-percent.patch), Desktop `14b8c88787df`: Обычные ярлыки без изменений, запуск локальной заглушки через gio 1/6 → 6/6. [desktop-file-validate, gio и 3/3 теста](reports/wave154-desktop-portable-percent.md).
+- [#0682 OpenAI разбирает два вида поиска без временного дерева](ready/0682-modules-openai-parse-hosted-search-types-directly.patch), Modules `da2899f32b4f`: Аллокации для обоих видов 2 → 1, порядок и диагностика не меняются. [14025 профилей и 14/14 тестов в двух режимах](reports/wave154-openai-search-types.md).
+- [#0683 Короткий сохранённый чат тоже помечается как предварительный](ready/0683-desktop-label-complete-saved-chat-preview.patch), Desktop `14b8c88787df`: Подпись зависит от источника истории, а не от наличия более старой страницы. [107/107, 512 состояний и два локальных HTTP-прогона](reports/wave154-desktop-saved-preview.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
