@@ -1344,6 +1344,15 @@
 - [#0764 Core хранит статистику только видимых файлов коммита](ready/0764-core-limit-commit-numstat-to-visible-files.patch), Core `7d39b05719c2`: На синтетике 24000 → 1000 счётчиков, первые 1000 результатов прежние. [Реальный Git на 1013 файлах и 112 дополнительных сценариев](reports/wave168-core-commit-numstat.md).
 - [#0765 SDK не дублирует путь активного окна в запасном слоте](ready/0765-extensions-avoid-duplicating-active-context-path.patch), Extensions `6f23f0b9a586`: На 100 обновлениях контекста 500 → 300 выделений, переключение окон прежнее. [106/106 и 822 одинаковых кадра P4](reports/wave168-sdk-active-context-path.md).
 
+### Пачка #0766–#0771
+
+- [#0766 Выбор ответа цифрой не копирует ID и текст варианта](ready/0766-desktop-borrow-question-option-when-choosing-by-key.patch), Desktop `97b0cf76ef8d`: При снятии выбора 5 → 2 выделения в изолированном сценарии. [1048 проверок состояния и реальные типы GPUI](reports/wave169-desktop-borrow-question-option-when-choosing-by-key.md).
+- [#0767 Portable smoke сравнивает состав расширений с ожидаемым](ready/0767-desktop-require-complete-packaged-extension-inventory.patch), Desktop `97b0cf76ef8d`: Пропуск любого из 13 расширений обнаруживается; полный комплект проходит. [46/46 и 48/48 в стеке](reports/wave169-desktop-require-complete-packaged-extension-inventory.md).
+- [#0768 Mode сбрасывает старый демонстрационный выбор при возврате в Preview](ready/0768-extensions-reset-mode-preview-on-live-rebind.patch), Extensions `6f23f0b9a586`: В тестах поменялись только 12 ожидаемых кадров, живые настройки не записываются. [8/8 и 40 сценариев P4](reports/wave169-extensions-reset-mode-preview-on-live-rebind.md).
+- [#0769 Устаревший кэш отображения отклоняется по заголовку](ready/0769-modules-reject-stale-display-checkpoint-before-reading-body.patch), Modules `88752e1cf650`: На устаревшем тестовом файле 2097402 → 96 прочитанных байт, актуальный проверяется целиком. [4/4 и 23 совпавших исхода](reports/wave169-storage-display-checkpoint-header.md).
+- [#0770 Вставка рассуждения не обходит заведомо более ранние карточки инструментов](ready/0770-core-skip-tool-row-shifts-when-all-are-earlier.patch), Core `df14dcf05145`: 4096 → 0 проверок позиций, JSON и все три индекса совпадают. [31/31 отдельно и после #0663](reports/wave169-core-transcript-index-shift.md).
+- [#0771 Responses освобождает накопленные дельты до выдачи финального события](ready/0771-modules-drop-responses-accumulator-before-terminal-yield.patch), Modules `88752e1cf650`: На потоке с 1 МиБ текста до следующего чтения удерживается на 1050062 байта меньше. [18/18 и 78 побайтно одинаковых трасс](reports/wave169-responses-terminal-lifetime.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.

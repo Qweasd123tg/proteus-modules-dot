@@ -1,0 +1,15 @@
+# Core: skip tool indexes that cannot move when placing late reasoning
+
+Baseline `Proteus-harness/Proteus-core@df14dcf05145c47e32f3b90128c27d113f3c1fd8`; deduplicated against Dot `architecture/reduce-coupling@d6ffa3edb88e63732d9fab0907540ba8d827f8a0`. The earlier #0058 already established the exclusive end of the tool-card prefix (its target blob is this baseline's rows.rs). This patch consumes that invariant at a different site: inserting a reasoning row before an existing answer. It neither introduces another index nor changes the row format.
+
+When a late reasoning part precedes its answer, only rows at or after the insert position move. If all tools precede that position, leave their lookup map untouched on the full-index path. On the short-tail path check call-ID lengths within just the suffix/prefix overlap; the remainder contains no tool cards by construction. Capture the old prefix end before extending it: a tool at the old last row must still move exactly once. Ordering, duplicate-ID selection (first answer, last tool), timestamps, general-row shifting, long-ID fallback, reset and final decoration are unchanged. No new public API or permissions.
+
+**Native source check (Rust 1.95.0): 31/31 standalone; 31/31 with #0663 underneath.** Each run includes the 15 stock tests for the renderer/index on each side, and a separate differential test. Repository sources for rows, renderer, tests and role mapping are extracted directly at the exact new SHA. The journal transport is not linked; these checks use cached real SDK/domain types whose transcript definitions have not changed (the only contracts change since the warm build is an unrelated ConversationReader method). Not a fresh full Core build or HTTP/GUI test.
+
+- 560 A/B synthetic histories combine 0/1/63/64/128 preceding tool rows, suffix sizes through 32, tools on either side of the insertion, duplicated IDs and long IDs. Checked exact serialized final rows and independently reconstructed *all* three position maps and the prefix boundary after insertions. Stock checks cover delayed tool completion, clear/reset, inherited unknown timestamp, and citation handling.
+- With 4,096 tool IDs followed by 33 assistant rows, an insertion at the start of those text rows examines **4,096 → 0** tool-map positions. All moved answer positions are still handled.
+- With the same earlier tools and a 16-row suffix, the preliminary call-ID eligibility check examines **16 → 0** rows; the actual reverse row adjustment still takes place. These are visit counts for one operation, not whole-session latency or memory savings.
+
+Reproduce: `python3 verify-shift.py <Core-clone> ready.patch <matching-Cargo-build-JSONL> <rustc> [0663.patch]`. No process execution by the application, only inert rows. Forward/reverse applicability, rustfmt and diff whitespace were checked.
+
+Patch SHA-256: `3dd31340a9f1a76a7d5945b0b312d93734f3d2c304c9065443974b54413c4e65`. Witness SHA-256: `4b8d5bdbbe6feb4cb912ee10ee23cb859b70bd8fb6f58ae0eb5fcb5bbd33f70a`.
