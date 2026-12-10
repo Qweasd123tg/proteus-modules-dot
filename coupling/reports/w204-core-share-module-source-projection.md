@@ -1,0 +1,9 @@
+# Core: use one catalogue source projection in topology and settings
+
+Base Proteus-harness/Proteus-core f274f531d8b9a5412cfb65a19e4f67d5b0c92201; Dot f0f30473820657aedd8dde583a69d25c57b432c3 (969 numbered ready patches). #0475 and #0635 cover render-time scan/range selection, not this classification or settings rows.
+
+There were two separately maintained exhaustive projections for AssemblyModuleSource. Topology converted it into ModuleSourceTopology; settings reimplemented the same mapping by spelling out the protocol labels. Catalogue entry topology_source() is now the single private conversion. Both views call it; settings takes the existing protocol kind() value, including the typed Unknown label for absent selections. The assembly reader still handles raw manifest capabilities, including precedence; the settings module no longer imports its classification enum or function. Different wire representations remain intentional: settings uses a string, topology an object with a kind field, and serialized assembly plans remain unchanged. No public enum, registration, launch, authorization or isolation change.
+
+Clean git apply --check forward/reverse. 5/5 native tests, including both original topology tests on each variant, plus 1,920 pairs of complete settings/topology JSON projections compared byte-for-byte. Exact before/after projection functions and source classifier, actual typed public DTOs; inert read-only plan accessor. Fixtures include process/config priority, repeated and nonmatching capabilities, same ID across slots, duplicate entries, selected missing ID, toggled active-state predicate, and empty slots/catalogues. Checked both intentionally different wire shapes for unknown selections. No GUI, live HTTP, full build, performance or RSS claim.
+
+SHA256 ready.patch f48dbe7c3b2e04099ec74c107682edf59256152a3e8cfb1ac4640da2af08cfda. verify.py, run.log included.
