@@ -1464,6 +1464,15 @@
 - [#0841 Подготовка Zig повторяет прерванную распаковку](ready/0841-desktop-retry-interrupted-fallback-zig-extraction.patch), Desktop `97b0cf76`: обрезанный файл не считается готовым, штатная проверка SHA и тёплый запуск прежние. [55/55 отдельно, 59/59 в серии, прерывание отдельного локального процесса](reports/wave181-desktop-zig-partial-extraction.md).
 - [#0842 SDK сначала проверяет последний ключ кэша аналитики](ready/0842-extensions-check-most-recent-analytics-cache-key-first.patch), Extensions `6f23f0b`: при повторе не перебирает и не переставляет весь кэш; прочие попадания могут добавить одно сравнение. [106/106, 1 024 проверенных чтения](reports/wave181-extensions-analytics-recent-key.md).
 
+### Пачка #0843–#0848
+
+- [#0843 Git-граф включает HEAD, который успел прочитать](ready/0843-core-include-observed-head-in-all-refs-graph.patch), Core `df14dcf`: смена HEAD во время просмотра всех веток больше не теряет уже прочитанный коммит. [6/6 на настоящем Git, 36 стабильных страниц побайтно совпали](reports/wave182-core-git-observed-head.md).
+- [#0844 JSONL связывает версию и границу чтения](ready/0844-modules-pin-jsonl-extent-with-its-observed-source-version.patch), Modules `88752e1`: дописанная строка входит в следующий снимок, а не смешивается со старой версией. [5/5 в четырёх конфигурациях, отдельная проверка сессии](reports/wave182-modules-jsonl-snapshot-extent.md).
+- [#0845 OpenAI Responses задаёт запрет хранения в самом запросе](ready/0845-modules-keep-response-storage-policy-at-the-wire-boundary.patch), Modules `88752e1`: убран постоянный флаг из профиля; сохранение ответов у провайдера по-прежнему отключено. [21/21 отдельно и 22/22 в серии, тела запросов и ошибки совпали](reports/wave182-modules-responses-storage-policy.md).
+- [#0846 Возврат вкладки не копирует дерево открытых вкладок](ready/0846-desktop-read-closed-tab-history-without-copying-visible-layout.patch), Desktop `97b0cf76`: читает список закрытых напрямую; проверка доступности прежняя. [81/81 и 3 072 сравнительных вызова](reports/wave182-desktop-closed-tab-history.md).
+- [#0847 Проверка лицензий сообщает о недоступных исходниках](ready/0847-desktop-fail-license-check-on-unreadable-source-tree.patch), Desktop `97b0cf76`: не признаёт проверенным каталог, который не удалось прочитать; исключения сохранены. [13/13 отдельно, 14/14 в серии на Python 3.12 и 3.13](reports/wave182-desktop-unreadable-license-tree.md).
+- [#0848 Git-панель сразу собирает нужные пути](ready/0848-extensions-select-git-section-paths-in-one-pass.patch), Extensions `6f23f0b`: чекбокс секции не хранит промежуточный список строк, действия и порядок прежние. [81/81 и 40 960 сравнений с локальными ответами](reports/wave182-extensions-git-section-paths.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
