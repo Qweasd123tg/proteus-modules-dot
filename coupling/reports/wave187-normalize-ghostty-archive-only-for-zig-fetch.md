@@ -1,0 +1,12 @@
+# W187 · Bind the Ghostty package receipt to the archive actually normalized
+
+Desktop `97b0cf76ef8d664cb888bf399030db1a493a71ac`; dedup Dot `97fd5f417a208beea67d0552b0240c43e675f793`.
+
+After a cache miss the old build preparer hashed the currently stored source tar but reused a previous normalized tar if it existed. One receipt could therefore attribute a newer raw archive SHA-256 to the previous archive's valid Zig content hash. #0555 separates different URL/pin pairs; this can happen **without changing either**. #0800 detects changed files and invalidates a receipt; this happens **after** that invalidation, inside the supposedly verifying rebuild.
+
+Treat the normalized file as staging for a single `zig fetch`, not an independent source of truth. Under the existing setup lock, discard the old derived transport, regenerate from the current raw archive, verify the unchanged pinned Zig hash, and remove the staging file on success or error. Retain the raw tar and Zig's own package cache for offline use. A new receipt layout triggers one checked transition; valid warm hits reuse the same checks without re-flattening. Old inactive pin directories aren't swept. When revalidation is genuinely needed, normalization runs again instead of trusting stale transport bytes.
+
+**Real Zig 0.17.0, offline.** Cache-transition checks with the pinned pixels fixture confirmed that the receipt is bound to the current source archive. A fixture with inconsistent inputs was rejected by the unchanged pin check, the previous receipt and raw input survived, and no staging archive remained. Results agreed on the common stack with #0555, #0647, #0697 (after-0647 variant), #0800 and #0841. Checked warm calls did not normalize again.
+
+* Saved on this actual single-package fixture: **3,729 → 0 bytes** retained in its derived archive. Separately, the existing read-only build cache sampled here held **7** such files totalling **9,301,032 bytes**. This is build-cache disk use, not application RAM or a full-build benchmark.
+* Focused unit fixtures also cover the rejected raw restore, intact prior receipt, recovery with the correct bytes, normal warm hit and per-package temporary cleanup. 62/62 standalone build/terminal/vendor/selection checks; 66/66 on the common stack including interrupted Zig extraction tests. Exact standalone and stacked patch checks passed. No network fetch, GPUI/Cargo product build, change to download SHA checks, change to Zig pin comparison, or publication.
