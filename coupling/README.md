@@ -795,6 +795,16 @@
 - [#0428 Снимок каталога Core](ready/0428-core-share-model-catalog-snapshot.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: кэш и запись делят неизменяемый снимок, внешний API сохраняет владение. [10/10 нативных тестов](reports/wave110-core-model-catalog-share-snapshot.md).
 
 
+### Пачка #0429–#0434
+
+- [#0429 Список путей в карточке](ready/0429-desktop-tool-path-direct-preview.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: форматирует сразу в итоговую строку. [9 000 побайтных сравнений, совместимость с #0213](reports/wave111-desktop-tool-path-preview.md).
+- [#0430 Метаданные сессии](ready/0430-modules-read-metadata-move-etag.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: передаёт готовый ETag в ответ без копии. [153/153 тестов](reports/wave111-modules-read-metadata-etag.md).
+- [#0431 Стенд истории](ready/0431-desktop-filter-durable-history-paths-first.patch), Desktop на той же базе: отбирает журнал и вложения до проверки типа файла. [18/18 проверок, набор файлов и хеши те же](reports/wave111-desktop-durable-history-filter.md).
+- [#0432 Поток Fake](ready/0432-modules-fake-stream-split-lazily.patch), Modules на той же базе: нарезает ответ по мере чтения потока. [60 сравнений, 7 тестов отдельно и 9 в серии](reports/wave111-modules-fake-lazy-stream.md). Если уже наложены #0195 и #0353, используйте [адаптацию](diagnostics/wave111-fake-stream/stacked-after-0195-0353.patch) **вместо** основного патча.
+- [#0433 Дополнительные настройки модели](ready/0433-extensions-model-extra-values-one-pass.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: читает уже имеющиеся значения строк без повторных проходов. [2 048 совпавших виджетов, 26 тестов отдельно и 27 в серии](reports/wave111-extensions-model-extra-values.md).
+- [#0434 Одиночная оценка контекста](ready/0434-core-context-single-estimate-no-history-index.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: одна оценка не требует строить индекс истории; несколько работают как прежде. [14/14 нативных проверок](reports/wave111-core-context-single-estimate.md).
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
