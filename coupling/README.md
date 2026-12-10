@@ -1364,6 +1364,15 @@
 
 - [#0724 замещён в Modules `88752e1`: проверка на файловом кэше](reports/wave170-0724-upstream.md). Не переносить старый патч на эту базу; счётчик не меняется.
 
+### Пачка #0778–#0783
+
+- [#0778 Хранилище восстанавливает обрезанный кэш при отпускании записи](ready/0778-modules-repair-header-only-display-checkpoint-on-writer-release.patch), Modules `88752e1cf650`: 33/33 коротких повреждённых файлов восстановлены, исправный файл не перезаписывается. [3/3 на обеих сторонах, реальное чтение и запись](reports/wave171-storage-repair-display-checkpoint.md).
+- [#0779 Релизная проверка не засчитывает другой чистый коммит](ready/0779-desktop-verify-head-stability-through-release-gates.patch), Desktop `97b0cf76ef8d`: Если HEAD сменился во время проверок, 5/5 ложных успехов → 0/5; новых команд Git нет. [Вариант после #0675](diagnostics/wave171-release-head-after-0675.patch). [42/42 отдельно и 44/44 в стеке](reports/wave171-desktop-release-head-stability.md).
+- [#0780 Core выбирает настройку модели без временных путей](ready/0780-core-match-model-option-without-building-paths.patch), Core `df14dcf05145`: При выборе последней из 32 настроек 64 → 0 временных выделений, ошибки прежние. [1152 результата, 3/3 отдельно и с #0743](reports/wave171-core-model-option-match.md).
+- [#0781 Pi переносит заголовки старой истории без промежуточных массивов](ready/0781-modules-copy-legacy-pi-header-without-intermediate-pairs.patch), Modules `88752e1cf650`: На 5000 записях не создаются 95000 временных пар, современный заголовок прежний. [1296 совпадений и 4/4 в стеке](reports/wave171-pi-legacy-header.md).
+- [#0782 Desktop не создаёт невидимый текстовый блок для сообщения только с картинками](ready/0782-desktop-skip-hidden-text-surfaces-on-image-only-rows.patch), Desktop `97b0cf76ef8d`: На стенде 256 лишних поверхностей и 512 подписок убраны; дата и картинки остаются. [336 сценариев, 2/2 регрессии и GPUI metadata](reports/wave171-desktop-image-only-surfaces.md).
+- [#0783 Git-граф рисует закрытые линии сразу, без второй очереди](ready/0783-extensions-draw-closed-git-lanes-without-retaining-queue.patch), Extensions `6f23f0b9a586`: Пик памяти этапа ниже на линейной истории и слияниях, на 128 параллельных линиях +2%. [34768 графов, 81/81 и 252 одинаковых строки](reports/wave171-extensions-git-lanes.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
