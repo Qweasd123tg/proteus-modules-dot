@@ -988,6 +988,16 @@
 - [#0539 Буфер выражения поиска в SQLite Memory](ready/0539-modules-fts-size-first-accepted-phrase.patch), Modules на той же базе: резервирует место под первую принятую фразу, не меняя выражение. [15 нативных проверок и 2 197 совпадений](reports/wave130-modules-memory-fts-first-phrase.md); два альтернативных подхода не прошли критерий пользы.
 
 
+### Пачка #0540–#0545
+
+- [#0540 Конфликт ключей при восстановлении настроек](ready/0540-desktop-reject-colliding-relocated-settings-bindings.patch), Desktop `c7d1e8f25cb938d6b2b8dcf01446498ead173aa5`: перестаёт молча перезаписывать привязку, если два пути превращаются в один. [20 штатных проверок и 21 в серии с #0537](reports/wave131-desktop-relocated-settings-bindings.md).
+- [#0541 Обрыв потока OpenCode после начала ответа](ready/0541-modules-opencode-mark-started-after-projected-output.patch), Modules `53810e71c11a64b05e43e065ffb053905490014e`: наличие уже сформированной дельты исключает неверную классификацию как обрыва до старта. [84 локальные проверки Node](reports/wave131-modules-opencode-started-output.md), без провайдера.
+- [#0542 Таблица сверки каталога сессий](ready/0542-modules-catalog-pack-last-observations.patch), Modules на той же базе: байты последнего наблюдения хранятся отдельно, без промежутков выравнивания. [5 нативных тестов и 46 656 трасс](reports/wave131-modules-catalog-packed-observations.md); две аллокации вместо одной, меньший буфер.
+- [#0543 UUID при поиске дочерней карточки](ready/0543-core-stack-uuid-for-child-card-lookup.patch), Core `c843285f2ecb83f71fc816ba6f5fc04bb5cfca85`: временная строка больше не выделяется на каждый показ вызова. [23 штатных теста и 720 совпавших карточек](reports/wave131-core-child-card-uuid.md), без выполнения инструментов.
+- [#0544 Удаление вложения из черновика](ready/0544-desktop-remove-draft-attachment-by-occurrence.patch), Desktop на той же базе: запоздалый клик действует на выбранное вложение, а не на старый номер строки. [6 проверок Rust и 708 последовательностей кликов](reports/wave131-desktop-draft-attachment-occurrence.md), без реального окна.
+- [#0545 Подпись почти полного лимита](ready/0545-extensions-quota-show-almost-full-label.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: отличает уже начатый расход от ровно 100% остатка. [16 модульных и 9 процессных тестов, локальный stdio/HTTP](reports/wave131-extensions-quota-nearly-full-label.md). Расчёт не меняется.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
