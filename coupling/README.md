@@ -1446,6 +1446,15 @@
 - [#0829 Проверка Portable проверяет перенос темы между профилями](ready/0829-desktop-smoke-test-packaged-settings-transfer.patch), Desktop `97b0cf76`: запускает поставляемый помощник в двух временных профилях и проверяет, что вкладки назначения остаются. [4 случая перестали давать ложный PASS, 31/31 в серии](reports/wave179-desktop-portable-settings-transfer.md).
 - [#0830 Файловая панель не принимает ожидание за ошибку](ready/0830-extensions-distinguish-file-refresh-wait-from-error.patch), Extensions `6f23f0b`: холодное открытие показывает загрузку, фоновое обновление не стирает уже показанный файл; настоящий 503 виден. [60/60 Rust, четыре пары сценариев на P4 отдельно и поверх #0824](reports/wave179-extensions-file-refresh-wait.md).
 
+### Пачка #0831–#0836
+
+- [#0831 Удалённая телеметрия освобождается после снятия блокировки](ready/0831-core-drop-evicted-telemetry-after-unlocking-cache.patch), Core `df14dcf`: счётчики и вытеснение прежние, освобождение дерева не держит другие чаты под общей блокировкой. [5/5 входов в блокировку при освобождении вместо 0/5, 8/8 в трёх вариантах](reports/wave180-core-telemetry-drop-after-unlock.md).
+- [#0832 После последней видимой страницы не запрашивается пустая следующая](ready/0832-modules-end-display-pages-at-last-staged-record.patch), Modules `88752e1`: если дальше только служебные записи, курсор не выдаётся; порядок и полная история прежние. [2 304 сценария пагинации, 5/5 в четырёх вариантах](reports/wave180-modules-display-page-end.md).
+- [#0833 Pi сохраняет известное число reasoning-токенов](ready/0833-modules-preserve-known-pi-reasoning-token-usage.patch), Modules `88752e1`: ноль и отсутствие значения различаются, общий счётчик прежний. [240 сравнений, 3/3 отдельно и 5/5 в серии](reports/wave180-modules-pi-reasoning-tokens.md).
+- [#0834 Desktop не собирает список панелей ради первого ID](ready/0834-desktop-read-first-pane-without-collecting-every-pane.patch), Desktop `97b0cf76`: берёт первую панель напрямую при обработке дерева вкладок, правила дерева не меняются. [80/80 tests, 4 096 сравнений](reports/wave180-desktop-first-pane.md).
+- [#0835 Проверка хранилища Portable читает UTF‑8 независимо от локали](ready/0835-desktop-parse-portable-storage-stdio-as-utf8-jsonl.patch), Desktop `97b0cf76`: не разрезает корректный JSONL внутри строки пути; неверный JSON по-прежнему отклоняется. [44/44 отдельно и 47/47 в серии, реальный stdio на стенде](reports/wave180-desktop-storage-stdio-utf8.md).
+- [#0836 Запасной уровень модели проверяется без временного списка](ready/0836-extensions-check-reasoning-fallback-membership-without-materializing.patch), Extensions `6f23f0b`: короткий каталог проверяется как есть, длинный индексируется только если понадобился. [28/28 до, после и в серии, 59 совпавших кадров протокола](reports/wave180-extensions-reasoning-fallback.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
