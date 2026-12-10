@@ -444,7 +444,7 @@
 ### #0320 и отдельные кандидаты
 
 - **#0320 Desktop** на `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: [один разбор короткого выбора пакета](ready/0320-desktop-share-headless-short-package-parsing.patch). Для известных пакетов без GUI формы вроде `-vp proteus-tabs` больше не включают лишнюю подготовку Zig. При широком или неясном выборе остаётся полный путь. Аргументы Cargo и обязательные проверки сохранены. Регрессия красная на старом скрипте, после 28/28 штатных Python-тестов с подставными Cargo и Zig. Настоящую Rust-сборку не запускали.
-- [Core doctor](candidates/core-doctor-count-tools-without-specs.patch), `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: число инструментов берётся из реестра без сборки и сортировки полных схем. Строго на чистой базе и +30, 28 синтетических сценариев.
+- Core: кандидат для `doctor` прошёл нативную проверку. Применяйте [готовый #0499](ready/0499-core-doctor-count-tools-without-specs.patch), а не оба варианта.
 - [Выбор проекта](candidates/desktop-remove-absent-project-filter.patch), Desktop `f4c129e9`: убран фильтр по активному проекту, который единственный вызов всегда оставлял пустым. Строгое применение и откат, 269 синтетических сравнений, #0154 совместим в обоих порядках.
 - [Композер](candidates/desktop-composer-copy-only-colors.patch), Desktop `f4c129e9`: сохраняет только цвета, не копирует тему целиком. Строгое наложение и откат на чистой базе и после 95 патчей; #0232 совместим в обоих порядках.
 - Исторический кандидат Markdown заменён [проверенным #0452](ready/0452-extensions-markdown-borrow-unchanged-renderer-languages.patch) с поправкой тестовых вызовов. Не применять прежний файл вместе с ним.
@@ -457,7 +457,7 @@
 - **#0320**: в заголовке diff исправлен только режим `scripts/test.py` на `100755`. Код, тестовые изменения и порядковый номер прежние. Строгое наложение и откат без предупреждений; 28/28 тестов сценария.
 - Core: кандидат про освобождение блокировки меню режимов прошёл нативную проверку. Применяйте [готовый #0496](ready/0496-core-render-behavior-menu-after-config-unlock.patch), а не оба варианта.
 - [Desktop: повторный выбор уже выбранного режима](candidates/desktop-skip-noop-default-mode-invalidation.patch), `f4c129e9`. Не перерисовывает все настройки и не сбрасывает сообщение о сохранении. 398/436 → 436/436 синтетических сравнений; с #0297 оба порядка. Реальная смена режима проверяется как прежде.
-- [Desktop: визуальный ключ панели активности](candidates/desktop-activity-key-single-format.patch), `f4c129e9`. Один проход форматирования. 12 120 сравнений с побайтным совпадением, строгое наложение на чистую базу и после 96 патчей. Ключи свежести и подтверждения не меняются.
+- Desktop: кандидат визуального ключа панели активности прошёл нативную проверку. Применяйте [готовый #0497](ready/0497-desktop-activity-key-single-format.patch), а не оба варианта.
 - Кандидат SDK для готовых вариантов выбора проверен и перенесён в [#0462](ready/0462-extensions-sdk-metric-badge-move-owned-choices.patch). Старый файл вместе с ним не применять.
 - [Standalone Context Pack](candidates/modules-context-standalone-register-selected.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`. Регистрирует запрошенный builder вместо трёх. Агрегатный режим, манифест и конфигурация прежние. Три проверки и оба порядка с #0188.
 
@@ -909,6 +909,16 @@
 - [#0494 Подсветка превью Files](ready/0494-extensions-files-preview-match-language-extension.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: больше не разбирает строковый список до определения языка. [56/56 штатных и 4 064 одинаковых превью](reports/wave122-extensions-files-preview-language.md).
 - [#0495 Выдача результатов инструментов](ready/0495-modules-display-tool-content-move-owned-payload.patch), Modules на той же базе: переносит компактные строки вместо временной копии в JSON. [1 620 сравнений и нативные stdio-проверки JSONL/SQLite](reports/wave122-modules-tool-content-reply.md).
 - [#0496 Меню режимов поведения](ready/0496-core-render-behavior-menu-after-config-unlock.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: строит меню после освобождения блокировки конфигурации, без изменений правил. [11 штатных тестов, 150 A/B-сценариев, HTTP-проверка](reports/wave122-core-behavior-menu-config-unlock.md).
+
+
+### Пачка #0497–#0502
+
+- [#0497 Ключ полосы активности](ready/0497-desktop-activity-key-single-format.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: одно форматирование без промежуточного суффикса. [8/8 и 16 512 побайтно совпавших ключей](reports/wave123-desktop-activity-key.md), чистая база и #0405.
+- [#0498 Элемент compaction Responses](ready/0498-modules-openai-check-compaction-item-before-clone.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: проверяет элемент до копирования. [26/26 целевых и 299 одинаковых результатов и ошибок](reports/wave123-modules-openai-compaction-item.md); обычный успешный путь без прироста аллокаций.
+- [#0499 Счётчик инструментов doctor](ready/0499-core-doctor-count-tools-without-specs.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: считает записи без запроса полных схем. [7/7 и побайтная сверка реальной команды](reports/wave123-core-doctor-tool-count.md), диагностика живых имён не меняется.
+- [#0500 Короткий номер сессии](ready/0500-modules-share-canonical-short-session-parser.patch), Modules на той же базе: один канонический разбор вместо создания строки для сравнения. [153/153 и 11 501 сравнение](reports/wave123-modules-canonical-short-session-parser.md); правила, имена и ошибки прежние.
+- [#0501 Источник Extensions на release-проверке](ready/0501-desktop-release-gate-pin-extension-source.patch), Desktop на той же базе: передаёт дочернему тесту уже проверенный checkout. [29 целевых проверок](reports/wave123-desktop-release-extension-pin.md); для стека #0321/#0322/#0324/#0365/#0449 использовать [вариант для него](diagnostics/wave123-release-extension-pin-over-stack.patch) **вместо** основного.
+- [#0502 Отложенные HTTP-запросы SDK](ready/0502-extensions-sdk-iterate-deferred-query-pairs.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: перебирает уже имеющиеся пары без временного списка. [103/103 и 36 идентичных запросов к локальному стенду](reports/wave123-extensions-sdk-deferred-query.md).
 
 
 ### Перед интеграцией
