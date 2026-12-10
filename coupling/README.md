@@ -1373,6 +1373,15 @@
 - [#0782 Desktop не создаёт невидимый текстовый блок для сообщения только с картинками](ready/0782-desktop-skip-hidden-text-surfaces-on-image-only-rows.patch), Desktop `97b0cf76ef8d`: На стенде 256 лишних поверхностей и 512 подписок убраны; дата и картинки остаются. [336 сценариев, 2/2 регрессии и GPUI metadata](reports/wave171-desktop-image-only-surfaces.md).
 - [#0783 Git-граф рисует закрытые линии сразу, без второй очереди](ready/0783-extensions-draw-closed-git-lanes-without-retaining-queue.patch), Extensions `6f23f0b9a586`: Пик памяти этапа ниже на линейной истории и слияниях, на 128 параллельных линиях +2%. [34768 графов, 81/81 и 252 одинаковых строки](reports/wave171-extensions-git-lanes.md).
 
+### Пачка #0784–#0789
+
+- [#0784 Список Git-веток не декодирует обрезанную запись](ready/0784-core-drop-partial-git-branch-before-decoding.patch), Core `df14dcf`: неполный хвост убирается до преобразования буфера в текст; формат ответа и лимиты те же. [6/6 Rust, четыре сценария Git, 151 сравнение](reports/wave172-core-git-branches-truncated-tail.md).
+- [#0785 SQLite читает состояние SHA-256 без копии](ready/0785-modules-decode-sqlite-projection-hash-without-blob-copy.patch), Modules `88752e1`: декодирование из строки SQLite вместо временного `Vec`; ошибки и отказ для непригодного состояния сохранены. [27 совпадений, 100 транзакций записи](reports/wave172-modules-sqlite-projection-hash.md).
+- [#0786 Responses собирает вызовы при разборе ответа](ready/0786-modules-collect-responses-tool-calls-during-terminal-parse.patch), Modules `88752e1`: без второго обхода текста и цитат в финальном событии, порядок и ошибки сохранены. [1 350 сравнений, 23/23 отдельно и 26/26 в целевой серии](reports/wave172-modules-responses-terminal-parse.md).
+- [#0787 Поиск настроек переиспользует путь к полю](ready/0787-desktop-reuse-settings-search-disclosure-stack.patch), Desktop `97b0cf76`: один рабочий стек на модуль вместо глубокой копии на каждое поле; порядок и цели неизменны. [7/7 в трёх конфигурациях, 3 360 сравнений](reports/wave172-desktop-settings-search-disclosure.md).
+- [#0788 Лицензии берутся из проверенной сборки](ready/0788-desktop-bind-release-license-summary-to-archive.patch), Desktop `97b0cf76`: отдельный `LICENSES.txt` сверяется с байтами внутри проверенного архива. [45/45 отдельно, 48/48 с соседними патчами](reports/wave172-desktop-release-license-summary.md).
+- [#0789 Старый список моделей не индексирует весь каталог](ready/0789-extensions-bound-legacy-model-picker-provider-index.patch), Extensions `6f23f0b`: ограничивает временную таблицу числом вариантов при непустом меню, сохраняя первые совпадения. [29/29 Rust, 904 побайтно совпавших кадра протокола](reports/wave172-extensions-legacy-model-picker-index.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
