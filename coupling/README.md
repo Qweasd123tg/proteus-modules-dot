@@ -815,6 +815,16 @@
 - [#0440 События активности SSE](ready/0440-core-sse-share-session-activity-frame.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: читатели одной публикации делят её сериализованный буфер. [5/5 нативных тестов](reports/wave112-core-sse-share-activity-frame.md); JSON создаётся только при чтении.
 
 
+### Пачка #0441–#0446
+
+- [#0441 Слияние настроек каталога](ready/0441-desktop-settings-index-catalog-merge.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: один индекс имён и путей вместо повторных поисков. [15 000 совпавших результатов и предупреждений](reports/wave113-desktop-settings-index-catalog-merge.md).
+- [#0442 Общие блоки JSONL](ready/0442-modules-reuse-shared-jsonl-block-cursor.patch), Modules `34051698018278e1601defaf248d81fecbdf92c1`: переиспользует буфер ссылки на следующий блок. [153/153 штатных тестов](reports/wave113-modules-shared-jsonl-cursor.md).
+- [#0443 SVG-стенд](ready/0443-desktop-reuse-native-svg-corpus.patch), Desktop на той же базе: валидирует квитанции по эталону текущего запуска, не пересчитывая его. [7/7 тестов](reports/wave113-desktop-reuse-native-svg.md).
+- [#0444 Подпись TPS](ready/0444-extensions-tps-localize-decimal-in-place.patch), Extensions `9b9334bd89178befdd56abb57e3757fe5f511477`: локализует разделитель в уже отформатированной строке. [300 090 чисел и 179 виджетов совпали](reports/wave113-extensions-tps-decimal.md).
+- [#0445 Поля Responses include](ready/0445-modules-openai-include-from-tool-encoding.patch), Modules на той же базе: выставляет признаки при кодировании инструментов без временного дерева. [1 344 совпавших сценария](reports/wave113-modules-openai-include-flags.md); за #0347/#0392/#0439 используйте [вариант для серии](diagnostics/wave113-openai-include/stacked-after-0347-0392-0439.patch) **вместо** основного.
+- [#0446 Список веток Git](ready/0446-core-git-branches-encode-borrowed-metadata.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: кодирует JSON из заимствованных строк. [11/11 нативных тестов в обеих формах](reports/wave113-core-git-branches-borrowed-metadata.md). Если наложен #0346, используйте [адаптацию](diagnostics/wave113-core-git-branches/stacked-after-0346.patch) **вместо** основного патча.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
