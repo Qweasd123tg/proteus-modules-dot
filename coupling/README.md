@@ -1326,6 +1326,15 @@
 - [#0752 Markdown не закрывает потоковый блок по строке с неверным отступом или пробелом](ready/0752-extensions-reject-false-streaming-fence-close.patch), Extensions `6f23f0b9a586`: Буквальная последняя строка сохраняется, дочерний рендерер не запускается преждевременно. [68/68 и 834 кадра P4](reports/wave166-markdown-stream-fence.md).
 - [#0753 Поле ввода сохраняет три цвета вместо копии темы](ready/0753-desktop-capture-composer-colours-before-child-render.patch), Desktop `97b0cf76ef8d`: Сохраняет прежний момент считывания цвета даже если тема меняется внутри callback. [Вариант после #0683](diagnostics/wave166-composer-colors-after-0683.patch). [8224 совпадения и GPUI metadata](reports/wave166-desktop-composer-colors.md).
 
+### Пачка #0754–#0759
+
+- [#0754 Проверка снимка истории не пересчитывает неиспользуемый хеш](ready/0754-modules-verify-display-snapshot-without-rebuilding-cache-proof.patch), Modules `da2899f32b4f`: 4096 → 0 пар для дополнительного хеша; проверка файлов, контрольной суммы и отмена остаются. [Вариант после #0694](diagnostics/wave167-display-proof-after-0694.patch). [162 совпадения и 3/3 на обеих базах](reports/wave167-storage-display-snapshot-proof.md).
+- [#0755 Core читает флаг готовности без временного владельца снимка](ready/0755-core-read-provisional-flag-without-cloning-view.patch), Core `7d39b05719c2`: Три обработчика больше не увеличивают счётчик ссылок ради одного флага. [540 сценариев напрямую и с #0730/#0749](reports/wave167-core-provisional-flag.md).
+- [#0756 Responses Compact не хранит промежуточный текст, который не выдаётся наружу](ready/0756-modules-skip-retaining-filtered-compact-text-deltas.patch), Modules `da2899f32b4f`: На 1 МиБ тестовых дельт удержание до финала 1050077 → 187 байт, обычный Complete прежний. [1692 совпадения, 22/22 и 24/24 в связке](reports/wave167-modules-compact-text-deltas.md).
+- [#0757 Поиск настроек не читает описание, которое уже не попадёт в топ](ready/0757-desktop-skip-outranked-settings-descriptions.patch), Desktop `97b0cf76ef8d`: Поздние сильные заголовки учитываются; на синтетике 8,4 МБ описаний не просматриваются. [50626 сравнений и 1440 групповых сценариев](reports/wave167-desktop-settings-search-tail.md).
+- [#0758 Справка установщика ярлыка больше не меняет файлы](ready/0758-desktop-validate-shortcut-installer-arguments.patch), Desktop `97b0cf76ef8d`: Неизвестные аргументы отклоняются до установки или удаления. [10 сценариев на ФС, 54/54 и 55/55 с #0681](reports/wave167-desktop-shortcut-arguments.md).
+- [#0759 Usage один раз форматирует долю попаданий в кэш](ready/0759-extensions-format-usage-cache-hit-once.patch), Extensions `6f23f0b9a586`: 84 → 56 форматирований на тестовой серии, число запросов прежнее. [13/13 и 336 одинаковых дополнительных кадров](reports/wave167-extensions-usage-cache-hit.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
