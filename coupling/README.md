@@ -1382,6 +1382,15 @@
 - [#0788 Лицензии берутся из проверенной сборки](ready/0788-desktop-bind-release-license-summary-to-archive.patch), Desktop `97b0cf76`: отдельный `LICENSES.txt` сверяется с байтами внутри проверенного архива. [45/45 отдельно, 48/48 с соседними патчами](reports/wave172-desktop-release-license-summary.md).
 - [#0789 Старый список моделей не индексирует весь каталог](ready/0789-extensions-bound-legacy-model-picker-provider-index.patch), Extensions `6f23f0b`: ограничивает временную таблицу числом вариантов при непустом меню, сохраняя первые совпадения. [29/29 Rust, 904 побайтно совпавших кадра протокола](reports/wave172-extensions-legacy-model-picker-index.md).
 
+### Пачка #0790–#0795
+
+- [#0790 Повторно используем порядок каталога команд](ready/0790-core-search-validated-command-catalog-by-name.patch), Core `df14dcf`: поиск по отсортированным именам вместо повторных обходов, правила доступа прежние. [1 050 сценариев на точном Core и поверх #0550](reports/wave173-core-command-catalog-lookup.md).
+- [#0791 Писатель JSONL обновляет существующую проверку даже при полном кэше](ready/0791-modules-refresh-resident-write-verification-at-node-limit.patch), Modules `88752e1`: проверка содержимого сохраняется, запись в занятом слоте обновляется без роста кэша. [5/5 Rust, 24 → 1 полное чтение в тесте](reports/wave173-modules-write-verification-at-limit.md).
+- [#0792 Anthropic использует свободное место итогового сообщения](ready/0792-modules-reuse-existing-anthropic-result-slots.patch), Modules `88752e1`: при свободных местах и пустой очереди результаты попадают сразу в итоговый список, порядок прежний. [10 000 сравнений, 13/13 во всех вариантах](reports/wave173-modules-anthropic-result-slots.md).
+- [#0793 Desktop обрезает поля до копирования](ready/0793-desktop-trim-editor-text-before-owning-it.patch), Desktop `97b0cf76`: общая функция вместо семи двойных копий ввода; правила Unicode прежние. [2 560 совпадений, 3/3 в трёх конфигурациях](reports/wave173-desktop-trim-input.md).
+- [#0794 Проверяем ярлык из самого Portable-архива](ready/0794-desktop-verify-relocated-menu-shortcut-in-portable-smoke.patch), Desktop `97b0cf76`: реальная установка и удаление ярлыка в отдельном XDG без запуска окна. [40/40 отдельно, 45/45 в проверенной серии](reports/wave173-desktop-relocated-menu-shortcut.md).
+- [#0795 Git-панель не переносит состояние Undo Commit между коммитами](ready/0795-extensions-bind-git-parent-status-to-matching-head.patch), Extensions `6f23f0b`: ответ журнала с другим или отсутствующим SHA не сохраняется под текущим HEAD. [82/82 Rust и 10 снимков в каждом варианте протокола](reports/wave173-extensions-git-matching-head.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
