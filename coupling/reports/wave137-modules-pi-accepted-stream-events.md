@@ -1,0 +1,11 @@
+# W137 / Pi: count acknowledged model events, not attempted callbacks
+
+**Base:** Modules `da2899f32b4f15811c509d261d78d6f4717ea643`; dedup Dot `293d68cd2c7b8d22fc6d37f5dc332baa28683a08`. Fresh merge did not change this path. Use **one** patch: `source.patch` for that Modules base, or `after-0547.patch` for the equivalent change once #0547 is applied to this area. Test and implementation are the same change, not two fixes.
+
+Pi previously advanced the terminal count while constructing a call to `host.model.emit`. If a streaming callback rejected a text/reasoning delta before accepting it, the error terminal claimed one more event than it delivered. The adapter now awaits callback success before advancing the count, matching the other JS model bridge. Accepted calls retain zero-based contiguous sequence IDs. No retries, event replay, altered failure classification or recovered-lost-ACK guarantee.
+
+**Evidence:** exact Pi process adapter and canonical request/response projectors on Node v24.22.3, inert Pi SDK/model and host functions. The shipped regression accepted the first text delta and declined the second; red on stock (reported 2, accepted 1), green with patch. Base 3/3 existing selected provider tests, patched 4/4, stacked with #0531, #0534 and #0547 5/5 plus 4/4 neighboring message/context tests.
+
+764 cases over length-1–5 text/reasoning combinations and synchronous/asynchronous host callbacks. For 516 first/middle/last declines, terminal count mismatches 516→0. In all 124 fully acknowledged streams the successful count/sequence and terminal remained valid; 124 non-streaming controls produced zero callbacks. Error message, termination on the first decline, iterator closure and no terminal SDK result call on failure verified. Same cases repeated on the stack.
+
+The Core revision pinned in the Modules lock is `7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41`: its host sink advances the sequence after successful delivery and its terminal consumer checks `output.event_count != received`. This consumer contract was inspected, not run. Depending on the cause of a host failure the consumer may already have stopped. No live provider, tools, credentials, sockets, Rust/whole-app timing or full IPC recovery tests ran. Callback rejection before acceptance is not proof about delivery if a remote acknowledgement itself was lost.
