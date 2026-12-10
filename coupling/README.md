@@ -1298,6 +1298,17 @@
 - [#0735 Копирование ответа Codex собирает ID одним проходом](ready/0735-desktop-gather-copied-item-identities-in-one-table-pass.patch), Desktop `97b0cf76ef8d`: На 256 строках 32896 → 256 проверок именно этой стадии, результат прежний. [79/79 и 80/80 с #0709](reports/wave163-desktop-codex-copy-identities.md).
 - [#0736 Markdown ограничивает поиск экранирования участком с формулой](ready/0736-extensions-limit-inline-math-escape-scan.patch), Extensions `6f23f0b9a586`: На смешанных абзацах 54336 → 192 итерации этой стадии, у плотных формул без изменений. [67/67, 236 идентичных P4 кадров и 38416 сравнений](reports/wave163-markdown-math-escape-scan.md).
 
+### Пачка #0737–#0742
+
+- [#0737 Core склеивает две видимые части без временного списка](ready/0737-core-join-two-visible-message-parts-without-list.patch), Core `7d39b05719c2`: 2 → 1 выделение для ответа и рассуждения. [37449 сообщений и 8/8 проверок](reports/wave164-core-two-visible-parts.md).
+- [#0738 Хранилище не строит запись каталога, когда журнал уже изменился](ready/0738-modules-skip-catalog-prefix-on-invalidated-cold-open.patch), Modules `da2899f32b4f`: В синтетике 4096 путей вложений не пересчитываются; стабильный кэш прежний. [31 сценарий и побайтовая сверка кэша](reports/wave164-storage-cold-catalog-prefix.md).
+- [#0739 Навигация по ходам передаёт путь и ревизию без копий](ready/0739-desktop-move-timeline-index-request-through-worker.patch), Desktop `97b0cf76ef8d`: Оба буфера доходят до фонового чтения и возвращаются вместе с результатом. [16 передач, 6 локальных HTTP-запросов и GPUI metadata](reports/wave164-desktop-timeline-index.md).
+- [#0740 Context отпускает ключ дерева после закрытия последнего владельца](ready/0740-extensions-drop-stale-context-tree-key.patch), Extensions `6f23f0b9a586`: Ключ живого соседнего окна сохраняется, число запросов прежнее. [9/9 и 44 дополнительных одинаковых кадра](reports/wave164-extensions-context-tree-key.md).
+- [#0741 OpenAI Responses индексирует повторные длинные поиски ID](ready/0741-modules-index-repeated-long-responses-id-lookups.patch), Modules `da2899f32b4f`: Синтетический финал 512+512: 119,74 → 3,82 мс, локальный пик 36 → 141 КиБ. [Вариант после #0706](diagnostics/wave164-openai-ids-after-0706.patch). [2849 проверочных случаев, 22/22 и 23/23 в стеке](reports/wave164-openai-repeated-id-lookups.md).
+- [#0742 Portable не смешивает старые и новые файлы после ошибки удаления](ready/0742-desktop-require-old-portable-tree-removal.patch), Desktop `97b0cf76ef8d`: Сборка с неудаляемой старой папкой отклоняется до публикации, актуальная установка сохранена. [Реальная файловая система Linux, 104/104 и 107/107 в стеке](reports/wave164-desktop-portable-replacement.md).
+
+- Совместимость без прибавки к счётчику: [#0735 после #0705](diagnostics/wave164-0735-after-0705.patch), вместо исходного варианта. [Проверки](reports/wave164-0735-stack.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
