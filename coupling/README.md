@@ -1420,6 +1420,14 @@
 - [#0812 Проверка расширения ищет команду там же, где запуск](ready/0812-desktop-preflight-relative-extension-path-from-package.patch), Desktop `97b0cf76`: относительный PATH считается от папки пакета, права и запуск продукта не меняются. [80 сравнений с Rust Command, 38/38 отдельно и 83/83 в серии](reports/wave176-desktop-extension-relative-path.md).
 - [#0813 SDK не копирует пути видов при ожидании HTTP](ready/0813-extensions-borrow-views-for-pending-http-dependency.patch), Extensions `6f23f0b`: отмечает заинтересованные виды без копий их путей и повторных обходов. [106/106 SDK с HTTP, 92/92 без него, восемь пар сценариев протокола](reports/wave176-extensions-http-pending-views.md).
 
+### Пачка #0814–#0818
+
+- [#0814 Медленный каталог не блокирует остальных провайдеров](ready/0814-core-refill-provider-catalog-slots-by-completion.patch), Core `df14dcf`: свободное место используется сразу, порядок выдачи и лимит четыре сохранены; готовые группы временно удерживаются. [4/4 до и после на Tokio, 4 → 7 начатых запросов за тот же срок](reports/wave177-core-catalog-fairness.md).
+- [#0815 SQLite сравнивает SQL триггеров без временных строк](ready/0815-modules-compare-sqlite-trigger-sql-in-the-row.patch), Modules `88752e1`: три определения проверяются побайтно как раньше; после #0662 берите [вариант для серии](diagnostics/wave177-sqlite-trigger-after-0662.patch). [89 совпавших исходов, 100 транзакций, 5/5 в четырёх конфигурациях](reports/wave177-modules-sqlite-trigger-sql.md).
+- [#0816 Anthropic и OpenAI используют одну выборку изображений](ready/0816-modules-share-inline-image-iterator-between-adapters.patch), Modules `88752e1`: общий итератор отбирает только изображения, правила провайдеров остаются раздельными. [20/20 в четырёх конфигурациях, 1 872 совпадения запросов и ошибок](reports/wave177-modules-inline-image-iterator.md).
+- [#0817 Объединение окон не копирует историю активации вкладок](ready/0817-desktop-park-tab-visit-history-while-merging-windows.patch), Desktop `97b0cf76`: временно забирает историю, восстанавливает её перед следующим выбором вкладки. [82/82 до и после, 4 096 пар, проверка следующего выбора](reports/wave177-desktop-tab-visit-history.md).
+- [#0818 Сборка сохраняет занятую точку отката](ready/0818-desktop-preserve-dangling-rollback-slot.patch), Desktop `97b0cf76`: не принимает за свободное место ссылку резервной копии, даже если её цель недоступна. [15/15 отдельно и 53/53 в серии, четыре сценария упаковки](reports/wave177-desktop-rollback-slot.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
