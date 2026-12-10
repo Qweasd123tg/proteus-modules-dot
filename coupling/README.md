@@ -939,6 +939,15 @@
 - [#0510 Переключатель Git-веток](ready/0510-extensions-git-build-branch-picker-from-cache.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: строит опции из имеющихся имён без промежуточной коллекции. [222 теста, 3 906 совпавших результатов](reports/wave125-extensions-git-branch-picker.md).
 
 
+### Пачка #0511–#0515
+
+- [#0511 Файлы конфигурации Portable](ready/0511-desktop-require-file-in-portable-configs.patch), Desktop `e2613999c700290733060a9b447d72742e519c57`: пустые вложенные папки больше не засчитываются за конфигурацию при обновлении. [55 проверок и точечный red/green](reports/wave126-desktop-portable-config-file.md), без полной сборки.
+- [#0512 Поиск уже открытой сессии в SDK](ready/0512-extensions-sdk-borrow-existing-session-path.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: уже имеющийся ключ больше не копируется при обращении. [106 тестов и 829 совпавших ответов stdio на прогон](reports/wave126-extensions-sdk-borrowed-session.md).
+- [#0513 Хвост журнала JSONL](ready/0513-modules-display-tail-reverse-delimiters.patch), Modules `929e7befdc0fbd6c03d545734dab87fd56c7da21`: блочный поиск границ строк, тот же порядок и те же срезы. [154 штатных теста с каждой стороны и 16 383 сравнения](reports/wave126-modules-display-tail-delimiters.md).
+- [#0514 Текст истории Anthropic](ready/0514-modules-anthropic-move-owned-history-text.patch), Modules на той же базе: переносит строки обычных сообщений в JSON-запрос, не копируя. [18 штатных тестов с каждой стороны и 1 972 одинаковых результата](reports/wave126-modules-anthropic-owned-history.md).
+- [#0515 Ранний выход из поиска по виджетам](ready/0515-desktop-stop-resolved-widget-queries.patch), Desktop на той же базе: для готовности или фокуса хватает первого совпадения; полное посещение доступно как раньше. [3 584 изолированных сравнения](reports/wave126-desktop-stop-widget-traversal.md), без GUI и полного crate.
+
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
