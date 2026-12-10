@@ -1,6 +1,6 @@
 # Proteus: снижение связности
 
-Независимый аудит Core, Modules, Desktop и Extensions, не часть переезда P5–P9. В `ready/` ровно 500 проверенных патчей. [Памятка по выбору и применению](APPLY.md) отличает обязательные зависимости от проверенных сочетаний и альтернатив. Все патчи вместе как единый стек не проверялись; исходные репозитории этот пакет не меняет.
+Независимый аудит Core, Modules, Desktop и Extensions, не часть переезда P5–P9. В [снимке первого рубежа](https://github.com/Qweasd123tg/proteus-modules-dot/tree/99bf6b3d1a3f212d5d6976e7eb3e0a946fe22cce/coupling/ready) было 500 проверенных патчей. Текущий ориентир — 2 000; в счёт идут только проверенные файлы в `ready/`. [Памятка по выбору и применению](APPLY.md) отличает обязательные зависимости от проверенных сочетаний и альтернатив. Все патчи вместе как единый стек не проверялись; исходные репозитории этот пакет не меняет.
 
 | Файл | Исходный репозиторий / точная база | Проверка |
 |---|---|---|
@@ -925,6 +925,18 @@
 
 - [#0503 Язык подсветки diff](ready/0503-desktop-diff-borrow-highlight-language.patch), Desktop `f4c129e9fefeb143a3ff568445f532fd6d0ec19b`: заимствует алиасы и уже нормализованные суффиксы. [32 270 синтетических сравнений и 1 650 путей исходников](reports/wave124-desktop-diff-highlight-language.md); только определение языка, не отрисовка.
 - [#0504 Сборка текста ACP](ready/0504-core-acp-build-prompt-one-buffer.patch), Core `0cfcafd8bf2ea2931446f29bcad49d16da1eb39b`: объединяет текст и ссылки без временного списка строк. [9/9 нативных ACP-тестов и 9 331 A/B-сравнение](reports/wave124-core-acp-prompt-one-buffer.md). Одиночный текст и проверки допустимых типов по-прежнему обрабатываются по прежним правилам.
+
+
+### Пачка #0505–#0510
+
+Эта пачка подготовлена поверх новых `main`, где уже есть часть предыдущих правок Dot. Например, #0503 (подсветка diff) уже на новой базе Desktop, а #0504 (строка ACP) на новой базе Core. Перед переносом старых патчей сверяйте исходный код и не накладывайте уже вошедшие изменения повторно.
+
+- [#0505 Ограничитель локальной сборки](ready/0505-desktop-limit-builds-to-available-cpus.patch), Desktop `e2613999c700290733060a9b447d72742e519c57`: считает доступные процессу CPU, а не все CPU машины. [43 проверки и реальная маска CPU Linux](reports/wave125-desktop-build-cpu-affinity.md), без замера скорости сборки.
+- [#0506 Метаданные ошибки Responses](ready/0506-modules-skip-unused-responses-failure-metadata.patch), Modules `929e7befdc0fbd6c03d545734dab87fd56c7da21`: адаптер больше не копирует неиспользуемое JSON-поле. [4/4 теста и 1 899 одинаковых результатов](reports/wave125-modules-responses-failure-metadata.md).
+- [#0507 Сверка префикса JSONL](ready/0507-modules-jsonl-compare-prefix-digests-without-hex.patch), Modules на той же базе: сравнивает SHA-256 без временной hex-строки, не отключая проверки. [154 штатных теста и отдельная файловая проверка](reports/wave125-modules-jsonl-prefix-digests.md).
+- [#0508 Сохранение TOML-профиля](ready/0508-core-move-profile-toml-trees-on-save.patch), Core `afbc6f9443d2487b1e52d23d9ef2d70ae11b3a8a`: переносит готовые деревья вместо копирования. [55/55 нативных тестов и 64 совпавших документа](reports/wave125-core-profile-toml-transfer.md).
+- [#0509 Категории каталога Desktop](ready/0509-desktop-index-catalog-category-chips.patch), Desktop на той же базе: индекс вместо повторных обходов, одиночная категория без лишних кнопок. [116 025 совпавших сценариев](reports/wave125-desktop-catalog-category-chips.md).
+- [#0510 Переключатель Git-веток](ready/0510-extensions-git-build-branch-picker-from-cache.patch), Extensions `ae71d632df28529516de7e886ac72f80bac494a1`: строит опции из имеющихся имён без промежуточной коллекции. [222 теста, 3 906 совпавших результатов](reports/wave125-extensions-git-branch-picker.md).
 
 
 ### Перед интеграцией
