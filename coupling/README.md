@@ -1335,6 +1335,15 @@
 - [#0758 Справка установщика ярлыка больше не меняет файлы](ready/0758-desktop-validate-shortcut-installer-arguments.patch), Desktop `97b0cf76ef8d`: Неизвестные аргументы отклоняются до установки или удаления. [10 сценариев на ФС, 54/54 и 55/55 с #0681](reports/wave167-desktop-shortcut-arguments.md).
 - [#0759 Usage один раз форматирует долю попаданий в кэш](ready/0759-extensions-format-usage-cache-hit-once.patch), Extensions `6f23f0b9a586`: 84 → 56 форматирований на тестовой серии, число запросов прежнее. [13/13 и 336 одинаковых дополнительных кадров](reports/wave167-extensions-usage-cache-hit.md).
 
+### Пачка #0760–#0765
+
+- [#0760 Проверка выпуска отвергает обрезанное MIT-уведомление](ready/0760-desktop-check-complete-vendored-mit-notice.patch), Desktop `97b0cf76ef8d`: Три повреждённых варианта теперь отклоняются, штатный файл Mermaid не меняется. [12/12, 13/13 в связке, 6 команд CLI](reports/wave168-desktop-check-complete-vendored-mit-notice.md).
+- [#0761 Хранилище не читает старую свёртку, если журнал уже заменён](ready/0761-modules-skip-private-fold-decode-on-incompatible-journal.patch), Modules `da2899f32b4f`: 2097175 → 0 байт на проверке замены; обычное дописывание сохраняет прежние проверки. [17 исходов, 3/3 на каждой стороне](reports/wave168-modules-skip-private-fold-decode-on-incompatible-journal.md).
+- [#0762 Адаптеры освобождают исходный SSE-кадр до ожидания клиента](ready/0762-modules-drop-sse-input-before-yield.patch), Modules `da2899f32b4f`: Исходный буфер около 2 МиБ на тестовом кадре больше не живёт между выдачами; итог прежний. [78 нативных офлайн-трасс на каждой базе](reports/wave168-modules-drop-sse-input-before-yield.md).
+- [#0763 Desktop разыскивает только миниатюры, которые уже открыты](ready/0763-desktop-bound-thumbnail-reconciliation-to-local-owners.patch), Desktop `97b0cf76ef8d`: 8192 → 2 проверки, если обе находятся в начале; при пропуске проход полный, таблица всё равно ограничена. [5456 комбинаций и 83/83 теста](reports/wave168-desktop-thumbnail-owners.md).
+- [#0764 Core хранит статистику только видимых файлов коммита](ready/0764-core-limit-commit-numstat-to-visible-files.patch), Core `7d39b05719c2`: На синтетике 24000 → 1000 счётчиков, первые 1000 результатов прежние. [Реальный Git на 1013 файлах и 112 дополнительных сценариев](reports/wave168-core-commit-numstat.md).
+- [#0765 SDK не дублирует путь активного окна в запасном слоте](ready/0765-extensions-avoid-duplicating-active-context-path.patch), Extensions `6f23f0b9a586`: На 100 обновлениях контекста 500 → 300 выделений, переключение окон прежнее. [106/106 и 822 одинаковых кадра P4](reports/wave168-sdk-active-context-path.md).
+
 ### Перед интеграцией
 
 - Базы в таблице относятся к отдельным патчам. Это не подтверждение того, что все серии применяются вместе на одном наборе ревизий. Кандидаты и архивные находки не включайте автоматически.
