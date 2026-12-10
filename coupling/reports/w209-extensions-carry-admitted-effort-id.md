@@ -1,0 +1,18 @@
+# W209: Model option IDs are owned by admission, not recovered by each reader
+
+Extensions main `35aa975ae63bb1ff26965671550e1d261833e2eb`; deduplicated through Dot `3950823f1a92c31dfd382c2c004738390dd21c84`. Only the Model binary's private `settings.rs` changes. No Core, SDK/public protocol, schema, authorization or provider changes.
+
+Previously admission already read the string `value` and discarded it; each of three consumers read the same JSON field again: distinct menu options, the minimum-effort fallback, and the explicit badge choice. Admission now yields the borrowed ID and the original option together. First duplicate still wins; IDs including empty and provider-private strings retain their previous meaning. Missing/non-string and `_default` rows are still excluded; a pending model still hides current choices. No retained index or new allocation; unchanged policy for fallback writes. Unlike #0997, which owns *where the current effort comes from*, this changes the information returned for each *offered option*.
+
+## Verified
+
+- Rust 1.95 strict, same SDK source tree `8e9ad2649c8f9bef2723f8e29ae465a22f727c46`, base SDK rlib `e0fda00c182b293944a9190a7978ad60f736812b682db2750a9d924ad86d7a85`, required #0906-compatible SDK in stacked builds `1f8dbf25cb917a033298b6a15ac36fdef903dd65427b5508b9ce8f99983f7c61`. Native package tests 30/30 on base before/after and full Model series through #0997 before/after; 31/31 on optional #0882 plus that full series before/after. rustfmt check, forward/reverse git apply on all three bases.
+- Each of the three baseline/candidate pairs ran 577 native protocol-4 sessions with **1,157 byte-identical output frames**: explicit, by-profile, conditional and unknown effort, scoped provider name, missing/wrong provider, null/unrecognised options; legacy/new step state; repeated badge/popup with exactly one connected conditional fallback write. Same SHA for each pair: `18fbb36109cb63378ad3d877b6fda983219d6f7bddba1edf54bec661689d2e35`. No live provider or full Desktop.
+- Directly instrumented reads of the option's `value` key, with nine rows (missing, null, integer, sentinel, duplicate, ordinary and empty): dedup **14→9**, minimum fallback **14→9**, explicit badge **12→8**. Identical outcomes: four distinct values; minimum `effort:low`; badge “High”.
+- On 12 focused stepper shapes (2–512 distinct and 4,096 rows with two distinct IDs), alloc/realloc count, requested bytes, live bytes, peak live requested bytes and returned capacity matched exactly. For five unique options: 9 requests, 688 requested, 400 retained, peak 464 bytes on both. Not an FPS, time or process-memory claim.
+- **Rejected alternative:** directly collecting final labels and selected position in one pass removed a staging vector of borrowed pointers but grew the returned vector by powers of two while the dedup tree was still alive. With five options, retained bytes were 400→616 and peak 464→808; 65 options retained 5,255→9,791. We kept the exact-sized output and staging deliberately; this refactor does **not** remove that traversal.
+
+## Choose one variant
+- `ready.patch` on exact clean Extensions: SHA256 `63de88a2099e7a6d7430bf0376cdaa794827ab00707b702d442ee48eaca310b8`.
+- [after-0997](../diagnostics/w209-model-effort-id-after-0997.patch) on full Model series through #0997: `740c47dbd38b22420b9c97aea627be463a47832e26467688e31607444c07f22d`.
+- [after-0997-with-0882](../diagnostics/w209-model-effort-id-after-0997-with-0882.patch) if that stack also includes independently optional #0882 fallback labels: `3a734bceac74559ce70de36869ad5c369feab03aee7c761170a5f1bd305698e2`. #1003 affects the separate Mode package; no conflict. No upstream writes.

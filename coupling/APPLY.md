@@ -34,6 +34,8 @@
 
 Для активной модели #0997 (единый источник усилия для бейджа и шагов) применялся тем же основным файлом как отдельно, так и после указанной серии с #0991. [Результаты #0997](reports/w207-extensions-share-active-model-effort-source.md).
 
+Для переноса #1009 поверх #0997 используйте [вариант #1009 после #0997](diagnostics/w209-model-effort-id-after-0997.patch), а при одновременном #0882 — [вариант с #0882](diagnostics/w209-model-effort-id-after-0997-with-0882.patch). Только один из трёх файлов #1009. [Проверки #1009](reports/w209-extensions-carry-admitted-effort-id.md).
+
 ## Проверенная связка: Usage
 
 Для Extensions `35aa975a`: **#0902 → #0924 → #0940 → [вариант #0984 после #0924](diagnostics/w205-usage-mode-after-0924.patch)**. Это альтернатива основному #0984. [Проверки значка и опроса](reports/w205-extensions-use-one-usage-badge-display-mode.md).
