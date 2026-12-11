@@ -1,0 +1,212 @@
+diff --git a/model/model-pack/src/adapters/anthropic.rs b/model/model-pack/src/adapters/anthropic.rs
+index 14da4b8..c483e97 100644
+--- a/model/model-pack/src/adapters/anthropic.rs
++++ b/model/model-pack/src/adapters/anthropic.rs
+@@ -48,6 +48,7 @@ mod opaque_tests;
+ #[cfg(test)]
+ use request::to_anthropic_request;
+ use request::to_anthropic_request_with_cache;
++#[cfg(test)]
+ use response::from_anthropic_response;
+ #[cfg(test)]
+ use sanitize::sanitize_provider_text;
+@@ -222,17 +223,7 @@ impl AnthropicMessagesClient {
+         let response: Value = serde_json::from_str(&response_text)?;
+         // The parsed Value owns provider metadata; drop the wire copy before projection.
+         drop(response_text);
+-        let response = from_anthropic_response(response)?;
+-        if let Some(failure) = errors::context_window_stop_failure(
+-            status,
+-            response
+-                .provider_metadata
+-                .get("stop_reason")
+-                .and_then(Value::as_str),
+-        ) {
+-            return Err(failure.into());
+-        }
+-        Ok(response)
++        response::decode_response(status, response)
+     }
+ 
+     async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
+diff --git a/model/model-pack/src/adapters/anthropic/errors.rs b/model/model-pack/src/adapters/anthropic/errors.rs
+index 1be9f7a..d59f68d 100644
+--- a/model/model-pack/src/adapters/anthropic/errors.rs
++++ b/model/model-pack/src/adapters/anthropic/errors.rs
+@@ -2,15 +2,6 @@ use serde_json::Value;
+ 
+ use crate::model_standard::{ModelFailure, ModelFailureKind};
+ 
+-/// A generated-but-truncated HTTP 200 response needs context recovery, not
+-/// an unchanged retry. Output-token limits and unknown statuses remain unchanged.
+-pub(super) fn context_window_stop_failure(
+-    status: reqwest::StatusCode,
+-    stop_reason: Option<&str>,
+-) -> Option<ModelFailure> {
+-    super::stop::StopReason::parse(stop_reason.unwrap_or_default()).context_window_failure(status)
+-}
+-
+ pub(super) fn http_failure(status: reqwest::StatusCode, body: &str) -> ModelFailure {
+     let parsed = serde_json::from_str::<Value>(body).ok();
+     failure_from_error_value(
+diff --git a/model/model-pack/src/adapters/anthropic/errors/stop_tests.rs b/model/model-pack/src/adapters/anthropic/errors/stop_tests.rs
+index 8bceb78..f221313 100644
+--- a/model/model-pack/src/adapters/anthropic/errors/stop_tests.rs
++++ b/model/model-pack/src/adapters/anthropic/errors/stop_tests.rs
+@@ -1,4 +1,4 @@
+-use super::super::{response::from_anthropic_response, stream::AnthropicStreamState};
++use super::super::{response::decode_response, stream::AnthropicStreamState};
+ use super::*;
+ use crate::model_standard::{FinishReason, ModelStreamEvent};
+ use serde_json::json;
+@@ -16,8 +16,12 @@ fn only_exact_http_200_context_stop_enables_recovery() {
+             Some("future_stop"),
+             Some(""),
+         ] {
+-            let failure =
+-                context_window_stop_failure(reqwest::StatusCode::from_u16(status).unwrap(), stop);
++            let failure = decode_response(
++                reqwest::StatusCode::from_u16(status).unwrap(),
++                json!({"content": [], "stop_reason": stop}),
++            )
++            .err()
++            .map(|error| ModelFailure::from_error(&error));
+             assert_eq!(
+                 failure.is_some(),
+                 status == 200 && stop == Some("model_context_window_exceeded")
+@@ -150,33 +154,32 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
+         json!({"error": {"message": "provider error"}, "stop_reason": "model_context_window_exceeded", "content": []}),
+         json!({"stop_reason": "model_context_window_exceeded"}),
+     ] {
+-        let error = from_anthropic_response(body).unwrap_err();
++        let error = decode_response(reqwest::StatusCode::OK, body).unwrap_err();
+         assert_eq!(
+             ModelFailure::from_error(&error).kind,
+             ModelFailureKind::Other
+         );
+     }
+     for stop in ["model_context_window_exceeded", "max_tokens", "future_stop"] {
+-        let response = from_anthropic_response(json!({
+-            "content": [{"type": "text", "text": "partial"}],
+-            "stop_reason": stop,
+-            "usage": {"input_tokens": 3, "output_tokens": 4}
+-        }))
+-        .unwrap();
+-        assert_eq!(response.provider_metadata["stop_reason"], stop);
+-        assert_eq!(response.usage.as_ref().unwrap().output_tokens, 4);
+         for status in [200, 201, 204] {
+-            let failure = context_window_stop_failure(
++            let result = decode_response(
+                 reqwest::StatusCode::from_u16(status).unwrap(),
+-                response
+-                    .provider_metadata
+-                    .get("stop_reason")
+-                    .and_then(Value::as_str),
+-            );
+-            assert_eq!(
+-                failure.is_some(),
+-                status == 200 && stop == "model_context_window_exceeded"
++                json!({
++                    "content": [{"type": "text", "text": "partial"}],
++                    "stop_reason": stop,
++                    "usage": {"input_tokens": 3, "output_tokens": 4}
++                }),
+             );
++            if status == 200 && stop == "model_context_window_exceeded" {
++                assert_eq!(
++                    ModelFailure::from_error(&result.unwrap_err()).kind,
++                    ModelFailureKind::ContextWindowExceeded
++                );
++            } else {
++                let response = result.unwrap();
++                assert_eq!(response.provider_metadata["stop_reason"], stop);
++                assert_eq!(response.usage.as_ref().unwrap().output_tokens, 4);
++            }
+         }
+     }
+ }
+diff --git a/model/model-pack/src/adapters/anthropic/response.rs b/model/model-pack/src/adapters/anthropic/response.rs
+index c8393e7..235dcf8 100644
+--- a/model/model-pack/src/adapters/anthropic/response.rs
++++ b/model/model-pack/src/adapters/anthropic/response.rs
+@@ -12,20 +12,28 @@ use crate::{
+     },
+ };
+ 
++#[cfg(test)]
+ pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelResponse> {
++    decode_response(reqwest::StatusCode::OK, response)
++}
++
++pub(super) fn decode_response(
++    status: reqwest::StatusCode,
++    response: Value,
++) -> Result<CanonicalModelResponse> {
+     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+         return Err(anyhow!("Anthropic API error: {error}"));
+     }
+ 
+     let mut parts = Vec::new();
+     let mut tool_calls = Vec::new();
+-    let finish_reason = StopReason::parse(
++    let stop = StopReason::parse(
+         response
+             .get("stop_reason")
+             .and_then(Value::as_str)
+             .unwrap_or_default(),
+-    )
+-    .finish_reason();
++    );
++    let finish_reason = stop.finish_reason();
+     let accept_tool_calls = finish_reason == FinishReason::ToolCalls;
+ 
+     for item in response
+@@ -78,6 +86,11 @@ pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelR
+         }
+     }
+ 
++    // A malformed block remains a decode error even on a context-window stop.
++    if let Some(failure) = stop.context_window_failure(status) {
++        return Err(failure.into());
++    }
++
+     let message = CanonicalMessage::new(MessageRole::Assistant, parts);
+     let usage = parse_usage(&response);
+     let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
+diff --git a/model/model-pack/src/adapters/anthropic/tests.rs b/model/model-pack/src/adapters/anthropic/tests.rs
+index 678a06f..bd90a2e 100644
+--- a/model/model-pack/src/adapters/anthropic/tests.rs
++++ b/model/model-pack/src/adapters/anthropic/tests.rs
+@@ -457,11 +457,11 @@ fn stream_usage_merges_start_and_output_delta_like_json_response() {
+ 
+ #[test]
+ fn context_window_stop_is_typed_at_http_200_native_boundaries() {
+-    let json_response = from_anthropic_response(json!({
++    let error = from_anthropic_response(json!({
+         "stop_reason": "model_context_window_exceeded",
+         "content": [{ "type": "text", "text": "partial" }]
+     }))
+-    .unwrap();
++    .unwrap_err();
+     let events = run_trace(&[
+         (
+             "message_delta",
+@@ -472,17 +472,7 @@ fn context_window_stop_is_typed_at_http_200_native_boundaries() {
+     let ModelStreamEvent::Error { failure: streamed } = events.last().unwrap() else {
+         panic!("expected typed context-window failure");
+     };
+-    // The status-blind decoder keeps its projection; the HTTP boundary selects
+-    // recovery only after decoding has succeeded and HTTP 200 is known.
+-    assert_eq!(json_response.finish_reason, FinishReason::Length);
+-    let decoded = errors::context_window_stop_failure(
+-        reqwest::StatusCode::OK,
+-        json_response
+-            .provider_metadata
+-            .get("stop_reason")
+-            .and_then(Value::as_str),
+-    )
+-    .expect("HTTP 200 context-window stop");
++    let decoded = ModelFailure::from_error(&error);
+     assert_eq!(*streamed, decoded);
+     assert_eq!(streamed.kind, ModelFailureKind::ContextWindowExceeded);
+     assert!(streamed.completed_messages.is_empty());
