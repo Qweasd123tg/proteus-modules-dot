@@ -1,0 +1,293 @@
+diff --git a/examples/performance/history-scale/README.md b/examples/performance/history-scale/README.md
+index 873d5e4..a5b8260 100644
+--- a/examples/performance/history-scale/README.md
++++ b/examples/performance/history-scale/README.md
+@@ -292,9 +292,13 @@ python3 examples/performance/history-scale/run.py \
+ 
+ `--memory-trace` задаёт `PROTEUS_MEMORY_TRACE=OUTPUT/memory-trace.jsonl` только
+ измеряемым runtime subprocesses. Создание seed и нетаймируемые verification,
+-HTTP probes получают environment без этой переменной. Наличие feature
+-в готовом binary runner автоматически не определяет: проверяйте, что trace
+-создан и содержит PID измеренного backend. Без feature production runtime
++HTTP probes получают environment без этой переменной. После каждого кейса runner проверяет
++только дописанный этим кейсом диапазон JSONL: схему, PID наблюдавшихся Core,
++а для HTTP готовность каждого процесса первого и повторного запуска. Если файл
++не появился или доказательство неполно, кейс не проходит. В отчёт попадают
++число записей, границы и SHA-256 диапазона, но не сырой trace. Сравнение
++показывает диагностические и обычные прогоны отдельно; у старых отчётов
++режим неизвестен. Без feature production runtime
+ вообще не компилирует logger или probe calls; runtime flags/wire не меняются.
+ 
+ JSONL содержит static phase, PID, scope/parent IDs, `wall_time_ns` для
+diff --git a/examples/performance/history-scale/measurement.py b/examples/performance/history-scale/measurement.py
+index 25769f5..06f0962 100644
+--- a/examples/performance/history-scale/measurement.py
++++ b/examples/performance/history-scale/measurement.py
+@@ -1,7 +1,9 @@
+ """Sampling/control helpers shared by read-only and active history workloads."""
++import hashlib
+ import json
+ import os
+ from pathlib import Path
++import re
+ import signal
+ import statistics
+ import subprocess
+@@ -27,6 +29,77 @@ def classifier(args):
+     return classify
+ 
+ 
++def memory_trace_receipt(path, offset, case, ready=None):
++    """Only bytes appended for this case count; never include trace strings in the receipt."""
++    owners = {}
++    with (case / "samples.jsonl").open() as samples:
++        for item in map(json.loads, samples):
++            if item["type"] != "sample":
++                continue
++            for row in item["processes"]:
++                if row["group"] == "backend":
++                    pid, start = row["pid"], row["start_ticks"]
++                    if owners.setdefault(pid, start) != start:
++                        raise ValueError("ambiguous reused backend PID in trace case")
++    if ready is not None:
++        expected = [(peer["pid"], peer["start_ticks"]) for cycle in ("first", "restart")
++                    for peer in ready[cycle]["peers"]]
++        if len(expected) != len(owners) or set(expected) != set(owners.items()):
++            raise ValueError("trace owners disagree with first/restart backend readiness")
++    if not path.is_file():
++        raise ValueError("requested memory trace missing; check Core memory-diagnostics feature")
++    fields = {"id", "scope_id", "parent_scope_id", "pid", "elapsed_us", "wall_time_ns",
++              "event", "phase", "rss_bytes", "vm_hwm_bytes", "glibc_allocator_totals_proxy", "counts"}
++    def uint(value):
++        return type(value) is int and value >= 0
++    def counters(value):
++        return isinstance(value, dict) and all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*", k)
++                                               and uint(v) for k, v in value.items())
++    def unique(keys):
++        result = dict(keys)
++        if len(result) != len(keys):
++            raise ValueError("duplicate field in memory trace")
++        return result
++    seen, complete = set(), set()
++    records = 0
++    sha = hashlib.sha256()
++    with path.open("rb") as stream:
++        stream.seek(offset)
++        while raw := stream.readline(65537):
++            if len(raw) > 65536 or not raw.endswith(b"\n"):
++                raise ValueError("incomplete or oversized memory trace record")
++            try:
++                entry = json.loads(raw, object_pairs_hook=unique)
++            except (ValueError, UnicodeError):
++                raise ValueError("invalid memory trace JSON") from None
++            if (not isinstance(entry, dict) or entry.keys() != fields
++                    or not all(uint(entry[k]) for k in ("id", "pid", "elapsed_us", "wall_time_ns"))
++                    or not entry["wall_time_ns"]
++                    or not all(entry[k] is None or uint(entry[k])
++                               for k in ("scope_id", "parent_scope_id", "rss_bytes", "vm_hwm_bytes"))
++                    or entry["event"] not in ("begin", "sample", "end", "point")
++                    or not isinstance(entry["phase"], str)
++                    or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.]*", entry["phase"])
++                    or not counters(entry["counts"])):
++                raise ValueError("invalid content-free memory trace schema")
++            allocator = entry["glibc_allocator_totals_proxy"]
++            if allocator is not None and (not counters(allocator) or allocator.keys() !=
++                    {"arena_bytes", "uordblks_bytes", "fordblks_bytes", "hblkhd_bytes"}):
++                raise ValueError("invalid memory trace allocator counters")
++            if entry["pid"] not in owners:
++                raise ValueError("trace row belongs to an unmeasured backend")
++            seen.add(entry["pid"])
++            if entry["event"] == "point" and entry["phase"] == "startup.http.launch.ready":
++                complete.add(entry["pid"])
++            records += 1
++            sha.update(raw)
++        size = stream.tell() - offset
++    if not seen or seen != owners.keys() or (ready is not None and complete != seen):
++        raise ValueError("missing memory trace for one or more measured backends")
++    return dict(validated=True, offset_bytes=offset, bytes=size, sha256=sha.hexdigest(),
++                records=records, backends=len(seen))
++
++
+ class Metrics:
+     def __init__(self, tree, case, args):
+         self.tree, self.args = tree, args
+diff --git a/examples/performance/history-scale/run.py b/examples/performance/history-scale/run.py
+index 72a3050..a50494a 100644
+--- a/examples/performance/history-scale/run.py
++++ b/examples/performance/history-scale/run.py
+@@ -136,16 +136,24 @@ def main():
+                           history_mode="compacted_tail" if args.model_history_rows is not None else "full",
+                           peers=args.peers, repeat=repeat, mode=args.mode,
+                           path=str(case), status="failed")
++            result["instrumentation"] = "memory-trace" if args.memory_trace else "untraced"
+             try:
+                 manifest = prepare_case(args, fixtures, case, rows)
+                 if args.mode == "agent-control" and args.model_history_rows is not None:
+                     run_verifier(args, case, [sys.executable, str(HERE / "verify.py"), "preflight", str(case / "manifest.json"),
+                                              str(case / "preflight.json")], "preflight")
++                trace_path = args.output / "memory-trace.jsonl"
++                if args.memory_trace:
++                    offset = trace_path.stat().st_size if trace_path.exists() else 0
+                 measurement = run(args, case, manifest)
+                 run_verifier(args, case, [sys.executable, str(HERE / "verify.py"), "case", str(case / "manifest.json"),
+                                          args.mode, str(case / "verification.json")], "verification")
+-                result.update(status="passed", measurement=measurement,
+-                              verification=json.loads((case / "verification.json").read_text()))
++                result["verification"] = json.loads((case / "verification.json").read_text())
++                if args.memory_trace:
++                    from measurement import memory_trace_receipt
++                    ready = measurement["readiness"] if args.mode == "resume-idle" else None
++                    result["trace_receipt"] = memory_trace_receipt(trace_path, offset, case, ready)
++                result.update(status="passed", measurement=measurement)
+             except Exception as error:
+                 case.mkdir(parents=True, exist_ok=True)
+                 (case / "failure.log").write_text(traceback.format_exc())
+diff --git a/examples/performance/history-scale/test_trace_receipt.py b/examples/performance/history-scale/test_trace_receipt.py
+new file mode 100644
+index 0000000..d02db7b
+--- /dev/null
++++ b/examples/performance/history-scale/test_trace_receipt.py
+@@ -0,0 +1,111 @@
++"""Close the fake-success path for --memory-trace without running a product binary."""
++from contextlib import redirect_stdout
++import io
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++import run
++from measurement import memory_trace_receipt
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import summarize
++
++
++def probe(pid):
++    return dict(id=1, scope_id=None, parent_scope_id=None, pid=pid, elapsed_us=5,
++                wall_time_ns=1, event="point", phase="startup.http.launch.ready",
++                rss_bytes=1, vm_hwm_bytes=2, glibc_allocator_totals_proxy=None, counts={})
++
++
++class TraceReceiptTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name)
++        self.trace = self.root / "memory-trace.jsonl"
++        self.ready = {k: dict(peers=[dict(pid=i, start_ticks=i+20)])
++                      for k, i in (("first", 1), ("restart", 2))}
++        self.sample = dict(type="sample", processes=[
++            dict(group="backend", pid=i, start_ticks=i+20) for i in (1, 2)])
++        (self.root / "samples.jsonl").write_text(json.dumps(self.sample) + "\n")
++
++    def append(self, *rows):
++        with self.trace.open("a") as stream:
++            for row in rows:stream.write(json.dumps(row) + "\n")
++
++    def test_missing_stale_foreign_incomplete_or_content_rows_not_proof(self):
++        with self.assertRaisesRegex(ValueError, "memory-diagnostics feature"):
++            memory_trace_receipt(self.trace, 0, self.root, self.ready)
++        self.append(probe(1), probe(2))
++        offset = self.trace.stat().st_size
++        for group in ([], [probe(1)], [probe(9)], [probe(1), dict(probe(2), event="sample")],
++                      [dict(probe(1), message="payload")], [dict(probe(1), counts={"rows":"payload"})]):
++            self.trace.write_bytes(self.trace.read_bytes()[:offset])
++            self.append(*group)
++            with self.subTest(group=group), self.assertRaises(ValueError):
++                memory_trace_receipt(self.trace, offset, self.root, self.ready)
++        self.trace.write_bytes(self.trace.read_bytes()[:offset])
++        self.append(probe(2), probe(1))
++        value = memory_trace_receipt(self.trace, offset, self.root, self.ready)
++        self.assertEqual((value["offset_bytes"], value["bytes"], value["records"], value["backends"]),
++                         (offset, offset, 2, 2))
++        self.assertNotIn("startup", json.dumps(value))
++
++    def test_pid_reuse_and_hidden_duplicate_key_fail_closed(self):
++        row = json.dumps(probe(1)).replace('"counts": {}', '"counts": "secret", "counts": {}')
++        self.trace.write_text(row + "\n")
++        with self.assertRaisesRegex(ValueError, "invalid memory trace JSON"):
++            memory_trace_receipt(self.trace, 0, self.root)
++        self.trace.unlink()
++        self.append(dict(probe(1), phase="other.point"), dict(probe(2), phase="other.point"))
++        self.assertTrue(memory_trace_receipt(self.trace, 0, self.root)["validated"])
++        self.sample["processes"].append(dict(group="backend", pid=1, start_ticks=999))
++        (self.root / "samples.jsonl").write_text(json.dumps(self.sample) + "\n")
++        with self.assertRaisesRegex(ValueError, "reused backend"):
++            memory_trace_receipt(self.trace, 0, self.root)
++
++    def test_main_reports_failed_request_even_when_synthetic_case_passed(self):
++        import resume_idle
++        executable = Path(sys.executable).resolve()
++        storage = self.root / "storage"
++        storage.write_text("#!/bin/sh\nexit 1\n")
++        storage.chmod(0o755)
++        for traced in (False, True):
++            out = self.root / ("trace" if traced else "plain")
++            argv = ["run.py", "--binary", str(executable), "--storage", str(storage),
++                    "--module", str(executable), "--seeder", str(executable),
++                    "--output", str(out), "--messages", "1", "--peers", "1", "--repeats", "1"]
++            if traced: argv.append("--memory-trace")
++            # CLI accepts the real executable paths; only product/seed/verification are inert.
++            def prepare(args, fixtures, case, rows):
++                case.mkdir()
++                (case / "samples.jsonl").write_text(json.dumps(self.sample)+"\n")
++                return {}
++            def verify(args, case, *rest):
++                (case / "verification.json").write_text("[]")
++            with (patch.object(sys, "argv", argv), patch.object(run, "prepare_fixtures", return_value={}),
++                  patch.object(run, "prepare_case", prepare), patch.object(run, "run_verifier", verify),
++                  patch.object(resume_idle, "run", return_value=dict(status="measured", readiness=self.ready)),
++                  redirect_stdout(io.StringIO())):
++                status = run.main()
++            row = json.loads((out / "report.json").read_text())["runs"][0]
++            self.assertEqual((status, row["status"], row["instrumentation"]),
++                             (1, "failed", "memory-trace") if traced else (0, "passed", "untraced"))
++            self.assertEqual(row["verification"], [])
++            if traced: self.assertIn("feature", row["error"])
++
++    def test_summary_does_not_pool_instrumented_and_plain_rows(self):
++        sample = dict(status="passed", mode="resume-idle", peers=1, messages_per_session=1,
++                      measurement=dict(sampled_peak_pss_swap_kib=42))
++        path, out = self.root/"report.json", self.root/"comparison.md"
++        path.write_text(json.dumps(dict(runs=[
++            dict(sample, instrumentation="memory-trace"), dict(sample, instrumentation="untraced"), sample])))
++        with (patch.object(sys, "argv", ["summarize.py", "--idle-before", str(path), "--output", str(out)]),
++              redirect_stdout(io.StringIO())):
++            summarize.main()
++        text = out.read_text()
++        for label in ("диагностическая трассировка", "без трассировки", "режим трассировки не указан"):
++            self.assertIn(label + ": пик всего кейса | до | 1 |", text)
+diff --git a/examples/performance/summarize.py b/examples/performance/summarize.py
+index 5613f72..dbc7996 100644
+--- a/examples/performance/summarize.py
++++ b/examples/performance/summarize.py
+@@ -93,6 +93,17 @@ def main():
+         rows = report.get('results' if kind == 'native' else 'runs', [report])
+         if not rows:
+             notices.append(f'{path}: завершённых кейсов нет.')
++        legacy_trace_label = 'режим трассировки не указан'
++        if kind in ('idle', 'active') and any('instrumentation' not in row for row in rows):
++            manifest_path = path.parent / 'invocation.json'
++            if manifest_path.is_file() and report.get('binaries'):
++                manifest = json.loads(manifest_path.read_text())
++                if manifest.get('binaries') == report['binaries']:
++                    requested = get(manifest, 'arguments', 'memory_trace')
++                    if requested is False:
++                        legacy_trace_label = 'без трассировки'
++                    elif requested is True:
++                        legacy_trace_label = 'трассировка запрошена, квитанции нет'
+         for row in rows:
+             messages = row.get('messages' if kind == 'native' else 'messages_per_session', 'н/д')
+             peers = 1 if kind == 'native' else row.get('peers', 'н/д')
+@@ -101,6 +112,9 @@ def main():
+             model_rows = row.get('model_history_rows', report.get('model_history_rows'))
+             if kind == 'active' or (kind == 'native' and model_rows is not None):
+                 scenario += f': model history {model_rows if model_rows is not None else messages}'
++            if kind in ("idle", "active"):
++                labels = {"untraced": "без трассировки", "memory-trace": "диагностическая трассировка"}
++                scenario += ": " + labels.get(row.get("instrumentation"), legacy_trace_label)
+             measurement = row if kind == 'native' else row.get('measurement', {})
+             wrong_mode = kind != 'native' and row.get('mode', report.get('mode')) != (
+                 'resume-idle' if kind == 'idle' else 'agent-control')
