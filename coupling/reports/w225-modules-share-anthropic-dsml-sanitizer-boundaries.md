@@ -1,0 +1,7 @@
+# W225 Modules: share Anthropic DSML delimiters across complete and streaming text
+
+Modules `da7b5949fea15e1ce89d961e13f71bfa892040e7`. SHA-256 of patch `078098b21ab3879fe2b2eba36b023c519c575fc647ab1d23132e72ff94d87701`.
+
+The streaming filter and the whole-message cleaner each spelled the same opening/closing DSML tool block separately. Both now use the same two named delimiters. The streaming carry boundary no longer checks a four-element table to decide which trailing bytes to keep: every proper prefix of a loose opening/closing marker is already a proper prefix of the corresponding full block. Actual loose-tag recognition, close-only matching inside blocks, final flush and redaction are untouched. No runtime contract change and no latency claim.
+
+**Checks:** clean forward and reverse application; rustc 1.95.0, entirely std-only. Compiled the full production sanitizer before and after on the pinned baseline. Five native tests passed on each side, including three original tests. Independent longest-prefix oracle plus 289 complete inputs (borrowed/owned results equal) and 75,760 three-chunk streams, covering all possible split points on character boundaries in the generated corpus, incomplete delimiters, Unicode, empty chunks and filter reset. All emitted chunks, including each final flush, were hashed as length-prefixed bytes; exact A/B stream SHA-256 `0aa0c24640b5afec4a5575c9e42f012fdaa0d3695e6757aa592060dae4ddeb51`. No network, credentials, external crate, provider session, GUI or full build used; no upstream writes.
