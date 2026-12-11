@@ -449,3 +449,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W266
 
 Все основные патчи проверены на текущих ревизиях W261/W265. **#1347 относится к Modules**, процесс Pi, а не к пакету Model-виджета. [Проверки W266](reports/w266.md).
+
+## Сочетания W267
+
+- Desktop: [#1349](ready/1349-desktop-native-history-compare-workload-receipts.patch) требует [#1343](ready/1343-desktop-native-history-report-groups-at-whole-tree-memory-peak.patch), который добавляет анализатор. Остальные патчи W267 проверены самостоятельно на своих ревизиях; см. [отчёт W267](reports/w267.md).

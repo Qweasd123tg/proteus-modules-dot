@@ -1,0 +1,174 @@
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index 5969763..8ed6f7a 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -1127,33 +1127,32 @@ pub fn run<E: Extension + Default>(extension: E) {
+                 poll = Some(deadline.saturating_duration_since(now));
+             }
+         }
+-        let mut incoming = match poll {
+-            // recv_timeout(0) still prioritizes queued input. Once a deadline
+-            // is due, check visible sessions before reading another message.
+-            Some(Duration::ZERO) if poll_during_input => {
+-                poll_deadline = None;
+-                host.render_poll_ready(&mut extension);
+-                // An extension may request another immediate tick. Also let
+-                // queued input (or EOF) through after servicing this one.
+-                match inbox.try_recv() {
+-                    Ok(message) => message,
+-                    Err(mpsc::TryRecvError::Empty) => continue,
+-                    Err(mpsc::TryRecvError::Disconnected) => return,
+-                }
+-            }
+-            Some(timeout) => match inbox.recv_timeout(timeout) {
+-                Ok(message) => message,
+-                Err(mpsc::RecvTimeoutError::Timeout) => {
++        // Once a poll is due, service it before the next input, then allow
++        // queued input (or EOF) through even if another immediate tick is due.
++        let serviced = poll == Some(Duration::ZERO) && poll_during_input;
++        if serviced {
++            poll_deadline = None;
++            host.render_poll_ready(&mut extension);
++        }
++        #[cfg(feature = "http-api")]
++        let received = host.http_reads.get_mut().receive(&inbox, poll);
++        #[cfg(not(feature = "http-api"))]
++        let received = match poll {
++            Some(wait) => inbox.recv_timeout(wait),
++            None => inbox
++                .recv()
++                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
++        };
++        let mut incoming = match received {
++            Ok(message) => message,
++            Err(mpsc::RecvTimeoutError::Timeout) => {
++                if !serviced {
+                     poll_deadline = None;
+                     host.render_poll_ready(&mut extension);
+-                    continue;
+                 }
+-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+-            },
+-            None => match inbox.recv() {
+-                Ok(message) => message,
+-                Err(_) => return,
+-            },
++                continue;
++            }
++            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+         };
+         // Keep its permit through handling and prune, including synchronous HTTP.
+         let message = incoming.take();
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index 0a0aaf8..5ff1e8c 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -143,11 +143,53 @@ type Wake = Arc<Signal>;
+ pub(super) struct Reads {
+     requests: HashMap<ReadKey, ReadEntry>,
+     retry: Option<Wake>,
++    first_expiry: Option<Instant>,
+     pub(super) unscoped_completion: bool,
+     waiting_views: BTreeMap<String, Vec<Wake>>,
+ }
+ 
+ impl Reads {
++    /// Drop expired bodies even if no later GET or completion drives the cache.
++    /// This wait is housekeeping, not an extension poll or a retry.
++    pub(super) fn receive<T>(
++        &mut self,
++        inbox: &Receiver<T>,
++        timeout: Option<Duration>,
++    ) -> std::result::Result<T, mpsc::RecvTimeoutError> {
++        let started = Instant::now();
++        loop {
++            let now = Instant::now();
++            if self.first_expiry.is_some_and(|d| d <= now) {
++                let mut next = None;
++                self.requests.retain(|_, entry| {
++                    if let Some((deadline, _, _)) = &entry.cached {
++                        if *deadline <= now {
++                            return false;
++                        }
++                        next = Some(next.map_or(*deadline, |d: Instant| d.min(*deadline)));
++                    }
++                    true
++                });
++                self.first_expiry = next;
++            }
++            let remaining = timeout.map(|t| t.saturating_sub(now.duration_since(started)));
++            if let Some(until_expiry) = self.first_expiry.map(|d| d.saturating_duration_since(now))
++                && remaining.is_none_or(|t| until_expiry < t)
++            {
++                match inbox.recv_timeout(until_expiry) {
++                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
++                    other => return other,
++                }
++            }
++            return match remaining {
++                Some(wait) => inbox.recv_timeout(wait),
++                None => inbox
++                    .recv()
++                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
++            };
++        }
++    }
++
+     pub(super) fn forget_view(&mut self, view: &str) {
+         self.waiting_views.remove(view);
+     }
+@@ -199,6 +241,9 @@ impl Reads {
+             wake.ready.store(true, Ordering::Relaxed);
+             entry.pending = None;
+             let deadline = now + Duration::from_secs(1);
++            // Fixed TTL and monotonically assigned deadlines: no new completion
++            // expires earlier. Invalidation may leave one harmless early wake.
++            self.first_expiry.get_or_insert(deadline);
+             let (bytes, result) = match result {
+                 Ok((value, bytes)) if bytes <= MAX_CACHED_BYTES.saturating_sub(retained_bytes) => {
+                     (bytes, Ok(value))
+@@ -341,6 +386,44 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn cache_expiry_neither_wakes_a_view_nor_renews_its_poll_timeout() {
++        let mut reads = Reads::default();
++        let key = |path: &str| ReadKey {
++            session: None,
++            workspace: None,
++            query: vec![],
++            path: path.into(),
++        };
++        let now = Instant::now();
++        for (path, wait) in [("first", 10), ("second", 60000)] {
++            let deadline = now + Duration::from_millis(wait);
++            reads.first_expiry.get_or_insert(deadline);
++            reads.requests.insert(
++                key(path),
++                ReadEntry {
++                    pending: None,
++                    cached: Some((deadline, 3, Ok(Value::Null))),
++                },
++            );
++        }
++        let (sender, inbox) = mpsc::channel();
++        sender.send(1).unwrap();
++        assert_eq!(reads.receive(&inbox, None), Ok(1));
++        assert_eq!(
++            reads.receive(&inbox, Some(Duration::from_millis(50))),
++            Err(mpsc::RecvTimeoutError::Timeout)
++        );
++        assert!(!reads.requests.contains_key(&key("first")));
++        assert!(reads.requests.contains_key(&key("second")));
++        assert!(reads.ready_views().is_empty() && !reads.unscoped_completion);
++        drop(sender);
++        assert_eq!(
++            reads.receive(&inbox, None),
++            Err(mpsc::RecvTimeoutError::Disconnected)
++        );
++    }
++
+     #[test]
+     fn only_current_subscribers_wake_once_when_a_shared_read_completes() {
+         let mut reads = Reads::default();
