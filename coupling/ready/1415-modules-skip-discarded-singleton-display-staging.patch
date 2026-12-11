@@ -1,0 +1,169 @@
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index e92df10..4dca1dc 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -52,6 +52,15 @@ pub(super) fn replay(
+     id: SessionId,
+     cancelled: &dyn Fn() -> bool,
+     mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
++) -> Result<(ConversationSnapshot, Fold)> {
++    replay_with_head(owner, id, cancelled, |fold, record, _| apply(fold, record))
++}
++
++pub(super) fn replay_with_head(
++    owner: &ConversationOwner,
++    id: SessionId,
++    cancelled: &dyn Fn() -> bool,
++    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+ ) -> Result<(ConversationSnapshot, Fold)> {
+     ensure!(
+         owner.launch.binding.session_id == id,
+@@ -67,6 +76,7 @@ pub(super) fn replay(
+     let base = owner.source_revision;
+     let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
+     let mut hash = HashContext::new(&SHA256);
++    let head = revision(tail.head());
+     let mut fold = Fold::default();
+     let stage = artifact.with_stage_identity(|identity| {
+         PinnedStage::open(
+@@ -78,6 +88,7 @@ pub(super) fn replay(
+                 apply(
+                     &mut fold,
+                     decode(id, sequence, Uuid::parse_str(key)?, body)?,
++                    head,
+                 )?;
+                 hash.update(body);
+                 Ok(())
+@@ -98,6 +109,7 @@ pub(super) fn replay(
+         apply(
+             &mut fold,
+             decode(id, receipt.current.session_seq, receipt.record_id, row.body)?,
++            head,
+         )?;
+         ensure!(
+             revision(receipt.current) == fold.revision(),
+@@ -107,7 +119,7 @@ pub(super) fn replay(
+         Ok(())
+     })?;
+     ensure!(
+-        revision(tail.head()) == fold.revision() && !cancelled(),
++        head == fold.revision() && !cancelled(),
+         "Conversation head changed or read was canceled"
+     );
+     let source = ConversationSnapshot::new(
+diff --git a/storage/session-storage/src/service/display.rs b/storage/session-storage/src/service/display.rs
+index f5a67e2..161ec99 100644
+--- a/storage/session-storage/src/service/display.rs
++++ b/storage/session-storage/src/service/display.rs
+@@ -317,16 +317,22 @@ impl StorageService {
+     ) -> Result<SessionStorageResponse> {
+         let id = session.session_id;
+         let mut display = DisplayWriter::new(budget);
+-        let (mut source, fold) = conversation::replay(owner, id, cancelled, |fold, record| {
+-            fold.apply_display_read(id, record.into(), |record| {
+-                if record.entry.kind().is_display_record()
+-                    && let Some(writer) = &mut display
+-                    && writer.push(record).is_err()
+-                {
+-                    display = None;
+-                }
+-            })
+-        })?;
++        let (mut source, fold) =
++            conversation::replay_with_head(owner, id, cancelled, |fold, record, head| {
++                fold.apply_display_read(id, record.into(), |record| {
++                    // finish_projection discards this singleton. Only the full
++                    // pinned head, including the canonical tail, can establish it.
++                    if record.entry.kind().is_display_record()
++                        && let Some(writer) = &mut display
++                        && ((head.session_seq == 1
++                            && record.session_seq == 1
++                            && text_reaches_page_budget(record))
++                            || writer.push(record).is_err())
++                    {
++                        display = None;
++                    }
++                })
++            })?;
+         let mut service = lock_for_read(&self.state, cancelled)?;
+         service.checked_path(&session)?;
+         let revision = fold.revision();
+diff --git a/storage/session-storage/src/tests/display.rs b/storage/session-storage/src/tests/display.rs
+index 0a9789c..6d96818 100644
+--- a/storage/session-storage/src/tests/display.rs
++++ b/storage/session-storage/src/tests/display.rs
+@@ -856,3 +856,74 @@ fn display_page_reuses_only_the_exact_live_request_snapshot() {
+         assert_ne!(compact.snapshot.session.key.as_ptr(), spare);
+     }
+ }
++
++#[cfg(all(unix, feature = "private-conversation"))]
++#[test]
++fn migrated_display_does_not_confuse_one_sealed_row_with_the_whole_snapshot() {
++    use SessionStorageRequest::*;
++    let mut f = Fixture::new(BackendKind::Jsonl);
++    f.append_owned(vec![CanonicalMessage::text(
++        MessageRole::User,
++        "x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
++    )]);
++    f.service
++        .execute(ReleaseWriter {
++            lease: f.lease.clone(),
++        })
++        .unwrap();
++    let path = f.descriptor.local_path.clone().unwrap();
++    activate_conversation(&path, f.descriptor.session.session_id).unwrap();
++    let SessionStorageResponse::Session { descriptor } = f.service.execute(Open { path }).unwrap()
++    else {
++        panic!("missing migrated locator")
++    };
++    f.descriptor = descriptor;
++    let display = || OpenDisplaySnapshot {
++        session: f.descriptor.session.clone(),
++    };
++    assert!(matches!(
++        f.service.execute(display()).unwrap(),
++        SessionStorageResponse::DisplaySnapshot { projection: None }
++    ));
++    let SessionStorageResponse::Writer { lease, .. } = f
++        .service
++        .execute(AcquireWriter {
++            session: f.descriptor.session.clone(),
++        })
++        .unwrap()
++    else {
++        panic!("missing lease")
++    };
++    f.lease = lease;
++    let latest = text("replacement in canonical tail");
++    let mut commit = f.append_record(vec![latest.clone()]);
++    let JournalEntry::HistoryMutated(mutation) = &mut commit.entry else {
++        unreachable!()
++    };
++    mutation.mutation = HistoryMutationKind::Replace;
++    f.submit_append(commit);
++    let SessionStorageResponse::DisplaySnapshot {
++        projection: Some(display),
++    } = f
++        .service
++        .execute(OpenDisplaySnapshot {
++            session: f.descriptor.session.clone(),
++        })
++        .unwrap()
++    else {
++        panic!("the tail must remain visible")
++    };
++    assert_eq!(display.state.conversation.messages, [latest]);
++    let SessionStorageResponse::Records { page } = f
++        .service
++        .execute(ReadDisplayRecords {
++            snapshot: display.snapshot,
++            after_seq: 0,
++            limit: 1,
++        })
++        .unwrap()
++    else {
++        panic!("missing staged base")
++    };
++    assert_eq!(page.records[0].session_seq, 1);
++}
