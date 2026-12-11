@@ -1,0 +1,15 @@
+# W245 — One owner of shipped executable paths for Portable receipts, symbols and smoke
+
+**Target:** Proteus-desktop 5ca9b96b2cd65e94bed5ccda3d6b9f12a5913448. Compared with Dot b13bbcc0714f749a7935d4a8c37f4f5a973f1a28. Apply one variant only:
+* Pristine Desktop: ready.patch, SHA-256 4755bfff42ad521222710dd55f7e21046f9b352a9e3c1243b2e9ef8ac8cc4b8b.
+* Accumulated tested Build stack through #1212, after #1206: after-1212.patch, SHA-256 2e8397d43bae1395197e85ef0facbb6979440f0958d135bc7690cad945ad8286. Equivalent change, different import context. Both passed git apply --check on their preimages.
+
+The partial rebuild receipt used to rediscover executables with an independent manifest-directory loop. Move the existing package inventory out of the ELF-specific code to runtime_paths, where portable receipt hashing, release symbol selection and smoke all consume it. The receipt still stores bare names for bin, relative paths for extension programs and reuses digests of just-stripped module programs. A supplied directory is enumerated with iterdir so an enumeration failure cannot silently produce an empty bin receipt. The extension-only symbol path still skips enumeration of bin.
+
+**Intentional behavior change:** a partial debug rebuild no longer records a package through a linked executable directory that the ordinary symbol inventory already refuses. A symbolic link to an ordinary directory *inside* the same synthetic extension demonstrates the difference; it is rejected too. This applies to the enumerated directories/extension manifests, not a claim that all symlinks or concurrent replacements are rejected. Final individual files keep existing rules. No profile, runner or isolation flags changed.
+
+**Process witness:** python3 witness.py <tree> invokes the real portable.py --components extensions --debug --base … --no-archive against a private package and a local Git source with an inert copying package.py. No application or shipped extension executed, no downloads or product build. Two successive accepted updates match five independently calculated SHA-256s (including a nested non-ASCII package path and equal executable basenames from different packages), with exactly one changed digest after altering one worker. The linked-directory fixture previously published; afterward it is refused and the prior receipt bytes remain untouched. Ran on pristine before/after and accumulated before/after.
+
+**Tests:** python3 -m unittest -q test_release_symbols test_release_portable_compatibility test_release_smoke_report test_release_runtime_paths: 103/103 pristine and 105/105 stacked. Includes native mini-ELF/binutils tests, not a Portable or Desktop build. No throughput, application-RAM or FPS claim.
+
+**Dedup:** Dot same-file change sets and relevant product hunks reviewed. #0343 selects only extension paths during symbol splitting, #0567 reuses a module ELF digest, #1023 centralizes debug companion validation, #1041 splits release record access; none makes the SHA receipt consume the program inventory. No upstream write.

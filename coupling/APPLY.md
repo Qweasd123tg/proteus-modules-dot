@@ -297,3 +297,12 @@
 - **#1216**: на Model через #1210 использовать [вариант без #0882](diagnostics/w244-model-effort-caption-after-series.patch) или [вариант с #0882](diagnostics/w244-model-effort-caption-after-series-with-0882.patch).
 
 Варианты заменяют основные файлы. [Проверки W244](reports/w244.md).
+
+## Сочетания W245
+
+- **#1217**: основной файл требует #0992. На чистой базе вместо него использовать [составной вариант с #0992](diagnostics/w245-inline-widget-cache-standalone-with-0992.patch), не накладывая #0992 отдельно.
+- **#1218**: на сборочной серии через #1212 использовать [вариант для серии](diagnostics/w245-portable-executable-inventory-after-1212.patch).
+- **#1221**: на Files через #1191 (вариант после #1120) использовать [вариант для серии](diagnostics/w245-files-created-document-owning-view-after-1191.patch).
+- **#1222**: на Model через #1216, с #0882 или без него, использовать [вариант для серии](diagnostics/w245-model-fallback-availability-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W245](reports/w245.md).
