@@ -1,0 +1,11 @@
+# W326 Model: borrow OpenAI terminal error fields from the decoded SSE event
+
+**Ready for review against Modules main.** Verified remotes: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, Dot `architecture/reduce-coupling` `38423d0489f9179b213a2e1e64e3d8bc70c77e6a`. The source blob for `model/model-pack/src/adapters/openai/errors.rs` is `1bd1d64b9350730f96b02a6b8a33a1404e73fce0` (includes earlier #506 and #1131). No changes to shared binaries, upstream or Dot.
+
+On a `response.failed` event the parser previously created up to four owned strings from an already-owned JSON event while classifying the failure; the fallback was eagerly allocated even when unused. Borrow the type, code, message and plan type from the existing event and let `ModelFailure` own only the final diagnostic. Keep the Serde envelope and existing validation; fields with the wrong type must still follow the malformed-envelope fallback. HTTP status handling, retries, policy classification and fallback text are unchanged.
+
+**Checks:** both native versions passed the existing two error-classification tests. Compared the complete failure structs for 15,132 payloads, including every explicit terminal classification, unknown codes, invalid field types, blank diagnostics, optional/missing fields, malformed envelopes, escaped Unicode, positional arrays and retry-delay inputs. Another 700 serialized event vectors matched byte-for-byte through the production SSE non-message dispatcher. The patch passes forward whitespace and reverse application checks.
+
+**Measured additional live Rust heap inside failure classification** (event already decoded; prewarmed regex, synthetic fixtures): ordinary “full” diagnostic **30 → 4 B**. Two 4 KiB metadata strings and a 7-byte diagnostic: **8,213 → 7 B**. A 1 MiB diagnostic that must actually be returned still costs roughly 1 MiB (**1,048,651 → 1,048,576 B**). This path runs on provider failures, not successful turns or normal history loads. No claim of end-to-end latency, likely payload sizes, or general PSS reduction; no network calls, GUI or full app build.
+
+Native focused reproducer: `python run.py`; uses the pinned repository source, prior W300 allocator helper and cached Rust artifacts. See `results.log`. Apply `ready.patch` in the Modules checkout.
