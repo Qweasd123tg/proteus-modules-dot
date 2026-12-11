@@ -569,3 +569,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - #1441: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`.
 - #1442: Extensions `71eb9807fb749508747f69b13ad947db4edf323d` после #1440. Если Terminal не нужен, применяйте вместо #1442 [вариант на чистую базу](diagnostics/w291-extensions-markdown-without-terminal-standalone.patch), не оба варианта. Это не отдельная оптимизация и не второй патч.
 - Жизнь воркеров, диагностика SQLite и допуск для readonly Desktop отдельно в [отчёте W291](reports/w291.md).
+
+## W292
+
+- #1443: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, обычная пагинация каталога Codex. Не путать с кандидатом для обработчика model menu.
+- Отдельные замеры дерева воркеров и уточнение Markdown W291: [W292](reports/w292.md).
