@@ -1,0 +1,9 @@
+# Core: return the latest-usage read model without an encoding callback
+
+Core `f274f531d8b9a5412cfb65a19e4f67d5b0c92201`; Dot reference `07d52b20a5645982a3c9f7fa83c04f20d24dfe38`. Patch SHA-256: `5f2f3a1490963184fcb8f9f47bf171d8ccd505c2da898d82b52e63f2b14c1f55`.
+
+The old selector accepted the full session usage snapshot and a generic callback solely because its response borrowed a temporary local slice. The pure selector now accepts just request rows and an optional model key; it returns a response that owns its one optional projected row while still borrowing the actual model. Callers can inspect or serialize it directly. The wire representation remains an empty/singleton array for an available snapshot, or top-level null for an absent snapshot. The existing asynchronous store-access callback remains: unlike the removed callback it scopes the real storage borrow.
+
+Validation: rustfmt (edition 2024); forward and reverse git apply checks. Offline, native Rust 1.95.0 before/after: 2/2 existing latest-usage tests on each side. Exhaustive test grid of 16,128 route calls: JSON response bytes and 7,168 query errors matched exactly (726,222-byte test trace SHA-256 `69fcd6d7ddb4372442421ec1f4f526c677757bb71117cf00d0b58d245f8d11b8`). Included absent, empty, unmatched and singleton responses, model filters, complete/incomplete/direct/auxiliary requests, ties, mixed finish order, unavailable token metrics, borrowed and owned snapshots. Existing pointer-equality assertions still prove no copy of model strings in the projection.
+
+Compiled the exact changed handler, projection and query parser with real contract row fields and serde_json. Inert infrastructure: synthetic snapshot provider, scalar test identifiers and in-memory response sink. No live HTTP, durable store, full workspace build or performance measurements. Store reads, guards and error ordering unchanged.
