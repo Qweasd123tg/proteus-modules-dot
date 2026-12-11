@@ -489,3 +489,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 - [#1391](ready/1391-core-history-scale-align-complete-pss-scans-with-traced-scopes.patch) требует #1378 и #1386. #1383 даёт дополнительные метки, но не обязателен для самого анализатора.
 - Для Extensions с #1316 используйте [вариант после #1316](diagnostics/w275-extensions-usage-fold-request-rows-after-1316.patch) вместо [#1392](ready/1392-extensions-usage-fold-request-rows-without-whole-json-tree.patch). [Полный отчёт W275](reports/w275.md).
+
+## Сочетания W276
+
+- [#1394](ready/1394-core-history-scale-receipt-display-head-before-restart.patch) проверен самостоятельно и на стеке #1355 → #1361 → #1367 → #1372 → #1378 → #1386 → #1391. [Проверки W276](reports/w276.md).
