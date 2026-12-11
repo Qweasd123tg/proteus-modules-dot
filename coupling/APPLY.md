@@ -493,3 +493,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W276
 
 - [#1394](ready/1394-core-history-scale-receipt-display-head-before-restart.patch) проверен самостоятельно и на стеке #1355 → #1361 → #1367 → #1372 → #1378 → #1386 → #1391. [Проверки W276](reports/w276.md).
+
+## Сочетания W277
+
+- [#1398](ready/1398-core-release-transcript-rows-before-usage-revision-check.patch) требует [#1314](ready/1314-core-filter-stale-history-page-before-copying-messages.patch). Остальные применяются самостоятельно на базах своих отчётов.
+- Desktop проверен на `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. [Проверки W277 и замеры дерева для нескольких чатов](reports/w277.md).
