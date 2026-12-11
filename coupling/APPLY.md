@@ -259,3 +259,10 @@
 - **#1186**: на Model через #1180, с #0882 или без него, использовать [вариант для серии](diagnostics/w239-shared-model-preview-selection-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W239](reports/w239.md).
+
+## Сочетания W240
+
+- **#1191**: на Files после #0996, #1020, #1026, #1055, #1097 и #1120 использовать [вариант для серии](diagnostics/w240-files-scope-expand-after-1120.patch).
+- **#1192**: на Model через #1186, с #0882 или без него, использовать [вариант для серии](diagnostics/w240-model-action-target-before-view-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W240](reports/w240.md).

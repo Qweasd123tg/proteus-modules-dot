@@ -1,0 +1,9 @@
+# Core: a single owner for editable add-on settings in two views
+
+Core base `f274f531d8b9a5412cfb65a19e4f67d5b0c92201`; Dot inventory `a25bc5e3e00bb4fd23b15f51a4b0d342387a2d45`. Standalone patch SHA-256: `381641d7d21d3bca9a04fd8a0825f34bf72994229431b3174fd477b069b2f641`.
+
+The add-ons page and general settings editor separately assembled the same editable wire object, duplicating knowledge that configured MCP servers come from the profile's tools section (not the similar live server-status list). The general builder now requests that object from the add-ons component. Each view still chooses its original profile; no shared cache, runtime lookup, snapshot switch, network request or mutation was added. The UI schema, serialization and cloning are unchanged. This removes a maintenance dependency, not a measured performance cost.
+
+Checked same-file ready inventory in Dot: the preexisting #0338, #0286, #0342, #0386 and #0674 changes are reflected or outside the new projection; #0978, #1007, #1118 touch other rules, #1154 changes the save side, and #1183 the model proposal. Patch applied forward and reverse against clean Core and with #1154 staged first.
+
+Native Rust 1.95.0 / Tokio: exact add-ons read method and config-builder field expression from both trees, real editable/wire/add-on structs and serde; inert assembly, runtime and catalog providers. 720 paired reads produced byte-identical JSON payloads (including deliberately different editor/applied generations, unavailable providers, empty/duplicate configured entries, cached runtime status differing from configuration, and reload errors). The independent fixture checked which generation supplied the editable data. Result stream SHA-256 `ef5001d409a3546193207f90a3989db287e688011165fcac02e071804e71e7b3`. No full Core, real HTTP/MCP servers, or GUI build; no upstream writes.
