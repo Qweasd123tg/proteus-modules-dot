@@ -380,3 +380,10 @@
 - **#1281**: на Model-серии до #1275, включая поправку W253 к #1252, с #0882 или без, использовать [вариант для серии](diagnostics/w255-model-fallback-effort-owner-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W255](reports/w255.md).
+
+## Сочетания W256
+
+- **#1286**: на Markdown-серии через #1263 использовать [вариант для серии](diagnostics/w256-markdown-reference-refresh-after-stack-through-1263.patch); [точный порядок](reports/w256-extensions-markdown-refresh-only-reference-dependent-prose.md).
+- **#1287**: на Model-серии через #1281 с поправкой W253 к #1252, с #0882 или без, использовать [вариант для серии](diagnostics/w256-model-legacy-route-owner-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W256](reports/w256.md).
