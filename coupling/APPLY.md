@@ -498,3 +498,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 - [#1398](ready/1398-core-release-transcript-rows-before-usage-revision-check.patch) требует [#1314](ready/1314-core-filter-stale-history-page-before-copying-messages.patch). Остальные применяются самостоятельно на базах своих отчётов.
 - Desktop проверен на `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. [Проверки W277 и замеры дерева для нескольких чатов](reports/w277.md).
+
+## Сочетания W278
+
+- [#1403](ready/1403-modules-release-compared-prefix-before-reading-appended-history.patch) проверен отдельно и после #1399. Скрипт #1406 применяется самостоятельно; для проверки упакованных v21 fixtures нужен #1372. Остальные патчи самостоятельны на ревизиях в отчётах. [Проверки W278](reports/w278.md).
