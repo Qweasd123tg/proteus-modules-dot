@@ -54,3 +54,5 @@
 - **#1017** для чистого Desktop или [вариант поверх сборочной серии](diagnostics/w211-source-checkout-after-1011.patch), где уже есть #0903, #1004 и #1011. Вариант сохраняет оба существующих импорта. [Отчёт #1017](reports/w211-desktop-share-pinned-source-checkout-path.md).
 - **#1020** для чистых Extensions или [вариант поверх серии Files](diagnostics/w211-files-truncation-after-0961.patch). [Порядок применения и проверки #1020](reports/w211-extensions-return-files-truncation-with-read-result.md).
 - **#1021 требует SDK из #0906**. Для чистой базы сначала #0906, затем основной #1021. Если уже применена полная сочетанная серия Mode, Context, Quota и TPS, используйте [вариант для серии](diagnostics/w211-lazy-preview-badge-after-series.patch) вместо основного. [Точный порядок и тесты #1021](reports/w211-extensions-use-sdk-lazy-preview-badge.md).
+
+Для проверки отладочных файлов **#1023** используется основной файл на чистом Desktop либо [вариант после #1017](diagnostics/w212-release-symbols-after-1017.patch) на проверенной сборочной серии W189–211. [Проверки реальных ELF и CLI](reports/w212-desktop-own-debug-file-validation-in-symbols.md).

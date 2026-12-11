@@ -1,0 +1,213 @@
+--- a/storage/session-storage/src/io.rs
++++ b/storage/session-storage/src/io.rs
+@@ -45,6 +45,40 @@
+ }
+ 
+ pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
++
++/// Refuse an oversized chunk before delegating; charge only bytes actually written.
++pub(crate) fn limited_writer<W: std::io::Write>(
++    out: W,
++    remaining: usize,
++    exceeded: &'static str,
++) -> impl std::io::Write {
++    struct Limited<W> {
++        out: W,
++        remaining: usize,
++        exceeded: &'static str,
++    }
++
++    impl<W: std::io::Write> std::io::Write for Limited<W> {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            if bytes.len() > self.remaining {
++                return Err(std::io::Error::other(self.exceeded));
++            }
++            let written = self.out.write(bytes)?;
++            self.remaining -= written;
++            Ok(written)
++        }
++
++        fn flush(&mut self) -> std::io::Result<()> {
++            self.out.flush()
++        }
++    }
++
++    Limited {
++        out,
++        remaining,
++        exceeded,
++    }
++}
+ 
+ pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
+     struct Counter(usize);
+--- a/storage/session-storage/src/display.rs
++++ b/storage/session-storage/src/display.rs
+@@ -688,20 +688,12 @@
+ }
+ 
+ pub(crate) fn state_fits(state: &StorageResumeState) -> bool {
+-    struct Limit(usize);
+-    impl Write for Limit {
+-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+-            if bytes.len() > self.0 {
+-                return Err(io::Error::other("display state exceeds byte budget"));
+-            }
+-            self.0 -= bytes.len();
+-            Ok(bytes.len())
+-        }
+-        fn flush(&mut self) -> io::Result<()> {
+-            Ok(())
+-        }
+-    }
+-    serde_json::to_writer(Limit(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES), state).is_ok()
++    let out = crate::io::limited_writer(
++        io::sink(),
++        SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
++        "display state exceeds byte budget",
++    );
++    serde_json::to_writer(out, state).is_ok()
+ }
+ 
+ #[cfg(test)]
+--- a/storage/session-storage/src/backend/sqlite/projection.rs
++++ b/storage/session-storage/src/backend/sqlite/projection.rs
+@@ -8,7 +8,6 @@
+ };
+ use rusqlite::OptionalExtension;
+ use sha2::{Digest, Sha256, digest::common::hazmat::SerializableState};
+-use std::io::{self, Write};
+ 
+ const FOLD_LIMIT: usize = 16 * 1024 * 1024;
+ const CHECKPOINT_INTERVAL: u64 = 128;
+@@ -220,24 +219,14 @@
+ }
+ 
+ fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
+-    struct Limit(Vec<u8>);
+-    impl Write for Limit {
+-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+-            if bytes.len() > FOLD_LIMIT - self.0.len() {
+-                return Err(io::Error::other(
+-                    "SQLite writer checkpoint exceeds its byte budget",
+-                ));
+-            }
+-            self.0.extend_from_slice(bytes);
+-            Ok(bytes.len())
+-        }
+-        fn flush(&mut self) -> io::Result<()> {
+-            Ok(())
+-        }
+-    }
+-    let mut bytes = Limit(Vec::new());
+-    match serde_json::to_writer(&mut bytes, fold) {
+-        Ok(()) => Ok(Some(bytes.0)),
++    let mut bytes = Vec::new();
++    let out = crate::io::limited_writer(
++        &mut bytes,
++        FOLD_LIMIT,
++        "SQLite writer checkpoint exceeds its byte budget",
++    );
++    match serde_json::to_writer(out, fold) {
++        Ok(()) => Ok(Some(bytes)),
+         Err(error) if error.is_io() => Ok(None),
+         Err(error) => Err(error.into()),
+     }
+--- a/storage/session-storage/src/service/suspended.rs
++++ b/storage/session-storage/src/service/suspended.rs
+@@ -3,7 +3,7 @@
+ use super::*;
+ use std::{
+     fs::File,
+-    io::{self, BufReader, BufWriter, Seek, Write},
++    io::{BufReader, BufWriter, Seek, Write},
+ };
+ 
+ const MAX_BYTES: usize = 16 * 1024 * 1024;
+@@ -99,10 +99,11 @@
+ impl StagedFold {
+     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
+         let mut file = tempfile::tempfile_in(dir).ok()?;
+-        let stream = LimitedWriter {
+-            out: &mut file,
+-            remaining: MAX_BYTES,
+-        };
++        let stream = crate::io::limited_writer(
++            &mut file,
++            MAX_BYTES,
++            "suspended writer exceeds its byte budget",
++        );
+         let mut stream = BufWriter::new(stream);
+         serde_json::to_writer(&mut stream, fold).ok()?;
+         stream.flush().ok()?;
+@@ -121,26 +122,6 @@
+             head,
+             file: self.0,
+         }
+-    }
+-}
+-
+-struct LimitedWriter<W> {
+-    out: W,
+-    remaining: usize,
+-}
+-
+-impl<W: Write> Write for LimitedWriter<W> {
+-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+-        if bytes.len() > self.remaining {
+-            return Err(io::Error::other("suspended writer exceeds its byte budget"));
+-        }
+-        let count = self.out.write(bytes)?;
+-        self.remaining -= count;
+-        Ok(count)
+-    }
+-
+-    fn flush(&mut self) -> io::Result<()> {
+-        self.out.flush()
+     }
+ }
+ 
+--- a/storage/session-storage/src/service/display_checkpoint.rs
++++ b/storage/session-storage/src/service/display_checkpoint.rs
+@@ -95,14 +95,18 @@
+     let mut hash = Digest::new(&SHA256);
+     hash.update(fingerprint.as_bytes());
+     let checksum = {
+-        let mut stream = CheckpointWriter {
++        let mut hashed = CheckpointWriter {
+             out: BufWriter::new(file.as_file_mut()),
+             hash,
+-            remaining: SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
+-        };
+-        serde_json::to_writer(&mut stream, &(session, state))?;
+-        stream.flush()?;
+-        stream.hash.finish()
++        };
++        let stream = crate::io::limited_writer(
++            &mut hashed,
++            SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
++            "display checkpoint exceeds byte budget",
++        );
++        serde_json::to_writer(stream, &(session, state))?;
++        hashed.flush()?;
++        hashed.hash.finish()
+     };
+     file.seek(SeekFrom::Start(FINGERPRINT_BYTES as u64))?;
+     file.write_all(checksum.as_ref())?;
+@@ -113,16 +117,11 @@
+ struct CheckpointWriter<W> {
+     out: W,
+     hash: Digest,
+-    remaining: usize,
+ }
+ 
+ impl<W: Write> Write for CheckpointWriter<W> {
+     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+-        if bytes.len() > self.remaining {
+-            return Err(io::Error::other("display checkpoint exceeds byte budget"));
+-        }
+         let written = self.out.write(bytes)?;
+-        self.remaining -= written;
+         self.hash.update(&bytes[..written]);
+         Ok(written)
+     }
