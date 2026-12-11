@@ -225,3 +225,11 @@
 - **#1163**: после одного #1068 или на Model через #1157, с #0882 или без него, использовать [вариант для серии](diagnostics/w235-model-selector-once-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W235](reports/w235.md).
+
+## Сочетания W236
+
+- **#1165**: для сборочной серии через #1159 использовать [вариант для серии](diagnostics/w236-vendor-cargo-package-after-1159.patch).
+- **#1168**: на Plan через #1138 (вариант после #1084) использовать [вариант для серии](diagnostics/w236-plan-cache-session-address-after-1138.patch).
+- **#1169**: на Model через #1163, с #0882 или без него, использовать [вариант для серии](diagnostics/w236-model-preview-boundary-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W236](reports/w236.md).

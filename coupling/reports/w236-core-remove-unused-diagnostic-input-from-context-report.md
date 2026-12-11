@@ -1,0 +1,7 @@
+### Core: remove the test-only caller diagnostics from context-map assembly
+
+Base: `Proteus-harness/Proteus-core@f274f531d8b9a5412cfb65a19e4f67d5b0c92201`. Dot checked at `862344b694c50682dec6954f85b9a9b17c5cdabd`. Standalone patch SHA-256: `7ab381f4bc033632e269de1f73faed0532be0083e9ba7a9cd4c7d73deb2ead8e`.
+
+A repository-wide search found exactly two production constructors of private ContextMapInput (current and stored sessions). Both always passed an empty diagnostics Vec. Only the test supplied extra warnings and exercised the alternate merge. The report now takes the actual telemetry diagnostics directly, retaining malformed-line, missing-log and missing-usage diagnostics and their ordering. The original cache test remains; it checks the real log diagnostics alongside the existing history/activity checks instead of injecting synthetic caller text. Public response fields are unchanged; no claims of eliminating a heap allocation (the empty Vec didn't allocate).
+
+Verification: native Rust 1.95.0, exact before/after production snapshot assembly and both production constructor expressions; inert telemetry reader, metadata/history DTOs. All 768 cases per variant matched expected complete output/error, read scope and immutable cache contents. Included empty, malformed, missing-log and multiple diagnostics, with and without usage, cache ownership, both input sources, activity changes and read errors. Forward/reverse git apply checks pass. No full Core, file I/O or HTTP run.
