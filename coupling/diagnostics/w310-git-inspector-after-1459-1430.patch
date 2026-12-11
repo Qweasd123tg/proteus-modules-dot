@@ -1,0 +1,373 @@
+diff --git a/packages/git/src/cache.rs b/packages/git/src/cache.rs
+--- a/packages/git/src/cache.rs
++++ b/packages/git/src/cache.rs
+@@ -20,6 +20,7 @@
+ #[derive(Debug, PartialEq, Eq)]
+ enum Kind {
+     Commit,
++    Summary,
+     Diff(String),
+ }
+ 
+@@ -115,6 +116,12 @@
+     fn default() -> Self {
+         Self::with_limits(ENTRIES, BYTES)
+     }
++}
++
++#[derive(Copy, Clone, PartialEq, Eq, Debug)]
++pub(crate) enum CommitView {
++    Full,
++    Inspector,
+ }
+ 
+ #[derive(Default)]
+@@ -298,8 +305,25 @@
+             .map(|entry| Arc::clone(&entry.value))
+     }
+ 
+-    pub(crate) fn commit(&mut self, hash: &str) -> Option<Arc<HistorySnapshot>> {
+-        self.get(hash, |kind| matches!(kind, Kind::Commit))
++    pub(crate) fn projected_commit(
++        &mut self,
++        hash: &str,
++    ) -> Option<(CommitView, Arc<HistorySnapshot>)> {
++        let entry = self.retention.access(|e| {
++            matches!(e.kind, Kind::Commit | Kind::Summary)
++                && e.aliases.iter().any(|alias| alias == hash)
++        })?;
++        let kind = if entry.kind == Kind::Commit {
++            CommitView::Full
++        } else {
++            CommitView::Inspector
++        };
++        Some((kind, Arc::clone(&entry.value)))
++    }
++
++    #[cfg(test)]
++    fn commit(&mut self, hash: &str) -> Option<Arc<HistorySnapshot>> {
++        self.projected_commit(hash).map(|(_, value)| value)
+     }
+ 
+     pub(crate) fn diff(&mut self, hash: &str, path: &str) -> Option<Arc<HistorySnapshot>> {
+@@ -315,7 +339,7 @@
+         }
+         let limit = self.retention.byte_limit;
+         let path = match kind {
+-            Kind::Commit => 0,
++            Kind::Commit | Kind::Summary => 0,
+             Kind::Diff(path) => path.len(),
+         };
+         let available = aliases
+@@ -369,20 +393,40 @@
+             },
+             bytes,
+             Some(|old, new| {
+-                old.kind == new.kind && new.aliases.iter().any(|alias| old.aliases.contains(alias))
++                (old.kind == new.kind
++                    || matches!(
++                        (&old.kind, &new.kind),
++                        (Kind::Summary, Kind::Commit) | (Kind::Commit, Kind::Summary)
++                    ))
++                    && new.aliases.iter().any(|alias| old.aliases.contains(alias))
+             }),
+         );
+         value
+     }
+ 
+     pub(crate) fn insert_commit(&mut self, requested: &str, value: Value) -> Arc<HistorySnapshot> {
++        self.insert_projected(requested, value, CommitView::Full)
++    }
++    pub(crate) fn insert_projected(
++        &mut self,
++        requested: &str,
++        value: Value,
++        view: CommitView,
++    ) -> Arc<HistorySnapshot> {
+         let mut aliases = Vec::new();
+         for hash in [value.str("hash"), value.str("short"), requested] {
+             if !hash.is_empty() && !aliases.iter().any(|alias| alias == hash) {
+                 aliases.push(hash.to_owned());
+             }
+         }
+-        self.insert(Kind::Commit, aliases, value)
++        self.insert(
++            match view {
++                CommitView::Full => Kind::Commit,
++                CommitView::Inspector => Kind::Summary,
++            },
++            aliases,
++            value,
++        )
+     }
+ 
+     pub(crate) fn insert_diff(
+@@ -397,7 +441,8 @@
+             .iter()
+             .map(|entry| &entry.entry)
+             .find(|entry| {
+-                entry.kind == Kind::Commit && entry.aliases.iter().any(|alias| alias == hash)
++                matches!(entry.kind, Kind::Commit | Kind::Summary)
++                    && entry.aliases.iter().any(|alias| alias == hash)
+             })
+             .map(|entry| entry.aliases.clone())
+             .unwrap_or_else(|| vec![hash.to_owned()]);
+@@ -409,6 +454,40 @@
+ mod tests {
+     use super::*;
+     use proteus_extension::json;
++
++    #[test]
++    fn validated_promotion_replaces_one_alias_record_and_respects_the_existing_lru() {
++        let mut cache = HistoryCache::with_limits(2, 256);
++        let record = |id: &str, short: &str| json!({"hash": id, "short": short});
++        let meta = record("aaaaaaa1", "aaaaaaa");
++        cache.insert_projected("aaaaaaa1", meta.clone(), CommitView::Inspector);
++        cache.insert_commit("bbbbbbb2", record("bbbbbbb2", "bbbbbbb"));
++        assert_eq!(
++            cache.projected_commit("aaaaaaa").unwrap().0,
++            CommitView::Inspector
++        );
++        let mut full = meta.clone();
++        full["patch"] = json!("x".repeat(512));
++        cache.insert_commit("aaaaaaa", full);
++        assert_eq!(
++            cache.projected_commit("aaaaaaa1").unwrap().0,
++            CommitView::Inspector
++        );
++        let mut empty = meta;
++        empty["patch"] = json!("");
++        cache.insert_commit("aaaaaaa", empty);
++        assert_eq!(cache.retention.entries.len(), 2);
++        assert_eq!(
++            cache.projected_commit("aaaaaaa1").unwrap().0,
++            CommitView::Full
++        );
++        cache.insert_commit("ccccccc3", record("ccccccc3", "ccccccc"));
++        assert!(cache.projected_commit("bbbbbbb").is_none());
++        assert_eq!(
++            cache.projected_commit("aaaaaaa").unwrap().0,
++            CommitView::Full
++        );
++    }
+ 
+     #[test]
+     fn exact_json_cost_and_escaping_govern_both_admission_paths() {
+diff --git a/packages/git/src/history.rs b/packages/git/src/history.rs
+--- a/packages/git/src/history.rs
++++ b/packages/git/src/history.rs
+@@ -9,6 +9,7 @@
+ use proteus_extension::{Host, Result, Value, ValueExt, json};
+ 
+ use crate::Git;
++use crate::cache::CommitView;
+ use crate::graph::{self, Segment};
+ use crate::history_data::{Log, LogEntry, RefKind};
+ use crate::model::Document;
+@@ -233,15 +234,57 @@
+         parent
+     }
+ 
+-    pub(crate) fn commit_details(
++    /// A full legacy reply also satisfies the graph; an inspector reply never
++    /// satisfies the document, even when the eventual patch really is empty.
++    pub fn commit_inspector_data(
+         &mut self,
+         host: &Host,
+         hash: &str,
+     ) -> Result<Arc<crate::cache::HistorySnapshot>> {
+-        if let Some(commit) = self.history_cache.commit(hash) {
++        if let Some((_, commit)) = self.history_cache.projected_commit(hash) {
+             return Ok(commit);
+         }
+-        let commit = host.deferred_api("/workspace/commit", &[("hash", hash)])?;
++        let mut reply = host.deferred_commit_inspector(hash)?;
++        let (view, value) = if let Some(summary) = reply.get_mut("commit_summary") {
++            let id = summary.str("hash");
++            if !matches!(id.len(), 40 | 64)
++                || !id.bytes().all(|b| b.is_ascii_hexdigit())
++                || !id
++                    .get(..hash.len())
++                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hash))
++                || summary.get("patch").is_some()
++                || summary.get("truncated").is_some()
++            {
++                proteus_extension::bail!("invalid Git commit inspector response");
++            }
++            (CommitView::Inspector, summary.take())
++        } else {
++            if reply.opt_str("patch").is_none() {
++                proteus_extension::bail!("missing Git commit patch");
++            }
++            (CommitView::Full, reply)
++        };
++        Ok(self.history_cache.insert_projected(hash, value, view))
++    }
++
++    pub fn commit_details(
++        &mut self,
++        host: &Host,
++        hash: &str,
++    ) -> Result<Arc<crate::cache::HistorySnapshot>> {
++        let cached = self.history_cache.projected_commit(hash);
++        if let Some((CommitView::Full, commit)) = &cached {
++            return Ok(Arc::clone(commit));
++        }
++        // Promote a summary by the complete OID inside this session's cache,
++        // never by a possibly reused short UI label.
++        let oid = cached.as_ref().map_or(hash, |(_, c)| c.fields.str("hash"));
++        let commit = host.deferred_api("/workspace/commit", &[("hash", oid)])?;
++        if cached.is_some()
++            && (commit.opt_str("hash") != Some(oid) || commit.opt_str("patch").is_none())
++        {
++            proteus_extension::bail!("Git commit changed while opening the diff");
++        }
+         Ok(self.history_cache.insert_commit(hash, commit))
+     }
+ 
+diff --git a/packages/git/src/details.rs b/packages/git/src/details.rs
+--- a/packages/git/src/details.rs
++++ b/packages/git/src/details.rs
+@@ -210,7 +210,7 @@
+         let Some(hash) = self.commit.clone() else {
+             return Ok(vec![fill(left)]);
+         };
+-        let right = match self.commit_details(host, &hash) {
++        let right = match self.commit_inspector_data(host, &hash) {
+             Ok(commit) => self.commit_inspector(&commit.fields),
+             Err(error) => fill(vec![
+                 bar(vec![
+diff --git a/sdk/src/host/api.rs b/sdk/src/host/api.rs
+--- a/sdk/src/host/api.rs
++++ b/sdk/src/host/api.rs
+@@ -37,6 +37,7 @@
+         query: &[(&str, &str)],
+         body: Option<Value>,
+         timeout: Option<Duration>,
++        inspector: bool,
+     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
+         let server = self
+             .server
+@@ -58,7 +59,7 @@
+                     .map(|(key, value)| (key.as_str(), value.as_str())),
+                 session.as_deref(),
+             );
+-            let text = Self::send_http(&agent, &server, &url, body, timeout)?;
++            let text = Self::send_http(&agent, &server, &url, body, timeout, inspector)?;
+             Ok(serde_json::from_str(&text)?)
+         })
+     }
+@@ -177,7 +178,7 @@
+         timeout: Option<Duration>,
+     ) -> Result<String> {
+         let url = request_url(&server.origin, path, query.iter().copied(), session);
+-        Self::send_http(agent, server, &url, body, timeout)
++        Self::send_http(agent, server, &url, body, timeout, false)
+     }
+ 
+     fn send_http(
+@@ -186,6 +187,7 @@
+         url: &str,
+         body: Option<Value>,
+         timeout: Option<Duration>,
++        inspector: bool,
+     ) -> Result<String> {
+         let authorization = format!("Bearer {}", server.token);
+         let timeout = Some(timeout.unwrap_or(Duration::from_secs(15)));
+@@ -200,13 +202,20 @@
+                 .header("Authorization", &authorization)
+                 .header("Content-Type", "application/json")
+                 .send(encoded)?,
+-            None => agent
+-                .get(url)
+-                .config()
+-                .timeout_global(timeout)
+-                .build()
+-                .header("Authorization", &authorization)
+-                .call()?,
++            None => {
++                let req = agent
++                    .get(url)
++                    .config()
++                    .timeout_global(timeout)
++                    .build()
++                    .header("Authorization", &authorization);
++                let req = if inspector {
++                    req.header("X-Proteus-Commit-View", "inspector-v1")
++                } else {
++                    req
++                };
++                req.call()?
++            }
+         };
+         let status = response.status().as_u16();
+         let text = response.body_mut().read_to_string()?;
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -119,6 +119,7 @@
+ 
+ #[derive(Hash, Eq, PartialEq)]
+ struct ReadKey {
++    inspector: bool,
+     session: Option<String>,
+     workspace: Option<String>,
+     path: String,
+@@ -213,9 +214,16 @@
+         updated
+     }
+ 
+-    fn read(&mut self, host: &Host, path: &str, query: &[(&str, &str)]) -> Result<Value> {
++    fn read(
++        &mut self,
++        host: &Host,
++        path: &str,
++        query: &[(&str, &str)],
++        inspector: bool,
++    ) -> Result<Value> {
+         let now = Instant::now();
+         let key = ReadKey {
++            inspector,
+             session: host.session.clone(),
+             workspace: host.workspace.clone(),
+             path: path.into(),
+@@ -259,7 +267,8 @@
+                     .is_some_and(|(deadline, _, _)| *deadline > now)
+         });
+         if self.requests.len() < MAX_READS
+-            && let Some(pending) = PendingHttp::start(host.prepare_http(path, query, None, None)?)?
++            && let Some(pending) =
++                PendingHttp::start(host.prepare_http(path, query, None, None, inspector)?)?
+         {
+             let wake = Wake::default();
+             subscribe(&wake);
+@@ -289,7 +298,19 @@
+         if !self.deferred_http {
+             return self.api(path, query);
+         }
+-        self.http_reads.borrow_mut().read(self, path, query)
++        self.http_reads.borrow_mut().read(self, path, query, false)
++    }
++
++    /// Ask the same scoped commit endpoint for inspector metadata. Older Core
++    /// versions reply with their usual full commit; either reply is explicit.
++    pub fn deferred_commit_inspector(&self, hash: &str) -> Result<Value> {
++        let path = "/workspace/commit";
++        let query = [("hash", hash)];
++        if self.deferred_http {
++            self.http_reads.borrow_mut().read(self, path, &query, true)
++        } else {
++            self.prepare_http(path, &query, None, None, true)?()
++        }
+     }
+ 
+     pub fn invalidate_http_reads(&self) {
+@@ -305,7 +326,7 @@
+         body: Value,
+         timeout: Duration,
+     ) -> Result<PendingHttp> {
+-        PendingHttp::start(self.prepare_http(path, &[], Some(body), Some(timeout))?)?
++        PendingHttp::start(self.prepare_http(path, &[], Some(body), Some(timeout), false)?)?
+             .ok_or_else(|| anyhow!("Слишком много запросов расширения. Повторите действие."))
+     }
+ }
