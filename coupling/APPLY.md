@@ -346,3 +346,10 @@
 - **#1252**: на Model-серии с вариантом #1246, с #0882 или без, использовать [вариант для серии](diagnostics/w250-model-selection-and-options-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W250](reports/w250.md).
+
+## Сочетания W251
+
+- **#1257**: на Quota-серии до #1197 включительно применяйте [вариант для стека](diagnostics/w251-quota-age-reply-after-stack-through-1197.patch) вместо основного. Порядок указан в [отчёте](reports/w251-extensions-quota-age-reply-from-receipt.md).
+- **#1258**: редактор модели относится к **Desktop**, не к расширению Model; основной патч применяется к чистой базе.
+
+[Проверки W251](reports/w251.md).
