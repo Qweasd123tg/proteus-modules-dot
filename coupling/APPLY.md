@@ -338,3 +338,11 @@
 - **#1246**: на Model через #1240, с #0882 или без него, использовать [вариант для серии](diagnostics/w249-model-preserve-peer-picker-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W249](reports/w249.md).
+
+## Сочетания W250
+
+- **#1248**: после #1023 использовать [вариант для упаковки](diagnostics/w250-build-after-1023.patch).
+- **#1251**: на Git-серии до #1227 включительно см. точный порядок в [отчёте патча](reports/w250-extension.md) и используйте [вариант для стека](diagnostics/w250-git-graph-selection-after-stack-through-1227.patch).
+- **#1252**: на Model-серии с вариантом #1246, с #0882 или без, использовать [вариант для серии](diagnostics/w250-model-selection-and-options-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W250](reports/w250.md).
