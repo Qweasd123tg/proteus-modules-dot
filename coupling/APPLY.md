@@ -476,3 +476,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W272
 
 - [#1380](ready/1380-modules-decode-canonical-history-without-retaining-raw-blocks.patch) проверен независимо и поверх #1351 → #1357 → #1363. [Проверки W272](reports/w272.md).
+
+## Сочетания W273
+
+- Три самостоятельных патча. [Числа реального A/B #1380](reports/w273-headless-codec-ab.md) и [результаты W273](reports/w273.md); лабораторные прототипы сериализации и наблюдение за квотой не входят в число патчей.
