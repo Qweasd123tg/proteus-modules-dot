@@ -387,3 +387,10 @@
 - **#1287**: на Model-серии через #1281 с поправкой W253 к #1252, с #0882 или без, использовать [вариант для серии](diagnostics/w256-model-legacy-route-owner-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W256](reports/w256.md).
+
+## Сочетания W257
+
+- **#1292 требует SDK из [#1215](ready/1215-extensions-plan-key-current-plan-to-mounted-entries.patch)**: на чистой базе сначала #1215, затем #1292. На Plan-серии через #1215 взять [вариант для серии](diagnostics/w257-plan-entry-digest-after-stack-through-1215.patch), а не основной. [Точная последовательность](reports/w257-extensions-plan-separate-entries-and-execution-keys.md).
+- **#1293**: на проверенной Model-серии через #1287, с #0882 или без, использовать [вариант для серии](diagnostics/w257-model-demo-step-style-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W257](reports/w257.md).
