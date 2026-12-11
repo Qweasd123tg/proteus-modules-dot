@@ -1,0 +1,17 @@
+# W324 Desktop: let the native rich-text parser borrow the pending source
+
+One source-only patch in the vendored native GPUI text component, no signature, scheduling, process, protocol, feature-flag or permission changes. Desktop `main` rechecked via `git ls-remote`: `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. Compared with Dot `c5743cf`. SHA-256 of `ready.patch`: `010a03d9c79dd3c311eeebad906ceeb3a5ec56df612a7bde568b08944c9ccc81`.
+
+**Reachable path.** The native Desktop maps declarative RichText through `fields.rs → prepare_rich_text → TextViewState::html / set_text`; this includes HTML supplied by a chat content renderer. GPUI already owns a queued `UpdateOptions.pending_text`. The native full-replacement branch copied the entire string into another temporary solely to call a parser taking `&str`. Both the small synchronous baseline (up to 4 KiB) and the background worker call the same `parse_content`. A large queued parse may outlive the frame that scheduled it. The patch is not a hidden-view scheduler and doesn't discard updates just because a tab isn't visible.
+
+**Before / after.** Full HTML, full Markdown, or appends without a last-block span now pass the existing update bytes directly. Appending to an actual existing span still joins the historical suffix with the delta, but reserves its exact combined length in one concatenation and ends its lifetime before a possible whole-document reference reparse. We did not elide either parse, mutate the queued input, change any offsets, clear the old rendered tree early, or skip link-reference or plugin handling. Worker baseline acknowledgments, stale revisions, invalidation and selection/copy rules are unchanged. No audit or workspace-wide policy change.
+
+**Local verification.** Rust leaf compiled directly from both pinned and candidate production `parse_content` functions. 1,200 cases compared each parser invocation byte-for-byte, old/new block lists (including frozen owners), absolute offsets, hook configuration, errors, and final source. Varied both formats, empty/nonempty tails, Unicode, spanless and spanning appends, references requiring a second call and first/second-call errors. Additionally, 24 cases with the actual pinned `markdown 1.0.0` GFM parser compared complete AST sequences for lists, tables, fences, links and Unicode. The rest of the GPUI parser adapter and HTML renderer in this isolated harness are recording stand-ins. Clean `git apply --check --whitespace=error`, rustfmt and Dot hunk/near-duplicate scan.
+
+| Measured phase | Before | After |
+| --- | ---: | ---: |
+| 1 MiB full replacement, controlled native leaf, additional peak live requested bytes | 2,097,216 B | 1,048,640 B |
+| 1 MiB existing Markdown span + 64 KiB delta, same leaf, additional peak | 5,308,464 B | 3,211,312 B |
+| 279,040-byte Markdown input with actual GFM AST construction, additional peak | 44,153,360 B | 43,874,320 B |
+
+In the actual parser experiment, the difference is exactly the input size, **0.63% of the paired phase peak**, not a halving of application memory. Across the same pair, total allocator-requested bytes fell 175,891,514 → 175,612,474. These are matched one-process synthetic phase sizes, not whole-tree PSS/RSS, steady state, UI FPS, or time to first token; no full GUI/Cargo build. Reproduce locally with `python3 proteus-rust/w324-desktop/verify.py`. No source repositories changed or published.
