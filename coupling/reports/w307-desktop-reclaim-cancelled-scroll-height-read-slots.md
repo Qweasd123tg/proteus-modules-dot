@@ -1,0 +1,11 @@
+# Rebound scroll views should not lose a geometry read to a canceled listener
+
+Desktop 9b15dcc52eb2b99ae7720e26ad57788f4e3c9469, patch SHA-256 0ac80e77099c60074108ee9c18de1f204bfb3329d88bb60ec2c69816ae6bbcb4.
+
+Changing a scroller's key or width drops its old height-load task and replaces the optional reader. Store::load previously counted the closed receiver until its queue entry reached the worker. With the 16 pending slots occupied, a replacement reader could get no slot even though another receiver was already gone; HeightCache::bind records its key before attempting the load, so an identical binding doesn't automatically retry. This affects optional height estimates, not chat contents.
+
+The bounded scalar queue now reclaims entries whose only receive side is already closed, only when admission would otherwise fail. The newest read enters at the back, live entries keep FIFO order and no independent readers or keys are combined. If all 16 readers are still active, admission is still refused. Snapshot permits (4), revision/layout validation, invalidation/shutdown and persistence stay untouched. A cancellation not yet visible at admission is still treated as live. Normal unsaturated admission does not scan.
+
+**Native controlled run:** 6/6 before, 7/7 after; complete exact Store plus its worker/disk codec from the pinned checkout, three selected unchanged tests and one additional patched product regression. Tests use typed native async_channel pairs, temporary scalar files, deterministic queue staging without a worker, then the real worker to load. Actual scroller rendering and drop scheduling in GPUI were not run. In a staged rebind scenario, after an old layout's receiver dropped, a fresh reader for the new key and a separate existing one both got their correct on-disk geometry (2/2 vs 1/2 before). 33 bounded admission/FIFO checks covered a canceled head/middle/tail, mixed/live/all canceled. Shutdown/disabled stayed closed; permits returned to zero. Git apply --check and formatting checked on exact pin.
+
+This removes spent reader entries and an avoidable cache miss. It does not reduce the queue's reserved capacity or establish an overall-RAM, startup-time or FPS improvement; no telemetry establishing how often actual users hit the bound. No backend protocol or document sharing was added.
