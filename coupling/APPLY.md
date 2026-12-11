@@ -202,3 +202,11 @@
 - **#1145**: для серии Model через #1139, с #0882 или без него, использовать [вариант для серии](diagnostics/w232-typed-model-popup-pages-after-series.patch) вместо основного файла.
 
 [Проверки W232](reports/w232.md).
+
+## Сочетания W233
+
+- **#1147**: на проверенной Build-серии через #1141 использовать [вариант для серии](diagnostics/w233-smoke-validated-version-after-1141.patch).
+- **#1150**: на Context после #0888, #1008 и #1073 (вариант для серии) использовать [вариант для серии](diagnostics/w233-context-estimate-provenance-after-1073.patch).
+- **#1151**: на Model через #1145, с #0882 или без него, использовать [вариант для серии](diagnostics/w233-model-missing-catalog-entry-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W233](reports/w233.md).
