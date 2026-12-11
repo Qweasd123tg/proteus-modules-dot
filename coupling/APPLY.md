@@ -372,3 +372,11 @@
 - **#1275**: на Model-серии до #1264, с #0882 или без, использовать [вариант для серии](diagnostics/w254-model-ignore-badge-actions-after-series.patch). Подходит с поправкой W253 к #1252 и без неё.
 
 Варианты заменяют основные файлы. [Проверки W254](reports/w254.md).
+
+## Сочетания W255
+
+- **#1277**: после #1230 использовать [вариант для Portable smoke](diagnostics/w255-build-log-tail-after-1230.patch).
+- **#1279**: после #1018 использовать [вариант для recall](diagnostics/w255-modules-recall-projection-after-1018.patch).
+- **#1281**: на Model-серии до #1275, включая поправку W253 к #1252, с #0882 или без, использовать [вариант для серии](diagnostics/w255-model-fallback-effort-owner-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W255](reports/w255.md).
