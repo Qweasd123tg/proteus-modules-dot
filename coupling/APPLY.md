@@ -217,3 +217,11 @@
 - **#1157**: на Model через #1151, с #0882 или без него, использовать [вариант для серии](diagnostics/w234-model-effort-stepper-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W234](reports/w234.md).
+
+## Сочетания W235
+
+- **#1159**: на сборочной серии через #1153 использовать [вариант для серии](diagnostics/w235-portable-empty-extension-source-after-1153.patch).
+- **#1160**: после #1136 использовать [вариант для серии](diagnostics/w235-toml-value-decoration-after-1136.patch).
+- **#1163**: после одного #1068 или на Model через #1157, с #0882 или без него, использовать [вариант для серии](diagnostics/w235-model-selector-once-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W235](reports/w235.md).
