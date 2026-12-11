@@ -453,3 +453,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W267
 
 - Desktop: [#1349](ready/1349-desktop-native-history-compare-workload-receipts.patch) требует [#1343](ready/1343-desktop-native-history-report-groups-at-whole-tree-memory-peak.patch), который добавляет анализатор. Остальные патчи W267 проверены самостоятельно на своих ревизиях; см. [отчёт W267](reports/w267.md).
+
+## Сочетания W268
+
+- [#1357](ready/1357-modules-decode-display-checkpoint-only-for-servable-stage.patch) проверен самостоятельно и после [#1351](ready/1351-modules-move-final-writer-history-into-display-checkpoint.patch).
+- [#1358](ready/1358-extensions-sdk-replace-entire-history-window-buffer.patch) проверен самостоятельно и после #1346 → #1352. [Проверки W268](reports/w268.md).

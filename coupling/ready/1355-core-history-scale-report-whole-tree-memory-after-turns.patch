@@ -1,0 +1,195 @@
+diff --git a/examples/performance/history-scale/README.md b/examples/performance/history-scale/README.md
+index 873d5e4..bef5718 100644
+--- a/examples/performance/history-scale/README.md
++++ b/examples/performance/history-scale/README.md
+@@ -339,3 +339,14 @@ SHA canonical файлов проверяется до/после чтения 
+ Output имеет права 0700: внутри остаются сама копия и приватный stderr,
+ поэтому его нельзя публиковать целиком. Убедитесь, что source spec и output
+ исключены из Git. Установленный Core этот стенд не заменяет.
++
++### Память сразу после завершения хода
++
++В строках «Дерево AgentControl после хода» общего `summarize.py` один
++завершённый раунд и период после освобождения владельца (`teardown`)
++рассматриваются отдельно. Для каждого повтора берётся **одна** выборка с
++наибольшим PSS всего дерева в этой фазе; память Core, модулей и контроллера
++показана из неё же. Не складывайте отдельные пики групп. При неполном охвате
++или отсутствии выборок этой фазы значение не показывается. Это headless-замер,
++а не пик Desktop и не точный момент записи хода; для сравнения используйте
++одинаковые корпус, число peers, раундов, компакцию и интервал опроса.
+diff --git a/examples/performance/history-scale/test_settled_memory.py b/examples/performance/history-scale/test_settled_memory.py
+new file mode 100644
+index 0000000..a33cde7
+--- /dev/null
++++ b/examples/performance/history-scale/test_settled_memory.py
+@@ -0,0 +1,69 @@
++"""Whole peer-tree peaks after a verified turn are attributed from one scan."""
++from contextlib import redirect_stdout
++import io
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import summarize
++
++
++class SettledMemoryTests(unittest.TestCase):
++    def sample(self, seq, parts, phase='round_settled_0', **extra):
++        return dict(type='sample', phase=phase, sequence=seq, pss_kib=sum(parts), memory_incomplete_pids=[],
++                    groups={name: dict(pss_kib=size, process_count=1) for name, size in
++                            zip(('backend', 'modules', 'controller'), parts)}) | extra
++
++    def test_first_tied_total_wins_and_moving_pages_are_never_added(self):
++        peaks = {}
++        for row in (self.sample(0, [120, 1, 1], 'round_start_0'),
++                    self.sample(1, [60, 10, 5]), self.sample(2, [10, 65, 5]),
++                    self.sample(3, [40, 35, 5]), self.sample(4, [0, 0, 5], 'teardown')):
++            summarize.observe_settled_peak(peaks, row)
++        self.assertEqual(peaks['round_settled_0']['sequence'], 2)
++        self.assertEqual(peaks['round_settled_0']['pss_kib'], 80)
++        self.assertEqual(peaks['round_settled_0']['groups'], dict(backend=10, modules=65, controller=5))
++        self.assertIsNone(peaks['round_settled_0']['pss_file_kib'])
++        self.assertEqual(peaks['teardown']['pss_kib'], 5)
++        self.assertNotIn('round_start_0', peaks)
++
++    def test_each_incomplete_or_mismatched_round_independently_suppresses_its_peak(self):
++        for change in ({'memory_incomplete_pids': [1]}, {'memory_incomplete_pids': None},
++                       {'pss_kib': 77}, {'groups': {}}):
++            for last in (False, True):
++                with self.subTest(change=change, last=last):
++                    peaks = {}
++                    valid = self.sample(0, [10, 10, 20])
++                    rows = [valid, valid | change]
++                    for row in (rows if last else reversed(rows)):
++                        summarize.observe_settled_peak(peaks, row)
++                    self.assertIsNone(peaks['round_settled_0'])
++                    summarize.observe_settled_peak(peaks, self.sample(5, [10, 10, 10], 'round_settled_1'))
++                    self.assertEqual(peaks['round_settled_1']['pss_kib'], 30)
++
++    def test_cli_keeps_comparison_sides_separate_and_reports_missing_window(self):
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            args = ['summarize.py', '--output', str(root/'comparison.md')]
++            for n, side in enumerate(('before', 'after')):
++                case = root/side
++                case.mkdir()
++                events = [dict(phase='round_settled', data={'round': 0}),
++                          dict(phase='round_settled', data={'round': 1})]
++                (case/'samples.jsonl').write_text(json.dumps(self.sample(
++                    10+n, [1024, 1024*(2-n), 1024], private_kib=1024, swap_pss_kib=128))+'\n')
++                report = case/'report.json'
++                report.write_text(json.dumps(dict(status='passed', mode='agent-control', runs=[
++                    dict(status='passed', repeat=0, path=str(case), peers=2,
++                         messages_per_session=10, measurement={'events': events})])))
++                args.extend([f'--active-{side}', str(report)])
++            with patch.object(sys, 'argv', args), redirect_stdout(io.StringIO()):
++                summarize.main()
++            report = (root/'comparison.md').read_text()
++            self.assertIn('| до | 0 | round_settled_0 | 10 | 4.00 | 1.00 | н/д |', report)
++            self.assertIn('| после | 0 | round_settled_0 | 11 | 3.00 | 1.00 | н/д |', report)
++            self.assertIn('round_settled_1: нет полной серии', report)
+diff --git a/examples/performance/summarize.py b/examples/performance/summarize.py
+index 5613f72..dff5543 100644
+--- a/examples/performance/summarize.py
++++ b/examples/performance/summarize.py
+@@ -53,6 +53,31 @@ def profile(report):
+     return command[command.index('--profile') + 1] if '--profile' in command else report.get('profile')
+ 
+ 
++def read_samples(path):
++    with path.open() as stream:
++        for line in stream:
++            yield json.loads(line)
++
++
++def observe_settled_peak(peaks, item):
++    phase = item.get('phase', '')
++    if item.get('type') != 'sample' or not (phase == 'teardown' or
++            (phase.startswith('round_settled_') and phase[len('round_settled_'):].isdigit())):
++        return
++    groups = item.get('groups', {})
++    if (item.get('memory_incomplete_pids') != [] or not number(item.get('pss_kib'))
++            or not groups or not all(number(v.get('pss_kib')) for v in groups.values())
++            or sum(v['pss_kib'] for v in groups.values()) != item['pss_kib']):
++        peaks[phase] = None  # A partial scan can conceal the largest peak.
++        return
++    if phase not in peaks or (peaks[phase] is not None and item['pss_kib'] > peaks[phase]['pss_kib']):
++        peaks[phase] = {key: item.get(key) for key in
++                        ('sequence', 'pss_kib', 'private_kib', 'pss_anon_kib', 'pss_file_kib',
++                         'pss_shmem_kib', 'swap_pss_kib')}
++        peaks[phase]['groups'] = {name: group['pss_kib'] for name, group in groups.items()
++                                  if group['pss_kib'] or group.get('process_count')}
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     for kind in ('native', 'idle', 'active', 'build'):
+@@ -64,7 +89,7 @@ def main():
+     if args.output.exists():
+         parser.error(f'output already exists: {args.output}')
+     memory, readiness, builds = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list)), {}
+-    failed, notices, sources = [], [], []
++    failed, notices, sources, settled = [], [], [], []
+     loaded = {}
+     for kind in ('native', 'idle', 'active', 'build'):
+         for side in ('before', 'after'):
+@@ -152,13 +177,28 @@ def main():
+                         memory_keys = ('rss_kib', 'pss_kib', 'swap_pss_kib', 'pss_swap_kib')
+                         sample_keys = memory_keys + ('interval_cpu_percent_one_core', 'interval_seconds')
+                         samples = []
+-                        for line in samples_path.read_text().splitlines():
+-                            item = json.loads(line)
++                        peaks = {}
++                        for item in read_samples(samples_path):
++                            observe_settled_peak(peaks, item)
+                             eligible = phase_intervals.observe(item)
+                             if item.get('type') == 'sample' and item.get('phase') == 'resident_idle':
+                                 sample = {key: item[key] for key in sample_keys if key in item}
+                                 sample['phase_interval_eligible'] = eligible
+                                 samples.append(sample)
++                        expected = [f"round_settled_{event['data']['round']}" for event in events
++                                    if event.get('phase') == 'round_settled' and 'round' in event.get('data', {})]
++                        if any(event.get('phase') == 'teardown' for event in events):
++                            expected.append('teardown')
++                        for phase in dict.fromkeys([*expected, *peaks]):
++                            peak = peaks.get(phase)
++                            if peak is None:
++                                notices.append(f'{samples_path}, {phase}: нет полной серии выборок памяти дерева.')
++                                continue
++                            groups = ', '.join(f'{name}: {size / 1024:.2f}' for name, size in peak['groups'].items())
++                            settled.append([scenario, label, row.get('repeat', 'н/д'), phase, peak['sequence'],
++                                            *[cell([peak[key]], 1024) for key in (
++                                                'pss_kib', 'private_kib', 'pss_anon_kib', 'pss_file_kib',
++                                                'pss_shmem_kib', 'swap_pss_kib')], groups])
+                         if samples:
+                             values = {key: statistics.median(item[key] for item in samples)
+                                       for key in memory_keys}
+@@ -172,6 +212,8 @@ def main():
+                                 notices.append(f'{samples_path}: full-tree idle CPU использует '
+                                                f'{len(intervals)}/{len(samples)} сэмплов с подтверждённым целым интервалом; '
+                                                'границы и legacy samples без interval-start provenance исключены, память сохранена.')
++                    elif events:
++                        notices.append(f'{samples_path}: сырые выборки не найдены, пик дерева после хода не показан.')
+                     for phase in ('parent_ready', 'all_models_entered', 'round_settled'):
+                         elapsed = [event.get('elapsed_ms') for event in events if event.get('phase') == phase]
+                         readiness[(scenario, phase + ' (первое событие), мс')][side].append(elapsed[0] if elapsed else None)
+@@ -202,6 +244,15 @@ def main():
+                     ('peak_rss', 1024), ('peak_pss_swap', 1024), ('cpu', 1))])
+     lines += table(['Сценарий', 'Версия', 'n', 'RSS MiB', 'PSS MiB', 'SwapPss MiB', 'PSS+Swap MiB',
+                     'Пик RSS MiB', 'Пик PSS+Swap MiB', 'CPU %'], memory_rows)
++    if settled:
++        lines += ['## Дерево AgentControl после хода', '',
++                  'Каждая строка — один повтор и одна выборка на наибольшем PSS дерева '
++                  'в наблюдаемой фазе после round_settled либо после drop владельца (teardown). '
++                  'Включён driver и все его потомки, не GUI. Фазы привязаны к моменту получения события. '
++                  'Это не пик внутри записи хода и не доказательство освобождения всех процессов. '
++                  'PSS по группам относится к той же выборке; private и составляющие PSS не складываются.', '']
++        lines += table(['Сценарий', 'Версия', 'Повтор', 'Фаза', 'Выборка', 'Пик PSS MiB', 'Private MiB',
++                        'PSS anon MiB', 'PSS file MiB', 'PSS shmem MiB', 'SwapPss MiB', 'PSS групп, MiB'], settled)
+     lines += ['## Готовность', '', 'Внутренние GUI milestones отсчитываются от запуска native. '
+               'window.create подтверждает создание окна; chat.transcript.render — выполнение рендера истории. '
+               'Внешнее наблюдение включает задержку polling. HTTP ready означает доступность всех запущенных peers.', '']
