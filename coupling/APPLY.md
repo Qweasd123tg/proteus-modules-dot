@@ -472,3 +472,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W271
 
 - Шесть патчей самостоятельны на указанных ревизиях. [#1372](ready/1372-core-history-scale-verify-shared-canonical-message-blocks.patch) проверен и с #1355 → #1361 → #1367. Для поддерживаемых цепочек SQLite и SDK см. [проверки W271](reports/w271.md).
+
+## Сочетания W272
+
+- [#1380](ready/1380-modules-decode-canonical-history-without-retaining-raw-blocks.patch) проверен независимо и поверх #1351 → #1357 → #1363. [Проверки W272](reports/w272.md).
