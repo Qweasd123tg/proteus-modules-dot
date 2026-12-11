@@ -266,3 +266,11 @@
 - **#1192**: на Model через #1186, с #0882 или без него, использовать [вариант для серии](diagnostics/w240-model-action-target-before-view-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W240](reports/w240.md).
+
+## Сочетания W241
+
+- **#1194**: для базы установщика с #0881 использовать [вариант после #0881](diagnostics/w241-launcher-exec-tryexec-after-0881.patch).
+- **#1197**: для Quota через #1115 использовать [вариант для серии](diagnostics/w241-quota-session-owner-after-1115.patch).
+- **#1198**: на Model через #1192, с #0882 или без него, использовать [вариант для серии](diagnostics/w241-model-pending-controls-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W241](reports/w241.md).
