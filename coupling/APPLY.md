@@ -79,3 +79,10 @@
 - **#1045**: на полной серии Model через W214 использовать [вариант для серии](diagnostics/w215-model-effort-fallback-after-series.patch).
 
 Все варианты заменяют основной файл. [Проверки W215](reports/w215.md).
+
+## Сочетания W216
+
+- **#1049**: на серии Plan после #0911 и #0977 использовать [вариант для серии](diagnostics/w216-plan-view-lifetime-after-0977.patch).
+- **#1050**: на серии Model через #1045, в том числе с #0882, использовать [вариант для серии](diagnostics/w216-effort-stepper-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W216](reports/w216.md).
