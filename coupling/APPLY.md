@@ -468,3 +468,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 - Core: [#1368](ready/1368-core-detach-only-child-prompt-and-cwd.patch) требует [#1362](ready/1362-core-release-detached-peer-recorder-after-session-bind.patch). [#1367](ready/1367-core-history-scale-fingerprint-measurement-sources.patch) проверен на чистой базе и после #1355 → #1361.
 - Extensions: если уже применён #1352, используйте [вариант после #1352](diagnostics/w270-extensions-git-share-worktree-status-after-1352.patch) **вместо** [#1370](ready/1370-extensions-git-share-immutable-worktree-status-between-sdk-and-view.patch). [Проверки W270](reports/w270.md).
+
+## Сочетания W271
+
+- Шесть патчей самостоятельны на указанных ревизиях. [#1372](ready/1372-core-history-scale-verify-shared-canonical-message-blocks.patch) проверен и с #1355 → #1361 → #1367. Для поддерживаемых цепочек SQLite и SDK см. [проверки W271](reports/w271.md).

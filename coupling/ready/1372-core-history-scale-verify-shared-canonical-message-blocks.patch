@@ -1,0 +1,164 @@
+diff --git a/examples/performance/history-scale/journal.py b/examples/performance/history-scale/journal.py
+index 8017758..e3dcc48 100644
+--- a/examples/performance/history-scale/journal.py
++++ b/examples/performance/history-scale/journal.py
+@@ -61,6 +61,61 @@ def read_blob(session, stored):
+     return json.loads(data)
+ 
+ 
++def compact_size(value):
++    # Synthetic fixture values use the same compact UTF-8 representation as the writer.
++    return len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
++
++
++def unpack_messages(session, kind, payload, expanded):
++    """Resolve the two packed locations used by the hook-free history-scale profile."""
++    limit = 64 * 1024 * 1024
++    if type(expanded) is not int or not 0 < expanded <= limit:
++        raise ValueError("invalid expanded canonical payload size")
++    if kind == "history_mutated":
++        parent = payload
++    elif kind == "model_request_recorded":
++        parent = payload["request"]
++    else:
++        raise ValueError(f"unsupported packed history-scale record: {kind}")
++    sequence = parent["messages"]
++    if not isinstance(sequence, dict) or sequence.keys() != {"head", "count", "json_bytes"}:
++        raise ValueError("invalid canonical message sequence descriptor")
++    key, remaining, size = sequence["head"], sequence["count"], sequence["json_bytes"]
++    if (type(size) is not int or not 0 < size <= limit
++            or type(remaining) is not int or not 16 <= remaining <= size // 2
++            or compact_size(payload) - compact_size(sequence) + size != expanded):
++        raise ValueError("canonical message sequence count/size mismatch")
++    groups, actual = [], 2  # brackets around the joined array
++    while remaining:
++        if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
++            raise ValueError("invalid canonical message node reference")
++        node_path = session / "blobs" / "shared" / (key + ".bin")
++        if not node_path.resolve().is_relative_to(session):
++            raise ValueError("invalid canonical message node path")
++        length = node_path.stat().st_size
++        if length > limit:
++            raise ValueError("invalid canonical message node size/path")
++        with node_path.open("rb") as stream:
++            raw = stream.read(length + 1)
++        if len(raw) != length or hashlib.sha256(raw).hexdigest() != key:
++            raise ValueError("canonical message node hash mismatch")
++        node = json.loads(raw)
++        if (not isinstance(node, dict) or node.keys() - {"previous", "messages"}
++                or not isinstance(node.get("messages"), list)
++                or len(node["messages"]) != (remaining - 1) % 16 + 1):
++            raise ValueError("invalid canonical message node shape/count")
++        group = node["messages"]
++        actual += compact_size(group) - 2 + bool(groups)
++        if actual > size:
++            raise ValueError("canonical message sequence exceeds declared bytes")
++        groups.append(group)
++        remaining -= len(group)
++        key = node.get("previous")
++    if key is not None or actual != size:
++        raise ValueError("canonical message sequence length/bytes mismatch")
++    parent["messages"] = [message for group in reversed(groups) for message in group]
++
++
+ def records(session):
+     session = Path(session).resolve()
+     previous = None
+@@ -80,6 +135,8 @@ def records(session):
+                 payload = read_blob(session, stored)
+             else:
+                 raise ValueError("unsupported canonical payload storage")
++            if record.get("message_sequence_bytes") is not None:
++                unpack_messages(session, record["kind"], payload, record["message_sequence_bytes"])
+             yield record, payload
+ 
+ 
+diff --git a/examples/performance/history-scale/test_shared_journal.py b/examples/performance/history-scale/test_shared_journal.py
+new file mode 100644
+index 0000000..1bbe1d0
+--- /dev/null
++++ b/examples/performance/history-scale/test_shared_journal.py
+@@ -0,0 +1,83 @@
++"""Independent content-addressed schema-21 fixtures; never open user storage."""
++import hashlib
++import json
++from pathlib import Path
++import tempfile
++import unittest
++
++from journal import records, seed_summary
++from test_harness import inline, message
++
++
++def encode(value):
++    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
++
++
++class SharedJournalTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name)
++        self.shared = self.root / "blobs/shared"
++        self.shared.mkdir(parents=True)
++        self.messages = [message(i) for i in range(33)]
++        self.payload = dict(mutation="append", compaction=None, messages=self.messages)
++        self.expanded = len(encode(self.payload))
++        self.journal = self.root / "journal.jsonl"
++        self.descriptor = self.pack(self.messages)
++
++    def pack(self, messages):
++        head = None
++        for start in range(0, len(messages), 16):
++            raw = encode(dict(previous=head, messages=messages[start:start+16]))
++            head = hashlib.sha256(raw).hexdigest()
++            (self.shared / (head + ".bin")).write_bytes(raw)
++        return dict(head=head, count=len(messages), json_bytes=len(encode(messages)))
++
++    def record(self, descriptor, expanded=None):
++        row = inline("history_mutated", dict(self.payload, messages=descriptor), 1)
++        row["message_sequence_bytes"] = self.expanded if expanded is None else expanded
++        self.journal.write_bytes(encode(row) + b"\n")
++
++    def test_inline_and_packed_give_identical_seed_and_packed_request(self):
++        self.journal.write_bytes(encode(inline("history_mutated", self.payload, 1)) + b"\n")
++        expected = seed_summary(self.root, 33, 1)
++        self.record(self.descriptor)
++        self.assertEqual(seed_summary(self.root, 33, 1), expected)
++        # The request is a blob containing a sequence descriptor, not an inline array.
++        body = dict(request=dict(messages=self.descriptor))
++        raw = encode(body)
++        sha = hashlib.sha256(raw).hexdigest()
++        relative = "blobs/" + sha + ".json"
++        (self.root / relative).write_bytes(raw)
++        request = inline("model_request_recorded", {}, 2)
++        request.update(message_sequence_bytes=len(encode(dict(request=dict(messages=self.messages)))),
++                       payload=dict(storage="blob", bytes=len(raw), sha256=sha, relative_path=relative))
++        with self.journal.open("ab") as output:
++            output.write(encode(request) + b"\n")
++        self.assertEqual(list(records(self.root))[1][1]["request"]["messages"], self.messages)
++
++    def test_damaged_shape_count_sizes_and_link_do_not_pass(self):
++        for desc, delta in ((dict(self.descriptor, count=32), 0),
++                            (dict(self.descriptor, count=True), 0),
++                            (dict(self.descriptor, json_bytes=self.descriptor["json_bytes"] + 1), 1),
++                            (dict(self.descriptor, extra=True), 0),
++                            (dict(self.descriptor, head="../" + "x" * 61), 0),
++                            (self.descriptor, 1)):
++            with self.subTest(descriptor=desc, delta=delta), self.assertRaises(ValueError):
++                self.record(desc, self.expanded + delta)
++                list(records(self.root))
++        raw = (self.shared / (self.descriptor["head"] + ".bin")).read_bytes()
++        for previous in (None, "f" * 64):
++            node = json.loads(raw)
++            node["previous"] = previous
++            content = encode(node)
++            head = hashlib.sha256(content).hexdigest()
++            (self.shared / (head + ".bin")).write_bytes(content)
++            self.record(dict(self.descriptor, head=head))
++            with self.subTest(previous=previous), self.assertRaises((ValueError, FileNotFoundError)):
++                list(records(self.root))
++        self.record(self.descriptor)
++        (self.shared / (self.descriptor["head"] + ".bin")).write_bytes(raw + b" ")
++        with self.assertRaisesRegex(ValueError, "hash mismatch"):
++            list(records(self.root))
