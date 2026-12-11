@@ -1,0 +1,16 @@
+# W213: one source for the Model menu and its availability
+
+Extensions 35aa975ae63bb1ff26965671550e1d261833e2eb, Dot e4399f15e5e3d989484dd2b63d9836aa7e0790a5. Internal to the Model package; no SDK, Core, permissions or protocol change.
+
+The popup built two independent inputs every time: a grouped route iterator and the old session select. A separate decision in the badge decided whether degraded catalog data still offered usable choices. A private ModelMenu now holds exactly one source: a nonempty admitted grouped iterator, or the legacy options. Both the warning and popup ask that same value whether a choice is available, and the popup consumes the same source. The legacy select is acquired only when needed. An entirely hidden or invalid catalog is not the same as a usable grouped menu. Availability of *choices* is also not the same as whether the badge is *visible*: an advertised empty select can keep the badge visible. That independent rule is unchanged, as are action admission and selection persistence.
+
+- Clean patch SHA256 2903e3dc4e01158ff56c32ad1984207a4a338d557f9f1a55f6da7acaff8906ec. Applies also to clean plus #1027 alone; does not require new SDK APIs.
+- Use after-series.patch SHA256 74cf866f93c382b22aa8a32abd7c99ff13fcc78ec00190bb18912db924c5e60d **instead** on the integrated Model series through #1009 and #1027. Same alternative applies with optionally integrated #0882. This variant accounts for #0883 narrowing the legacy picker, #0916 collecting warning rows, and #0985 changing the shape of an admitted grouped route. No upstream publication.
+
+## Checks
+
+Exact git forward/reverse applications on all three target trees, strict Rust 1.95 focused native unit and release-independent process builds: 30/30 before/after clean, 30/30 integrated, 31/31 integrated + #0882. Base HTTP-enabled SDK from original source tree 8e9ad2649c8f9bef2723f8e29ae465a22f727c46, rlib e0fda00c182b293944a9190a7978ad60f736812b682db2750a9d924ad86d7a85. Integrated fixtures used the #0906 SDK required by the already-published stack, rlib 1f8dbf25cb917a033298b6a15ac36fdef903dd65427b5508b9ce8f99983f7c61.
+
+Per A/B pair: 192 selection fixtures and 84 additional native fixtures driving clicks using the *emitted* action and value. Exactly 1262 output frames byte-equivalent, SHA256 fcb7c08ebdd75637affcf58d22995c2a57536015b2b1099273f161456ecf5ba7. Independent oracle found 30 grouped, 54 legacy and 108 unavailable menus; checked selected-route visibility, first route duplicates, ignored nonselect and duplicate selects, pending provider, active hidden row, partial/total degradation, badge display, reported selection and absence of unrelated effort writes. Older and latest protocol capabilities covered.
+
+An instrumented native SDK counted only select rows visited inside Host::setting("model") during one popup render, not every operation performed by the popup. Grouped catalog: 2→1 visits with no preceding selects; 130→65 with 64; 4098→2049 with 2048. Hidden-only unmatched catalog and older host retain two real Model-control lookups, 4098→4098 for the latter large fixture; no fallback regression. No GPU, GUI timing, external provider, whole-process memory or general speed claim.

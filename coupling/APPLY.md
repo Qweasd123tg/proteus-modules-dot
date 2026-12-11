@@ -56,3 +56,11 @@
 - **#1021 требует SDK из #0906**. Для чистой базы сначала #0906, затем основной #1021. Если уже применена полная сочетанная серия Mode, Context, Quota и TPS, используйте [вариант для серии](diagnostics/w211-lazy-preview-badge-after-series.patch) вместо основного. [Точный порядок и тесты #1021](reports/w211-extensions-use-sdk-lazy-preview-badge.md).
 
 Для проверки отладочных файлов **#1023** используется основной файл на чистом Desktop либо [вариант после #1017](diagnostics/w212-release-symbols-after-1017.patch) на проверенной сборочной серии W189–211. [Проверки реальных ELF и CLI](reports/w212-desktop-own-debug-file-validation-in-symbols.md).
+
+## Сочетания W213
+
+- **#1029** на чистом Desktop либо [вариант после сборочной серии W189–212](diagnostics/w213-extension-source-path-after-w212.patch).
+- **#1032** на чистых Extensions либо [вариант после #0930, #0966 и #1002](diagnostics/w213-markdown-prose-key-after-0966.patch).
+- **#1033** на чистых Extensions (также проверен после одиночного #1027) либо [вариант для полной серии Model до #1009 и #1027](diagnostics/w213-model-menu-source-after-series.patch), включая вариант серии с #0882.
+
+Каждый вариант заменяет основной файл, а не применяется поверх него. [Проверки W213](reports/w213.md).
