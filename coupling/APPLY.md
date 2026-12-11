@@ -306,3 +306,10 @@
 - **#1222**: на Model через #1216, с #0882 или без него, использовать [вариант для серии](diagnostics/w245-model-fallback-availability-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W245](reports/w245.md).
+
+## Сочетания W246
+
+- **#1227**: на Git через #1203 применять [вариант для серии](diagnostics/w246-git-branch-control-after-1203.patch).
+- **#1228**: на Model через #1222, с #0882 или без него, применять [вариант для серии](diagnostics/w246-model-declared-extra-id-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W246](reports/w246.md).
