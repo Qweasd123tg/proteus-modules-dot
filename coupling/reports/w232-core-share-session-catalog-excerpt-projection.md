@@ -1,0 +1,7 @@
+### Core: one borrowed display-row projection for chat excerpts
+
+Base: `Proteus-harness/Proteus-core@f274f531d8b9a5412cfb65a19e4f67d5b0c92201`; Dot inventory `a9f851f1dbaf434c7874a1d4eefa61e9c6bb2f57`. No prerequisite on this base. SHA-256: `c0a3f070d92fac98326cfe26fc398a654484cc12b65d549a96ec144b724b7e10`.
+
+Before, three AppServer paths each interpreted the wire role and selected its text for a catalogue excerpt: live rows, resident completed rows, and rebuilt archived rows. A private transcript-local borrowed iterator owns this interpretation now. Live virtual input still fits between live rows and background rows; storage revision checks and the shared TextPreview policy are untouched. No SDK/wire changes, additional allocations or public API.
+
+Native before/after (rustc 1.95.0, edition 2024): compiled exact production progress snapshot_len/summary_after, transcript summary finalization, revision fallback, TextPreview and Unicode trimming functions; DTOs, store, and rebuild stubbed. 5,670 live summaries + 28,350 archive/resident/progress combinations + 400 cache/revision outcomes (200 hits, 100 rebuilds, 100 errors) matched an independent expected result in **each** variant. Checked role case, whitespace, Unicode cutoff, row counts, skip saturation, virtual inputs, child row order and cache hit bypass. Forward and reverse git apply checks passed. Not a full Core, HTTP, persistence or GUI test; no claimed speed or RAM gain.
