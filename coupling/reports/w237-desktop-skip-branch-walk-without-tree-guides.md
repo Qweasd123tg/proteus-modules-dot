@@ -1,0 +1,7 @@
+# Desktop: disabled indent guides must not consult the tree cursor
+
+Desktop base `5ca9b96b2cd65e94bed5ccda3d6b9f12a5913448`; Dot inventory `729b47291acadb3c8df486a126f6dc135713087d`. Standalone and cleanly applicable on top of #0980. SHA-256: `81fd8760a2f5c06fda0fa63b057e725ad2ef67ca0501b5dbf6870de68bdfa6e9`.
+
+The extension tree renderer used the cursor to scan for the enclosing branch and its boundary on every render, even if its layout disabled indentation guides. The row drawing gate discarded the result. The guide lookup now returns before reading the cursor/rows in that mode. With guides enabled it uses the existing `children(rows, branch)` helper already used for fold boundaries instead of keeping a second copy of the same extent calculation. Cursor navigation, selection, folds, public schema and drawing styles are untouched.
+
+Rust 1.95 `python3 proteus-rust/w237-desktop/verify.py`: exact active-guide lookup, child-range logic and guide drawing closure before, after and after #0980, with inert rectangular painting. **4,320** complete guide-primitive traces matched including indentation, level highlighting, ghost rows, empty trees, out-of-range cursors and both guide modes. In an instrumented render lookup on a synthetic shape of **one parent and 50,000 children**, cursor on child 25,000: **75,000→0** depth comparisons with guides off; **75,000→75,000** with guides on. Counts cover this lookup only. No GPU/window, FPS, frame-time or memory claim. rustfmt, clean apply/whitespace/reverse checks passed.
