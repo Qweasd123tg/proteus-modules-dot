@@ -313,3 +313,12 @@
 - **#1228**: на Model через #1222, с #0882 или без него, применять [вариант для серии](diagnostics/w246-model-declared-extra-id-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W246](reports/w246.md).
+
+## Сочетания W247
+
+- **#1229**: основной файл требует #1022. На исходном Desktop без #1022 использовать [самостоятельный вариант](diagnostics/w247-child-chat-visibility-standalone.patch), который не включает #1022.
+- **#1230**: на сборочной серии через #1224 применять [вариант для серии](diagnostics/w247-smoke-ready-deadline-after-1224.patch).
+- **#1232**: после #1000 применять [вариант для серии](diagnostics/w247-environment-mode-after-1000.patch).
+- **#1234**: на Model через #1228, с #0882 или без него, применять [вариант для серии](diagnostics/w247-legacy-model-active-provider-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W247](reports/w247.md).
