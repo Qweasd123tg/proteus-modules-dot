@@ -1,0 +1,178 @@
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -250,6 +250,28 @@
+     json_response(StatusCode::OK, &Usage { latest_usage })
+ }
+ 
++// Distinct views share only the right to attempt a cold repair, never a result.
++enum DisplayLookup<T> {
++    Ready(T),
++    #[cfg(unix)]
++    Cold(SessionStore),
++}
++
++#[cfg(unix)]
++async fn repair_current_display<T: Send + 'static>(
++    store: SessionStore,
++    read: impl FnOnce(&SessionStore) -> Result<T> + Send + 'static,
++) -> std::result::Result<Result<T>, tokio::task::JoinError> {
++    let guard = store.lock_display_repair().await;
++    tokio::task::spawn_blocking(move || {
++        // A disconnected request can leave blocking work running. Keep ownership
++        // here. Each reader must recheck its own cache before attempting a rebuild.
++        let _guard = guard;
++        read(&store)
++    })
++    .await
++}
++
+ pub(super) async fn conversation_json(
+     state: &HttpAppState,
+     query: Option<&str>,
+@@ -264,15 +286,42 @@
+     }
+ 
+     let storage = state.storage_service()?;
+-    tokio::task::spawn_blocking(move || {
++    const TASK: &str = "cold conversation task failed";
++    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
+         let store = SessionStore::open(storage, session_dir)?;
+-        Ok(crate::app_server::conversation::project_view(
+-            store.session_id(),
+-            crate::app_server::read_model::current_conversation(&store)?,
+-        ))
+-    })
+-    .await
+-    .map_err(|error| anyhow!("cold conversation task failed: {error}"))?
++        #[cfg(unix)]
++        {
++            Ok(match store.fresh_read_conversation() {
++                Some(snapshot) => DisplayLookup::Ready(
++                    crate::app_server::conversation::project_view(store.session_id(), snapshot),
++                ),
++                None => DisplayLookup::Cold(store),
++            })
++        }
++        #[cfg(not(unix))]
++        {
++            Ok(DisplayLookup::Ready(
++                crate::app_server::conversation::project_view(
++                    store.session_id(),
++                    crate::app_server::read_model::current_conversation(&store)?,
++                ),
++            ))
++        }
++    })
++    .await
++    .map_err(|error| anyhow!("{TASK}: {error}"))??;
++    match lookup {
++        DisplayLookup::Ready(view) => Ok(view),
++        #[cfg(unix)]
++        DisplayLookup::Cold(store) => repair_current_display(store, |store| {
++            Ok(crate::app_server::conversation::project_view(
++                store.session_id(),
++                crate::app_server::read_model::current_conversation(store)?,
++            ))
++        })
++        .await
++        .map_err(|error| anyhow!("{TASK}: {error}"))?,
++    }
+ }
+ 
+ pub(super) async fn usage_response(
+@@ -444,15 +493,9 @@
+         .await?;
+     let [before, revision] = query_params(query, ["before", "revision"])?;
+     let before = before.map(|value| value.parse::<usize>()).transpose()?;
+-    enum Lookup {
+-        Ready(AppTranscriptPage),
+-        #[cfg(unix)]
+-        Cold(SessionStore),
+-    }
+-
+     let storage = state.storage_service()?;
+     let join_error = |error| anyhow!("history page task failed: {error}");
+-    let lookup = tokio::task::spawn_blocking(move || -> Result<Lookup> {
++    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
+         let store = SessionStore::open(storage, dir)?;
+         #[cfg(unix)]
+         {
+@@ -463,11 +506,11 @@
+                     before,
+                     Some(revision),
+                 )
+-                .map(Lookup::Ready);
++                .map(DisplayLookup::Ready);
+             }
+             Ok(match store.read_saved_transcript_page(before, None)? {
+-                Some(page) => Lookup::Ready(page),
+-                None => Lookup::Cold(store),
++                Some(page) => DisplayLookup::Ready(page),
++                None => DisplayLookup::Cold(store),
+             })
+         }
+         #[cfg(not(unix))]
+@@ -479,20 +522,13 @@
+     .await
+     .map_err(join_error)??;
+     match lookup {
+-        Lookup::Ready(page) => Ok(page),
++        DisplayLookup::Ready(page) => Ok(page),
+         #[cfg(unix)]
+-        Lookup::Cold(store) => {
+-            let guard = store.lock_page_repair().await;
+-            tokio::task::spawn_blocking(move || {
+-                // A disconnected request can leave blocking work running. Keep ownership
+-                // here. Re-read even on an uncontended gate: another repair might already
+-                // have finished since the first miss. Never use another request's result.
+-                let _guard = guard;
+-                crate::app_server::read_model::transcript_page(&store, before, None)
+-            })
+-            .await
+-            .map_err(join_error)?
+-        }
++        DisplayLookup::Cold(store) => repair_current_display(store, move |store| {
++            crate::app_server::read_model::transcript_page(store, before, None)
++        })
++        .await
++        .map_err(join_error)?,
+     }
+ }
+ 
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -66,9 +66,9 @@
+ pub(super) struct SessionHandles {
+     writer: Arc<tokio::sync::Mutex<RemoteWriter>>,
+     pub(super) publishing: std::sync::Mutex<Option<Arc<view::PublishingTranscript>>>,
+-    // No result lives here. Only competing cold HTTP page repairs use this lock.
++    // No result lives here. Only competing cold HTTP display repairs use this lock.
+     #[cfg(unix)]
+-    pub(super) page_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
++    pub(super) display_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
+ }
+ 
+ pub(super) fn shared_handles(
+@@ -98,7 +98,7 @@
+         ))),
+         publishing: Default::default(),
+         #[cfg(unix)]
+-        page_repair: Default::default(),
++        display_repair: Default::default(),
+     });
+     writers.insert(key, Arc::downgrade(&writer));
+     writer
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -432,9 +432,9 @@
+     }
+ 
+     #[cfg(unix)]
+-    pub(crate) async fn lock_page_repair(&self) -> tokio::sync::OwnedMutexGuard<()> {
++    pub(crate) async fn lock_display_repair(&self) -> tokio::sync::OwnedMutexGuard<()> {
+         self.handles
+-            .page_repair
++            .display_repair
+             .get_or_init(Default::default)
+             .clone()
+             .lock_owned()
