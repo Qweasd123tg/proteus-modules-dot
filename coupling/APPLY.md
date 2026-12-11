@@ -365,3 +365,10 @@
 - **Поправка к накопительной форме #1252**: после #1252 (с #1139) применять [уточнение поиска источника бейджа](diagnostics/w253-model-badge-after-1252-series.patch), можно до или после #1264; допустимы обе цепочки, с #0882 и без. На чистой базе и на standalone #1252 поправка не нужна. [Отдельный отчёт](reports/w253-model-1252-compatibility.md). Поправка не входит в счётчик.
 
 [Проверки W253](reports/w253.md).
+
+## Сочетания W254
+
+- **#1274**: на Git-серии через #1251 использовать [вариант для серии](diagnostics/w254-git-changes-own-selection-after-stack-through-1251.patch); точный порядок в [отчёте](reports/w254-extensions-git-own-change-selection-per-panel.md).
+- **#1275**: на Model-серии до #1264, с #0882 или без, использовать [вариант для серии](diagnostics/w254-model-ignore-badge-actions-after-series.patch). Подходит с поправкой W253 к #1252 и без неё.
+
+Варианты заменяют основные файлы. [Проверки W254](reports/w254.md).
