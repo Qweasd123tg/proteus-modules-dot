@@ -684,3 +684,10 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - На стеке #1459 → #1430 → [альтернативный #1495](diagnostics/w310-git-inspector-after-1459-1430.patch) вместо базового #1496 брать [альтернативный #1496](diagnostics/w311-git-file-only-after-1459-1430-1495.patch). 95 тестов Git; отдельно не считать.
 - #1497: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельно и после #1493 на применение.
 - [Замеры и совместимость](reports/w311.md): выгода при открытии одного файла, общий diff остаётся в All Files.
+
+## W312
+
+- #1498: Core Contracts `1f2dd17e279212ecd23acd61732758c390b496b8`, также применим к `8277b78dae7aa59ea5f94797fba973521fb0a6be`. Сам по себе не подключает хук. [Условный consumer Modules](diagnostics/w312-codex-hook-borrow-after-core-pin.patch) применять только после выхода Core SHA с этим API и согласованного repin шести зависимостей/lock; отдельно не считать.
+- #1499: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, самостоятельный runtime-патч со старым pin, не требует #1498.
+- #1500: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469` после #1490 проверен на применение. #1501: Extensions `71eb9807fb749508747f69b13ad947db4edf323d`, отдельно и после #1495 → #1496.
+- [Нативный отчёт](reports/w312.md); полный PSS Desktop не замерялся.
