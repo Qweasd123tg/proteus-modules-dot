@@ -463,3 +463,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 - [#1363](ready/1363-modules-consume-suspended-history-for-display-checkpoint.patch) требует [#1351](ready/1351-modules-move-final-writer-history-into-display-checkpoint.patch); стек `#1351 → #1357 → #1363` проверен.
 - [#1361](ready/1361-core-history-scale-report-memory-by-idle-age.patch) проверен на чистой базе и после #1355. [#1365](ready/1365-modules-pi-load-editor-tools-only-for-tool-slot.patch) проверен самостоятельно и после #1347. [Проверки W269](reports/w269.md).
+
+## Сочетания W270
+
+- Core: [#1368](ready/1368-core-detach-only-child-prompt-and-cwd.patch) требует [#1362](ready/1362-core-release-detached-peer-recorder-after-session-bind.patch). [#1367](ready/1367-core-history-scale-fingerprint-measurement-sources.patch) проверен на чистой базе и после #1355 → #1361.
+- Extensions: если уже применён #1352, используйте [вариант после #1352](diagnostics/w270-extensions-git-share-worktree-status-after-1352.patch) **вместо** [#1370](ready/1370-extensions-git-share-immutable-worktree-status-between-sdk-and-view.patch). [Проверки W270](reports/w270.md).
