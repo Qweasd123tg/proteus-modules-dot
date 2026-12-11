@@ -1,0 +1,133 @@
+diff --git a/model/model-pack/src/adapters/anthropic.rs b/model/model-pack/src/adapters/anthropic.rs
+index 1a96f8e27bd4f54a6ccc30470efc0d71c6192cb2..5cd0a09ce292bbc1621e7a6129a79bc4556f041e 100644
+--- a/model/model-pack/src/adapters/anthropic.rs
++++ b/model/model-pack/src/adapters/anthropic.rs
+@@ -4,3 +4,2 @@ use anyhow::{Result, anyhow};
+ use async_trait::async_trait;
+-use eventsource_stream::Eventsource;
+ use futures_util::{StreamExt, stream as futures_stream};
+@@ -239,3 +238,3 @@ impl AnthropicMessagesClient {
+         let mut state = AnthropicStreamState::new(status);
+-        let mut sse = response.bytes_stream().eventsource();
++        let mut sse = super::sse::events(response);
+         let events = async_stream::stream! {
+diff --git a/model/model-pack/src/adapters/openai.rs b/model/model-pack/src/adapters/openai.rs
+index 1e5f599537eb0faac2df18e3fffc6387fe8b741f..33e1fae74bb6d68efd0007e57692f09ba3ac8fc0 100644
+--- a/model/model-pack/src/adapters/openai.rs
++++ b/model/model-pack/src/adapters/openai.rs
+@@ -2,7 +2,6 @@ use std::sync::Arc;
+ 
+ use anyhow::Result;
+ use async_trait::async_trait;
+-use eventsource_stream::Eventsource;
+ use futures_util::stream as futures_stream;
+ use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
+ use serde_json::Value;
+@@ -345,7 +344,7 @@ impl OpenAiResponsesClient {
+         let idle_timeout = self.stream_idle_timeout;
+         // Only the optional replay needs the adapter after opening the stream.
+         let fallback = fallback_request.map(|request| (self.clone(), request));
+-        let mut sse = response.bytes_stream().eventsource();
++        let mut sse = super::sse::events(response);
+         let events = async_stream::stream! {
+             let mut state = OpenAiStreamState::for_compaction(compact);
+             let mut saw_terminal_event = false;
+diff --git a/model/model-pack/src/adapters/mod.rs b/model/model-pack/src/adapters/mod.rs
+index 1ea977430d69582388d3c13561e09a178ad517d5..cb105e5065a3eff89a680f34917a72dddede2e6b 100644
+--- a/model/model-pack/src/adapters/mod.rs
++++ b/model/model-pack/src/adapters/mod.rs
+@@ -5,6 +5,7 @@ mod context_render;
+ mod http_retry;
+ pub mod openai;
+ mod secrets;
++mod sse;
+ #[cfg(test)]
+ mod stream_fallback_tests;
+ #[cfg(test)]
+diff --git a/model/model-pack/src/adapters/sse.rs b/model/model-pack/src/adapters/sse.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcb72e8d05391c1d39d1d8f91180f9dc9dce85f6
+--- /dev/null
++++ b/model/model-pack/src/adapters/sse.rs
+@@ -0,0 +1,81 @@
++//! Keep the existing SSE decoder, but avoid its per-line copies of large unread tails.
++use eventsource_stream::{Event, EventStreamError, Eventsource};
++use futures_util::{Stream, StreamExt, stream};
++use std::task::{Poll, ready};
++
++pub(super) fn events(
++    response: reqwest::Response,
++) -> impl Stream<Item = Result<Event, EventStreamError<reqwest::Error>>> + Unpin {
++    let mut source = response.bytes_stream();
++    let mut pending = None;
++    let mut retained = 0;
++    stream::poll_fn(move |cx| {
++        let mut bytes = match pending.take() {
++            Some(bytes) => bytes,
++            None => match ready!(source.poll_next_unpin(cx)) {
++                Some(Ok(bytes)) => {
++                    retained = 0;
++                    bytes
++                }
++                other => return Poll::Ready(other),
++            },
++        };
++        let end = piece_len(&bytes);
++        if end == bytes.len() {
++            return Poll::Ready(Some(Ok(bytes)));
++        }
++        let piece = bytes.split_to(end);
++        // Detach the unread suffix before yielding. Repack as it shrinks so
++        // a slow reader cannot pin the transport allocation or a large prefix.
++        if retained == 0 || bytes.len() <= retained / 2 {
++            bytes = bytes.to_vec().into();
++            retained = bytes.len();
++        }
++        pending = Some(bytes);
++        Poll::Ready(Some(Ok(piece)))
++    })
++    .eventsource()
++}
++
++// Only split an already received batch after LF, never inside UTF-8 or CRLF.
++// These thresholds are not protocol limits: other chunks pass through intact.
++fn piece_len(bytes: &[u8]) -> usize {
++    const TARGET: usize = 1024;
++    const MAX_BATCH: usize = 512 * 1024;
++    if bytes.len() <= TARGET || bytes.len() > MAX_BATCH {
++        return bytes.len();
++    }
++    bytes[TARGET - 1..]
++        .iter()
++        .position(|&b| b == b'\n')
++        .map_or(bytes.len(), |i| TARGET + i)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use futures_util::StreamExt;
++    use std::time::Duration;
++
++    #[tokio::test]
++    async fn batched_events_keep_fields_and_do_not_complete_an_unfinished_tail() {
++        let row = "id: a\r\nretry: 123\r\nevent: update\r\ndata: α\r\ndata: 🦀\r\n\r\n";
++        let body = format!("{}data: final\n\ndata: unfinished", row.repeat(100));
++        assert!(piece_len(body.as_bytes()) < body.len());
++        let (url, server) =
++            crate::adapters::test_http::server(vec![(200, "text/event-stream", body)]).await;
++        let http = reqwest::Client::builder().no_proxy().build().unwrap();
++        let mut events = events(http.get(url).send().await.unwrap());
++        for _ in 0..100 {
++            let event = events.next().await.unwrap().unwrap();
++            assert_eq!(event.event, "update");
++            assert_eq!(event.data, "α\n🦀");
++            assert_eq!(event.retry, Some(Duration::from_millis(123)));
++        }
++        let last = events.next().await.unwrap().unwrap();
++        assert_eq!(last.id, "a");
++        assert_eq!(last.data, "final");
++        assert!(events.next().await.is_none());
++        assert_eq!(server.await.unwrap().len(), 1);
++    }
++}
