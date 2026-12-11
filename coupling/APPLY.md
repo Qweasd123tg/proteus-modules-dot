@@ -250,3 +250,12 @@
 - **#1180**: для Model через #1174 использовать [вариант для серии без #0882](diagnostics/w238-model-effort-selection-after-series.patch) либо [с #0882](diagnostics/w238-model-effort-selection-after-series-with-0882.patch).
 
 Варианты заменяют основные файлы. [Проверки W238](reports/w238.md).
+
+## Сочетания W239
+
+- **#1181**: основной файл требует #1111. На чистой базе вместо него использовать [составной вариант, уже содержащий #1111](diagnostics/w239-retained-tree-target-standalone-with-1111.patch), не накладывая #1111 отдельно. Деревья этих двух маршрутов совпали.
+- **#1183**: после #1118 использовать [вариант для серии](diagnostics/w239-owned-model-edit-after-1118.patch).
+- **#1185**: на Git через #1156 (вариант после #1126) использовать [вариант для серии](diagnostics/w239-git-pagination-after-1156.patch).
+- **#1186**: на Model через #1180, с #0882 или без него, использовать [вариант для серии](diagnostics/w239-shared-model-preview-selection-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W239](reports/w239.md).
