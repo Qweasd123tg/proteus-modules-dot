@@ -458,3 +458,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 - [#1357](ready/1357-modules-decode-display-checkpoint-only-for-servable-stage.patch) проверен самостоятельно и после [#1351](ready/1351-modules-move-final-writer-history-into-display-checkpoint.patch).
 - [#1358](ready/1358-extensions-sdk-replace-entire-history-window-buffer.patch) проверен самостоятельно и после #1346 → #1352. [Проверки W268](reports/w268.md).
+
+## Сочетания W269
+
+- [#1363](ready/1363-modules-consume-suspended-history-for-display-checkpoint.patch) требует [#1351](ready/1351-modules-move-final-writer-history-into-display-checkpoint.patch); стек `#1351 → #1357 → #1363` проверен.
+- [#1361](ready/1361-core-history-scale-report-memory-by-idle-age.patch) проверен на чистой базе и после #1355. [#1365](ready/1365-modules-pi-load-editor-tools-only-for-tool-slot.patch) проверен самостоятельно и после #1347. [Проверки W269](reports/w269.md).
