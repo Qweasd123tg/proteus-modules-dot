@@ -403,3 +403,11 @@
 - **#1299 только для накопленной Model-серии через #1293**. На чистые Extensions не ставить. Основной патч для серии без #0882; с #0882 брать [вариант для серии](diagnostics/w258-model-remove-stepper-forwarder-after-series-with-0882.patch). [Обе точные цепочки](reports/w258-extensions-model-remove-effort-stepper-forwarder-on-series.md).
 
 Варианты заменяют основные файлы. [Проверки W258](reports/w258.md).
+
+## Сочетания W259
+
+- **#1302**: после #1219 использовать [вариант для Core](diagnostics/w259-core-inline-model-path-after-1219.patch).
+- **#1304**: на Mermaid-серии после #0934 → #1103 использовать [вариант для серии](diagnostics/w259-mermaid-reply-channel-after-1103.patch).
+- **#1305**: на Model-серии через #1299, с #0882 или без, использовать [вариант для серии](diagnostics/w259-model-distinct-provider-headings-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W259](reports/w259.md).
