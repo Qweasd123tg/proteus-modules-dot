@@ -281,3 +281,11 @@
 - **#1204**: на Model через #1198, с #0882 или без него, использовать [вариант для серии](diagnostics/w242-model-read-only-fallback-after-series.patch) вместо основного файла.
 
 [Проверки W242](reports/w242.md).
+
+## Сочетания W243
+
+- **#1206**: на сборочной серии через #1176 использовать [вариант для серии](diagnostics/w243-vendor-relative-targets-after-1176.patch).
+- **#1209**: на Context через #1150 (вариант после #1073) использовать [вариант для серии](diagnostics/w243-context-compact-usage-after-1150.patch).
+- **#1210**: на Model через #1204, с #0882 или без него, использовать [вариант для серии](diagnostics/w243-legacy-picker-snapshot-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W243](reports/w243.md).
