@@ -411,3 +411,12 @@
 - **#1305**: на Model-серии через #1299, с #0882 или без, использовать [вариант для серии](diagnostics/w259-model-distinct-provider-headings-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W259](reports/w259.md).
+
+## Сочетания W260
+
+- **#1307**: после #0999 брать [вариант для сборки](diagnostics/w260-build-storage-candidates-after-0999.patch).
+- **#1308**: после #1160 брать [вариант для Core](diagnostics/w260-core-typed-mode-fields-after-1160.patch).
+- **#1310 требует [#1215](ready/1215-extensions-plan-key-current-plan-to-mounted-entries.patch)**. На Plan-серии через #1292 вместо основного применять [вариант для серии](diagnostics/w260-plan-current-positions-after-stack-through-1292.patch). [Точный порядок](reports/w260-extensions-plan-remember-current-draft-and-accepted-positions.md).
+- **#1311**: на Model-серии через #1305, с #0882 или без, использовать [вариант для серии](diagnostics/w260-model-reset-vanished-child-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W260](reports/w260.md).
