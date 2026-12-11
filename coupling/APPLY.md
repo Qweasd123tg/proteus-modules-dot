@@ -330,3 +330,11 @@
 - **#1240**: на Model через #1234, с #0882 или без него, использовать [вариант для серии](diagnostics/w248-effort-stepper-control-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W248](reports/w248.md).
+
+## Сочетания W249
+
+- **#1242**: на сборочной серии с #1129 использовать [вариант после #1129](diagnostics/w249-export-incomplete-profile-after-1129.patch).
+- **#1245**: на Files через #1221 использовать [вариант для серии](diagnostics/w249-files-preview-menu-after-1221.patch).
+- **#1246**: на Model через #1240, с #0882 или без него, использовать [вариант для серии](diagnostics/w249-model-preserve-peer-picker-after-series.patch).
+
+Варианты заменяют основные файлы. [Проверки W249](reports/w249.md).
