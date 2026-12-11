@@ -1,0 +1,9 @@
+# W221 Modules: let the workflow metadata writer see only metadata
+
+Modules baseline: `da7b5949fea15e1ce89d961e13f71bfa892040e7`. Patch SHA-256: `2f5e51a8694733d0c780ad65d55ef4ad6eb42df21386ee6fb4d1db5a7a5a79a4`.
+
+The host used two forwarding functions for the compaction threshold and tool-selection telemetry. Both accepted the entire mutable model request just to write one JSON field. Call the existing field writer directly with `&mut request.metadata`; remove both specialized wrappers and the request-type dependency from `metadata.rs`. Input/output shape, guards, ordering, integer type, telemetry ownership, and preservation/precedence of non-object previous metadata are unchanged. Existing three focused tests are retained (including the pointer/ownership assertions). No new extension point or public contract.
+
+**Evidence.** Offline, rustc 1.95.0, clean materializations of the same Modules revision on both sides; forward/reverse apply checks. Narrow native harness compiled the production mutation functions and host conditional block directly from source, plus the three existing tests. It used the cached contracts library for the real request; first confirmed that its entire `canonical_request.rs` is byte-identical to the Modules lock's Core `8277b78dae7aa59ea5f94797fba973521fb0a6be` (source SHA-256 `863975a08ba8eafeeb0aa48cdefc52a43bfe44385fd2e7cd48c85440fd7cdd93`). Compaction-report/option containers in this harness have only the fields read by this block.
+
+4/4 tests on each side. The differential test captured the complete serialized request for 840 combinations of old metadata, reported and fallback trigger, and telemetry, including 0 / u32::MAX, empty/false telemetry and colliding keys. Both streams SHA-256 `8921f5bcb4e4175009a5305c679fa12b9dc08ccc785b2a090e2f362ff3d76735`. Not a full workflow crate, process/UI/model launch, or a performance claim. Existing JSON wrapping/preservation behavior is intentional. No upstream writes.
