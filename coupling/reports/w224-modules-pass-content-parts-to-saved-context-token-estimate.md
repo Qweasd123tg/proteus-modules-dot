@@ -1,0 +1,9 @@
+# W224 Modules: size opaque parts without the model request
+
+Modules `da7b5949fea15e1ce89d961e13f71bfa892040e7`. Patch SHA-256 `9de2a1988947df100b066b11c0de148a1ae7ec29b3f88031412740a8484c1570`.
+
+OpenAI's local checkpoint token estimator was passed the entire estimation request, including the selected model, even though it reads only the canonical parts. Separate dispatch from arithmetic: the provider still checks support and validates the complete request (including duplicate part IDs); the estimator takes just a borrowed slice of parts. The sizing helper no longer depends on the request DTO or has access to the model selector. It still rejects non-opaque parts, ignores unsupported formats, and validates known checkpoint data; public APIs and output are unchanged. No copies added or removed; no performance claim.
+
+**Native evidence.** Offline rustc 1.95.0; forward/reverse patch checks. Compiled the production sizing code, its four existing synchronous unit tests, and the actual compaction validator. The harness uses the exact provider method body with only the support flag supplied directly; the linked contract request/validation/result definitions, canonical parts and constructors were compared byte-for-byte with the relevant sources at the locked Core revision 8277b78dae7aa59ea5f94797fba973521fb0a6be. The rest of the cached contracts crate is not asserted identical.
+
+5/5 native tests on each arm, with identical complete outputs/errors for 384 cases (two model IDs, both support values, canonical and unknown formats, empty/multiple/reordered/duplicate IDs, malformed data, plain text and token threshold boundaries). A/B stream SHA-256 aaa3a46bebc0fbce0cca4117113d82dfb5a4384f5efc2da30d09ed938ed419d0. Not a full model-pack build; async provider/network/GUI tests were not run. No upstream writes.
