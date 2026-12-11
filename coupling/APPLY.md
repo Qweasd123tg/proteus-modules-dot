@@ -484,3 +484,8 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## Сочетания W274
 
 - [#1387](ready/1387-core-contracts-release-proven-equivalent-raw-journal-origins.patch) лежит в контрактах Core: для влияния на JSONL требуется пересобрать сам воркер Modules с изменённой закреплённой ревизией контрактов. Базы проверены отдельно. [Проверки W274](reports/w274.md).
+
+## Сочетания W275
+
+- [#1391](ready/1391-core-history-scale-align-complete-pss-scans-with-traced-scopes.patch) требует #1378 и #1386. #1383 даёт дополнительные метки, но не обязателен для самого анализатора.
+- Для Extensions с #1316 используйте [вариант после #1316](diagnostics/w275-extensions-usage-fold-request-rows-after-1316.patch) вместо [#1392](ready/1392-extensions-usage-fold-request-rows-without-whole-json-tree.patch). [Полный отчёт W275](reports/w275.md).
