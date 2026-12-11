@@ -289,3 +289,11 @@
 - **#1210**: на Model через #1204, с #0882 или без него, использовать [вариант для серии](diagnostics/w243-legacy-picker-snapshot-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W243](reports/w243.md).
+
+## Сочетания W244
+
+- **#1212**: на сборочной серии через #1206 использовать [вариант для серии](diagnostics/w244-jsonl-record-boundaries-after-1206.patch).
+- **#1215**: на Plan и SDK через #1173 использовать [вариант для серии](diagnostics/w244-plan-current-entries-after-1173.patch).
+- **#1216**: на Model через #1210 использовать [вариант без #0882](diagnostics/w244-model-effort-caption-after-series.patch) или [вариант с #0882](diagnostics/w244-model-effort-caption-after-series-with-0882.patch).
+
+Варианты заменяют основные файлы. [Проверки W244](reports/w244.md).
