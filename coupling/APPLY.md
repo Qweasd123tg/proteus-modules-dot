@@ -48,3 +48,9 @@
 
 - Для Modules `da7b5949` поверх #0919 использовать [вариант #1000](diagnostics/w208-context-task-after-0919.patch) вместо основного патча. [Проверки построителей контекста](reports/w208-modules-narrow-context-builder-input-to-task.md).
 - Для Extensions `35aa975a` поверх #0931 использовать [вариант #1003](diagnostics/w208-mode-selector-after-0931.patch), а не основной #1003. Допустимые значения по-прежнему проверяет объявленный контрол. [Проверки селектора Mode](reports/w208-extensions-own-mode-action-description.md).
+
+## Сочетания W211
+
+- **#1017** для чистого Desktop или [вариант поверх сборочной серии](diagnostics/w211-source-checkout-after-1011.patch), где уже есть #0903, #1004 и #1011. Вариант сохраняет оба существующих импорта. [Отчёт #1017](reports/w211-desktop-share-pinned-source-checkout-path.md).
+- **#1020** для чистых Extensions или [вариант поверх серии Files](diagnostics/w211-files-truncation-after-0961.patch). [Порядок применения и проверки #1020](reports/w211-extensions-return-files-truncation-with-read-result.md).
+- **#1021 требует SDK из #0906**. Для чистой базы сначала #0906, затем основной #1021. Если уже применена полная сочетанная серия Mode, Context, Quota и TPS, используйте [вариант для серии](diagnostics/w211-lazy-preview-badge-after-series.patch) вместо основного. [Точный порядок и тесты #1021](reports/w211-extensions-use-sdk-lazy-preview-badge.md).
