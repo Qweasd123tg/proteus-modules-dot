@@ -394,3 +394,12 @@
 - **#1293**: на проверенной Model-серии через #1287, с #0882 или без, использовать [вариант для серии](diagnostics/w257-model-demo-step-style-after-series.patch).
 
 Варианты заменяют основные файлы. [Проверки W257](reports/w257.md).
+
+## Сочетания W258
+
+- **#1294**: после #1016 брать [вариант для каталога](diagnostics/w258-desktop-readme-owns-subscription-after-1016.patch).
+- **#1296**: после #1290 брать [вариант для Core](diagnostics/w258-core-profile-path-after-1290.patch).
+- **#1298**: на Files-серии через #1245 брать [вариант для серии](diagnostics/w258-files-preview-selection-after-stack-through-1245.patch); точный порядок в [отчёте](reports/w258-extensions-files-preview-own-selection-by-row.md).
+- **#1299 только для накопленной Model-серии через #1293**. На чистые Extensions не ставить. Основной патч для серии без #0882; с #0882 брать [вариант для серии](diagnostics/w258-model-remove-stepper-forwarder-after-series-with-0882.patch). [Обе точные цепочки](reports/w258-extensions-model-remove-effort-stepper-forwarder-on-series.md).
+
+Варианты заменяют основные файлы. [Проверки W258](reports/w258.md).
