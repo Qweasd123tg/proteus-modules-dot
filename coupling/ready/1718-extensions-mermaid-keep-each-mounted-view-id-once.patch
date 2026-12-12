@@ -1,0 +1,167 @@
+diff --git a/packages/mermaid-render/src/cache.rs b/packages/mermaid-render/src/cache.rs
+--- a/packages/mermaid-render/src/cache.rs
++++ b/packages/mermaid-render/src/cache.rs
+@@ -34,6 +34,9 @@
+ #[derive(Default)]
+ pub(super) struct Cache {
+     entries: VecDeque<Entry>,
++    // Each mounted view lives either on one entry or here. Eviction drops
++    // the SVG, not the mount: it still counts for the worker's lifetime.
++    uncached: HashSet<String>,
+ }
+ 
+ impl Cache {
+@@ -61,33 +64,36 @@
+     pub fn insert(&mut self, key: String, view: &str, root: Arc<Value>) {
+         self.closed(view);
+         let mut counter = ByteCounter(key.len());
+-        if serde_json::to_writer(&mut counter, root.as_ref()).is_err() {
++        if serde_json::to_writer(&mut counter, root.as_ref()).is_err() || counter.0 > MAX_BYTES {
++            self.uncached.insert(view.to_owned());
+             return;
+         }
+         let bytes = counter.0;
+-        if bytes > MAX_BYTES {
+-            return;
+-        }
+         self.entries.push_back(Entry {
+             key,
+             root,
+             owners: HashSet::from([view.to_owned()]),
+             bytes,
+         });
+-        while self.entries.len() > MAX_ENTRIES {
+-            self.entries.pop_front();
+-        }
+         let mut retained_bytes = self.entries.iter().map(|entry| entry.bytes).sum::<usize>();
+-        while retained_bytes > MAX_BYTES {
++        while self.entries.len() > MAX_ENTRIES || retained_bytes > MAX_BYTES {
+             let evicted = self
+                 .entries
+                 .pop_front()
+                 .expect("over-budget cache is nonempty");
+             retained_bytes -= evicted.bytes;
+-        }
++            self.uncached.extend(evicted.owners);
++        }
++    }
++
++    pub fn has_views(&self) -> bool {
++        !self.entries.is_empty() || !self.uncached.is_empty()
+     }
+ 
+     pub fn closed(&mut self, view: &str) {
++        if self.uncached.remove(view) {
++            return;
++        }
+         self.entries.retain_mut(|entry| {
+             entry.owners.remove(view);
+             !entry.owners.is_empty()
+@@ -172,6 +178,9 @@
+         assert_eq!(cache.entries[0].owners, HashSet::from(["second".into()]));
+         cache.closed("second");
+         assert!(cache.entries.is_empty());
++        assert!(cache.has_views(), "oversized root is still mounted");
++        cache.closed("first");
++        assert!(!cache.has_views());
+     }
+ 
+     #[test]
+diff --git a/packages/mermaid-render/src/main.rs b/packages/mermaid-render/src/main.rs
+--- a/packages/mermaid-render/src/main.rs
++++ b/packages/mermaid-render/src/main.rs
+@@ -3,7 +3,6 @@
+ mod worker;
+ 
+ use std::cell::RefCell;
+-use std::collections::HashSet;
+ use std::path::Path;
+ use std::rc::{Rc, Weak};
+ use std::sync::Arc;
+@@ -40,7 +39,6 @@
+ #[derive(Default)]
+ struct Pool {
+     worker: Option<(worker::Worker, Instant)>,
+-    views: HashSet<String>,
+     cache: cache::Cache,
+ }
+ 
+@@ -82,9 +80,6 @@
+                 return Err(error);
+             }
+         };
+-        if !self.views.contains(view) {
+-            self.views.insert(view.to_owned());
+-        }
+         host.show_shared_root(view, root);
+         Ok(())
+     }
+@@ -143,9 +138,8 @@
+     }
+ 
+     fn closed(&mut self, view: &str) {
+-        self.views.remove(view);
+         self.cache.closed(view);
+-        if self.views.is_empty() {
++        if !self.cache.has_views() {
+             self.worker.take(); // Drop kills and waits; no orphan renderer remains.
+             self.cache = cache::Cache::default();
+         }
+@@ -186,7 +180,6 @@
+         let root = Arc::new(serde_json::json!({"type":"svg","source":"<svg/>"}));
+         {
+             let mut pool = extension.shared.borrow_mut();
+-            pool.views.insert("visible".into());
+             pool.cache
+                 .insert("request".into(), "visible", Arc::clone(&root));
+             pool.worker = Some((
+@@ -199,7 +192,7 @@
+         extension.shared.borrow_mut().worker.as_mut().unwrap().1 = Instant::now() - WORKER_IDLE;
+         assert!(extension.poll().is_none());
+         let mut pool = extension.shared.borrow_mut();
+-        assert!(pool.worker.is_none() && pool.views.contains("visible"));
++        assert!(pool.worker.is_none() && pool.cache.has_views());
+         assert!(Arc::ptr_eq(
+             &pool.cache.get("request", "visible").unwrap(),
+             &root
+diff --git a/packages/mermaid-render/tests/wire.rs b/packages/mermaid-render/tests/wire.rs
+--- a/packages/mermaid-render/tests/wire.rs
++++ b/packages/mermaid-render/tests/wire.rs
+@@ -322,3 +322,37 @@
+     wait_until(|| !exists(worker));
+     assert_eq!(harness.trace.started(), starts);
+ }
++
++#[test]
++fn eviction_keeps_mounts_alive_until_their_last_close() {
++    let mut h = Harness::new();
++    let session = "/synthetic/session";
++    h.context("ctx", session);
++    let draw = |h: &mut Harness, view: &str, label: usize| {
++        let value = h.render(
++            "ctx",
++            session,
++            view,
++            &format!("flowchart LR\n A[Item {label}]-->B"),
++        );
++        assert_eq!(value["type"], "view", "{value}");
++    };
++    draw(&mut h, "left", 0);
++    draw(&mut h, "right", 0);
++    for i in 1..=8 {
++        draw(&mut h, &format!("v{i}"), i);
++    }
++    let pids = h.trace.started();
++    assert_eq!(pids.len(), 1);
++    for i in 1..=8 {
++        h.send(json!({"type":"close","view":format!("v{i}")}));
++    }
++    // Only mounts of the evicted root are left. Rebind one, then close it.
++    draw(&mut h, "left", 9);
++    h.send(json!({"type":"close","view":"left"}));
++    draw(&mut h, "right", 10);
++    assert_eq!(h.trace.started(), pids);
++    h.send(json!({"type":"close","view":"right"}));
++    wait_until(|| !exists(pids[0]));
++    h.finish();
++}

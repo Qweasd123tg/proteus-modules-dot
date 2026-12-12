@@ -1,0 +1,240 @@
+diff --git a/storage/session-storage/src/codec/message_sequences.rs b/storage/session-storage/src/codec/message_sequences.rs
+--- a/storage/session-storage/src/codec/message_sequences.rs
++++ b/storage/session-storage/src/codec/message_sequences.rs
+@@ -5,6 +5,7 @@
+ };
+ use anyhow::{Context, Result, ensure};
+ use hashlink::LinkedHashMap;
++use proteus_contracts::model_standard::CanonicalMessage;
+ use proteus_contracts::storage::journal::{
+     JournalEntry, JournalKind, JournalReadRecord, JournalRecordHeader, SharedJournalBlock,
+     SharedJournalSequence,
+@@ -243,20 +244,33 @@
+             // no other record can reuse nodes from this one-shot chain walk.
+             let count = sequence.count;
+             let mut messages = Vec::new();
+-            visit_reverse::<false>(session, sequence, cache, |block| {
++            visit_reverse(session, sequence, read_page, |block| {
+                 // On the last growth, avoid reserving beyond the declared total.
+                 // Never let an unverified count trigger or increase a reservation.
+                 let cap = messages.capacity();
+-                if cap - messages.len() < block.messages().len() && count < cap.saturating_mul(2) {
++                if cap - messages.len() < block.len() && count < cap.saturating_mul(2) {
+                     messages.reserve_exact(count - messages.len());
+                 }
+-                messages.extend(block.messages().iter().rev().cloned());
++                messages.extend(block.into_iter().rev());
+             })?;
+             messages.reverse();
+             plain_messages = Some(messages);
+         } else {
+             let mut groups = Vec::new();
+-            visit_reverse::<true>(session, sequence, cache, |block| groups.push(block))?;
++            visit_reverse(
++                session,
++                sequence,
++                |path, cursor| {
++                    let (value, has_previous) = cache.read(path, cursor)?;
++                    Ok(Group {
++                        count: value.messages().len(),
++                        json_bytes: value.json_bytes(),
++                        value,
++                        has_previous,
++                    })
++                },
++                |block| groups.push(block),
++            )?;
+             groups.reverse();
+             sequences.insert(location, SharedJournalSequence::new(groups));
+         }
+@@ -280,11 +294,20 @@
+     )?)
+ }
+ 
+-fn visit_reverse<const KEEP_NODES: bool>(
++// Both readers authenticate the same linked nodes and use identical chain
++// checks. Only replay and hook pools need immutable shared origins.
++struct Group<T> {
++    value: T,
++    count: usize,
++    json_bytes: usize,
++    has_previous: bool,
++}
++
++fn visit_reverse<T>(
+     session: &Path,
+     sequence: Sequence,
+-    cache: &mut NodeCache,
+-    mut visit: impl FnMut(SharedJournalBlock),
++    mut read: impl FnMut(&Path, &mut String) -> Result<Group<T>>,
++    mut visit: impl FnMut(T),
+ ) -> Result<()> {
+     ensure!(
+         sequence.count >= GROUP_SIZE && sequence.count <= sequence.json_bytes / 2,
+@@ -300,23 +323,23 @@
+             "shared journal message prefix has too many nodes"
+         );
+         push_node_file(&mut path, &next)?;
+-        let (messages, has_previous) = cache.read::<KEEP_NODES>(&path, &mut next)?;
++        let group = read(&path, &mut next)?;
+         path.pop();
+         let count = (remaining - 1) % GROUP_SIZE + 1;
+         ensure!(
+-            messages.messages().len() == count,
++            group.count == count,
+             "shared journal node has an invalid message count"
+         );
+         total_bytes = total_bytes
+-            .checked_add(messages.json_bytes() - 2 + usize::from(remaining != sequence.count))
++            .checked_add(group.json_bytes - 2 + usize::from(remaining != sequence.count))
+             .context("shared journal message size overflow")?;
+         ensure!(
+             total_bytes <= sequence.json_bytes,
+             "shared journal messages expanded beyond their size"
+         );
+-        visit(messages);
++        visit(group.value);
+         remaining -= count;
+-        if !has_previous {
++        if !group.has_previous {
+             break;
+         }
+     }
+@@ -337,12 +360,65 @@
+     true
+ }
+ 
++fn follow_owned(cursor: &mut String, previous: Option<String>) -> bool {
++    let Some(previous) = previous else {
++        return false;
++    };
++    *cursor = previous;
++    true
++}
++
++// The second stat is fallible even for one-shot reads that discard the stamp.
++fn cache_stamp(
++    path: &Path,
++    before: Option<NodeStamp>,
++    encoded_bytes: usize,
++) -> Result<Option<NodeStamp>> {
++    if encoded_bytes <= MAX_CACHED_BYTES
++        && let Some(stamp) = before
++        && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
++    {
++        return Ok(Some(stamp));
++    }
++    Ok(None)
++}
++
++fn read_node(path: &Path, hash: &str) -> Result<(Node<Vec<Value>>, usize)> {
++    let bytes = bounded_read(path, MAX_PAYLOAD_BYTES)?;
++    ensure!(
++        sha256_matches(&bytes, hash),
++        "shared journal message node hash mismatch"
++    );
++    let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
++    let encoded_bytes = bytes.len();
++    drop(bytes);
++    Ok((node, encoded_bytes))
++}
++
++fn read_page(path: &Path, cursor: &mut String) -> Result<Group<Vec<CanonicalMessage>>> {
++    let before = NodeStamp::of(&std::fs::metadata(path)?);
++    let (node, encoded_bytes) = read_node(path, cursor)?;
++    // Keep SharedJournalBlock::decode's borrowed decoder and original compact
++    // JSON length, but move the messages directly into the one-shot page.
++    let value = node
++        .messages
++        .iter()
++        .map(CanonicalMessage::deserialize)
++        .collect::<serde_json::Result<Vec<_>>>()?;
++    let json_bytes = compact_json_len(&node.messages)?;
++    drop(node.messages);
++    cache_stamp(path, before, encoded_bytes)?;
++    let has_previous = follow_owned(cursor, node.previous);
++    Ok(Group {
++        count: value.len(),
++        value,
++        json_bytes,
++        has_previous,
++    })
++}
++
+ impl NodeCache {
+-    fn read<const KEEP_NODES: bool>(
+-        &mut self,
+-        path: &Path,
+-        cursor: &mut String,
+-    ) -> Result<(SharedJournalBlock, bool)> {
++    fn read(&mut self, path: &Path, cursor: &mut String) -> Result<(SharedJournalBlock, bool)> {
+         let hash = cursor.as_str();
+         let before = NodeStamp::of(&std::fs::metadata(path)?);
+         if let Some(cached) = self.nodes.to_back(hash)
+@@ -356,23 +432,12 @@
+         if let Some(stale) = self.nodes.remove(hash) {
+             self.bytes -= stale.bytes;
+         }
+-        let bytes = bounded_read(path, MAX_PAYLOAD_BYTES)?;
+-        ensure!(
+-            sha256_matches(&bytes, hash),
+-            "shared journal message node hash mismatch"
+-        );
+-        let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
+-        let encoded_bytes = bytes.len();
+-        drop(bytes);
++        let (node, encoded_bytes) = read_node(path, hash)?;
+         let node = Node {
+             previous: node.previous,
+             messages: SharedJournalBlock::decode(node.messages)?,
+         };
+-        if encoded_bytes <= MAX_CACHED_BYTES
+-            && let Some(stamp) = before
+-            && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
+-            && KEEP_NODES
+-        {
++        if let Some(stamp) = cache_stamp(path, before, encoded_bytes)? {
+             // Repeated snapshots keep reading the working prefix near the
+             // current turn. Let it displace blocks from older turns.
+             while self.nodes.len() >= MAX_CACHED_NODES
+@@ -395,12 +460,7 @@
+             self.bytes += encoded_bytes;
+             return Ok((messages, has_previous));
+         }
+-        let has_previous = if let Some(previous) = node.previous {
+-            *cursor = previous;
+-            true
+-        } else {
+-            false
+-        };
++        let has_previous = follow_owned(cursor, node.previous);
+         Ok((node.messages, has_previous))
+     }
+ }
+@@ -463,7 +523,7 @@
+             let next = dir.path().join("replacement");
+             std::fs::write(&next, bytes).unwrap();
+             std::fs::rename(&next, &path).unwrap();
+-            cache.read::<true>(&path, &mut hash.clone()).unwrap();
++            cache.read(&path, &mut hash.clone()).unwrap();
+             assert_eq!(cache.nodes.len(), 1);
+             assert_eq!(cache.bytes, bytes.len());
+         }
+@@ -494,7 +554,7 @@
+         let read = |index: usize, cache: &mut NodeCache| {
+             let hash = &nodes[index];
+             cache
+-                .read::<true>(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
++                .read(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
+                 .unwrap();
+         };
+         for index in [0, 1, 2, 0, 3] {
+@@ -509,7 +569,7 @@
+         std::fs::write(blobs.join(node_path(&nodes[0]).unwrap()), b"changed").unwrap();
+         assert!(
+             cache
+-                .read::<true>(
++                .read(
+                     &blobs.join(node_path(&nodes[0]).unwrap()),
+                     &mut nodes[0].clone()
+                 )
