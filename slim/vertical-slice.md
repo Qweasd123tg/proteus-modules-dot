@@ -64,3 +64,7 @@ python3 scripts/smoke_portable.py "$ARCHIVE" --extensions-source "$EXTENSIONS" -
 - session-storage: `5d886d21ada802b4391a445fb7a8b1fde22d78b4cf1c4a725e49e04b091a5cb5`.
 
 Сам тест запускался через `cargo test --locked --offline -p proteus-core --test acp_server approval_allow_deny_and_invalid_option_use_the_runtime_policy_path -- --exact --test-threads=1` с явными путями к этим двум воркерам. Это не проверка отказа **с последующим перезапуском той же сессии**, не полный Desktop и не сравнение времени работы харнесов.
+
+## Повтор нативного восстановления на актуальном Core
+
+Штатная запись, отказ и неверный выбор проверены также на Core `2f60602c6ebae4d08c9108419d6d079783fd5a45` с теми же Modules. [Отчёт и хеши](evidence/restart-2f60602c/README.md). Итого по двум Core 18 разных сессий: в 12 без разрешения файла нет, в 6 разрешённых файл не переписан. После штатного выхода ACP следующий HTTP-процесс открыл ту же сессию и продолжил чат; старый журнал сохранил исходный префикс, повторов вызова и результата нет. Это проверка перехода ACP → HTTP, не аварийного завершения и не графического клиента.
