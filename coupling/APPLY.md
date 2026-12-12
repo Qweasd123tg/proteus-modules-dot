@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28122)
+Total output lines: 1128
+
 Warning: truncated output (original token count: 28083)
 Total output lines: 1123
 
@@ -540,8 +543,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 ## W286
 
-- #1426: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. Поэтапный старт ещ…83 tokens truncated…дельно и после #1428. #1430: Extensions `71eb9807fb749508747f69b13ad947db4edf323d`.
-- Эксперимент с подтверждением объединённого источника, причина черновика и проверка Desktop readiness задокументированы, продуктового патча там нет: [W287](reports/w287.md).
+- #1426: Deskt…122 tokens truncated…md).
 
 ## W288
 
@@ -1126,3 +1128,11 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Modules `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`: #1883 самостоятельно.
 - Core `2f866df31d846e56c982312f7595e3c3e52d6e1c`: #1884 и #1885 самостоятельно.
 - Extensions `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`: #1886 самостоятельно.
+
+### W390
+
+- Desktop #1887: `0357f118a693a53f3e87d705c807f6943b89ee26`.
+- Modules #1888 и #1891: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`.
+- Core #1889: `2f866df31d846e56c982312f7595e3c3e52d6e1c`. Это стенд, не продукт.
+- Extensions #1890: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`; не применяется к `0cad91a2` из закреплённой поставки.
+- Патчи самостоятельны. У #1891 прежний кодек сохраняется для сложных и потенциально невалидных входов; кандидат W389 не нужен.
