@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28171)
+Total output lines: 1152
+
 Warning: truncated output (original token count: 28164)
 Total output lines: 1147
 
@@ -550,17 +553,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 ## W285
 
-- #1423 применяется на Core `1f2dd17e279212ecd23acd61732758c390b496b8`, не затрагивает `/history/page`.
-- #14…164 tokens truncated…в, диагностика SQLite и допуск для readonly Desktop отдельно в [отчёте W291](reports/w291.md).
-
-## W292
-
-- #1443: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, обычная пагинация каталога Codex. Не путать с кандидатом для обработчика model menu.
-- Отдельные замеры дерева воркеров и уточнение Markdown W291: [W292](reports/w292.md).
-
-## W293
-
-- #1444: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельно и после #1443; не требует необязательного кандидата W94.
+- #1423 применяется на Core `1f2dd17e279…171 tokens truncated…443; не требует необязательного кандидата W94.
 - #1445: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после стека #1421 → #1428 → #1429 → #1432 → #1435 → #1439.
 - Контроль файловых страниц, HTTP-прототип и результаты без готового изменения в [отчёте W293](reports/w293.md).
 
@@ -1150,3 +1143,12 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Core #1912: `2f866df31d846e56c982312f7595e3c3e52d6e1c` → #1868 → #1879 → #1912; это стенд.
 - Core #1913: `2f866df31d846e56c982312f7595e3c3e52d6e1c` → #1880 → #1893 → #1913.
 - Extensions #1914: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, самостоятельно на этой базе; на `0cad91a2` отдельно не применяется.
+
+### W395
+
+- Desktop #1916: `0357f118a693a53f3e87d705c807f6943b89ee26`, самостоятельно.
+- Modules #1917: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe` → #1803 → #1917.
+- Core #1918: `2f866df31d846e56c982312f7595e3c3e52d6e1c`, самостоятельное изменение стенда.
+- Core #1919: `2f866df31d846e56c982312f7595e3c3e52d6e1c` → #1880 → #1893 → #1913 → #1919.
+- Extensions #1920: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, самостоятельно.
+- Modules #1921: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
