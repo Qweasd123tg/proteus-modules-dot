@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28207)
+Total output lines: 1164
+
 Warning: truncated output (original token count: 28158)
 Total output lines: 1158
 
@@ -558,14 +561,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## W284
 
 - #1420: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`.
-- #1421 и #1422: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, независимые файлы/крейты. #1422 собран на lock-зависимостях с ранее проверенным #1387. Ни один п…158 tokens truncated…56: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1421 → #1429 → #1432 → #1435 → #1439 → #1445.
-- Профиль большой выдачи каталога и проверка Git без изменения API: [W296](reports/w296.md).
-
-## W297
-
-- #1457: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. #1458: Core `1f2dd17e279212ecd23acd61732758c390b496b8`.
-- #1459: Extensions `71eb9807fb749508747f69b13ad947db4edf323d`, отдельно и после #1322 → #1340 → #1401.
-- Измерения стандартного `/sessions` и границы прототипа компактного заголовка: [W297](reports/w297.md). Публичный контракт не менялся.
+- #1421 и #1422: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, независимые файлы/крейты. #1422 собран на lock-за…207 tokens truncated…нтракт не менялся.
 
 ## W298
 
@@ -1162,3 +1158,12 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Core #1937: `eaf1a4a433fb773f6031e7a17749eb695aaf453f` → #1925 → #1937. #1931 также использован в замере, но не нужен для применения.
 - Extensions #1938: свежий `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
 - Modules #1939: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
+
+### W399
+
+- Desktop #1940: `0357f118a693a53f3e87d705c807f6943b89ee26`, самостоятельно.
+- Modules #1941: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe` → #1688 → #1935 → #1941.
+- Core #1942: `eaf1a4a433fb773f6031e7a17749eb695aaf453f`, самостоятельно, только стенд.
+- Core #1943: `eaf1a4a433fb773f6031e7a17749eb695aaf453f` → #1925 → #1937 → #1943; #1931 нужен для воспроизведения замера, а не применения.
+- Modules #1944: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
+- Extensions #1945: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
