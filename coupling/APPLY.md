@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28186)
+Total output lines: 1190
+
 Warning: truncated output (original token count: 28150)
 Total output lines: 1186
 
@@ -576,13 +579,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 ## W283
 
-- #1416 применяется на Core `1f2dd17e279212ecd23acd61732758c390b496b8` и после #1414. #14…150 tokens truncated…ules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1428.
-- #1486: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`; после #1369 применять вместо него [вариант с сохранением очистки SQLite](diagnostics/w305-sqlite-drop-fold-indexes-after-1369.patch), проверен на применение, не отдельный патч в счётчике.
-- [Парный PSS и проверки именованных ревизий](reports/w305.md).
-
-## W306
-
-- #1487: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельно и после #1484 на применение. #1488: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1435 → #1445; локальный выигрыш не складывается с прошлым.
+- #1416 применяет…186 tokens truncated…на применение. #1488: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1435 → #1445; локальный выигрыш не складывается с прошлым.
 - #1489: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1333 → #1486 на применение. Владение writer и квитанция не меняются.
 - [Проверки Usage и границы прототипа](reports/w306.md). Согласование HTTP не меняет продукт в этой пачке.
 
@@ -1188,3 +1185,10 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Modules #1982 и #1986: `8dd272d7ed9d3d92f8eb271060768f643b7c042a`, самостоятельно.
 - Core #1984: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f`, самостоятельно.
 - Extensions #1985: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
+
+### W407
+
+- Desktop #1987 и #1988: `6155a5724c5d4857846277cff2f00f1cda79fbeb`, самостоятельно; #1988 только стенд. Для сравнения сборок использовать один runner по обе стороны.
+- Core #1989: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f`, самостоятельно.
+- Extensions #1990: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
+- Modules #1991 и #1992: `8dd272d7ed9d3d92f8eb271060768f643b7c042a`, самостоятельно.
