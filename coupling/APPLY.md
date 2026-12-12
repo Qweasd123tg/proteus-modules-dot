@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28133)
+Total output lines: 1176
+
 Warning: truncated output (original token count: 28212)
 Total output lines: 1173
 
@@ -571,8 +574,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## W283
 
 - #1416 применяется на Core `1f2dd17e279212ecd23acd61732758c390b496b8` и после #1414. #1417 рассчитан на Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`.
-- #1418 применяется на чистом Modules `f01caab3a939fe7ba415e4a6e95…212 tokens truncated…6 на применение. Узкий ремонт неназванных страниц, не блокировка всего чата или именованных архивов.
-- #1481: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельно и после #1474 → #1479 на применение. #1482: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, отдельно и после #1424 → #1441 → #1448.
+- #…133 tokens truncated… → #1448.
 - [Замеры и ограничения](reports/w304.md). Подбор формы IPC и Git/Undo отдельные исследования, не патчи.
 
 ## W305
@@ -1174,3 +1176,11 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Modules #1970 и #1974: `8dd272d7ed9d3d92f8eb271060768f643b7c042a`, самостоятельно.
 - Core #1972: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f`, самостоятельно.
 - Extensions #1973: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
+
+### W405
+
+- Desktop #1975: `6155a5724c5d4857846277cff2f00f1cda79fbeb`, самостоятельно.
+- Desktop #1977: `6155a5724c5d4857846277cff2f00f1cda79fbeb` → #1959 → #1977, только стенд.
+- Modules #1976 и #1980: `8dd272d7ed9d3d92f8eb271060768f643b7c042a`, самостоятельно.
+- Core #1978: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f`, самостоятельно.
+- Extensions #1979: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
