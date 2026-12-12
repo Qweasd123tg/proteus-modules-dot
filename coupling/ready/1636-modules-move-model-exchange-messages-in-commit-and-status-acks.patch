@@ -1,0 +1,192 @@
+diff --git a/components/session-storage-module/src/display_reply.rs b/components/session-storage-module/src/display_reply.rs
+--- a/components/session-storage-module/src/display_reply.rs
++++ b/components/session-storage-module/src/display_reply.rs
+@@ -30,8 +30,10 @@
+     into_value(response)
+ }
+ 
++type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str);
++
+ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> {
+-    let (messages, path, missing): (_, &[&str], _) = match &mut response {
++    let slot: MessageSlot = match &mut response {
+         SessionStorageResponse::Sessions { sessions } => {
+             // Release each descriptor's paths, opaque key and preview as its
+             // wire value takes their place. Keep the DTO envelope and row order.
+@@ -87,14 +89,10 @@
+         // A commit and its later reconciliation carry the same canonical ACK.
+         SessionStorageResponse::Committed { ack }
+         | SessionStorageResponse::CommitStatus { ack: Some(ack) } => {
+-            let JournalEntry::HistoryMutated(history) = &mut ack.record.entry else {
++            let Some(slot) = take_record_messages(&mut ack.record.entry) else {
+                 return Ok(serde_json::to_value(response)?);
+             };
+-            (
+-                mem::take(&mut history.messages),
+-                &["ack", "record", "entry", "payload", "messages"],
+-                "serialized storage acknowledgement omitted its messages array",
+-            )
++            return restore_messages(serde_json::to_value(response)?, &["ack", "record"], slot);
+         }
+         SessionStorageResponse::Records { page } => {
+             let records = mem::take(&mut page.records);
+@@ -106,7 +104,33 @@
+         }
+         _ => return Ok(serde_json::to_value(response)?),
+     };
+-    restore_messages(serde_json::to_value(response)?, messages, path, missing)
++    restore_messages(serde_json::to_value(response)?, &[], slot)
++}
++
++// The same record can be returned alone in an ACK or inside a page.
++// Keep message selection and wire paths relative to the record in one place.
++fn take_record_messages(entry: &mut JournalEntry) -> Option<MessageSlot> {
++    match entry {
++        JournalEntry::HistoryMutated(mutation) => Some((
++            mem::take(&mut mutation.messages),
++            &["entry", "payload", "messages"],
++            "serialized display history mutation omitted its messages array",
++        )),
++        JournalEntry::ModelRequestRecorded(recorded) => Some((
++            mem::take(&mut recorded.request.messages),
++            &["entry", "payload", "request", "messages"],
++            "serialized recorded model request omitted its messages array",
++        )),
++        JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
++            ModelResponseOutcome::Response { response } => Some((
++                mem::take(&mut response.messages),
++                &["entry", "payload", "outcome", "response", "messages"],
++                "serialized recorded model response omitted its messages array",
++            )),
++            ModelResponseOutcome::Error { .. } => None,
++        },
++        _ => None,
++    }
+ }
+ 
+ fn records_into_value(
+@@ -122,34 +146,8 @@
+         .context("serialized storage reply omitted its records array")?;
+     output.reserve_exact(records.len());
+     for mut record in records {
+-        let owned_messages: Option<(_, &[&str], _)> = match &mut record.entry {
+-            JournalEntry::HistoryMutated(mutation) => Some((
+-                mem::take(&mut mutation.messages),
+-                &["entry", "payload", "messages"],
+-                "serialized display history mutation omitted its messages array",
+-            )),
+-            JournalEntry::ModelRequestRecorded(recorded) => Some((
+-                mem::take(&mut recorded.request.messages),
+-                &["entry", "payload", "request", "messages"],
+-                "serialized recorded model request omitted its messages array",
+-            )),
+-            JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
+-                ModelResponseOutcome::Response { response } => Some((
+-                    mem::take(&mut response.messages),
+-                    &["entry", "payload", "outcome", "response", "messages"],
+-                    "serialized recorded model response omitted its messages array",
+-                )),
+-                ModelResponseOutcome::Error { .. } => None,
+-            },
+-            _ => None,
+-        };
+-        if let Some((messages, path, missing)) = owned_messages {
+-            output.push(restore_messages(
+-                serde_json::to_value(record)?,
+-                messages,
+-                path,
+-                missing,
+-            )?);
++        if let Some(slot) = take_record_messages(&mut record.entry) {
++            output.push(restore_messages(serde_json::to_value(record)?, &[], slot)?);
+         } else if let JournalEntry::ModelMessageRecorded(recorded) = &mut record.entry {
+             let parts = mem::take(&mut recorded.message.parts);
+             let mut value = serde_json::to_value(record)?;
+@@ -304,12 +302,12 @@
+ // are shared by ordinary conversation, display snapshot and journal replies.
+ fn restore_messages(
+     mut envelope: Value,
+-    messages: Vec<CanonicalMessage>,
+-    path: &[&str],
+-    missing: &'static str,
++    prefix: &[&str],
++    (messages, path, missing): MessageSlot,
+ ) -> Result<Value> {
+-    let serialized_messages = path
++    let serialized_messages = prefix
+         .iter()
++        .chain(path)
+         .try_fold(&mut envelope, |node, field| node.get_mut(*field))
+         .and_then(Value::as_array_mut)
+         .context(missing)?;
+diff --git a/components/session-storage-module/tests/display_reply.rs b/components/session-storage-module/tests/display_reply.rs
+--- a/components/session-storage-module/tests/display_reply.rs
++++ b/components/session-storage-module/tests/display_reply.rs
+@@ -337,6 +337,67 @@
+             panic!()
+         };
+         assert_eq!(saved.capacity(), saved.len());
++    }
++}
++
++#[test]
++fn model_exchange_acks_move_messages_without_changing_wire() {
++    use proteus_contracts::{
++        contracts::{ModelCallOrigin, OperationOwner},
++        domain::{ModelRef, new_exchange_id},
++        model_standard::{CanonicalModelRequest, CanonicalModelResponse, FinishReason},
++        storage::journal::{ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded},
++    };
++    for reply in [Reply::Ack, Reply::Status] {
++        for request in [true, false] {
++            let text = compact(8192);
++            let original = text.as_ptr();
++            let mut result = reply.wrap(vec![]);
++            let ack = match &mut result {
++                SessionStorageResponse::Committed { ack }
++                | SessionStorageResponse::CommitStatus { ack: Some(ack) } => ack,
++                _ => unreachable!(),
++            };
++            let exchange_id = new_exchange_id();
++            ack.record.entry = if request {
++                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
++                    exchange_id,
++                    origin: ModelCallOrigin::Direct,
++                    owner: OperationOwner::Workflow,
++                    request: CanonicalModelRequest::new(
++                        ModelRef::new("offline", "fixture"),
++                        vec![CanonicalMessage::text(MessageRole::User, text)],
++                    ),
++                })
++            } else {
++                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
++                    exchange_id,
++                    outcome: ModelResponseOutcome::Response {
++                        response: CanonicalModelResponse::new(
++                            CanonicalMessage::text(MessageRole::Assistant, text),
++                            vec![],
++                            FinishReason::Stop,
++                        ),
++                    },
++                })
++            };
++            let expected = serde_json::to_vec(&serde_json::to_value(&result).unwrap()).unwrap();
++            let actual = if matches!(reply, Reply::Ack) {
++                display_reply::writer_into_value(result)
++            } else {
++                display_reply::into_value(result)
++            }
++            .unwrap();
++            assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
++            let payload = &actual["ack"]["record"]["entry"]["payload"];
++            let model = if request {
++                &payload["request"]
++            } else {
++                &payload["outcome"]["response"]
++            };
++            let stored = &model["messages"][0]["parts"][0]["payload"]["Text"]["text"];
++            assert_eq!(stored.as_str().unwrap().as_ptr(), original);
++        }
+     }
+ }
+ 
