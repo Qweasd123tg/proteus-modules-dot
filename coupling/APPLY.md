@@ -1093,3 +1093,10 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Desktop `0357f118a693a53f3e87d705c807f6943b89ee26`: #1854 после #1843 → #1848.
 - Modules `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`: #1855 после #1749, #1857 самостоятельно.
 - Extensions `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`: #1858 после #1736 → #1742.
+
+### W385
+
+- Core `2f866df31d846e56c982312f7595e3c3e52d6e1c`: #1859 и #1862 самостоятельно.
+- Desktop `0357f118a693a53f3e87d705c807f6943b89ee26`: #1860 самостоятельно.
+- Modules `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`: #1861 и #1863 самостоятельно.
+- Extensions `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`: #1864 самостоятельно.
