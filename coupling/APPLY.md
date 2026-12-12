@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28147)
+Total output lines: 1138
+
 Warning: truncated output (original token count: 28212)
 Total output lines: 1134
 
@@ -545,9 +548,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## W285
 
 - #1423 применяется на Core `1f2dd17e279212ecd23acd61732758c390b496b8`, не затрагивает `/history/page`.
-- #1424 и #1425 рассчитаны на Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`; разные крейты, общей обязательной цепоч…212 tokens truncated…к #1333 → #1351 → #1357 → #1363 → #1408 → #1413 → #1415 → #1438. #1439 проверен отдельно и после #1421 → #1428 → #1429 → #1432 → #1435.
-- #1440: Extensions `71eb9807fb749508747f69b13ad947db4edf323d`. Для сборки пакета или bundle; общий dev feature-set может отличаться.
-- Выгрузка контекстных воркеров, тестовый профиль и редактор readonly Desktop отдельно в [отчёте W290](reports/w290.md).
+- #1424 и #1425 рассчитаны на Modules `f01caab3a939fe7ba415e4a6e95f6d64783…147 tokens truncated…op отдельно в [отчёте W290](reports/w290.md).
 
 ## W291
 
@@ -1136,3 +1137,11 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Modules #1899 и #1903: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
 - Core #1900 и #1901: `2f866df31d846e56c982312f7595e3c3e52d6e1c`, самостоятельно; #1900 только стенд.
 - Extensions #1902: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1` → #1718 → #1745 → #1895 → #1902. Пересобрать Mermaid с его SDK.
+
+### W393
+
+- Desktop #1904: `0357f118a693a53f3e87d705c807f6943b89ee26`, самостоятельно.
+- Modules #1905: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe` → #1793 → #1883 → #1894 → #1905. #1899 необязателен.
+- Core #1906–1907: `2f866df31d846e56c982312f7595e3c3e52d6e1c`, самостоятельно; #1906 только стенд.
+- Extensions #1908: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, самостоятельно.
+- Modules #1909: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
