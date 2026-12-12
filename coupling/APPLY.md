@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28197)
+Total output lines: 1169
+
 Warning: truncated output (original token count: 28207)
 Total output lines: 1164
 
@@ -561,17 +564,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## W284
 
 - #1420: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`.
-- #1421 и #1422: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, независимые файлы/крейты. #1422 собран на lock-за…207 tokens truncated…нтракт не менялся.
-
-## W298
-
-- #1460: Core `1f2dd17e279212ecd23acd61732758c390b496b8` **после #1423** (общий сериализатор).
-- #1461: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. #1462: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`.
-- Парный замер backend для #1380 и прототип уменьшения выделений WriteCache не входят в счётчик: [W298](reports/w298.md).
-
-## W299
-
-- #1463 и #1465: Core `1f2dd17e279212ecd23acd61732758c390b496b8`, каждый самостоятельно. #1463 относится только к владеющему синхронному WriteCache; у большого stale запроса дороже хеширование.
+- #1421 и #1422: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`,…197 tokens truncated… у большого stale запроса дороже хеширование.
 - #1464: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельный путь одиночной дельты.
 - Данные о каталоге коротких чатов, WriteCache и предыдущих планах: [W299](reports/w299.md).
 
@@ -1167,3 +1160,12 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Core #1943: `eaf1a4a433fb773f6031e7a17749eb695aaf453f` → #1925 → #1937 → #1943; #1931 нужен для воспроизведения замера, а не применения.
 - Modules #1944: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
 - Extensions #1945: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
+
+### W400
+
+- Desktop #1946: `0357f118a693a53f3e87d705c807f6943b89ee26`, самостоятельно.
+- Modules #1947: нативно `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe` → #1688 → #1935 → #1941 → #1947. На `8dd272d7ed9d3d92f8eb271060768f643b7c042a` #1688 уже есть: #1935 → #1941 → #1947, проверено применение исходников.
+- Core #1948: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f`, самостоятельно; только опциональная проверка стенда.
+- Core #1949: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f` → #1925 → #1937 → #1943 → #1949; для замера также #1931.
+- Extensions #1950: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
+- Modules #1951: нативно `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно; на новом `8dd272d7ed9d3d92f8eb271060768f643b7c042a` проверено только применение исходников.
