@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28279)
+Total output lines: 1171
+
 Warning: truncated output (original token count: 28197)
 Total output lines: 1169
 
@@ -563,20 +566,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 
 ## W284
 
-- #1420: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`.
-- #1421 и #1422: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`,…197 tokens truncated… у большого stale запроса дороже хеширование.
-- #1464: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`, отдельный путь одиночной дельты.
-- Данные о каталоге коротких чатов, WriteCache и предыдущих планах: [W299](reports/w299.md).
-
-## W300
-
-- #1466 и #1468: Core `1f2dd17e279212ecd23acd61732758c390b496b8`, самостоятельно.
-- #1467: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`. После #1434 брать вместо него [совместимый вариант](diagnostics/w300-desktop-codex-command-output-after-1434.patch), не применять оба.
-- Трассированный и прямой прогоны 50k, эксперимент записи хранилища и диагностика меню Files: [W300](reports/w300.md).
-
-## W301
-
-- #1469: Core `1f2dd17e279212ecd23acd61732758c390b496b8`. Эффект в других потребителях зависит от выбранной ревизии session-semantics.
+- #1420: Desktop `9b15dcc52eb2b99ae7720e26ad5778…279 tokens truncated…зависит от выбранной ревизии session-semantics.
 - #1470 и #1472: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`, по отдельности. #1471: Desktop `9b15dcc52eb2b99ae7720e26ad57788f4e3c9469`.
 - Сравнение одной большой записи и многих меньших: [W301](reports/w301.md). Публичные ревизии этим выпуском не меняются.
 
@@ -1169,3 +1159,10 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Core #1949: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f` → #1925 → #1937 → #1943 → #1949; для замера также #1931.
 - Extensions #1950: `8364c40c6aa64858effa13461cecd1476e6149dc`, самостоятельно.
 - Modules #1951: нативно `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно; на новом `8dd272d7ed9d3d92f8eb271060768f643b7c042a` проверено только применение исходников.
+
+### W401
+
+- Desktop #1952 и #1954: `6155a5724c5d4857846277cff2f00f1cda79fbeb`, независимо. На этой базе вместо старого #1940 используйте [1940-adapted-for-desktop-6155a572.patch](diagnostics/1940-adapted-for-desktop-6155a572.patch), не поверх старого; это не новый патч счётчика.
+- Modules #1953: `8dd272d7ed9d3d92f8eb271060768f643b7c042a` → #1935 → #1941 → #1947 → #1953; #1688 встроен.
+- Core #1955: `bf88b8cba9164dfc545f44cbcc297f1b5e30112f` → #1925 → #1937 → #1943 → #1955; измерено с #1931 и #1949.
+- Extensions #1956: `8364c40c6aa64858effa13461cecd1476e6149dc`, независимо.
