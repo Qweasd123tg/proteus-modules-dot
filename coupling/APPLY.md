@@ -947,3 +947,10 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - #1734, #1737 и #1738: независимые файлы Modules `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, точный Core `2f866df3`. #1734 проверен со стеком 20 патчей; #1738 со стеком до #1732.
 - #1735: Desktop `0357f118a693a53f3e87d705c807f6943b89ee26`, API и vendor не менялись.
 - #1736: Extensions `351e506975f4e8edb8f022e4e2abe55bdfc9deb1` и стек до #1730.
+
+### W364
+
+- #1739, #1740 и #1743: Modules `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe` с точным Core `2f866df3`, независимые части workflow, storage и package.py; проверенные серии в отчётах. Замер #1740 поверх #1720.
+- #1741: Desktop `0357f118a693a53f3e87d705c807f6943b89ee26`.
+- #1742: Extensions `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, **после #1736**.
+- #1744: Core `2f866df31d846e56c982312f7595e3c3e52d6e1c`, самостоятелен, также проверен в перестановке с 10 патчами.
