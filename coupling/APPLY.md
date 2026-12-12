@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 28164)
+Total output lines: 1147
+
 Warning: truncated output (original token count: 28147)
 Total output lines: 1138
 
@@ -548,13 +551,7 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 ## W285
 
 - #1423 применяется на Core `1f2dd17e279212ecd23acd61732758c390b496b8`, не затрагивает `/history/page`.
-- #1424 и #1425 рассчитаны на Modules `f01caab3a939fe7ba415e4a6e95f6d64783…147 tokens truncated…op отдельно в [отчёте W290](reports/w290.md).
-
-## W291
-
-- #1441: Modules `f01caab3a939fe7ba415e4a6e95f6d6478331cdb`.
-- #1442: Extensions `71eb9807fb749508747f69b13ad947db4edf323d` после #1440. Если Terminal не нужен, применяйте вместо #1442 [вариант на чистую базу](diagnostics/w291-extensions-markdown-without-terminal-standalone.patch), не оба варианта. Это не отдельная оптимизация и не второй патч.
-- Жизнь воркеров, диагностика SQLite и допуск для readonly Desktop отдельно в [отчёте W291](reports/w291.md).
+- #14…164 tokens truncated…в, диагностика SQLite и допуск для readonly Desktop отдельно в [отчёте W291](reports/w291.md).
 
 ## W292
 
@@ -1145,3 +1142,11 @@ Desktop `73addb3d3049718f42b274647cd8fe285e473c46`, Core `1f2dd17e279212ecd23acd
 - Core #1906–1907: `2f866df31d846e56c982312f7595e3c3e52d6e1c`, самостоятельно; #1906 только стенд.
 - Extensions #1908: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, самостоятельно.
 - Modules #1909: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
+
+### W394
+
+- Desktop #1910: `0357f118a693a53f3e87d705c807f6943b89ee26`, самостоятельно.
+- Modules #1911 и #1915: `02dfd4bbc7c6bcbe84a3bb888e86ce97b5c80abe`, самостоятельно.
+- Core #1912: `2f866df31d846e56c982312f7595e3c3e52d6e1c` → #1868 → #1879 → #1912; это стенд.
+- Core #1913: `2f866df31d846e56c982312f7595e3c3e52d6e1c` → #1880 → #1893 → #1913.
+- Extensions #1914: `351e506975f4e8edb8f022e4e2abe55bdfc9deb1`, самостоятельно на этой базе; на `0cad91a2` отдельно не применяется.
