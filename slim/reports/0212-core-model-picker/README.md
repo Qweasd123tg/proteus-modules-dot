@@ -1,0 +1,5 @@
+# 0212: Core — one configured model-picker projection
+
+Base Core `fc1ddced02f26048d2e0145048ed88f2109f5763`. −65 production lines, +34 test lines. Local and Cached reuse the selection projection already used by Active and All. Actual cache modes, TTL, provider selection, alias priority, blank/empty/error semantics and pending publication order remain distinct as before. This is independent of the held ModelService experiment.
+
+Native gate, Rust 1.100.1, actual selection, configuration-summary and cache sources; adapter/registry boundary uses fixture data, not remote providers. Local/Cached 1,008 pairs each, Active/All 192 each, 12 disk-cache transitions: 2,412 comparisons; matched 7,627,527 bytes after normalizing cross-branch join interleaving and aggregate call counter in All. 20 additional held-response scenarios supplied 160 matching observations, including cache clears and reads during and after in-flight publication. Unit subset passed 9 before and 10 after (one new independent test). See proof hashes and fixture source. Full AppServer, actual HTTP, real model calls and GUI were not run. No claim about latency or RAM.
