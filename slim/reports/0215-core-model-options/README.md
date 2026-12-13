@@ -1,0 +1,5 @@
+# 0215: Core — share the model option projection
+
+Core base `f39b64d1ba4894127571ffea32c156d0037a9b8b`. −11 product lines, no public API or format change. The same internal calculation returns model-specific effective option/value pairs in schema order. The UI reads those pairs directly, instead of building and then consuming a temporary map. The execution binding still creates the same map for the model call. Full provider/model identity and the early return without storage lookup for an empty schema are preserved. The stock model pack has no custom option schema; this reduction is primarily for providers that expose one.
+
+Native isolated A/B on Rust 1.100.1: 15 matched cases, 5,845 bytes of output identical, provenance and test data attached. Actual selection and snippets of the production UI and binding projections with real contract validation and synthetic store/registry. No AppServer, HTTP, provider, or actual storage writes. Strict forward/reverse apply to exact Core tree confirmed independently.
