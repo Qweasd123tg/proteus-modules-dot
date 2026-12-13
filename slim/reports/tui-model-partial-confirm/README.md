@@ -1,0 +1,7 @@
+# Core TUI bridge: retain the last acknowledged model after a partial write
+
+Correctness fix, not counted in the slimming target. Core base `f39b64d1ba4894127571ffea32c156d0037a9b8b`; existing #0212 and #0215 are independent. A model setting and a reasoning-effort setting are two separate writes. The bridge keeps each successfully acknowledged summary, and publishes a changed selection even if a subsequent setting returns an error. The outer error and request order are unchanged. No new requests, rollback, public wire type, or changes to the external terminal frontend.
+
+On both versions 30 stock native TUI tests, 2 protocol checks and 30 synthetic loopback cases passed, with 16 repeat comparisons per version. Relative to the last acknowledged summary, mismatched summaries fell from 12 to 0, selected model mismatches from 11 to 0 and next-step label mismatches from 10 to 0 (19 next prompts). The same 18 expected errors and request ordering remain. See [tests](proof/tests.txt) and [trees](proof/trees.txt). Tests use the actual TUI bridge and a local fake server, not a real provider or a complete Core run.
+
+If a connection fails after the server changes effort but before it acknowledges, the bridge knows only the last acknowledged state; this patch does not claim to discover the actual server state after an ambiguous I/O failure. The external frontend can retain a rejected effort in a local draft; it is outside this patch.
