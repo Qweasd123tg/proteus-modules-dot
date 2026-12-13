@@ -1,0 +1,273 @@
+diff --git a/crates/proteus-tui/src/children.rs b/crates/proteus-tui/src/children.rs
+index 77c9c5093ebe712f1abc4801c63ab7b4c1cd69e0..34c84f8b05ea035004e7c1189883eb68552a47b9 100644
+--- a/crates/proteus-tui/src/children.rs
++++ b/crates/proteus-tui/src/children.rs
+@@ -3,12 +3,11 @@
+ use crate::{
+     events::{stable, tokens},
+     history,
+-    transcript::Transcript,
+     transport::Client,
+ };
+ use anyhow::{Result, ensure};
+ use proteus_contracts::app_protocol::{
+-    AppContextMapSnapshot, AppSubagentSession, AppTranscriptCursor, AppTranscriptMessage,
++    AppContextMapSnapshot, AppSubagentSession, AppTranscriptMessage,
+ };
+ use serde_json::{Value, json};
+ use std::{
+@@ -153,24 +152,22 @@ impl Child {
+             .unwrap_or(100)
+             .clamp(1, 200);
+         let dir = &self.bound.session_dir;
+-        let page = api.latest(dir, limit).await?;
++        let mut page = api.latest(dir, limit).await?;
+         let window = history::Window::new(qs, page.total, limit)?;
+-        let mut rows = Transcript::default();
+-        rows.cursor = Some(AppTranscriptCursor {
+-            revision: page.revision,
+-            before: page.start,
+-            base: page.base,
+-        });
+-        rows.rows = page.messages;
+-        rows.rows.truncate(window.end.saturating_sub(page.start));
+-        let rows = window.load_older(api, dir, rows).await?;
+-        Ok(Some(history::page(id, &rows, &model, window, links)))
++        let local = window.resident(page.start);
++        page.messages.truncate(local.end);
++        page.messages.drain(..local.start);
++        let rows = window
++            .load_older(api, dir, &page.revision, page.messages)
++            .await?;
++        Ok(Some(history::page(id, &rows, &model, window, true, links)))
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::transcript::Transcript;
+     #[tokio::test]
+     async fn reading_a_bound_child_only_uses_context_and_history_and_checks_identity() {
+         use tokio::{
+diff --git a/crates/proteus-tui/src/conversation.rs b/crates/proteus-tui/src/conversation.rs
+index 9dd2d6909ee4690932151d1aa2d7f35f7b97c818..0c0df7a0d0f0fa8305d1823be74feb2bbb863404 100644
+--- a/crates/proteus-tui/src/conversation.rs
++++ b/crates/proteus-tui/src/conversation.rs
+@@ -339,27 +339,32 @@ impl Chat {
+         self.state.lock().await.pending.list(kind)
+     }
+     async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
+-        // A Home jump may be millions of rows away. Address the immutable
+-        // projection at the requested offset, keeping only this response
+-        // window. Never hold the session mutex while reading disk or HTTP.
+-        let (window, model, rows) = {
++        // Snapshot only this window and release the session before HTTP.
++        let (window, model, idle, revision, mut rows) = {
+             let state = self.state.lock().await;
+             let source = &state.transcript;
+-            let window = history::Window::new(qs, history::total(source), limit)?;
+-            let mut rows = Transcript::default();
+-            let base = source.cursor.as_ref().map_or(0, |c| c.before);
+-            rows.cursor = source.cursor.clone();
+-            rows.activity = source.activity;
+-            rows.rows
+-                .extend_from_slice(&source.rows[..window.end.saturating_sub(base)]);
+-            (window, catalog::selection(&state.config), rows)
++            let cursor = source.cursor.as_ref();
++            let base = cursor.map_or(0, |c| c.before);
++            let window = history::Window::new(qs, base + source.rows.len(), limit)?;
++            let revision = cursor
++                .filter(|_| window.start < base)
++                .map(|c| c.revision.clone());
++            let rows = source.rows[window.resident(base)].to_vec();
++            let model = catalog::selection(&state.config);
++            let idle = source.activity.is_none();
++            (window, model, idle, revision, rows)
+         };
+-        let rows = window.load_older(&self.api, &self.dir, rows).await?;
++        if let Some(revision) = revision {
++            rows = window
++                .load_older(&self.api, &self.dir, &revision, rows)
++                .await?;
++        }
+         Ok(history::page(
+             &self.output.id,
+             &rows,
+             &model,
+             window,
++            idle,
+             &self.output.children,
+         ))
+     }
+diff --git a/crates/proteus-tui/src/history.rs b/crates/proteus-tui/src/history.rs
+index 706e1a2254922f879c285c66b096d17dd09d9bf8..605405cdc8214edee10aadc25681fc91de71e53a 100644
+--- a/crates/proteus-tui/src/history.rs
++++ b/crates/proteus-tui/src/history.rs
+@@ -3,16 +3,11 @@
+ use crate::{
+     events::{error, stable, tokens},
+     text::printable,
+-    transcript::Transcript,
+     transport::Client,
+ };
+ use proteus_contracts::app_protocol::{AppTranscriptMessage, AppTranscriptTool};
+ use serde_json::{Value, json};
+-use std::{collections::VecDeque, path::Path};
+-
+-pub fn total(rows: &Transcript) -> usize {
+-    rows.cursor.as_ref().map_or(0, |c| c.before) + rows.rows.len()
+-}
++use std::{collections::VecDeque, ops::Range, path::Path};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Window {
+@@ -57,28 +52,29 @@ impl Window {
+         })
+     }
+ 
+-    /// Only the response owns this cursor. Client::older checks the revision
+-    /// and exact page boundary before we advance it. Grow at the front without
+-    /// moving every newer row again for each page of a full export.
++    /// Intersection with the resident suffix, expressed in local row indices.
++    pub fn resident(self, base: usize) -> Range<usize> {
++        self.start.saturating_sub(base)..self.end.saturating_sub(base)
++    }
++
++    /// The response always owns a suffix of [start, end). Client::older
++    /// validates the revision and exact boundary before we prepend a page.
+     pub async fn load_older(
+         self,
+         api: &Client,
+         dir: &Path,
+-        mut rows: Transcript,
+-    ) -> anyhow::Result<Transcript> {
+-        if let Some(cursor) = &mut rows.cursor {
+-            cursor.before = cursor.before.min(self.end);
+-            let mut messages = VecDeque::from(rows.rows);
+-            while cursor.before > self.start {
+-                let page = api.older(dir, cursor).await?;
+-                cursor.before = page.start;
+-                for row in page.messages.into_iter().rev() {
+-                    messages.push_front(row);
+-                }
++        revision: &str,
++        rows: Vec<AppTranscriptMessage>,
++    ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
++        let mut rows = VecDeque::from(rows);
++        while rows.len() < self.end - self.start {
++            let before = self.end - rows.len();
++            let page = api.older(dir, revision, before).await?;
++            for row in page.messages.into_iter().rev().take(before - self.start) {
++                rows.push_front(row);
+             }
+-            rows.rows = messages.into();
+         }
+-        Ok(rows)
++        Ok(rows.into())
+     }
+ 
+     fn cursors(self) -> Value {
+@@ -98,17 +94,15 @@ impl Window {
+ 
+ pub fn page(
+     sid: &str,
+-    rows: &Transcript,
++    rows: &[AppTranscriptMessage],
+     model: &Value,
+     window: Window,
++    idle: bool,
+     links: &crate::children::Children,
+ ) -> Value {
+-    let start = rows.cursor.as_ref().map_or(0, |c| c.before);
+-    let end = window.end.min(total(rows));
+-    let first = window.start.max(start);
+-    let mut messages = Vec::with_capacity(end.saturating_sub(first));
+-    for i in (first..end).rev() {
+-        let row = &rows.rows[i - start];
++    let mut messages = Vec::with_capacity(rows.len());
++    for (offset, row) in rows.iter().enumerate().rev() {
++        let i = window.start + offset;
+         let data = message(sid, i, row, model, links.project(sid, row));
+         // A session can span days. OpenCode measures duration from the first
+         // user prompt since the last idle marker. Keep markers tied to their
+@@ -116,11 +110,8 @@ pub fn page(
+         if !row.streaming
+             && (row.turn_metrics.is_some()
+                 || row.role == "assistant"
+-                    && (rows
+-                        .rows
+-                        .get(i - start + 1)
+-                        .is_some_and(|next| next.role == "user")
+-                        || i + 1 == window.total && rows.activity.is_none()))
++                    && (rows.get(offset + 1).is_some_and(|next| next.role == "user")
++                        || i + 1 == window.total && idle))
+         {
+             let time = data["time"]["completed"]
+                 .as_u64()
+@@ -261,8 +252,11 @@ fn message(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::transcript::Transcript;
+     fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
+-        super::page(sid, rows, model, window, &Default::default())
++        let idle = rows.activity.is_none();
++        let rows = &rows.rows[window.resident(0)];
++        super::page(sid, rows, model, window, idle, &Default::default())
+     }
+     #[test]
+     fn durable_child_links_are_available_in_history_without_exposing_paths() {
+@@ -284,9 +278,10 @@ mod tests {
+         let links = crate::children::Children::default();
+         let result = super::page(
+             "ses_parent",
+-            &rows,
++            &rows.rows,
+             &Value::Null,
+             Window::new("", 1, 100).unwrap(),
++            true,
+             &links,
+         );
+         let part = &result["data"][0]["content"][0];
+diff --git a/crates/proteus-tui/src/transport.rs b/crates/proteus-tui/src/transport.rs
+index 3c68bfbbcd05c00e9a7b1caca35ee02aeb9becf2..a69d95d629cc451ea9c7aa74a2e30f81f5c096f6 100644
+--- a/crates/proteus-tui/src/transport.rs
++++ b/crates/proteus-tui/src/transport.rs
+@@ -9,8 +9,7 @@ use hyper::{Request, body::Incoming, client::conn::http1};
+ use hyper_util::rt::TokioIo;
+ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+ use proteus_contracts::app_protocol::{
+-    AppBootstrap, AppServerEvent, AppTranscriptCursor, AppTranscriptPage, StdioOutput,
+-    StdioRequest,
++    AppBootstrap, AppServerEvent, AppTranscriptPage, StdioOutput, StdioRequest,
+     config::ConfigSummary,
+     http::{NewSessionRequest, ResumeSessionRequest, SessionOpened, SetSessionSettingRequest},
+     settings::SessionSettingUpdate,
+@@ -168,19 +167,19 @@ impl Client {
+     pub async fn older(
+         &self,
+         dir: &Path,
+-        cursor: &AppTranscriptCursor,
++        revision: &str,
++        before: usize,
+     ) -> Result<AppTranscriptPage> {
+         let path = format!(
+-            "{}&revision={}&before={}&limit=100",
++            "{}&revision={}&before={before}&limit=100",
+             route("/history/page", dir)?,
+-            encode(&cursor.revision),
+-            cursor.before
++            encode(revision)
+         );
+         let page: AppTranscriptPage = self.get(&path).await?;
+         ensure!(
+-            page.revision == cursor.revision
+-                && page.start < cursor.before
+-                && page.start.checked_add(page.messages.len()) == Some(cursor.before),
++            page.revision == revision
++                && page.start < before
++                && page.start.checked_add(page.messages.len()) == Some(before),
+             "получена несогласованная страница истории"
+         );
+         Ok(page)
