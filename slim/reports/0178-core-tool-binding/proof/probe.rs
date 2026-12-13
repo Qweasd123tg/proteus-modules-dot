@@ -182,7 +182,7 @@ async fn arch23_limits_and_attribution() {
                         .await
                         .unwrap();
                     assert_eq!(result.metadata["invariant"], "A");
-                    asset_eq!(
+                    assert_eq!(
                         result.metadata.get("max_output_bytes").is_some(),
                         n > 200_000
                     );
