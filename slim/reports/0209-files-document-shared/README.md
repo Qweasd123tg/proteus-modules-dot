@@ -1,0 +1,5 @@
+# 0209: Files — use one document response decoder
+
+Base Extensions `0576e5bc046deae3cdd4d59fedceb5d9df8ad499`; standalone, also verified with #0203. Removes the private decoder branch for owning raw JSON in Files document preview. The stock Files executable uses deferred SDK HTTP and the cache retains a reference when preview projection runs. This does not change SDK HTTP, polling, raw JSON lifetime in the cache or permissions. −13 product lines and −7 test lines. Existing 17 tests remain; the refactor adds a raw snapshot lifetime check.
+
+In each of four test builds, 16 existing tests ran without socket use, plus 4 local fixture tests; the one existing TCP test was not run. A separate fixture exercises the actual SDK Pending/cache path instead of TCP, including an unchanged reply, a 503 and a new reply; also checks hidden views and two addressed windows with close and reopen. All 806 payloads and six frames matched byte for byte. See [run results](run.2.log). No real network, full Desktop or performance measurements.
