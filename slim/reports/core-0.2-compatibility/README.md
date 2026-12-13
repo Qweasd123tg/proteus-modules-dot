@@ -1,17 +1,30 @@
 # Proteus 0.2.0 handoff
-Snapshot: 2026-12-13 23:29 UTC. This is a compatibility check, not a release or full app smoke test.
+Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certify a release or a full app smoke test.
+
+## Current 0.2 candidate
+
+Desktop `73c1f9e5d106d4401d995b828214fef754b17dd1` pins these exact revisions in `repositories.json`, and Core pins the same Modules revision:
+
+- Core: `22e7ed2aa9a8775655bc2b5c6651d83357f3e096`
+- Modules: `726110b312752240b55dff74cb11c7adea24594e`
+- Desktop Extensions: `1b91644625bd3e3ca947abdfcefbb7ac8e49a059`
+- TUI: `b7cc2a1bac9ca7bf7f1a21b09c254a72752a9a89` (unchanged)
+
+[Desktop Linux portable CI](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49179173246) was in progress when checked. Desktop now expects extension protocol `1`. Its operations-upgrade script adds `--previous-component-v3` for an old CLI with a new worker, then verifies rollback with the old matched pair; that script is not evidence the run already passed. The history-upgrade vision fixture now asserts component/v1 on both sides: it is not a direct substitute for a fixture that supports an archived v3 baseline.
+
+## Historical mixed-version snapshot (23:29 UTC)
 
 | Pair | Shipped pinned tuple | Current main combination |
 | --- | --- | --- |
 | Core ↔ process Modules | Core `f39b64d1` with Modules `cf544e60`: wire `v3` and the original slot contract versions | Core `4ea55a2a` expects wire `proteus.component/v1` and slot contract `v1`. Modules main still pins the old SDK. The two cannot handshake. |
 | Desktop ↔ extensions | Desktop `784ffa11` with Extensions `90fc2306`: exact extension protocol `4` | Extensions `1b916446` declares and requires `1`. Desktop main still expects `4`; selecting both components from those same unequal heads does not fix it. |
 
-The pinned tuple remains unchanged. A release metadata check rejects a single Core swap (first the revision, then the release-version mismatch). An ordinary local Portable build can prefer sibling checkouts or overrides. Tested actual Desktop package guards with synthetic source/build/publish boundaries: 11 of 11 expected cases, seven mismatches blocked before publication; all 13 old bundled manifests accepted and all 13 new manifests rejected by the old host preflight. The old JS OpenCode worker also rejected the new Core handshake in a direct synthetic stdio check before the adapter loaded. Not a full release build or Rust broker test.
+At 23:29 the Desktop pins still selected the old tuple. A release metadata check rejects a single Core swap (first the revision, then the release-version mismatch). An ordinary local Portable build can prefer sibling checkouts or overrides. Tested actual Desktop package guards with synthetic source/build/publish boundaries: 11 of 11 expected cases, seven mismatches blocked before publication; all 13 old bundled manifests accepted and all 13 new manifests rejected by the old host preflight. The old JS OpenCode worker also rejected the new Core handshake in a direct synthetic stdio check before the adapter loaded. Not a full release build or Rust broker test.
 
 ## Before switching
 1. Keep one known-good pinned bundle. Test from isolated copies of chat data and profiles, including originals of read/write overlays and include files. New Core adds `schema_version=1` when saving a profile; rollback to the old reader requires original profile bytes, not just older binaries. Reading and a save (even a no-op-looking save) are separate cases.
 2. Record all resolved source SHAs and installed manifests, not only tags. Hook SDK files `worker.mjs` and `ports.mjs` changed; the old Modules pin matches only three of five files in the new Core. Update the aligned hook SDK and JS workers, not just the Rust dependencies. Check external Desktop extensions if any are installed; a protocol change is not a blanket migration for third-party packages.
-3. Once the tuple is aligned, check built-in extensions with the new `hello.protocol=1` and deliberately reject `4`. Keep the prior protocol-4 receipts for the old release. For process workers, distinguish a wrong wire from a wrong slot contract, and check that refusal happens before dispatch.
+3. On the aligned tuple, check built-in extensions with the new `hello.protocol=1` and deliberately reject `4`. Keep the prior protocol-4 receipts for the old release. For process workers, distinguish a wrong wire from a wrong slot contract, and check that refusal happens before dispatch.
 4. Use three verified test contexts: legacy v3 with physical JSONL/SQLite chats, last v3 with Conversation, and aligned 0.2. Preserve the old fixtures for the old side. Test ordinary Conversation write/reopen/restart and attachments separately from standalone operations. Keep the existing same-wire mixed-generation success/rollback gate; for the incompatible wire split, require an explicit refusal and verify no writes, then reopen with the matching old and new pairs separately. A generic unavailable response alone does not prove protocol rejection or rollback of an earlier commit.
 
 ## Patch applicability
