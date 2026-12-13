@@ -1,0 +1,212 @@
+--- a/crates/proteus-core/src/app_server/session_settings.rs
++++ b/crates/proteus-core/src/app_server/session_settings.rs
+@@ -1,4 +1,4 @@
+-//! One settings projection and validator shared by HTTP, extensions and ACP.
++//! Session setting presentation and mutation shared by HTTP, extensions and ACP.
+ 
+ use anyhow::{Result, bail};
+ use proteus_contracts::app_protocol::settings::{
+@@ -21,6 +21,23 @@
+ 
+ impl std::error::Error for InvalidSessionSetting {}
+ 
++impl InvalidSessionSetting {
++    fn unavailable(id: &str) -> Self {
++        Self(format!("unknown or unavailable session setting {id:?}"))
++    }
++
++    fn absent(id: &str) -> Self {
++        Self(format!("value is absent from session setting {id:?}"))
++    }
++}
++
++fn select_value(value: serde_json::Value) -> Result<String> {
++    match value {
++        serde_json::Value::String(value) => Ok(value),
++        _ => Err(InvalidSessionSetting("select settings require a string value".into()).into()),
++    }
++}
++
+ fn choice(
+     value: impl Into<String>,
+     name: impl Into<String>,
+@@ -160,6 +177,30 @@
+     }
+ 
+     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
++        // These settings are owned by the session and profile, not the
++        // provider's model catalogue or its presentation choices.
++        if update.id == "mode" {
++            let value = select_value(update.value)?;
++            // Older clients may still submit a cached legacy choice.
++            let mode = PermissionMode::SELECTABLE
++                .into_iter()
++                .chain([PermissionMode::Auto])
++                .find(|mode| mode.as_str() == value)
++                .ok_or_else(|| InvalidSessionSetting::absent(&update.id))?;
++            return self.set_permission_mode(mode).await;
++        }
++        if update.id == "behavior_mode" {
++            let baseline = self.config.read().await;
++            if baseline.modes.is_empty() {
++                return Err(InvalidSessionSetting::unavailable(&update.id).into());
++            }
++            let value = select_value(update.value)?;
++            if value != super::session_behavior::DEFAULT && !baseline.modes.contains_key(&value) {
++                return Err(InvalidSessionSetting::absent(&update.id).into());
++            }
++            drop(baseline);
++            return self.set_behavior_mode(value).await;
++        }
+         if update.id == "model" && update.value.is_object() {
+             let model: ModelRef = serde_json::from_value(update.value).map_err(|_| {
+                 InvalidSessionSetting("model selection requires provider and model".into())
+@@ -176,35 +217,15 @@
+         let setting = settings
+             .iter()
+             .find(|setting| setting.id == update.id)
+-            .ok_or_else(|| {
+-                InvalidSessionSetting(format!(
+-                    "unknown or unavailable session setting {:?}",
+-                    update.id
+-                ))
+-            })?;
++            .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
+         let SessionSettingControl::Select { options, .. } = &setting.control else {
+             return Err(InvalidSessionSetting("unsupported session setting control".into()).into());
+         };
+-        let serde_json::Value::String(value) = update.value else {
+-            return Err(
+-                InvalidSessionSetting("select settings require a string value".into()).into(),
+-            );
+-        };
+-        // Older clients may still submit their cached legacy mode choice.
+-        let legacy_mode = update.id == "mode" && value == PermissionMode::Auto.as_str();
+-        if !legacy_mode && !options.iter().any(|option| option.value == value) {
+-            return Err(InvalidSessionSetting(format!(
+-                "value is absent from session setting {:?}",
+-                update.id
+-            ))
+-            .into());
++        let value = select_value(update.value)?;
++        if !options.iter().any(|option| option.value == value) {
++            return Err(InvalidSessionSetting::absent(&update.id).into());
+         }
+         match update.id.as_str() {
+-            "mode" => {
+-                self.set_permission_mode(serde_json::from_value(serde_json::Value::String(value))?)
+-                    .await?
+-            }
+-            "behavior_mode" => self.set_behavior_mode(value).await?,
+             "model" => self.set_model_name(value).await?,
+             "reasoning_effort" => {
+                 self.set_reasoning_effort(value.strip_prefix("effort:").map(str::to_owned))
+--- a/crates/proteus-core/src/app_server/http/tests/config_loading.rs
++++ b/crates/proteus-core/src/app_server/http/tests/config_loading.rs
+@@ -109,6 +109,106 @@
+ }
+ 
+ #[tokio::test]
++async fn local_permission_and_behavior_settings_do_not_query_model_catalog() {
++    for with_modes in [true, false] {
++        let config_dir = tempfile::tempdir().unwrap();
++        let marker = config_dir.path().join("catalog-started");
++        let release = config_dir.path().join("catalog-release");
++        // Discovery leaves a marker even when released immediately; no timing
++        // threshold or hung worker is needed for this assertion.
++        std::fs::write(&release, "ready").unwrap();
++        let mut fixture = catalog_fixture(&marker, &release);
++        if !with_modes {
++            fixture.as_object_mut().unwrap().remove("modes");
++        }
++        let mut config: AppConfig = serde_json::from_value(fixture).unwrap();
++        crate::test_support::storage_config(&mut config);
++        let server = AgentAppServer::launch(
++            config,
++            config_dir.path().to_owned(),
++            Some(&config_dir.path().join("config.toml")),
++        )
++        .await
++        .unwrap();
++        let (shutdown, _) = broadcast::channel(1);
++        let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
++        let mut changes = vec![
++            ("mode", json!("plan"), None),
++            (
++                "mode",
++                json!(false),
++                Some("select settings require a string value"),
++            ),
++            (
++                "mode",
++                json!(" Plan "),
++                Some("value is absent from session setting"),
++            ),
++        ];
++        if with_modes {
++            changes.extend([
++                ("behavior_mode", json!("review"), None),
++                ("behavior_mode", json!("_default"), None),
++                (
++                    "behavior_mode",
++                    json!("missing"),
++                    Some("value is absent from session setting"),
++                ),
++            ]);
++        } else {
++            changes.push((
++                "behavior_mode",
++                json!(false),
++                Some("unknown or unavailable session setting"),
++            ));
++        }
++        for (id, value, expected_error) in changes {
++            let response = route_request(
++                state.clone(),
++                authed_json_request(
++                    "/session/setting?catalog=local",
++                    json!({
++                        "session_dir": server.session_dir_path().unwrap(),
++                        "setting": {"id": id, "value": value},
++                    }),
++                ),
++            )
++            .await
++            .unwrap();
++            let reply: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
++            if let Some(error) = expected_error {
++                assert_eq!(reply["ok"], false, "{reply}");
++                assert!(reply.to_string().contains(error), "{reply}");
++            } else {
++                assert_eq!(reply["ok"], true, "{reply}");
++                let output = &reply["output"];
++                assert_eq!(output["catalog_pending"], true);
++                if id == "mode" {
++                    assert_eq!(output["config"]["permission_mode"], "Plan");
++                } else {
++                    let config: ConfigSummary =
++                        serde_json::from_value(output["config"].clone()).unwrap();
++                    let behavior = config
++                        .session_settings
++                        .iter()
++                        .find(|setting| setting.id == id)
++                        .unwrap();
++                    assert_eq!(
++                        serde_json::to_value(&behavior.control).unwrap()["value"],
++                        value
++                    );
++                }
++            }
++            assert!(
++                !marker.exists(),
++                "{id} must not start model discovery: {value}"
++            );
++        }
++        server.shutdown().await;
++    }
++}
++
++#[tokio::test]
+ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
+     let config_dir = tempfile::tempdir().unwrap();
+     let marker = config_dir.path().join("catalog-started");
