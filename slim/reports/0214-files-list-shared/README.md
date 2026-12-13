@@ -1,0 +1,5 @@
+# 0214: Files — remove the second directory-list decoder
+
+Verified on Extensions `90fc23065090f5ea37b470ed5c297fdafce16cf5`, exact source and tree. −37 product lines, +7 test lines. The shipped Files runtime decodes a shared cached reply; remove the private branch that tried to move from exclusively owned JSON. Directory expansion and listing badges still use the same shared representation. The fallback through /sessions/current, polling and SDK behavior remain unchanged. Address assertions for alias/path suffixes are kept; replaced expectations tied only to moving from synthetic unique JSON.
+
+On the fresh integrated base and patched tree, 42 existing Rust tests and 3 additional cache/host fixture tests passed on each side. 323 complete panel payloads matched byte for byte (684,218 bytes), including folder expansion, re-open/fallback and stale/retry. No TCP, full Desktop or memory measurements. See [native tests](native56.log), [upstream source identities](github56.json) and isolated fixture source. Standalone forward and reverse also verified on exact fresh Extensions by Git.
