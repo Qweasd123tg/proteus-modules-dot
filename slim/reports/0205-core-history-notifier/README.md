@@ -1,0 +1,5 @@
+# 0205: Core — remove the boxed history notifier
+
+Base Core `fc1ddced02f26048d2e0145048ed88f2109f5763`. +5/−30 working lines. The single non-capturing history callback is passed directly and stored by ProcessAgentControl, not carried by every shared runner. The same callback runs after Started and before spawning; retention and collaboration ownership rules are unchanged. No public slot or contract is removed.
+
+Standalone patch verified forward and reverse; also combines with #0201 alone and #0199+#0201+#0204, see [Git checks](verify.log). In each version a narrow executable using actual Core pool, history and collaboration source plus a scripted child passed 41 existing and 6 additional tests twice. Normalized [test transcript](evidence/transcript.txt) and [event trace](evidence/trace.txt) were identical on all repetitions. Covered failed Started and retry, pool zero/eviction, retained and unread final history, separation across parents, and unnamed operation. AppServer, real child process, actual models, and full Core not run; no speed or RAM claims.
