@@ -1,7 +1,11 @@
 # Proteus 0.2.0 handoff
 Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certify a release or a full app smoke test.
 
-## Current 0.2 candidate
+## Follow-up: Desktop `9977b679` (23:53 UTC)
+
+[Desktop main now includes the FreeType fix and an archived v3 vision fixture](https://github.com/Proteus-harness/Proteus-desktop/commit/9977b679a4698a017e2c0a22aefffc0d2ac96d48). **Do not apply the Dot FreeType patch to that revision.** The four dependency pins below did not change. The [follow-up workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181252732) is still running. The previous workflow's sibling Desktop and Modules jobs were cancelled, not failed.
+
+## Original 0.2 candidate
 
 Desktop `73c1f9e5d106d4401d995b828214fef754b17dd1` pins these exact revisions in `repositories.json`, and Core pins the same Modules revision:
 
