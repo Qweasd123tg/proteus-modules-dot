@@ -1,9 +1,15 @@
 # Proteus 0.2.0 handoff
 Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certify a release or a full app smoke test.
 
+## Current release check: Desktop `1a049e3a` (00:11 UTC)
+
+Exact 0.2 pins: Core `67be9d73c1344135ec857bf2859345179a103679`, Modules `62165750859f43c98e03f29c62f084814589ee6b`, Extensions `2664fbd16f94a5598762f21eda6d19690dc65659`, TUI `b7cc2a1bac9ca7bf7f1a21b09c254a72752a9a89`.
+
+[Release-tag workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850): Core, Modules and Extensions jobs passed. The dedicated TUI gate finished with 220 successful test runs. Modules passed the regression for an ordinary folder with a global Git filter, all 9 compaction and 58 resume tests, including the previously stalled cancellation case. These tests use the upstream pins, not the Dot patch stack. Desktop was still running at this check; package, publication, and the full upgrade are not yet verified.
+
 ## Follow-up: Desktop `9977b679` (23:53 UTC)
 
-[Desktop main now includes the FreeType fix and an archived v3 vision fixture](https://github.com/Proteus-harness/Proteus-desktop/commit/9977b679a4698a017e2c0a22aefffc0d2ac96d48). **Do not apply the Dot FreeType patch to that revision.** The four dependency pins below did not change. The [follow-up workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181252732) is still running. The previous workflow's sibling Desktop and Modules jobs were cancelled, not failed.
+[Desktop main now includes the FreeType fix and an archived v3 vision fixture](https://github.com/Proteus-harness/Proteus-desktop/commit/9977b679a4698a017e2c0a22aefffc0d2ac96d48). **Do not apply the Dot FreeType patch to that revision.** The four dependency pins below did not change. The [follow-up workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181252732) was cancelled after the Modules logs showed failures in the Git-context paths. The current follow-up is the separate release-tag workflow above.
 
 ## Original 0.2 candidate
 
