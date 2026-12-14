@@ -1,0 +1,438 @@
+diff --git a/model/model-pack/src/adapters/openai.rs b/model/model-pack/src/adapters/openai.rs
+index 2fd9b0605b1947126303c40ec129eed0ba356482..7a13804e078beecf2e783faeb45b789da41914b8 100644
+--- a/model/model-pack/src/adapters/openai.rs
++++ b/model/model-pack/src/adapters/openai.rs
+@@ -113,16 +113,26 @@
+         .unwrap_or_else(|| model_id.to_owned())
+ }
+ 
++// Only a subscription owns Codex metadata. Clones share its identity;
++// catalog and quota still have independent locks, deadlines and lifetimes.
++#[derive(Debug)]
++struct Subscription {
++    auth: CodexAuth,
++    quota_url: String,
++    client_version: std::borrow::Cow<'static, str>,
++    catalog: codex_metadata::Cache<Arc<codex_catalog::Catalog>>,
++    quota: codex_metadata::Cache<ModelQuotaSnapshot>,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct OpenAiResponsesClient {
+     http: reqwest::Client,
+     api_identity: api_identity::ApiIdentity,
+     secret_config: Value,
+-    codex_auth: Option<CodexAuth>,
++    codex: Option<Arc<Subscription>>,
+     go: Option<Arc<go::Go>>,
+-    catalog_cache: Arc<codex_metadata::Cache<Arc<codex_catalog::Catalog>>>,
+-    quota_cache: Arc<codex_metadata::Cache<ModelQuotaSnapshot>>,
+-    quota_url: Option<String>,
++    #[cfg(test)]
++    client_lifetime: Arc<()>,
+     base_url: String,
+     /// Включает SSE-стрим на `/responses`. Управляется через поле
+     /// `stream` в provider config. Provider profiles по умолчанию включают
+@@ -180,11 +190,10 @@
+             http: http.build()?,
+             api_identity: api_identity::ApiIdentity::from_config(&config)?,
+             secret_config: config,
+-            codex_auth: None,
++            codex: None,
+             go: None,
+-            catalog_cache: Arc::default(),
+-            quota_cache: Arc::default(),
+-            quota_url: None,
++            #[cfg(test)]
++            client_lifetime: Arc::default(),
+             base_url,
+             stream_enabled,
+             stream_error_fallback,
+@@ -250,7 +259,7 @@
+         if self.go.is_some() {
+             return "opencode".into();
+         }
+-        if self.codex_auth.is_some() {
++        if self.codex.is_some() {
+             "openai.codex_subscription".into()
+         } else {
+             "openai.responses".into()
+@@ -294,7 +303,7 @@
+         if stream || request.operation == ModelOperation::Compact {
+             self.stream_response(request).await
+         } else {
+-            let response = if self.codex_auth.is_some() {
++            let response = if self.codex.is_some() {
+                 self.collect_codex_response(request).await?
+             } else {
+                 self.complete_response(request).await?
+diff --git a/model/model-pack/src/adapters/openai/codex_catalog.rs b/model/model-pack/src/adapters/openai/codex_catalog.rs
+index 5bf5fa8aa27a755e627a320d27f20d1801dfc97c..21ac69d873bc349585ef220564b6486ad9a6b502 100644
+--- a/model/model-pack/src/adapters/openai/codex_catalog.rs
++++ b/model/model-pack/src/adapters/openai/codex_catalog.rs
+@@ -1,6 +1,6 @@
+ //! Codex /models metadata stays inside the provider; no remote instructions
+ //! or capabilities are imported into the configured Proteus assembly.
+-use std::{collections::BTreeMap, sync::Arc, time::Duration};
++use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
+ 
+ use anyhow::{Context, Result, bail};
+ use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
+@@ -8,12 +8,17 @@
+ use serde_json::Value;
+ 
+ use super::{OpenAiResponsesClient, catalog_display_name};
+-use crate::adapters::codex_auth::{CODEX_CLIENT_VERSION, CodexAuth};
++use crate::adapters::codex_auth::CODEX_CLIENT_VERSION;
+ 
+ const CACHE_TTL: Duration = Duration::from_secs(300);
+ 
+ /// Accepts a plain `MAJOR.MINOR.PATCH` version, as upstream sends it.
+-pub(super) fn validate_client_version(version: &str) -> Result<()> {
++pub(super) fn take_client_version(config: &mut Value) -> Result<Cow<'static, str>> {
++    let version = match config.get_mut("client_version") {
++        None => return Ok(Cow::Borrowed(CODEX_CLIENT_VERSION)),
++        Some(Value::String(version)) => version,
++        Some(_) => bail!("openai_codex client_version must be a string"),
++    };
+     // An extra dot stays in the third field, which then fails the digit check.
+     let valid_parts = version
+         .splitn(3, '.')
+@@ -22,7 +27,7 @@
+     if valid_parts != 3 {
+         bail!("openai_codex client_version must look like 0.163.0");
+     }
+-    Ok(())
++    Ok(Cow::Owned(std::mem::take(version)))
+ }
+ 
+ #[derive(Deserialize)]
+@@ -138,31 +143,27 @@
+ }
+ 
+ impl OpenAiResponsesClient {
+-    fn catalog_client_version(&self) -> &str {
+-        self.secret_config
+-            .get("client_version")
+-            .and_then(Value::as_str)
+-            .unwrap_or(CODEX_CLIENT_VERSION)
+-    }
+-
+     pub(super) async fn codex_catalog(&self) -> Result<Option<ModelCatalog>> {
+-        let Some(auth) = &self.codex_auth else {
++        let Some(codex) = &self.codex else {
+             return Ok(None);
+         };
+-        Ok(Some(self.subscription_catalog(auth).await?.public.clone()))
+-    }
+-
+-    pub(super) async fn subscription_catalog(&self, auth: &CodexAuth) -> Result<Arc<Catalog>> {
++        Ok(Some(self.subscription_catalog(codex).await?.public.clone()))
++    }
++
++    pub(super) async fn subscription_catalog(
++        &self,
++        codex: &super::Subscription,
++    ) -> Result<Arc<Catalog>> {
+         super::codex_metadata::get_or_refresh(
+-            &self.catalog_cache,
++            &codex.catalog,
+             CACHE_TTL,
+             "ChatGPT model catalog timed out",
+             async {
+                 let response =
+-                    super::transport::send_metadata_request(auth, "model catalog", || {
++                    super::transport::send_metadata_request(&codex.auth, "model catalog", || {
+                         self.http
+                             .get(format!("{}/models", self.base_url))
+-                            .query(&[("client_version", self.catalog_client_version())])
++                            .query(&[("client_version", codex.client_version.as_ref())])
+                     })
+                     .await?;
+                 let response: ModelsResponse = response
+diff --git a/model/model-pack/src/adapters/openai/codex_quota.rs b/model/model-pack/src/adapters/openai/codex_quota.rs
+index 4fd06f7bd2a932c7382a3c98244cf81973ac0bfa..d3a991914d08afbfa0eb54391039d82f341749c3 100644
+--- a/model/model-pack/src/adapters/openai/codex_quota.rs
++++ b/model/model-pack/src/adapters/openai/codex_quota.rs
+@@ -1,7 +1,7 @@
+ //! ChatGPT quota HTTP/DTO details stay inside the provider implementation.
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+-use anyhow::{Context, Result};
++use anyhow::Result;
+ use proteus_contracts::contracts::{
+     ModelQuotaBucket, ModelQuotaCredits, ModelQuotaSnapshot, ModelQuotaWindow,
+ };
+@@ -113,21 +113,19 @@
+ 
+ impl OpenAiResponsesClient {
+     pub(super) async fn codex_quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
+-        let Some(auth) = &self.codex_auth else {
++        let Some(codex) = &self.codex else {
+             return Ok(None);
+         };
+-        let url = self
+-            .quota_url
+-            .as_ref()
+-            .context("ChatGPT quota endpoint is not configured")?;
+         super::codex_metadata::get_or_refresh(
+-            &self.quota_cache,
++            &codex.quota,
+             CACHE_TTL,
+             "ChatGPT quota timed out",
+             async {
+                 let response =
+-                    super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
+-                        .await?;
++                    super::transport::send_metadata_request(&codex.auth, "quota", || {
++                        self.http.get(&codex.quota_url)
++                    })
++                    .await?;
+                 let response: QuotaResponse = response
+                     .json()
+                     .await
+diff --git a/model/model-pack/src/adapters/openai/transport.rs b/model/model-pack/src/adapters/openai/transport.rs
+index 7ccf65fdaab370c7f6adbcee29480e61679da3e2..710b5e3a3a450ed2a3d2270c493ba4437b70890b 100644
+--- a/model/model-pack/src/adapters/openai/transport.rs
++++ b/model/model-pack/src/adapters/openai/transport.rs
+@@ -89,25 +89,20 @@
+                 .context("openai_codex quota_url must be a string")?,
+             None => super::codex_quota::DEFAULT_QUOTA_URL,
+         })?;
+-        if let Some(version) = config.get("client_version") {
+-            super::codex_catalog::validate_client_version(
+-                version
+-                    .as_str()
+-                    .context("openai_codex client_version must be a string")?,
+-            )?;
+-        }
++        let client_version = super::codex_catalog::take_client_version(&mut config)?;
+         let mut client = Self::from_provider_config_with_http(
+             config,
+             reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+         )?;
+         client.base_url = base_url;
+-        client.codex_auth = Some(auth);
+-        client.quota_url = Some(quota_url);
+-        // Codex owns its parsed settings. Only the catalog version is still
+-        // read from the raw profile; move that pair out and release the tree.
+-        if let Some(raw) = client.secret_config.as_object_mut() {
+-            *raw = raw.remove_entry("client_version").into_iter().collect();
+-        }
++        client.secret_config = Value::Null;
++        client.codex = Some(Arc::new(super::Subscription {
++            auth,
++            quota_url,
++            client_version,
++            catalog: Default::default(),
++            quota: Default::default(),
++        }));
+         Ok(client)
+     }
+ 
+@@ -189,7 +184,7 @@
+         if mode != ResponseMode::Complete {
+             body["stream"] = json!(true);
+         }
+-        if self.codex_auth.is_some() {
++        if self.codex.is_some() {
+             body.as_object_mut().unwrap().remove("temperature");
+             body.as_object_mut().unwrap().remove("top_p");
+             // Codex's subscription Responses endpoint is streaming-only and
+@@ -209,7 +204,7 @@
+         &self,
+         client_metadata: &BTreeMap<String, String>,
+     ) -> Result<HeaderMap> {
+-        if self.codex_auth.is_none() {
++        if self.codex.is_none() {
+             let mut headers = self.api_identity.headers(client_metadata)?;
+             if self.go.is_some() {
+                 let session = headers["x-opencode-session"].clone();
+@@ -248,7 +243,8 @@
+         identity_headers: &HeaderMap,
+     ) -> Result<reqwest::Response> {
+         let url = format!("{}/responses", self.base_url);
+-        let (headers, refresh) = if let Some(auth) = &self.codex_auth {
++        let (headers, refresh) = if let Some(codex) = &self.codex {
++            let auth = &codex.auth;
+             // Resolve local selections only on the subscription wire. The
+             // canonical request, reasoning history and public catalog retain
+             // their original values. HTTP retries reuse the encoded bytes.
+@@ -256,7 +252,7 @@
+                 Some("persistent") => body["reasoning"]["effort"] = json!("disabled"),
+                 Some("ultra") => {
+                     let model = body["model"].as_str().context("missing Codex model")?;
+-                    let catalog = self.subscription_catalog(auth).await?;
++                    let catalog = self.subscription_catalog(codex).await?;
+                     body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
+                 }
+                 _ => {}
+diff --git a/model/model-pack/src/adapters/openai/stream_fallback_tests.rs b/model/model-pack/src/adapters/openai/stream_fallback_tests.rs
+index 41210f71285e4ce7f870cb92e3488ea8153f152f..41a71e1870af67ab0ac93da1ebd33261403ef230 100644
+--- a/model/model-pack/src/adapters/openai/stream_fallback_tests.rs
++++ b/model/model-pack/src/adapters/openai/stream_fallback_tests.rs
+@@ -100,17 +100,17 @@
+     let expected_first = client.request_body(&request, true).unwrap();
+     let expected_fallback = client.request_body(&request, false).unwrap();
+     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+-        let prior_owners = Arc::strong_count(&client.catalog_cache);
++        let prior_owners = Arc::strong_count(&client.client_lifetime);
+         let stream = client.stream_response(request).await.unwrap();
+         assert_eq!(
+-            Arc::strong_count(&client.catalog_cache),
++            Arc::strong_count(&client.client_lifetime),
+             prior_owners + usize::from(fallback),
+             "only diagnostic replay needs to retain the adapter"
+         );
+         let events = stream
+             .inspect(|_| {
+                 assert_eq!(
+-                    Arc::strong_count(&client.catalog_cache),
++                    Arc::strong_count(&client.client_lifetime),
+                     prior_owners,
+                     "the terminal event must not retain the diagnostic client"
+                 );
+@@ -214,7 +214,7 @@
+             ModelRef::new("openai", "fixture"),
+             vec![CanonicalMessage::text(MessageRole::User, "hello")],
+         );
+-        let owners = Arc::strong_count(&client.catalog_cache);
++        let owners = Arc::strong_count(&client.client_lifetime);
+         let events = tokio::time::timeout(Duration::from_secs(5), async {
+             client
+                 .stream_response(request)
+@@ -225,7 +225,7 @@
+                         event,
+                         Ok(ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. })
+                     ) {
+-                        assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
++                        assert_eq!(Arc::strong_count(&client.client_lifetime), owners);
+                     }
+                 })
+                 .collect::<Vec<_>>()
+@@ -282,14 +282,14 @@
+         ModelRef::new("openai", "fixture"),
+         vec![CanonicalMessage::text(MessageRole::User, "hello")],
+     );
+-    let owners = Arc::strong_count(&client.catalog_cache);
++    let owners = Arc::strong_count(&client.client_lifetime);
+     let mut stream = client.stream_response(request).await.unwrap();
+-    assert_eq!(Arc::strong_count(&client.catalog_cache), owners + 1);
++    assert_eq!(Arc::strong_count(&client.client_lifetime), owners + 1);
+     let ModelStreamEvent::Error { failure } = stream.next().await.unwrap().unwrap() else {
+         panic!("expected a terminal error");
+     };
+     assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
+-    assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
++    assert_eq!(Arc::strong_count(&client.client_lifetime), owners);
+     assert!(stream.next().await.is_none());
+     assert_eq!(requests.await.unwrap().len(), 1);
+ }
+diff --git a/model/model-pack/src/adapters/openai/codex_catalog_tests.rs b/model/model-pack/src/adapters/openai/codex_catalog_tests.rs
+index 8d8aaed8097e1628f3ffc2eaf4d1b23db5cc9215..1bfe95a4b83a7facb6e39e0835b60d2d20bca2ac 100644
+--- a/model/model-pack/src/adapters/openai/codex_catalog_tests.rs
++++ b/model/model-pack/src/adapters/openai/codex_catalog_tests.rs
+@@ -28,7 +28,7 @@
+         "base_url": "http://127.0.0.1:1"
+     }))
+     .unwrap();
+-    let guard = client.catalog_cache.lock().await;
++    let guard = client.codex.as_ref().unwrap().catalog.lock().await;
+     let started = tokio::time::Instant::now();
+     let error = tokio::time::timeout(Duration::from_secs(31), client.catalog())
+         .await
+@@ -50,7 +50,7 @@
+         "base_url": "http://127.0.0.1:1"
+     }))
+     .unwrap();
+-    let mut guard = client.catalog_cache.lock().await;
++    let mut guard = client.codex.as_ref().unwrap().catalog.lock().await;
+     let mut lookup = Box::pin(client.catalog());
+     assert!(futures_util::poll!(&mut lookup).is_pending());
+     tokio::time::advance(Duration::from_secs(29)).await;
+@@ -71,7 +71,7 @@
+         "base_url": "http://127.0.0.1:1"
+     }))
+     .unwrap();
+-    let mut guard = client.catalog_cache.lock().await;
++    let mut guard = client.codex.as_ref().unwrap().catalog.lock().await;
+     let mut lookup = Box::pin(client.catalog());
+     assert!(futures_util::poll!(&mut lookup).is_pending());
+     drop(lookup);
+@@ -150,11 +150,12 @@
+     )
+     .unwrap();
+     assert_eq!(client.catalog().await.unwrap().unwrap().models.len(), 1);
+-    client.catalog_cache.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(301);
++    let codex = client.codex.as_ref().unwrap();
++    codex.catalog.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(301);
+     let error = format!("{:#}", client.catalog().await.unwrap_err());
+     assert!(error.contains("429"));
+     assert!(!error.contains("never-log-this"));
+-    assert!(client.catalog_cache.lock().await.is_none());
++    assert!(codex.catalog.lock().await.is_none());
+     assert!(client.catalog().await.unwrap().unwrap().models.is_empty());
+     let requests = server.await.unwrap();
+     assert_eq!(requests[1].target, "POST /oauth/token HTTP/1.1");
+diff --git a/model/model-pack/src/adapters/openai/codex_quota_tests.rs b/model/model-pack/src/adapters/openai/codex_quota_tests.rs
+index 73a41a82fe300304ac602962738d5430516f6997..3ebf35d1c1609bc92e297d2f81aa4be58540bf80 100644
+--- a/model/model-pack/src/adapters/openai/codex_quota_tests.rs
++++ b/model/model-pack/src/adapters/openai/codex_quota_tests.rs
+@@ -84,10 +84,11 @@
+     )
+     .unwrap();
+     client.quota().await.unwrap();
+-    client.quota_cache.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
++    let codex = client.codex.as_ref().unwrap();
++    codex.quota.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
+     let error = format!("{:#}", client.quota().await.unwrap_err());
+     assert!(error.contains("429"));
+-    assert!(client.quota_cache.lock().await.is_none());
++    assert!(codex.quota.lock().await.is_none());
+     assert!(!error.contains("do-not-leak"));
+     let snapshot = client.quota().await.unwrap().unwrap();
+     assert_eq!(snapshot.plan.as_deref(), Some("free"));
+diff --git a/model/model-pack/src/adapters/openai/codex_effort_tests.rs b/model/model-pack/src/adapters/openai/codex_effort_tests.rs
+index 4d006e83d2b6bd5d19ea2a19fb9b6a3297e82610..2fe039a8ff724cb3b5c15b3df3e6207df777d672 100644
+--- a/model/model-pack/src/adapters/openai/codex_effort_tests.rs
++++ b/model/model-pack/src/adapters/openai/codex_effort_tests.rs
+@@ -80,7 +80,8 @@
+     assert_eq!(body(&requests[0]), expected);
+     assert_eq!(body(&requests[1]), expected);
+     assert_eq!(body(&requests[2])["reasoning"], json!({"summary":"auto"}));
+-    assert!(client.catalog_cache.lock().await.is_none());
++    let codex = client.codex.as_ref().unwrap();
++    assert!(codex.catalog.lock().await.is_none());
+ }
+ 
+ #[tokio::test]
+@@ -184,10 +185,11 @@
+     first.catalog().await.unwrap();
+     run(&first, request("a", "ultra"), true).await;
+     run(&second, request("a", "ultra"), false).await;
+-    first.catalog_cache.lock().await.as_mut().unwrap().0 -= Duration::from_secs(301);
++    let codex = first.codex.as_ref().unwrap();
++    codex.catalog.lock().await.as_mut().unwrap().0 -= Duration::from_secs(301);
+     let error = first.stream(request("a", "ultra")).await.err().unwrap();
+     assert!(error.to_string().contains("429"));
+-    assert!(first.catalog_cache.lock().await.is_none());
++    assert!(codex.catalog.lock().await.is_none());
+     run(&second, request("a", "ultra"), true).await;
+     let sent = server.await.unwrap();
+     assert_eq!(sent[0].target, "GET /models?client_version=1.0.0 HTTP/1.1");
+diff --git a/model/model-pack/src/adapters/openai/transport_tests.rs b/model/model-pack/src/adapters/openai/transport_tests.rs
+index 1000b07544347aed68911d745bf38fe584f77f6f..543ee1281524770b2b39dda9a26d7da60fafab07 100644
+--- a/model/model-pack/src/adapters/openai/transport_tests.rs
++++ b/model/model-pack/src/adapters/openai/transport_tests.rs
+@@ -423,8 +423,9 @@
+                     assert_eq!(requests[2].headers["authorization"], "Bearer rotated");
+                     assert_eq!(requests[2].headers["chatgpt-account-id"], "fixture-account");
+                 }
+-                assert!(client.catalog_cache.lock().await.is_none());
+-                assert!(client.quota_cache.lock().await.is_none());
++                let codex = client.codex.as_ref().unwrap();
++                assert!(codex.catalog.lock().await.is_none());
++                assert!(codex.quota.lock().await.is_none());
+             }
+         }
+     })
