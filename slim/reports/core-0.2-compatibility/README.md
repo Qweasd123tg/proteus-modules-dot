@@ -1,7 +1,11 @@
 # Proteus 0.2.0 handoff
 Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certify a release or a full app smoke test.
 
-## Current release check: Desktop `1a049e3a` (00:11 UTC)
+## Published preview: Desktop `1a049e3a` (00:57 UTC)
+
+[GitHub prerelease v0.2.0](https://github.com/Proteus-harness/Proteus-desktop/releases/tag/v0.2.0) contains the [Linux x86_64 binary](https://github.com/Proteus-harness/Proteus-desktop/releases/download/v0.2.0/Proteus-0.2.0-linux-x86_64.tar.gz), its SHA256SUMS, source provenance and release-smoke.json. GitHub lists binary SHA-256 `ae1eb3d8b75dd2c0dbab9c646b590ab35c40840f737db6aecf2aee52f8e8c64e`. The [exact build job](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850/job/151304549548) passed 14 relocated synthetic Portable checks; publisher verified the checksums before uploading. The build's asset step additionally requires smoke's recorded source manifest to match the embedded clean tuple and rechecks the archive digest. No native graphical session, live provider, or physical old-journal migration is established by that smoke. Dot patches are not part of the published tagged build.
+
+## Release source pins
 
 Exact 0.2 pins: Core `67be9d73c1344135ec857bf2859345179a103679`, Modules `62165750859f43c98e03f29c62f084814589ee6b`, Extensions `2664fbd16f94a5598762f21eda6d19690dc65659`, TUI `b7cc2a1bac9ca7bf7f1a21b09c254a72752a9a89`.
 
