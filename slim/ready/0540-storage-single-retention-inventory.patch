@@ -1,0 +1,170 @@
+diff --git a/storage/session-storage/src/service/retention/generations.rs b/storage/session-storage/src/service/retention/generations.rs
+index e89029cd96a05f22d03ec94a805013d3fcbce153..d5049e6d1e45960f08f720900d766ef685edc262 100644
+--- a/storage/session-storage/src/service/retention/generations.rs
++++ b/storage/session-storage/src/service/retention/generations.rs
+@@ -20,13 +20,13 @@ impl Generation {
+         id: SessionId,
+         current: StorageRevision,
+         active: bool,
+-        donor: &Copies,
+-        copies: &Copies,
++        inventory: &Inventory,
++        index: u8,
+         cancelled: &dyn Fn() -> bool,
+     ) -> Result<()> {
+         #[cfg(not(all(unix, feature = "private-conversation")))]
+         {
+-            let _ = (id, current, active, donor, copies, cancelled);
++            let _ = (id, current, active, inventory, index, cancelled);
+             bail!("unsupported Conversation generation")
+         }
+         #[cfg(all(unix, feature = "private-conversation"))]
+@@ -44,10 +44,17 @@ impl Generation {
+                 artifact.root == self.root && launch.binding.session_id == id,
+                 "Conversation generation changed"
+             );
++            // The scan checked the length of every copy against this
++            // one entry. Require both physical locations for this generation.
++            let images = &inventory.images;
++            let paired = |hash: &str| {
++                let e = images.get(hash)?;
++                e.bytes
++                    .filter(|_| e.donor && e.last_generation == Some(index))
++            };
+             for image in artifact.source_images(dir)? {
+                 ensure!(
+-                    donor.get(&image.sha256) == Some(&image.bytes)
+-                        && copies.get(&image.sha256) == Some(&image.bytes),
++                    paired(&image.sha256) == Some(image.bytes),
+                     "missing original Conversation attachment"
+                 );
+             }
+@@ -55,9 +62,9 @@ impl Generation {
+                 // Handback also needs every donor file, even a hash with no
+                 // typed reference. The active journal was already replayed.
+                 ensure!(
+-                    donor
+-                        .iter()
+-                        .all(|(hash, bytes)| copies.get(hash) == Some(bytes)),
++                    images
++                        .values()
++                        .all(|e| !e.donor || e.last_generation == Some(index)),
+                     "legacy attachment inventory diverged"
+                 );
+                 return Ok(());
+@@ -74,7 +81,7 @@ impl Generation {
+                 attachments::visit_messages(&record.entry, |_, messages| {
+                     for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
+                         ensure!(
+-                            copies.contains_key(&image.id) && donor.contains_key(&image.id),
++                            paired(&image.id).is_some(),
+                             "missing retired Conversation attachment"
+                         );
+                     }
+diff --git a/storage/session-storage/src/service/retention.rs b/storage/session-storage/src/service/retention.rs
+index 94c279e7a328e7f8adcf78cbd2d06e376291fa81..de28670bda299eb7d3150e02a8577a7ad4aaa05b 100644
+--- a/storage/session-storage/src/service/retention.rs
++++ b/storage/session-storage/src/service/retention.rs
+@@ -16,13 +16,16 @@ use std::{
+ mod generations;
+ 
+ const SCAN_BYTES: u64 = 256 * 1024 * 1024;
+-type Copies = BTreeMap<String, u64>;
+ 
+ #[derive(Default)]
+ struct Evidence {
+     roots: BTreeSet<Root>,
+     bytes: Option<u64>,
+     current_copy: bool,
++    donor: bool,
++    // Per-scan ordinal, not a persisted generation. Verify each directory
++    // before visiting the next, so another copy cannot fill a missing one.
++    last_generation: Option<u8>,
+ }
+ 
+ #[derive(Default)]
+@@ -33,10 +36,7 @@ struct Inventory {
+ 
+ impl Inventory {
+     fn image(&mut self, id: &str) -> Result<&mut Evidence> {
+-        ensure!(
+-            id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9'|b'a'..=b'f')),
+-            "invalid attachment identity"
+-        );
++        ensure!(objects::valid_image_id(id), "invalid attachment identity");
+         ensure!(
+             self.images.len() < MAX_RETENTION_IMAGES || self.images.contains_key(id),
+             "attachment inventory exceeds budget"
+@@ -71,14 +71,14 @@ impl Inventory {
+     fn directory(
+         &mut self,
+         root: &Path,
++        generation: Option<u8>,
+         active: bool,
+         remaining: &mut u64,
+         cancelled: &dyn Fn() -> bool,
+-    ) -> Result<Copies> {
+-        let mut copies = Copies::new();
++    ) -> Result<()> {
+         let path = root.join("images");
+         match std::fs::symlink_metadata(&path) {
+-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(copies),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+             result => ensure!(
+                 result?.is_dir() && path.canonicalize()? == path,
+                 "invalid attachment directory"
+@@ -105,7 +105,7 @@ impl Inventory {
+             let read = std::io::copy(&mut (&input).take(metadata.len() + 1), &mut hash)?;
+             record_store::check_same_lock(&file, &input)?;
+             ensure!(
+-                read == metadata.len() && hash.finish_hex() == id,
++                read == metadata.len() && crate::io::digest_matches(hash.finish(), id),
+                 "attachment content changed"
+             );
+             ensure!(
+@@ -113,14 +113,15 @@ impl Inventory {
+                 "attachment length changed"
+             );
+             evidence.bytes = Some(metadata.len());
+-            copies.insert(id.to_owned(), metadata.len());
++            evidence.donor |= generation.is_none();
++            evidence.last_generation = generation;
+             if active {
+                 evidence.current_copy = true;
+             } else {
+                 evidence.roots.insert(Root::ArchivedCopy);
+             }
+         }
+-        Ok(copies)
++        Ok(())
+     }
+ 
+     fn retained(self) -> Result<Vec<RetainedAttachment>> {
+@@ -260,11 +261,13 @@ fn inspect(
+         Ok(())
+     })?;
+     let mut budget = SCAN_BYTES;
+-    let donor = inventory.directory(&dir, owner_root.is_none(), &mut budget, cancelled)?;
+-    for generation in &generations {
+-        let active = owner_root.as_ref() == Some(&generation.root);
+-        let copies = inventory.directory(&generation.root, active, &mut budget, cancelled)?;
+-        generation.verify(id, revision, active, &donor, &copies, cancelled)?;
++    inventory.directory(&dir, None, owner_root.is_none(), &mut budget, cancelled)?;
++    for (index, generation) in generations.iter().enumerate() {
++        let index = u8::try_from(index)?;
++        let root = &generation.root;
++        let active = owner_root.as_ref() == Some(root);
++        inventory.directory(root, Some(index), active, &mut budget, cancelled)?;
++        generation.verify(id, revision, active, &inventory, index, cancelled)?;
+     }
+     for generation in &generations {
+         generation.recheck()?;
+@@ -367,7 +370,7 @@ mod tests {
+         let mut remaining = 1;
+         assert!(
+             Inventory::default()
+-                .directory(dir.path(), true, &mut remaining, &|| false)
++                .directory(dir.path(), None, true, &mut remaining, &|| false)
+                 .is_err()
+         );
+         assert_eq!(std::fs::read(path).unwrap(), bytes);
