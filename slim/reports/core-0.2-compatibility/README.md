@@ -5,6 +5,11 @@ Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certif
 
 [GitHub prerelease v0.2.0](https://github.com/Proteus-harness/Proteus-desktop/releases/tag/v0.2.0) contains the [Linux x86_64 binary](https://github.com/Proteus-harness/Proteus-desktop/releases/download/v0.2.0/Proteus-0.2.0-linux-x86_64.tar.gz), its SHA256SUMS, source provenance and release-smoke.json. GitHub lists binary SHA-256 `ae1eb3d8b75dd2c0dbab9c646b590ab35c40840f737db6aecf2aee52f8e8c64e`. The [exact build job](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850/job/151304549548) passed 14 relocated synthetic Portable checks; publisher verified the checksums before uploading. The build's asset step additionally requires smoke's recorded source manifest to match the embedded clean tuple and rechecks the archive digest. No native graphical session, live provider, or physical old-journal migration is established by that smoke. Dot patches are not part of the published tagged build.
 
+### What the smoke did and did not recover
+
+- The shipped [standalone aggregate HTTP probe](https://github.com/Proteus-harness/Proteus-desktop/blob/1a049e3a8f449ab8ec85f99806b25c1127e18e33/scripts/smoke_portable.py#L115-L129) completed two distinct executions without a chat, restarted Core, retrieved the original receipt by execution ID and obtained that same receipt using the initial submission ID again. `/sessions` stayed empty. This does not cover detached workflow/subagent completion, pending recovery, or cross-owner isolation.
+- The settings transfer smoke checked restored theme and preservation of destination tabs; it did not transfer chat journals. The [0.2 changelog](https://github.com/Proteus-harness/Proteus-desktop/blob/1a049e3a8f449ab8ec85f99806b25c1127e18e33/CHANGELOG.md) states that old physical journals do not open as new Conversation chats. Keep a separate copy of those session directories and the matching older bundle if you rely on those chats; settings export alone is not a chat backup.
+
 ## Release source pins
 
 Exact 0.2 pins: Core `67be9d73c1344135ec857bf2859345179a103679`, Modules `62165750859f43c98e03f29c62f084814589ee6b`, Extensions `2664fbd16f94a5598762f21eda6d19690dc65659`, TUI `b7cc2a1bac9ca7bf7f1a21b09c254a72752a9a89`.
