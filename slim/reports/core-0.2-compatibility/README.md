@@ -5,7 +5,7 @@ Snapshot: 2026-12-13 23:39 UTC. Source revisions now agree; this does not certif
 
 Exact 0.2 pins: Core `67be9d73c1344135ec857bf2859345179a103679`, Modules `62165750859f43c98e03f29c62f084814589ee6b`, Extensions `2664fbd16f94a5598762f21eda6d19690dc65659`, TUI `b7cc2a1bac9ca7bf7f1a21b09c254a72752a9a89`.
 
-[Release-tag workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850): Core, Modules and Extensions jobs passed. The dedicated TUI gate finished with 220 successful test runs. Modules passed the regression for an ordinary folder with a global Git filter, all 9 compaction and 58 resume tests, including the previously stalled cancellation case. These tests use the upstream pins, not the Dot patch stack. Desktop was still running at this check; package, publication, and the full upgrade are not yet verified.
+[Release-tag workflow](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850): Core, Modules and Extensions jobs passed. The dedicated TUI gate finished with 220 successful test runs. Modules passed the regression for an ordinary folder with a global Git filter, all 9 compaction and 58 resume tests, including the previously stalled cancellation case. These tests use the upstream pins, not the Dot patch stack. At 00:49 UTC the Desktop job had also passed. [Packaging on the same run](https://github.com/Proteus-harness/Proteus-desktop/actions/runs/49181937850/job/151304549548) verified the clean pinned sources and was still building the archive; relocated smoke, asset upload and publication were not yet verified.
 
 ## Follow-up: Desktop `9977b679` (23:53 UTC)
 
