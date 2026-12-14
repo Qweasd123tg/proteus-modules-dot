@@ -1,0 +1,5 @@
+# 0259: Share one provider list across Context and the registry
+
+Base Core `67be9d73c1344135ec857bf2859345179a103679`, **apply after #0253**. [Patch](../../ready/0259-core-share-context-provider-view.patch). Production +18/−15 (+3), plus two fixture substitutions. The private Core context builder and registry share one ordered provider slice instead of cloning IDs and providers. Keep the public ModuleBuildContext shape, first exact match and empty behavior. The administrative snapshot still clones individual handles before waiting so it releases finished providers as before.
+
+Exact application and reversal across six files, including the #0253 dependency. A focused Rust harness exercised actual method slices with a fixture runtime/transport: 209 identical observations per repeat, three pairs in ordinary and test cfg, including 144 lookups and 40 paused catalogue/reload cases. Local allocation counts show less work when the Context builder shares and clones a nonempty list, but a one-allocation conversion cost at initial registry creation without a builder. No claim of whole-app RAM or faster individual lookups. Full Core and external modules were not run.
