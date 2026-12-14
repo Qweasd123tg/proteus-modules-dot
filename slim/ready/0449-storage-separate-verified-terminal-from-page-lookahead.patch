@@ -1,0 +1,176 @@
+diff --git a/storage/session-storage/src/snapshot.rs b/storage/session-storage/src/snapshot.rs
+index a7b0fadeb947a50105f764bf08ee2e06668da88a..6409747d8089233a2ab38719408736cbb390b3c2 100644
+--- a/storage/session-storage/src/snapshot.rs
++++ b/storage/session-storage/src/snapshot.rs
+@@ -35,7 +35,6 @@ pub(crate) struct Fold {
+ }
+ struct Terminal {
+     record: JournalRecord,
+-    moved_history_start: Option<usize>,
+     external: Option<ExternalWitness>,
+ }
+ 
+@@ -248,14 +247,11 @@ pub(crate) struct SnapshotState {
+ // additional reader. At most one previously lone reader can still own a large row.
+ const SHARED_BOUNDARY_BYTES: usize = 64 * 1024;
+ 
+-enum PendingPageRecord {
+-    Buffered {
+-        record: JournalRecord,
+-        encoded_bytes: Option<usize>,
+-    },
+-    OnSource {
+-        encoded_bytes: usize,
+-    },
++// Only a measured lookahead can cross page boundaries. Shared readers
++// retain the size but may leave the actual row pinned on the source.
++struct PendingPageRecord {
++    record: Option<JournalRecord>,
++    encoded_bytes: usize,
+ }
+ 
+ impl SnapshotState {
+@@ -434,30 +430,25 @@ impl SnapshotState {
+                     state.apply_projected::<false, false>(id, &record)?;
+                     (record, None)
+                 };
+-            terminal = Some(Terminal {
+-                record,
+-                moved_history_start,
+-                external,
+-            });
++            terminal = Some((Terminal { record, external }, moved_history_start));
+             Ok(())
+         })?;
+         // Return only the final mutation, never the preceding conversation.
+         // No row can be exposed until the complete pinned fold has succeeded.
+-        if let Some(Terminal {
+-            record,
+-            moved_history_start: Some(start),
+-            ..
+-        }) = &mut terminal
+-            && let JournalEntry::HistoryMutated(row) = &mut record.entry
++        let Some((mut terminal, start)) = terminal else {
++            return Ok(None);
++        };
++        if let Some(start) = start
++            && let JournalEntry::HistoryMutated(row) = &mut terminal.record.entry
+         {
+             let mut messages = fold.validation.into_history();
+-            row.messages = if *start == 0 {
++            row.messages = if start == 0 {
+                 messages
+             } else {
+-                messages.split_off(*start)
++                messages.split_off(start)
+             };
+         }
+-        Ok(terminal)
++        Ok(Some(terminal))
+     }
+ 
+     // Always drain the pinned source. Only a singleton canonical page
+@@ -558,29 +549,23 @@ impl SnapshotState {
+         // page checks after the backend confirms the pinned data (by a
+         // read transaction or by authenticating the complete prefix).
+         // External JSONL still goes through the second physical read below.
+-        let mut reuse = None;
+-        if terminal.is_some() && before == page_version && self.source.confirm_verified_data()? {
+-            self.pending = terminal.map(|terminal| PendingPageRecord::Buffered {
+-                record: terminal.record,
+-                encoded_bytes: None,
+-            });
++        if let Some(row) = &mut terminal
++            && before == page_version
++            && self.source.confirm_verified_data()?
++        {
++            row.external = None;
+         } else if !continuing {
+             if terminal.is_some() && before != page_version {
+                 self.source.verify_fixed_prefix()?;
+             }
+-            // Without a reusable witness we must decode the row again. Drop its
+-            // previous owner before rewinding, not at the end of the page.
+-            if let Some(Terminal {
+-                record,
+-                external: Some(external),
+-                ..
+-            }) = terminal.take()
+-                && before == page_version
+-            {
+-                reuse = Some((external, record));
+-            }
++            // Drop the unconfirmed row before rewinding, unless its external
++            // witness can reauthenticate it during the second physical read.
++            terminal = terminal.filter(|row| row.external.is_some() && before == page_version);
+             self.pending = None;
+             self.source.reset_for_page(after)?;
++        } else {
++            // A continuing cursor consumes only its own measured lookahead.
++            terminal = None;
+         }
+         let mut records = Vec::new();
+         let mut bytes = 0_usize;
+@@ -588,22 +573,25 @@ impl SnapshotState {
+         while records.len() < limit as usize {
+             let cursor = (!sole_snapshot && !records.is_empty()).then(|| self.source.page_cursor());
+             let (record, known_bytes) = match self.pending.take() {
+-                Some(PendingPageRecord::Buffered {
+-                    record,
+-                    encoded_bytes,
+-                }) => (record, encoded_bytes),
+-                Some(PendingPageRecord::OnSource { encoded_bytes }) => {
+-                    let record = self
+-                        .source
+-                        .next_with_scratch(&mut line)?
+-                        .ok_or_else(|| anyhow::anyhow!("missing deferred journal record"))?;
+-                    (record, Some(encoded_bytes))
++                Some(pending) => {
++                    let record = match pending.record {
++                        Some(record) => record,
++                        None => self
++                            .source
++                            .next_with_scratch(&mut line)?
++                            .ok_or_else(|| anyhow::anyhow!("missing deferred journal record"))?,
++                    };
++                    (record, Some(pending.encoded_bytes))
+                 }
+                 None => {
+-                    let next = match reuse.take() {
+-                        Some((external, record)) => self
++                    let next = match terminal.take() {
++                        Some(Terminal {
++                            record,
++                            external: Some(external),
++                        }) => self
+                             .source
+                             .next_reauthenticating_external(external, record)?,
++                        Some(row) => Some(row.record),
+                         None => self.source.next_with_scratch(&mut line)?,
+                     };
+                     let Some(record) = next else { break };
+@@ -622,17 +610,16 @@ impl SnapshotState {
+                 "canonical record exceeds maximum"
+             );
+             if !records.is_empty() && bytes + record_bytes > SESSION_STORAGE_PAGE_BYTE_BUDGET {
+-                self.pending = Some(if sole_snapshot || record_bytes <= SHARED_BOUNDARY_BYTES {
+-                    PendingPageRecord::Buffered {
+-                        record,
+-                        encoded_bytes: Some(record_bytes),
+-                    }
++                let record = if sole_snapshot || record_bytes <= SHARED_BOUNDARY_BYTES {
++                    Some(record)
+                 } else {
+                     self.source
+                         .restore_page_cursor(cursor.expect("nonempty page has a cursor"))?;
+-                    PendingPageRecord::OnSource {
+-                        encoded_bytes: record_bytes,
+-                    }
++                    None
++                };
++                self.pending = Some(PendingPageRecord {
++                    record,
++                    encoded_bytes: record_bytes,
+                 });
+                 break;
+             }
