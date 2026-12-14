@@ -1,0 +1,339 @@
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+index a376696..785c67a 100644
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -42,6 +42,7 @@ mod model_metadata;
+ mod model_selection;
+ mod path_utils;
+ mod queued_messages;
++mod responders;
+ mod runs;
+ mod session_behavior;
+ mod session_model;
+diff --git a/crates/proteus-core/src/app_server/approvals.rs b/crates/proteus-core/src/app_server/approvals.rs
+index 1c7a863..9d4c0e7 100644
+--- a/crates/proteus-core/src/app_server/approvals.rs
++++ b/crates/proteus-core/src/app_server/approvals.rs
+@@ -6,11 +6,11 @@
+ //! прийти после Resolved. Watcher владеет runtime responder-ом и удаляет
+ //! запрос при закрытии requester-а. Закрытие UI не закрывает requester.
+ 
+-use std::{collections::HashMap, sync::Arc, time::Duration};
++use std::time::Duration;
+ 
+-use super::events::AppEventPublisher;
++use super::{events::AppEventPublisher, responders};
+ use anyhow::{Result, anyhow};
+-use tokio::sync::{Mutex, mpsc, oneshot};
++use tokio::sync::{mpsc, oneshot};
+ use uuid::Uuid;
+ 
+ use crate::{contracts::ApprovalResponse, core::PendingApproval};
+@@ -18,13 +18,7 @@ use crate::{contracts::ApprovalResponse, core::PendingApproval};
+ use super::approval_preview::approval_preview_for;
+ use proteus_contracts::app_protocol::{AppApprovalId, AppApprovalRequest, AppServerEvent};
+ 
+-pub(super) struct PendingApprovalEntry {
+-    /// Канал к watcher-таске; отправка ответа сюда разрешает запрос.
+-    resolve: oneshot::Sender<ApprovalResponse>,
+-}
+-
+-pub(super) type PendingApprovalResponders =
+-    Arc<Mutex<HashMap<AppApprovalId, PendingApprovalEntry>>>;
++pub(super) type PendingApprovalResponders = responders::Queue<ApprovalResponse>;
+ 
+ /// Принимает approvals из `ChannelApprovalTransport`, присваивает id и
+ /// монотонный `seq`, прокидывает attribution (`origin`) из contract-запроса
+@@ -75,30 +69,25 @@ pub(super) async fn register_pending_approval(
+     responder: oneshot::Sender<ApprovalResponse>,
+ ) {
+     let approval_id = app_request.approval_id.clone();
+-    let (resolve_tx, resolve_rx) = oneshot::channel();
+-    let mut pending = pending_approvals.lock().await;
+-    pending.insert(
+-        approval_id.clone(),
+-        PendingApprovalEntry {
+-            resolve: resolve_tx,
+-        },
+-    );
+-    let delivered = events
+-        .send_required(AppServerEvent::ApprovalRequested {
++    let Some(resolved) = responders::publish(pending_approvals, events, &approval_id, || {
++        AppServerEvent::ApprovalRequested {
+             request: Box::new(app_request),
+-        })
+-        .await;
+-    if delivered.is_err() {
+-        pending.remove(&approval_id);
++        }
++    })
++    .await
++    else {
+         return;
+-    }
+-    drop(pending);
+-    tokio::spawn(watch_pending_approval(
++    };
++    tokio::spawn(responders::watch(
+         approval_id,
+         responder,
+-        resolve_rx,
++        resolved,
+         pending_approvals.clone(),
+         events.clone(),
++        |approval_id| AppServerEvent::ApprovalResolved {
++            approval_id,
++            approved: false,
++        },
+     ));
+ }
+ 
+@@ -111,7 +100,7 @@ pub(super) async fn resolve_pending_approval(
+     response: ApprovalResponse,
+ ) -> Result<()> {
+     let mut pending = pending_approvals.lock().await;
+-    let entry = pending
++    let resolve = pending
+         .remove(approval_id)
+         .ok_or_else(|| anyhow!("unknown approval id: {approval_id}"))?;
+     let _ = events.send(AppServerEvent::ApprovalResolved {
+@@ -119,8 +108,7 @@ pub(super) async fn resolve_pending_approval(
+         approved: response.approved,
+     });
+     drop(pending);
+-    entry
+-        .resolve
++    resolve
+         .send(response)
+         .map_err(|_| anyhow!("approval response channel dropped"))?;
+     Ok(())
+@@ -134,12 +122,12 @@ pub(super) async fn deny_pending_approvals(
+ ) {
+     let mut guard = pending_approvals.lock().await;
+     let pending = std::mem::take(&mut *guard);
+-    for (approval_id, entry) in pending {
++    for (approval_id, resolve) in pending {
+         let _ = events.send(AppServerEvent::ApprovalResolved {
+             approval_id,
+             approved: false,
+         });
+-        let _ = entry.resolve.send(ApprovalResponse::deny(note.clone()));
++        let _ = resolve.send(ApprovalResponse::deny(note.clone()));
+     }
+ }
+ 
+@@ -161,35 +149,3 @@ fn spawn_approval_timeout(
+         .await;
+     });
+ }
+-
+-/// Владеет responder-ом оркестратора. Форвардит уже опубликованное решение
+-/// либо удаляет осиротевший запрос и публикует отказ при закрытии requester-а.
+-async fn watch_pending_approval(
+-    approval_id: AppApprovalId,
+-    mut responder: oneshot::Sender<ApprovalResponse>,
+-    resolve_rx: oneshot::Receiver<ApprovalResponse>,
+-    pending_approvals: PendingApprovalResponders,
+-    events: AppEventPublisher,
+-) {
+-    tokio::select! {
+-        biased;
+-        resolved = resolve_rx => {
+-            // Err означает, что resolve_tx дропнули без ответа; записи в map
+-            // уже нет, событие эмитить не о чем.
+-            if let Ok(response) = resolved {
+-                let _ = responder.send(response);
+-            }
+-        }
+-
+-        _ = responder.closed() => {
+-            let mut pending = pending_approvals.lock().await;
+-            let removed = pending.remove(&approval_id).is_some();
+-            if removed {
+-                let _ = events.send(AppServerEvent::ApprovalResolved {
+-                    approval_id,
+-                    approved: false,
+-                });
+-            }
+-        }
+-    }
+-}
+diff --git a/crates/proteus-core/src/app_server/responders.rs b/crates/proteus-core/src/app_server/responders.rs
+new file mode 100644
+index 0000000..7037a22
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/responders.rs
+@@ -0,0 +1,50 @@
++//! Delivery only. Approvals and user input keep separate queues, events,
++//! decisions and deadlines.
++use std::{collections::HashMap, sync::Arc};
++use tokio::sync::{Mutex, oneshot};
++
++use super::{AppServerEvent, events::AppEventPublisher};
++
++pub(super) type Queue<R> = Arc<Mutex<HashMap<String, oneshot::Sender<R>>>>;
++
++/// Publish while holding the queue lock: resolution must not overtake the request.
++pub(super) async fn publish<R>(
++    queue: &Queue<R>,
++    events: &AppEventPublisher,
++    id: &str,
++    requested: impl FnOnce() -> AppServerEvent,
++) -> Option<oneshot::Receiver<R>> {
++    let (tx, rx) = oneshot::channel();
++    let mut pending = queue.lock().await;
++    pending.insert(id.to_owned(), tx);
++    if events.send_required(requested()).await.is_err() {
++        pending.remove(id);
++        return None;
++    }
++    Some(rx)
++}
++
++/// Deliver the published response, or retire only this request if its caller left.
++pub(super) async fn watch<R>(
++    id: String,
++    mut responder: oneshot::Sender<R>,
++    resolved: oneshot::Receiver<R>,
++    queue: Queue<R>,
++    events: AppEventPublisher,
++    abandoned: impl FnOnce(String) -> AppServerEvent,
++) {
++    tokio::select! {
++        biased;
++        result = resolved => {
++            if let Ok(response) = result {
++                let _ = responder.send(response);
++            }
++        }
++        _ = responder.closed() => {
++            let mut pending = queue.lock().await;
++            if pending.remove(&id).is_some() {
++                let _ = events.send(abandoned(id));
++            }
++        }
++    }
++}
+diff --git a/crates/proteus-core/src/app_server/user_inputs.rs b/crates/proteus-core/src/app_server/user_inputs.rs
+index 5ca70b0..551db86 100644
+--- a/crates/proteus-core/src/app_server/user_inputs.rs
++++ b/crates/proteus-core/src/app_server/user_inputs.rs
+@@ -5,22 +5,21 @@
+ //! под одним lock map; watcher запускается после публикации Requested.
+ //! Он доставляет ответ tool-у или удаляет запрос при закрытии requester-а.
+ 
+-use std::{collections::HashMap, sync::Arc, time::Duration};
++use std::time::Duration;
+ 
+-use super::events::AppEventPublisher;
++use super::{events::AppEventPublisher, responders};
+ use anyhow::{Result, anyhow};
+-use tokio::sync::{Mutex, mpsc, oneshot};
++use tokio::sync::{mpsc, oneshot};
+ 
+ use crate::{
+     contracts::{UserInputRequest, UserInputResponse},
+     core::PendingUserInput,
+ };
+ 
+-use proteus_contracts::app_protocol::{AppServerEvent, AppUserInputRequestId};
++use proteus_contracts::app_protocol::AppServerEvent;
+ 
+ /// Канал к watcher-таске каждого ещё не разрешённого вопроса.
+-pub(super) type PendingUserInputResponders =
+-    Arc<Mutex<HashMap<AppUserInputRequestId, oneshot::Sender<UserInputResponse>>>>;
++pub(super) type PendingUserInputResponders = responders::Queue<UserInputResponse>;
+ 
+ /// Принимает user inputs из `ChannelUserInputTransport`, присваивает id и
+ /// монотонный `seq` (attribution — `origin` — уже проставлен orchestrator-ом)
+@@ -56,19 +55,15 @@ pub(super) async fn register_pending_user_input(
+     timeout: Duration,
+ ) {
+     let request_id = request.request_id.clone();
+-    let (resolve_tx, resolve_rx) = oneshot::channel();
+-    let mut pending = pending_user_inputs.lock().await;
+-    pending.insert(request_id.clone(), resolve_tx);
+-    let delivered = events
+-        .send_required(AppServerEvent::UserInputRequested {
++    let Some(resolved) = responders::publish(pending_user_inputs, events, &request_id, || {
++        AppServerEvent::UserInputRequested {
+             request: Box::new(request),
+-        })
+-        .await;
+-    if delivered.is_err() {
+-        pending.remove(&request_id);
++        }
++    })
++    .await
++    else {
+         return;
+-    }
+-    drop(pending);
++    };
+     // Keep the default watcher unchanged. Only timed requests need the extra
+     // future, and it must not outlive the request that it can resolve.
+     let expiry = (!timeout.is_zero()).then(|| {
+@@ -81,12 +76,13 @@ pub(super) async fn register_pending_user_input(
+                 .await;
+         }
+     });
+-    let watch = watch_pending_user_input(
++    let watch = responders::watch(
+         request_id,
+         responder,
+-        resolve_rx,
++        resolved,
+         pending_user_inputs.clone(),
+         events.clone(),
++        |request_id| AppServerEvent::UserInputResolved { request_id },
+     );
+     if let Some(expiry) = expiry {
+         tokio::spawn(async move {
+@@ -138,34 +134,5 @@ pub(super) async fn resolve_pending_user_inputs_empty(
+     }
+ }
+ 
+-/// Доставляет уже опубликованное решение tool-у либо удаляет запрос и
+-/// публикует его завершение при закрытии requester-а.
+-async fn watch_pending_user_input(
+-    request_id: AppUserInputRequestId,
+-    mut responder: oneshot::Sender<UserInputResponse>,
+-    resolve_rx: oneshot::Receiver<UserInputResponse>,
+-    pending_user_inputs: PendingUserInputResponders,
+-    events: AppEventPublisher,
+-) {
+-    tokio::select! {
+-        biased;
+-        resolved = resolve_rx => {
+-            // Err означает, что resolve_tx дропнули без ответа; записи в map
+-            // уже нет, событие эмитить не о чем.
+-            if let Ok(response) = resolved {
+-                let _ = responder.send(response);
+-            }
+-        }
+-
+-        _ = responder.closed() => {
+-            let mut pending = pending_user_inputs.lock().await;
+-            let removed = pending.remove(&request_id).is_some();
+-            if removed {
+-                let _ = events.send(AppServerEvent::UserInputResolved { request_id });
+-            }
+-        }
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/proteus-core/src/app_server/user_inputs/tests.rs b/crates/proteus-core/src/app_server/user_inputs/tests.rs
+index 1b1967c..4a5707b 100644
+--- a/crates/proteus-core/src/app_server/user_inputs/tests.rs
++++ b/crates/proteus-core/src/app_server/user_inputs/tests.rs
+@@ -1,6 +1,8 @@
+ //! Queue identity belongs to the app-server, not to a local tool call.
+ use super::*;
+ use crate::{contracts::UserInputAnswer, domain::new_call_id};
++use std::{collections::HashMap, sync::Arc};
++use tokio::sync::Mutex;
+ 
+ struct Queue {
+     send: mpsc::Sender<PendingUserInput>,
