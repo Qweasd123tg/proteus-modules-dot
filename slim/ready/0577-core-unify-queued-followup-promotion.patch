@@ -1,0 +1,150 @@
+diff --git a/crates/proteus-core/src/core/runtime/steering.rs b/crates/proteus-core/src/core/runtime/steering.rs
+index b6e3c004440e7c5b1ff77cf0491a51c279394528..364c61717c2bc992d0479c1b95ecfd6c8ab8b821 100644
+--- a/crates/proteus-core/src/core/runtime/steering.rs
++++ b/crates/proteus-core/src/core/runtime/steering.rs
+@@ -240,16 +240,24 @@ impl SessionSteering {
+             .position(|item| item.message.id == message_id)
+             .ok_or_else(|| anyhow::anyhow!("retained message is no longer pending"))?;
+         let queued = state.retained.remove(index).expect("retained index");
+-        let mut reserved = reserve_root(
+-            &mut state,
+-            queued.message.clone(),
+-            queued.text.as_str().to_owned(),
+-            options,
+-        );
++        let reserved = self.promote(&mut state, queued, options);
++        Ok(UserMessageReservation::Start(reserved))
++    }
++
++    // Keep the original charged and recoverable until confirm_admitted.
++    fn promote(
++        &self,
++        state: &mut SteeringQueueState,
++        queued: QueuedUserMessage,
++        options: crate::domain::RunOptions,
++    ) -> ReservedUserMessage {
++        let message = queued.message.clone();
++        let text = queued.text.as_str().to_owned();
++        let mut reserved = reserve_root(state, message, text, options);
+         reserved.delivery = Some(SteeringDeliveryKind::FollowUp);
+         state.opening = Some(queued);
+-        self.publish_queue_snapshot(&state);
+-        Ok(UserMessageReservation::Start(reserved))
++        self.publish_queue_snapshot(state);
++        reserved
+     }
+ 
+     pub(crate) async fn validate_reservation(&self, turn_id: TurnId) -> Result<()> {
+@@ -267,13 +275,21 @@ impl SessionSteering {
+             state.active_turn_id == Some(turn_id),
+             "steering delivery targeted a stale root turn"
+         );
+-        let queued = pop_front(&mut state, &self.queued_count);
+-        if queued.is_some() {
++        let queued = self.pop_queued(&mut state);
++        if let Some(item) = &queued {
++            state.queued_bytes = state.queued_bytes.saturating_sub(item.text.len());
+             self.publish_queue_snapshot(&state);
+         }
+         Ok(queued)
+     }
+ 
++    fn pop_queued(&self, state: &mut SteeringQueueState) -> Option<QueuedUserMessage> {
++        let queued = state.queued.pop_front()?;
++        self.queued_count
++            .store(state.queued.len(), Ordering::Release);
++        Some(queued)
++    }
++
+     pub(crate) async fn settle_and_take_followup(
+         self: &Arc<Self>,
+         turn_id: TurnId,
+@@ -284,21 +300,11 @@ impl SessionSteering {
+             state.active_turn_id == Some(turn_id),
+             "root turn settlement targeted a stale reservation"
+         );
+-        let Some(queued) = state.queued.pop_front() else {
++        let Some(queued) = self.pop_queued(&mut state) else {
+             drop(state);
+             return Ok(RootTurnSettlement::Complete(finalization_guard));
+         };
+-        self.queued_count
+-            .store(state.queued.len(), Ordering::Release);
+-        let mut followup = reserve_root(
+-            &mut state,
+-            queued.message.clone(),
+-            queued.text.as_str().to_owned(),
+-            Default::default(),
+-        );
+-        followup.delivery = Some(SteeringDeliveryKind::FollowUp);
+-        state.opening = Some(queued);
+-        self.publish_queue_snapshot(&state);
++        let followup = self.promote(&mut state, queued, Default::default());
+         drop(state);
+         drop(finalization_guard);
+         Ok(RootTurnSettlement::FollowUp(followup))
+@@ -417,16 +423,6 @@ fn validate_message(text: &str) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn pop_front(
+-    state: &mut SteeringQueueState,
+-    queued_count: &AtomicUsize,
+-) -> Option<QueuedUserMessage> {
+-    let queued = state.queued.pop_front()?;
+-    state.queued_bytes = state.queued_bytes.saturating_sub(queued.text.len());
+-    queued_count.store(state.queued.len(), Ordering::Release);
+-    Some(queued)
+-}
+-
+ #[derive(Debug, Clone)]
+ pub(crate) struct SteeringDeliveryRecord {
+     pub(crate) message: CanonicalMessage,
+diff --git a/crates/proteus-core/src/core/runtime/steering/command_tests.rs b/crates/proteus-core/src/core/runtime/steering/command_tests.rs
+index 661ecbab312aa21d49cd9e4c15d5b075067d0e1f..df32bf149b94345a50e50d410394fcde08507a8c 100644
+--- a/crates/proteus-core/src/core/runtime/steering/command_tests.rs
++++ b/crates/proteus-core/src/core/runtime/steering/command_tests.rs
+@@ -85,6 +85,8 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
+         .unwrap();
+     assert_eq!(delivered.message.id, first.message_id);
+     assert_eq!(delivered.text.as_str(), "short");
++    assert_eq!(queue.state.lock().unwrap().queued_bytes, "longer".len());
++    assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
+     assert_eq!(snapshots.borrow().revision, 7);
+     assert_eq!(
+         snapshots.borrow().messages,
+@@ -119,6 +121,13 @@ async fn canceled_promotion_and_tail_become_drafts_without_runtime_events() {
+         panic!("follow-up expected");
+     };
+     assert_eq!(next.text, "follow-up");
++    assert_eq!(next.delivery, Some(SteeringDeliveryKind::FollowUp));
++    assert!(next.intent.is_none());
++    assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
++    assert_eq!(
++        queue.state.lock().unwrap().queued_bytes,
++        "follow-up".len() + "canceled".len()
++    );
+     assert_eq!(snapshots.borrow().messages.len(), 1);
+     assert!(snapshots.borrow().revision > revision);
+     let revision = snapshots.borrow().revision;
+@@ -182,13 +191,19 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
+     assert_eq!(snapshots.borrow().retained[0].0, id);
+ 
+     let resend = || {
++        let options = crate::domain::RunOptions {
++            intent: Some("review".into()),
++            ..Default::default()
++        };
+         let UserMessageReservationAttempt::Ready(UserMessageReservation::Start(resend)) = queue
+-            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), Default::default())
++            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), options)
+             .unwrap()
+         else {
+             panic!("explicit resend must start a turn");
+         };
+         assert_eq!(resend.message.id, id);
++        assert_eq!(resend.delivery, Some(SteeringDeliveryKind::FollowUp));
++        assert_eq!(resend.intent.as_deref(), Some("review"));
+         assert_eq!(resend.message.image_refs().collect::<Vec<_>>(), [&image]);
+         assert!(snapshots.borrow().retained.is_empty());
+     };
