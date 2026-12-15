@@ -1,0 +1,388 @@
+From 98bfca40eb2932d5976de5d822c7b38476636a7a Mon Sep 17 00:00:00 2001
+From: Dooter <dooter@dotmail.com>
+Date: Tue, 15 Dec 2026 23:47:30 +0000
+Subject: [PATCH] Measure mobile tool summaries only when their payload changes
+
+---
+ src/ui/chat/mobile/projection.rs    | 145 ++++++++++++++++++++++++----
+ src/ui/chat/tool_row.rs             |   2 +-
+ src/ui/chat/tool_row/patch_stats.rs |  82 ++++++++++------
+ 3 files changed, 177 insertions(+), 52 deletions(-)
+
+diff --git a/src/ui/chat/mobile/projection.rs b/src/ui/chat/mobile/projection.rs
+index a899ee8..787178b 100644
+--- a/src/ui/chat/mobile/projection.rs
++++ b/src/ui/chat/mobile/projection.rs
+@@ -1,14 +1,15 @@
+ use proteus_contracts::{
+-    app_protocol::{AppApprovalRequest, AppServerEvent},
++    app_protocol::{AppApprovalRequest, AppServerEvent, AppTranscriptTool},
+     contracts::UserInputRequest,
+ };
+ use proteus_remote::{Choice, Error, Message, Prompt, Question, Role, State, Updates};
+-use std::{borrow::Cow, path::PathBuf, time::Duration};
++use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
+ 
+ use super::super::{
+     history::History,
+     session::Session,
+     stream_batch::{self, BatchItem},
++    tool_row::{MEASURE_CACHE_MIN_BYTES, ToolScalarCache, displayed_patch},
+ };
+ use super::Address;
+ use crate::{
+@@ -84,6 +85,7 @@ struct View {
+     session: Session,
+     history: History,
+     baseline: bool,
++    tool_stats: Option<ToolCountsCache>,
+ }
+ 
+ impl View {
+@@ -147,11 +149,11 @@ impl View {
+     }
+ 
+     #[cfg(test)]
+-    fn state(&self) -> State {
++    fn state(&mut self) -> State {
+         self.snapshot(None)
+     }
+ 
+-    fn snapshot(&self, tools: Option<&super::details::Watch>) -> State {
++    fn snapshot(&mut self, tools: Option<&super::details::Watch>) -> State {
+         let session = &self.session;
+         let mut state = State {
+             chat: self.address.id.clone(),
+@@ -228,7 +230,15 @@ impl View {
+         }
+         state.messages.reverse();
+         indices.reverse();
+-        project_tools(entries, &indices, &mut state.messages);
++        project_tools(
++            entries,
++            &indices,
++            &mut state.messages,
++            self.tool_stats.as_mut(),
++        );
++        // A one-shot viewport has nothing to reuse. Only a subsequent
++        // snapshot may admit measured tools; the slot array is still lazy.
++        self.tool_stats.get_or_insert_with(ToolCountsCache::default);
+         if let Some(tools) = tools {
+             tools.update(entries, &indices, &mut state.messages);
+         }
+@@ -236,10 +246,57 @@ impl View {
+     }
+ }
+ 
++#[derive(Clone, Copy)]
++struct ToolCounts {
++    patch: Option<(usize, usize)>,
++    lines: Option<usize>,
++}
++
++type ToolCountsCache = ToolScalarCache<ToolCounts, { ROWS.next_power_of_two() }>;
++
++// These fields need a count, not the individual UTF-8/CRLF line slices.
++fn count_output_lines(text: &str) -> usize {
++    text.bytes().filter(|&byte| byte == b'\n').count()
++        + usize::from(text.as_bytes().last().is_some_and(|&byte| byte != b'\n'))
++}
++
++fn measure_tool(
++    stats: Option<&mut ToolCountsCache>,
++    key: u64,
++    tool: &Arc<AppTranscriptTool>,
++) -> ToolCounts {
++    use crate::tool_display::{APPLY_PATCH, patch_line_stats};
++
++    let output = tool
++        .result
++        .as_deref()
++        .filter(|s| !s.is_empty() && s.len() <= 64 * 1024);
++    let compute = || ToolCounts {
++        patch: displayed_patch(tool)
++            .filter(|s| s.len() <= 128 * 1024)
++            .and_then(patch_line_stats),
++        lines: output.map(count_output_lines),
++    };
++    // Short results and omitted oversized results need no cache. Patch
++    // eligibility itself can scan text, so lookup before reading the patch.
++    if let Some(stats) = stats.filter(|_| {
++        tool.name == APPLY_PATCH || output.is_some_and(|s| s.len() >= MEASURE_CACHE_MIN_BYTES)
++    }) {
++        stats.measure(key, tool, compute)
++    } else {
++        compute()
++    }
++}
++
+ // Project the same fold decisions as Desktop. Only link visible parents so
+ // that a child remains accessible if its parent has left the mobile window.
+-fn project_tools(entries: &[Entry], indices: &[usize], messages: &mut [Message]) {
+-    use crate::tool_display::{CODE_MODE, patch_line_stats};
++fn project_tools(
++    entries: &[Entry],
++    indices: &[usize],
++    messages: &mut [Message],
++    mut stats: Option<&mut ToolCountsCache>,
++) {
++    use crate::tool_display::CODE_MODE;
+     use crate::transcript::{ToolGroup, tool_chain_key, tool_group};
+     use std::collections::HashMap;
+     let mut calls = HashMap::new();
+@@ -250,11 +307,7 @@ fn project_tools(entries: &[Entry], indices: &[usize], messages: &mut [Message])
+         if entry.role == LocalRole::User {
+             calls.clear();
+         }
+-        let Some(tool) = entry
+-            .tool
+-            .as_deref()
+-            .filter(|_| message.tool_name.is_some())
+-        else {
++        let Some(tool) = entry.tool.as_ref().filter(|_| message.tool_name.is_some()) else {
+             continue;
+         };
+         if ix >= end {
+@@ -272,15 +325,7 @@ fn project_tools(entries: &[Entry], indices: &[usize], messages: &mut [Message])
+             .and_then(|id| calls.get(id))
+             .cloned();
+         calls.insert(tool.call_id.as_str(), message.id.clone());
+-        // Don't rescan multi-megabyte output on every streaming delta.
+-        let lines = tool
+-            .result
+-            .as_deref()
+-            .filter(|s| !s.is_empty() && s.len() <= 64 * 1024)
+-            .map(|s| s.lines().count());
+-        let patch = super::super::tool_row::displayed_patch(tool)
+-            .filter(|s| s.len() <= 128 * 1024)
+-            .and_then(patch_line_stats);
++        let ToolCounts { patch, lines } = measure_tool(stats.as_deref_mut(), entry.key, tool);
+         message.tool_layout = Some(proteus_remote::ToolLayout {
+             watch: None,
+             chain: chain.clone(),
+@@ -360,6 +405,7 @@ pub(super) fn follow(
+         session: Session::new(dir),
+         history: History::default(),
+         baseline: false,
++        tool_stats: None,
+     };
+     while let Some(first) = updates.wait(events.recv()) {
+         let mut changed = false;
+@@ -428,6 +474,7 @@ mod tests {
+             session,
+             history: History::default(),
+             baseline: false,
++            tool_stats: None,
+         }
+     }
+ 
+@@ -516,6 +563,7 @@ mod tests {
+             v.session.transcript.entries(),
+             &[2],
+             &mut clipped.messages[2..],
++            v.tool_stats.as_mut(),
+         );
+         assert!(
+             clipped.messages[2]
+@@ -527,6 +575,61 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn tool_output_line_counts_match_rust_lines() {
++        let parts = ["", "x", "\r", "\n", "\r\n", "界", "\u{0085}", "\u{2028}"];
++        for a in parts {
++            for b in parts {
++                for c in parts {
++                    for d in parts {
++                        let text = [a, b, c, d].concat();
++                        assert_eq!(count_output_lines(&text), text.lines().count(), "{text:?}");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn tool_scalar_cache_tracks_payload_versions_not_row_keys() {
++        let mut stats = ToolCountsCache::default();
++        let patch =
++            |prefix: &str| format!("*** Update File: expected.rs\n{}", prefix.repeat(2_048));
++        let mut tool = Arc::new(AppTranscriptTool {
++            call_id: "before".into(),
++            name: "apply_patch".into(),
++            parent_call_id: None,
++            terminal: None,
++            args: serde_json::json!({"patch": patch("+old\n")}),
++            effective_args: None,
++            status: "done".into(),
++            result: Some("old\n".repeat(2_048)),
++            metadata: serde_json::Value::Null,
++        });
++        let first = measure_tool(Some(&mut stats), 42, &tool);
++        assert_eq!((first.patch, first.lines), (Some((2_048, 0)), Some(2_048)));
++        assert_eq!(Arc::strong_count(&tool), 1);
++
++        let old = Arc::downgrade(&tool);
++        let current = Arc::make_mut(&mut tool);
++        current.effective_args = Some(serde_json::json!({"input": patch("-new\n")}));
++        current.result = Some("new\n".repeat(3_072));
++        assert!(old.upgrade().is_none());
++        let replaced = measure_tool(Some(&mut stats), 42, &tool);
++        assert_eq!(
++            (replaced.patch, replaced.lines),
++            (Some((0, 2_048)), Some(3_072))
++        );
++
++        let current = Arc::make_mut(&mut tool);
++        current.effective_args = Some(
++            serde_json::json!({"patch": format!("*** Update File: expected.rs\n+{}", "x".repeat(128 * 1024))}),
++        );
++        current.result = Some("x".repeat(64 * 1024 + 1));
++        let elided = measure_tool(Some(&mut stats), 42, &tool);
++        assert_eq!((elided.patch, elided.lines), (None, None));
++    }
++
+     #[test]
+     fn queued_messages_and_history_share_one_ordered_phone_budget() {
+         use proteus_contracts::{app_protocol::AppQueuedUserMessage, domain::new_message_id};
+diff --git a/src/ui/chat/tool_row.rs b/src/ui/chat/tool_row.rs
+index 0a78eeb..73ac922 100644
+--- a/src/ui/chat/tool_row.rs
++++ b/src/ui/chat/tool_row.rs
+@@ -21,7 +21,7 @@ use crate::ui::motion::{Spinner, chevron, preview_reveal, reveal};
+ mod elapsed;
+ mod patch_stats;
+ pub(super) use elapsed::CommandElapsed;
+-pub(super) use patch_stats::PatchStats;
++pub(super) use patch_stats::{MEASURE_CACHE_MIN_BYTES, PatchStats, ToolScalarCache};
+ 
+ /// Lines of a long block shown until the user asks for all of them.
+ const PEEK_LINES: usize = 12;
+diff --git a/src/ui/chat/tool_row/patch_stats.rs b/src/ui/chat/tool_row/patch_stats.rs
+index a526217..893c5b5 100644
+--- a/src/ui/chat/tool_row/patch_stats.rs
++++ b/src/ui/chat/tool_row/patch_stats.rs
+@@ -7,47 +7,69 @@ use crate::tool_display::{APPLY_PATCH, patch_line_stats, patch_text};
+ 
+ use super::tool_args;
+ 
+-const MIN_CACHED_BYTES: usize = 4 * 1024;
++pub(in crate::ui::chat) const MEASURE_CACHE_MIN_BYTES: usize = 4 * 1024;
+ const CACHE_SLOTS: usize = 64;
+ 
+-/// Cache the counts for recently laid-out long patches. Row keys select a
+-/// bounded slot; the exact tool version, not the key, validates the counts.
+-#[derive(Default)]
+-pub(in crate::ui::chat) struct PatchStats(RefCell<Vec<Option<CachedStats>>>);
++/// A bounded cache of display scalars, never of tool payload or authority.
++/// Row keys select a slot; only the exact immutable tool revision validates it.
++pub(in crate::ui::chat) struct ToolScalarCache<T, const SLOTS: usize>(Vec<Option<Sample<T>>>);
+ 
+-struct CachedStats {
++struct Sample<T> {
+     source: Weak<AppTranscriptTool>,
+-    counts: Option<(usize, usize)>,
++    value: T,
++}
++
++impl<T, const SLOTS: usize> Default for ToolScalarCache<T, SLOTS> {
++    fn default() -> Self {
++        Self(Vec::new())
++    }
+ }
+ 
++impl<T: Copy, const SLOTS: usize> ToolScalarCache<T, SLOTS> {
++    pub(in crate::ui::chat) fn measure(
++        &mut self,
++        key: u64,
++        tool: &Arc<AppTranscriptTool>,
++        compute: impl FnOnce() -> T,
++    ) -> T {
++        if self.0.is_empty() {
++            self.0.resize_with(SLOTS, || None);
++        }
++        let slot = &mut self.0[key as usize % SLOTS];
++        if let Some(cached) = slot
++            && cached.source.as_ptr() == Arc::as_ptr(tool)
++        {
++            return cached.value;
++        }
++        let value = compute();
++        // Arc::make_mut dissociates the weak handle on an edit. A retired
++        // allocation cannot be recycled under a cached handle.
++        *slot = Some(Sample {
++            source: Arc::downgrade(tool),
++            value,
++        });
++        value
++    }
++}
++
++#[derive(Default)]
++pub(in crate::ui::chat) struct PatchStats(
++    RefCell<ToolScalarCache<Option<(usize, usize)>, CACHE_SLOTS>>,
++);
++
+ impl PatchStats {
+     pub(super) fn get(&self, key: u64, tool: &Arc<AppTranscriptTool>) -> Option<(usize, usize)> {
+         if tool.name != APPLY_PATCH {
+             return None;
+         }
+         let patch = patch_text(tool_args(tool))?;
+-        if patch.len() < MIN_CACHED_BYTES {
++        if patch.len() < MEASURE_CACHE_MIN_BYTES {
+             return patch_line_stats(patch);
+         }
+ 
+-        let mut slots = self.0.borrow_mut();
+-        if slots.is_empty() {
+-            slots.resize_with(CACHE_SLOTS, || None);
+-        }
+-        let slot = &mut slots[key as usize % CACHE_SLOTS];
+-        if let Some(cached) = slot
+-            && cached.source.as_ptr() == Arc::as_ptr(tool)
+-        {
+-            return cached.counts;
+-        }
+-        let counts = patch_line_stats(patch);
+-        // Tool updates use Arc::make_mut. Weak references invalidate the slot
+-        // on an update without retaining large argument or result strings.
+-        *slot = Some(CachedStats {
+-            source: Arc::downgrade(tool),
+-            counts,
+-        });
+-        counts
++        self.0
++            .borrow_mut()
++            .measure(key, tool, || patch_line_stats(patch))
+     }
+ }
+ 
+@@ -74,7 +96,7 @@ mod tests {
+     fn patch(body: &str) -> String {
+         format!(
+             "*** Begin Patch\n*** Update File: file\n@@\n{}\n*** End Patch",
+-            body.repeat(MIN_CACHED_BYTES / body.len() + 1),
++            body.repeat(MEASURE_CACHE_MIN_BYTES / body.len() + 1),
+         )
+     }
+ 
+@@ -101,14 +123,14 @@ mod tests {
+         let removals = tool(patch("-two\n"));
+         let small = tool("*** Add File: test\n+one".to_owned());
+         assert_eq!(cache.get(0, &small), Some((1, 0)));
+-        assert!(cache.0.borrow().is_empty());
++        assert!(cache.0.borrow().0.is_empty());
+ 
+-        let count = MIN_CACHED_BYTES / "+one\n".len() + 1;
++        let count = MEASURE_CACHE_MIN_BYTES / "+one\n".len() + 1;
+         for key in 0..2 * CACHE_SLOTS as u64 {
+             assert_eq!(cache.get(key, &additions), Some((count, 0)));
+         }
+         assert_eq!(cache.get(CACHE_SLOTS as u64, &removals), Some((0, count)));
+         assert_eq!(cache.get(0, &additions), Some((count, 0)));
+-        assert_eq!(cache.0.borrow().len(), CACHE_SLOTS);
++        assert_eq!(cache.0.borrow().0.len(), CACHE_SLOTS);
+     }
+ }
