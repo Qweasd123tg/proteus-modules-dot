@@ -1,0 +1,20 @@
+# Desktop: one retained declarative-action handler (#0941)
+
+A declarative button and a popup row independently captured the same kind of weak view, action, optional JSON value, confirmation and prompt. On click each then built a temporary Ask enum just to dispatch. Both producers now use a single private action_handler. The weak view remains the original rendered owner, each click clones its own captured action data, and the confirm path creates the same one-shot pending state per dialog. No strong reference is introduced. Default captions, confirm-over-prompt defensive precedence, disabled/header rows, split-menu effects and the prompt handoff are unchanged. The wire validation still rejects combined confirm/prompt and did not change; the fixture exercises only the private precedence for that synthetic state, not an accepted protocol request.
+
+Production +54/−74 physical lines, −498 bytes. Removed the Ask definition, its projection and two copies of the capture/dispatch structure. There are no public ABI changes, runtime transport changes, permissions changes, schema updates, CSS/paint claims or unrelated scroll/callback changes. No repository test files were modified; the native fixture is attached as separate evidence.
+
+## Proven trees
+- Desktop 79d696480e825f2f0c97019085c9fc58bfaeb492: 6ed4ef1c6c603f047265efbe81ee880250018898 → aa588be12da36bda4e84822e552af2864a4fc731.
+- Archival stock 8814d334d39484e34da734d324d1e34ff415cc53: b7e3b625a3a151f6c00b9c3ae013cd2a61c04b64 → 3cd8a9b5fe43950be8b37b26112fb0930f11255a.
+- Dot 152c0b1860bd131ea808373054ee7f126eb3f45c: exact 117 Desktop entries through #0939, 6aec88c27f1b945673be9af92e3b0a65f26c6059 → 308f90f6366cd69a3c34ede1ea7f970f08b1ae64. All entries reverse back to exact archival stock.
+- The identical patch passes strict check/apply/reverse in all three pairs, as well as rustfmt 2024 check and Git whitespace check. Optional R18 commutes and both orders reverse exactly. Diff is restricted to button.rs and menu.rs in the declarative renderer; the fresh upstream GPUI/scroll changes and #0935's content path are unchanged.
+
+## Focused evidence
+Rust 1.100.1 compiled the actual button/menu production functions and retained callback/confirm bodies, with the exact used Node variants, Variant, Prompt, Confirm and MenuItem structure definitions. Both vendored click handler signatures take Fn(&ClickEvent, &mut Window, &mut App) + 'static; the extracted functions use the same requirement. The typed sink records labels, title, selection, colors, action/value-presence, target identity, disabled state, menu rows, redraw and confirmation consumption. Ordinary button, dropdown, split primary and split popup inputs all use the native source. The unmounted, replaced-owner and redrawn-confirmation cases check that the retained click cannot retarget and that each accepted confirmation emits only once. The confirmed and cancelled responses are isolated local dialog-sink controls, not a real user's action.
+
+- 5 tests × 6 variants (30/30); 20,480 trace lines emitted per variant, byte-identical SHA-256 5978dd8f6c744a8c197f5b4df5fd599dc2d7cba8ef304fb3343b6da6f912a511.
+- Eight compiling fixture-local observable-change probes differ: wrong confirmation caption/description/cancel label, changed synthetic action/value, dropped separator/check, and changed danger style.
+- prompt.rs and control.rs are byte-identical across all variants. The actual prompt constructor is a typed sink that verifies the received snapshot; this does not test its text editor or Enter dispatch. No real window, focus, paint, proof of execution in GPUI, external renderer, protocol transport or measurement of RAM/CPU/FPS.
+
+Keep make.py, host.rs, run.sh and the logged digests to rerun; run.sh takes a scratch location with the six extracted source trees plus optional named variants, and PROTEUS_RUST_ENV/PROTEUS_TEST_RLIB_ROOT are configurable. Git stack replay uses the exact prior ledger and historical proof, rather than changing the original source revisions. No remote writes.
