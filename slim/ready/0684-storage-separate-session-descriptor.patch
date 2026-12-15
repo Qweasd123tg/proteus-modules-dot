@@ -1,0 +1,531 @@
+diff --git a/storage/session-storage/src/service/catalog/tests.rs b/storage/session-storage/src/service/catalog/tests.rs
+index b68425d94ac65a115e8cb2743b9aee52d5582e4e..8d22b8aeea58377f44a809f4fc97ba2737a10f45 100644
+--- a/storage/session-storage/src/service/catalog/tests.rs
++++ b/storage/session-storage/src/service/catalog/tests.rs
+@@ -29,7 +29,7 @@ fn catalog_and_recency_observe_only_the_selected_backend_wal() {
+             drop(file);
+             let real_wal = matches!(kind, BackendKind::Sqlite) && len != 0;
+             assert_eq!(!source_matches(&dir, kind, &before).unwrap(), real_wal);
+-            let descriptor = sessions::open(kind, &dir).unwrap();
++            let descriptor = descriptor::open(kind, &dir).unwrap();
+             assert_eq!(
+                 descriptor.updated_at_ms,
+                 if real_wal { 100_010_000 } else { 100_000_000 }
+@@ -241,7 +241,7 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
+ 
+ fn pending(f: &Fixture) -> (PathBuf, CatalogRead, Projection) {
+     let dir = f.descriptor.local_path.clone().unwrap();
+-    let descriptor = sessions::open(f.service.kind, &dir).unwrap();
++    let descriptor = descriptor::open(f.service.kind, &dir).unwrap();
+     let read = CatalogRead {
+         descriptor,
+         stamps: Arc::new(source_stamp(&dir, f.service.kind).unwrap()),
+@@ -481,7 +481,7 @@ fn sidecar_load_checks_the_canonical_data_not_its_wire_spelling() {
+         let expected = StorageService::new(kind)
+             .catalog_summary(dir, false, &|| false)
+             .unwrap();
+-        let descriptor = sessions::open(kind, dir).unwrap();
++        let descriptor = descriptor::open(kind, dir).unwrap();
+         let stamps = source_stamp(dir, kind).unwrap();
+         let index = dir.join(".storage-catalog-v1.json");
+         let canonical = std::fs::read(&index).unwrap();
+@@ -552,7 +552,7 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
+         let expected = StorageService::new(kind)
+             .catalog_summary(dir, false, &|| false)
+             .unwrap();
+-        let descriptor = sessions::open(kind, dir).unwrap();
++        let descriptor = descriptor::open(kind, dir).unwrap();
+         let stamps = source_stamp(dir, kind).unwrap();
+         let index = dir.join(".storage-catalog-v1.json");
+         let mut bytes = std::fs::read(&index).unwrap();
+diff --git a/storage/session-storage/src/service/conversation_migration.rs b/storage/session-storage/src/service/conversation_migration.rs
+index 8b113d38acdd48daa042269cf6c362d30cf0b712..fb163bbfc4f60dd295528fc370d4a39e15ccd9f8 100644
+--- a/storage/session-storage/src/service/conversation_migration.rs
++++ b/storage/session-storage/src/service/conversation_migration.rs
+@@ -316,7 +316,7 @@ fn legacy_descriptor(
+         (false, true) => BackendKind::Sqlite,
+         _ => anyhow::bail!("expected one canonical journal in the legacy session"),
+     };
+-    let descriptor = super::sessions::open(backend, source)?;
++    let descriptor = super::descriptor::open(backend, source)?;
+     ensure!(
+         descriptor.session.session_id == expected_id,
+         "legacy session UUID differs"
+diff --git a/storage/session-storage/src/service/descriptor.rs b/storage/session-storage/src/service/descriptor.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b37166ab664cc24b78ff6b23011eb74ba6dee819
+--- /dev/null
++++ b/storage/session-storage/src/service/descriptor.rs
+@@ -0,0 +1,203 @@
++//! Resolve one session or reserve its descriptor. Catalog scans and writer
++//! acquisition consume these descriptors, not the other way around.
++use super::*;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++fn milliseconds(time: SystemTime) -> i64 {
++    time.duration_since(UNIX_EPOCH)
++        .map(|d| d.as_millis().try_into().unwrap_or(i64::MAX))
++        .unwrap_or(0)
++}
++
++fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
++    let other = match kind {
++        BackendKind::Jsonl => BackendKind::Sqlite,
++        BackendKind::Sqlite => BackendKind::Jsonl,
++    }
++    .description_path(path);
++    ensure!(
++        !other.try_exists()?,
++        "session contains another canonical journal format; select its storage implementation or explicitly migrate it"
++    );
++    Ok(())
++}
++
++fn journal_files(
++    kind: BackendKind,
++    path: &Path,
++    control: &control::LocatorState,
++) -> Result<(PathBuf, Option<PathBuf>)> {
++    #[cfg(all(unix, feature = "private-conversation"))]
++    if let Some(owner) = control.conversation.as_ref() {
++        let binding = conversation_migration::carrier(&owner.launch);
++        let journal = record_store::sqlite_conversation::canonical_path(&owner.root, &binding)?;
++        let wal = conversation::wal_path(&journal);
++        return Ok((journal, Some(wal)));
++    }
++    let _ = control;
++    check_selected_format(kind, path)?;
++    Ok((
++        kind.description_path(path),
++        kind.wal_file_name().map(|name| path.join(name)),
++    ))
++}
++
++pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescriptor> {
++    open_selected(kind, path, false)
++}
++
++pub(super) fn open_selected(
++    kind: BackendKind,
++    path: &Path,
++    conversation_only: bool,
++) -> Result<StorageSessionDescriptor> {
++    let path = if path
++        .file_name()
++        .and_then(BackendKind::from_journal_file_name)
++        .is_some()
++    {
++        path.parent()
++            .context("record location has no session parent")?
++    } else {
++        path
++    };
++    let path = canonicalize_unmaterialized_path(path)?;
++    let control = super::control::load_locator_state(&path)?;
++    if control.deleted || !path.try_exists()? {
++        return Err(SessionStorageFailure::MissingSession.into());
++    }
++    #[cfg(all(unix, feature = "private-conversation"))]
++    if conversation_only && control.conversation.is_none() {
++        // An interrupted native reservation may finish publishing its owner.
++        // Never adopt an unowned directory or resurrect a physical journal.
++        ensure!(
++            super::control::load(&path)?.conversation_birth.is_some()
++                && !path.join(crate::backend::JSONL_JOURNAL_FILE).try_exists()?
++                && !path
++                    .join(crate::backend::SQLITE_JOURNAL_FILE)
++                    .try_exists()?,
++            "only Conversation chats are supported"
++        );
++    }
++    #[cfg(not(all(unix, feature = "private-conversation")))]
++    let _ = conversation_only;
++    let identity = identity::resolve_session_identity(&path)?;
++    let workspace_path = workspace_dir::workspace_path_from_session_dir(&path)?;
++    let meta = std::fs::metadata(&path)?;
++    let (journal, wal) = journal_files(kind, &path, &control)?;
++    let mut modified = std::fs::metadata(&journal)
++        .and_then(|m| m.modified())
++        .or_else(|_| meta.modified())?;
++    // Read-only SQLite snapshots can create an empty WAL without any change
++    // to the session. Like source stamps, recency ignores that empty WAL.
++    if let Some(wal) = wal
++        && let Ok(wal) = std::fs::metadata(wal)
++        && wal.len() != 0
++        && let Ok(wal_modified) = wal.modified()
++    {
++        modified = modified.max(wal_modified);
++    }
++    #[cfg(all(unix, feature = "private-conversation"))]
++    if let Some(append) = control
++        .conversation
++        .as_ref()
++        .and_then(conversation::last_append)
++    {
++        modified = append;
++    }
++    let observed = super::control::load_locator_state(&path)?;
++    ensure!(
++        !observed.deleted && observed.incarnation == control.incarnation,
++        SessionStorageFailure::MissingSession
++    );
++    Ok(StorageSessionDescriptor {
++        session: super::locator::make(
++            &path,
++            &workspace_path,
++            identity.session_id,
++            identity.parent_session_id,
++            control.incarnation,
++        )?,
++        parent_session_id: identity.parent_session_id,
++        workspace_path,
++        record_location: Some(journal),
++        local_path: Some(path),
++        created_at_ms: milliseconds(meta.created().unwrap_or(modified)),
++        updated_at_ms: milliseconds(modified),
++    })
++}
++
++impl State {
++    fn reserved_descriptor(
++        &self,
++        path: PathBuf,
++        workspace_path: PathBuf,
++        session: SessionLocator,
++        parent_session_id: Option<SessionId>,
++    ) -> StorageSessionDescriptor {
++        StorageSessionDescriptor {
++            session,
++            parent_session_id,
++            workspace_path,
++            // A native receiver's physical path is not chosen until acquisition.
++            record_location: (!self.conversation_only).then(|| self.kind.description_path(&path)),
++            local_path: Some(path),
++            created_at_ms: 0,
++            updated_at_ms: 0,
++        }
++    }
++
++    pub(super) fn create(
++        &mut self,
++        root: PathBuf,
++        workspace: PathBuf,
++        id: SessionId,
++        parent: Option<SessionId>,
++    ) -> Result<SessionStorageResponse> {
++        ensure!(parent != Some(id), "session cannot be its own parent");
++        let workspace = std::fs::canonicalize(workspace)?;
++        let encoded = workspace_dir::encode_workspace_path(&workspace)?;
++        let path = canonicalize_unmaterialized_path(
++            &root
++                .join("sessions")
++                .join(encoded)
++                .join(identity::short_session_directory_name(id)),
++        )?;
++        let may_create = identity::validate_new_session_target(&path, id)?;
++        let control = super::control::load_locator_state(&path)?;
++        let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
++        let descriptor = if may_create || control.deleted {
++            check_selected_format(self.kind, &path)?;
++            self.reserved_descriptor(path, workspace, session, parent)
++        } else {
++            let descriptor = self.open(&path)?;
++            ensure!(
++                descriptor.parent_session_id == parent,
++                "session parent identity changed"
++            );
++            descriptor
++        };
++        Ok(SessionStorageResponse::Session { descriptor })
++    }
++    pub(super) fn open(&self, path: &Path) -> Result<StorageSessionDescriptor> {
++        open_selected(self.kind, path, self.conversation_only)
++    }
++    pub(super) fn describe(&self, session: &SessionLocator) -> Result<StorageSessionDescriptor> {
++        let path = self.checked_path(session)?;
++        if !path.try_exists()? || super::control::load_locator_state(&path)?.deleted {
++            let key = super::locator::parse(session)?;
++            return Ok(self.reserved_descriptor(
++                path,
++                key.workspace,
++                session.clone(),
++                key.parent_session_id,
++            ));
++        }
++        let descriptor = self.open(&path)?;
++        ensure!(
++            descriptor.session == *session,
++            "session locator identity mismatch"
++        );
++        Ok(descriptor)
++    }
++}
+diff --git a/storage/session-storage/src/service/display_tail.rs b/storage/session-storage/src/service/display_tail.rs
+index 5c641e28fee5f13cd7705d8ae3956fff9d196e0e..6d7658299596ae759547f426e887001392bb58fe 100644
+--- a/storage/session-storage/src/service/display_tail.rs
++++ b/storage/session-storage/src/service/display_tail.rs
+@@ -84,7 +84,7 @@ impl StorageService {
+         let stamps = catalog::source_stamp(&dir, self.kind)?;
+         let source_matches = source.is_some_and(|source| {
+             source.session == session
+-                && sessions::open(self.kind, &dir)
++                && descriptor::open(self.kind, &dir)
+                     .ok()
+                     .is_some_and(|descriptor| {
+                         descriptor.session == session
+diff --git a/storage/session-storage/src/service/retention.rs b/storage/session-storage/src/service/retention.rs
+index 94c279e7a328e7f8adcf78cbd2d06e376291fa81..5667eae86a90f32fdb700a30c0ce9c909cbe3c21 100644
+--- a/storage/session-storage/src/service/retention.rs
++++ b/storage/session-storage/src/service/retention.rs
+@@ -194,7 +194,7 @@ fn inspect(
+     let guard = ExistingSlotLock::take(&dir, false)?;
+     let (checked, owner_root) = checked_storage_paths(&session)?;
+     ensure!(checked == dir && dir.is_dir(), "attachment owner changed");
+-    let descriptor = sessions::open(kind, &dir)?;
++    let descriptor = descriptor::open(kind, &dir)?;
+     ensure!(descriptor.session == session, "session identity changed");
+     let journal = descriptor
+         .record_location
+diff --git a/storage/session-storage/src/service/sessions.rs b/storage/session-storage/src/service/sessions.rs
+index d7af5c8db6c3361ae43d7d5085a517b13c6150ad..4d081fbaa620c58ebadae9318c66ff03e7a89354 100644
+--- a/storage/session-storage/src/service/sessions.rs
++++ b/storage/session-storage/src/service/sessions.rs
+@@ -1,129 +1,4 @@
+ use super::*;
+-use std::time::{SystemTime, UNIX_EPOCH};
+-
+-fn milliseconds(time: SystemTime) -> i64 {
+-    time.duration_since(UNIX_EPOCH)
+-        .map(|d| d.as_millis().try_into().unwrap_or(i64::MAX))
+-        .unwrap_or(0)
+-}
+-
+-fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
+-    let other = match kind {
+-        BackendKind::Jsonl => BackendKind::Sqlite,
+-        BackendKind::Sqlite => BackendKind::Jsonl,
+-    }
+-    .description_path(path);
+-    ensure!(
+-        !other.try_exists()?,
+-        "session contains another canonical journal format; select its storage implementation or explicitly migrate it"
+-    );
+-    Ok(())
+-}
+-
+-fn journal_files(
+-    kind: BackendKind,
+-    path: &Path,
+-    control: &control::LocatorState,
+-) -> Result<(PathBuf, Option<PathBuf>)> {
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    if let Some(owner) = control.conversation.as_ref() {
+-        let binding = conversation_migration::carrier(&owner.launch);
+-        let journal = record_store::sqlite_conversation::canonical_path(&owner.root, &binding)?;
+-        let wal = conversation::wal_path(&journal);
+-        return Ok((journal, Some(wal)));
+-    }
+-    let _ = control;
+-    check_selected_format(kind, path)?;
+-    Ok((
+-        kind.description_path(path),
+-        kind.wal_file_name().map(|name| path.join(name)),
+-    ))
+-}
+-
+-pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescriptor> {
+-    open_selected(kind, path, false)
+-}
+-
+-pub(super) fn open_selected(
+-    kind: BackendKind,
+-    path: &Path,
+-    conversation_only: bool,
+-) -> Result<StorageSessionDescriptor> {
+-    let path = if path
+-        .file_name()
+-        .and_then(BackendKind::from_journal_file_name)
+-        .is_some()
+-    {
+-        path.parent()
+-            .context("record location has no session parent")?
+-    } else {
+-        path
+-    };
+-    let path = canonicalize_unmaterialized_path(path)?;
+-    let control = super::control::load_locator_state(&path)?;
+-    if control.deleted || !path.try_exists()? {
+-        return Err(SessionStorageFailure::MissingSession.into());
+-    }
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    if conversation_only && control.conversation.is_none() {
+-        // An interrupted native reservation may finish publishing its owner.
+-        // Never adopt an unowned directory or resurrect a physical journal.
+-        ensure!(
+-            super::control::load(&path)?.conversation_birth.is_some()
+-                && !path.join(crate::backend::JSONL_JOURNAL_FILE).try_exists()?
+-                && !path
+-                    .join(crate::backend::SQLITE_JOURNAL_FILE)
+-                    .try_exists()?,
+-            "only Conversation chats are supported"
+-        );
+-    }
+-    #[cfg(not(all(unix, feature = "private-conversation")))]
+-    let _ = conversation_only;
+-    let identity = identity::resolve_session_identity(&path)?;
+-    let workspace_path = workspace_dir::workspace_path_from_session_dir(&path)?;
+-    let meta = std::fs::metadata(&path)?;
+-    let (journal, wal) = journal_files(kind, &path, &control)?;
+-    let mut modified = std::fs::metadata(&journal)
+-        .and_then(|m| m.modified())
+-        .or_else(|_| meta.modified())?;
+-    // Read-only SQLite snapshots can create an empty WAL without any change
+-    // to the session. Like source stamps, recency ignores that empty WAL.
+-    if let Some(wal) = wal
+-        && let Ok(wal) = std::fs::metadata(wal)
+-        && wal.len() != 0
+-        && let Ok(wal_modified) = wal.modified()
+-    {
+-        modified = modified.max(wal_modified);
+-    }
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    if let Some(append) = control
+-        .conversation
+-        .as_ref()
+-        .and_then(conversation::last_append)
+-    {
+-        modified = append;
+-    }
+-    let observed = super::control::load_locator_state(&path)?;
+-    ensure!(
+-        !observed.deleted && observed.incarnation == control.incarnation,
+-        SessionStorageFailure::MissingSession
+-    );
+-    Ok(StorageSessionDescriptor {
+-        session: super::locator::make(
+-            &path,
+-            &workspace_path,
+-            identity.session_id,
+-            identity.parent_session_id,
+-            control.incarnation,
+-        )?,
+-        parent_session_id: identity.parent_session_id,
+-        workspace_path,
+-        record_location: Some(journal),
+-        local_path: Some(path),
+-        created_at_ms: milliseconds(meta.created().unwrap_or(modified)),
+-        updated_at_ms: milliseconds(modified),
+-    })
+-}
+ 
+ /// Enumerate identities and metadata without reading canonical records.
+ pub(super) fn candidates(
+@@ -136,7 +11,7 @@ pub(super) fn candidates(
+     catalog::check_cancelled(cancelled)?;
+     let mut result = Vec::new();
+     visit_candidate_paths(root, workspace, false, cancelled, |path| {
+-        if let Ok(descriptor) = open_selected(kind, &path, conversation_only) {
++        if let Ok(descriptor) = descriptor::open_selected(kind, &path, conversation_only) {
+             result.push(descriptor);
+         }
+     })?;
+@@ -277,78 +152,6 @@ impl StorageService {
+ }
+ 
+ impl State {
+-    fn reserved_descriptor(
+-        &self,
+-        path: PathBuf,
+-        workspace_path: PathBuf,
+-        session: SessionLocator,
+-        parent_session_id: Option<SessionId>,
+-    ) -> StorageSessionDescriptor {
+-        StorageSessionDescriptor {
+-            session,
+-            parent_session_id,
+-            workspace_path,
+-            // A native receiver's physical path is not chosen until acquisition.
+-            record_location: (!self.conversation_only).then(|| self.kind.description_path(&path)),
+-            local_path: Some(path),
+-            created_at_ms: 0,
+-            updated_at_ms: 0,
+-        }
+-    }
+-
+-    pub(super) fn create(
+-        &mut self,
+-        root: PathBuf,
+-        workspace: PathBuf,
+-        id: SessionId,
+-        parent: Option<SessionId>,
+-    ) -> Result<SessionStorageResponse> {
+-        ensure!(parent != Some(id), "session cannot be its own parent");
+-        let workspace = std::fs::canonicalize(workspace)?;
+-        let encoded = workspace_dir::encode_workspace_path(&workspace)?;
+-        let path = canonicalize_unmaterialized_path(
+-            &root
+-                .join("sessions")
+-                .join(encoded)
+-                .join(identity::short_session_directory_name(id)),
+-        )?;
+-        let may_create = identity::validate_new_session_target(&path, id)?;
+-        let control = super::control::load_locator_state(&path)?;
+-        let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
+-        let descriptor = if may_create || control.deleted {
+-            check_selected_format(self.kind, &path)?;
+-            self.reserved_descriptor(path, workspace, session, parent)
+-        } else {
+-            let descriptor = self.open(&path)?;
+-            ensure!(
+-                descriptor.parent_session_id == parent,
+-                "session parent identity changed"
+-            );
+-            descriptor
+-        };
+-        Ok(SessionStorageResponse::Session { descriptor })
+-    }
+-    pub(super) fn open(&self, path: &Path) -> Result<StorageSessionDescriptor> {
+-        open_selected(self.kind, path, self.conversation_only)
+-    }
+-    pub(super) fn describe(&self, session: &SessionLocator) -> Result<StorageSessionDescriptor> {
+-        let path = self.checked_path(session)?;
+-        if !path.try_exists()? || super::control::load_locator_state(&path)?.deleted {
+-            let key = super::locator::parse(session)?;
+-            return Ok(self.reserved_descriptor(
+-                path,
+-                key.workspace,
+-                session.clone(),
+-                key.parent_session_id,
+-            ));
+-        }
+-        let descriptor = self.open(&path)?;
+-        ensure!(
+-            descriptor.session == *session,
+-            "session locator identity mismatch"
+-        );
+-        Ok(descriptor)
+-    }
+     pub(super) fn acquire(&mut self, session: SessionLocator) -> Result<SessionStorageResponse> {
+         if let Some(writer) = self.writers.get_mut(&session) {
+             // Do not publish a token until all fallible recovery has succeeded.
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 601c7eb26f1b11090db4761f64a8d4365e7cc11e..432d9af351cbc018df86dc10f79e3902af3a397a 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -37,6 +37,7 @@ mod control;
+ mod conversation;
+ #[cfg(all(unix, feature = "private-conversation"))]
+ pub mod conversation_migration;
++mod descriptor;
+ mod display;
+ mod display_checkpoint;
+ mod display_tail;
+@@ -139,7 +140,7 @@ impl StorageService {
+                 })
+             }
+             Open { path } => Ok(SessionStorageResponse::Session {
+-                descriptor: sessions::open_selected(self.kind, &path, self.conversation_only)?,
++                descriptor: descriptor::open_selected(self.kind, &path, self.conversation_only)?,
+             }),
+             ListCandidates {
+                 config_root,
