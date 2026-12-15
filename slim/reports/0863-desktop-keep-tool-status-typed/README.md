@@ -1,0 +1,17 @@
+# ARCH180 Desktop: keep status typed through the tool status icon
+
+Folded chains used one status enum to pick the most urgent tool, converted it to a fabricated canonical string, and then sent the string through a second decoder to choose an icon. Single tools decoded their real wire strings separately, and the subagent row fabricated another tool-status string after reading lifecycle status. A shared Desktop-private ToolStatus now goes directly to the icon. Chain count and rank remain ordered Done < Interrupted < Failed < WaitingApproval < Running. Single tool rows decode their real status once; child lifecycle aliases still map independently and do not widen the sets of recognized wire tool statuses. The command clock tests connectivity explicitly; it still uses the original started timestamp only for running, not approved.
+
+No change to real tool/subagent state, approval, role/route, session identity, persisted value, link availability, or action handling. Disconnection silences animated running/approved and the waiting alert, preserves confirmed success/error icons, and pauses the command clock; reconnect uses the same incoming status. Raw unknown subagent still gets the muted message glyph; unknown tools remain stopped/muted. Same xsmall icon/tone and spinner mode. Net **−15 production lines / −353 source bytes**; with test updates −13 lines / −285 bytes. This removes a lossy string bridge, not a public primitive, and makes no application FPS, memory or CPU claim.
+
+## Evidence
+
+* Exact normal status icon bodies, chain summary and its rendered icon expression, single-row status expression, subagent lifecycle normalization and status child expression, elapsed request and timing functions, transcript definitions, and real AppTranscriptTool DTO in a Rust 1.100.1 host with typed glyph/style doubles. The displayed states are compared against a separate ranking/glyph/clock oracle. It is not a native window test, GPUI paint/prepaint, live tool, session or network test; no terminal/remote operations were run.
+* 9/9 on all six variants including existing pure status, plural, chain and clock tests. 12,888 equal normalized traces per variant, SHA256 4dbd2d11094209e3fa9300af840940723a0631fceacc342bb1f5f716fafa2e1c. Includes connected/disconnected, empty chains and rows without tools, exhaustive ordered three-tool combinations with 17 statuses, original timestamps and tool names, single-tool and subagent aliases. Eight compiling mutations rejected (changed priority, disconnected animation, denied mapping, approved omission, raw unknown child glyph, timing from approval, accidental lifecycle alias on raw tool, extra command).
+* The same full-index patch was strictly applied and reversed on all targets, all 91 historical Desktop-targeted entries applied/restored by exact tree hash, and optional R18 commutes. rustfmt --check passed on changed sources. No original or remote writes.
+
+| Base | Before | After |
+|---|---|---|
+| Current Desktop 60b0612f74337388fe4d42dd172a5083cd7d6db6 | 533ca65d278b52f9e08f4aeec408af3a7e9cf884 | 9c6c1f5570f1235e45cfe66433a4009a7de1e24d |
+| Archived unpatched Desktop 8814d334d39484e34da734d324d1e34ff415cc53 | b7e3b625a3a151f6c00b9c3ae013cd2a61c04b64 | 4bc4bbbf9206d753f4dd3efd72e3458659a0bb9c |
+| Full original Desktop archive through Dot 73981633fd844eadc42c9e85c0a3a6e01a3958de, #0861 | c462e55662a297ecc957de021652655665763ea2 | 4f290b7f6d9a687efd48c6d468f95772538aeeb8 |
