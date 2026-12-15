@@ -1,0 +1,1030 @@
+diff --git a/components/session-storage-module/tests/process.rs b/components/session-storage-module/tests/process.rs
+index 694c7ac01e197dce9f95539a095f15c762ce8e19..bdd5e3517844ccd203a27ed4cb904fc5db80d4ad 100644
+--- a/components/session-storage-module/tests/process.rs
++++ b/components/session-storage-module/tests/process.rs
+@@ -332,6 +332,23 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
+         panic!()
+     };
+ 
++    let cache_files = || {
++        std::fs::read_dir(&dir)
++            .unwrap()
++            .map(|entry| entry.unwrap().path())
++            .filter(|path| {
++                let name = path.file_name().unwrap().to_string_lossy();
++                name.starts_with(".storage-cache-") && name.ends_with(".json")
++            })
++            .collect::<Vec<_>>()
++    };
++    // Snapshot verification publishes a separate source tag. Writing the
++    // requested page must add exactly one document without replacing the tag.
++    let [marker] = <[_; 1]>::try_from(cache_files()).unwrap();
++    let tag = std::fs::read(&marker).unwrap();
++    let digest: String = serde_json::from_slice(&tag).unwrap();
++    assert_eq!(digest.len(), 64);
++    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+     let key = "display-revision-test";
+     let value = json!({
+         "pages": ["é🦀\n\u{0000}", {"text": "Z".repeat(128 * 1024)}],
+@@ -355,21 +372,16 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
+         .unwrap()
+     );
+ 
+-    let files: Vec<_> = std::fs::read_dir(&dir)
+-        .unwrap()
+-        .map(|entry| entry.unwrap().path())
+-        .filter(|path| {
+-            let name = path.file_name().unwrap().to_string_lossy();
+-            name.starts_with(".storage-cache-") && name.ends_with(".json")
+-        })
+-        .collect();
+-    assert_eq!(files.len(), 1);
++    let files = cache_files();
++    assert_eq!(files.len(), 2);
++    let document = files.iter().find(|path| **path != marker).unwrap();
++    assert_eq!(std::fs::read(&marker).unwrap(), tag);
+     let saved = format!(
+         r#"{{"etag":"{etag}","source":{},"value":{}}}"#,
+         serde_json::to_string(&snapshot).unwrap(),
+         serde_json::to_string(&value).unwrap()
+     );
+-    assert_eq!(std::fs::read(&files[0]).unwrap(), saved.as_bytes());
++    assert_eq!(std::fs::read(document).unwrap(), saved.as_bytes());
+ 
+     let mut wrong_session = snapshot.clone();
+     wrong_session.session.session_id = new_session_id();
+@@ -404,7 +416,7 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
+         client.execute(stale),
+         SessionStorageResponse::CacheWritten { etag: None }
+     );
+-    assert_eq!(std::fs::read(&files[0]).unwrap(), saved.as_bytes());
++    assert_eq!(std::fs::read(document).unwrap(), saved.as_bytes());
+     assert_eq!(
+         client.execute(SessionStorageRequest::ReadCache {
+             session,
+diff --git a/components/session-storage-module/tests/process/conversation_lifecycle.rs b/components/session-storage-module/tests/process/conversation_lifecycle.rs
+index e85253f3031ac9367d6dcb8f32dba8912ab9c307..b81e15914c0be245d882d60f03379610e1815b0b 100644
+--- a/components/session-storage-module/tests/process/conversation_lifecycle.rs
++++ b/components/session-storage-module/tests/process/conversation_lifecycle.rs
+@@ -248,8 +248,33 @@ fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
+             source_matches: false,
+         }
+     );
+-    // The hard wire budget applies to the entire batch.
+-    commit(&mut client, batch(rows.revision, 513));
++    // A readable batch larger than one wire page supplies whole trailing
++    // messages only. The durable commit keeps its original revision and data.
++    let mut trimmed = commit(&mut client, batch(rows.revision, 513));
++    let preview = reader.execute(request.clone());
++    request.validate_response(&preview).unwrap();
++    assert!(serde_json::to_vec(&preview).unwrap().len() <= SESSION_STORAGE_PAGE_BYTE_BUDGET);
++    let JournalEntry::HistoryMutated(change) = &mut trimmed.record.entry else {
++        unreachable!()
++    };
++    change.messages.drain(..change.messages.len() - 100);
++    assert_eq!(
++        preview,
++        SessionStorageResponse::DisplayTail {
++            records: vec![trimmed.record],
++            source_matches: false,
++        }
++    );
++    // If even the last message cannot fit, do not truncate it or leak older rows.
++    let mut blocked = batch(trimmed.revision, 0);
++    let JournalEntry::HistoryMutated(change) = &mut blocked.entry else {
++        unreachable!()
++    };
++    change.messages.push(CanonicalMessage::text(
++        MessageRole::User,
++        "z".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
++    ));
++    commit(&mut client, blocked);
+     assert_eq!(
+         reader.execute(request),
+         SessionStorageResponse::DisplayTail {
+@@ -388,3 +413,60 @@ fn native_delete_and_recreation_fence_the_original_reservation() {
+         current.generation
+     );
+ }
++
++#[test]
++fn private_checkpoint_follows_the_leased_writer_not_just_a_revision() {
++    use SessionStorageRequest::*;
++    let root = tempfile::tempdir().unwrap();
++    let workspace = tempfile::tempdir().unwrap();
++    let mut client = Client::new("conversation");
++    let mut start = |text: &str| {
++        let session = create(&mut client, root.path(), workspace.path()).session;
++        let (lease, revision) = acquire(&mut client, &session);
++        let message = CanonicalMessage::text(MessageRole::User, text);
++        let ack = commit(
++            &mut client,
++            append(lease.clone(), revision, message.clone()),
++        );
++        (lease, message, ack.revision)
++    };
++    let (a, first, revision) = start("one");
++    let (b, other, same) = start("two");
++    assert_eq!(revision, same);
++    let (still_a, _) = acquire(&mut client, &a.session);
++    let SessionStorageResponse::Snapshot { snapshot } = client.execute(OpenSnapshot {
++        session: a.session.clone(),
++    }) else {
++        panic!()
++    };
++
++    // One bounded slot: B displaces A. A's cold replay must not consume B.
++    for lease in [&a, &a, &b] {
++        client.execute(HibernateWriter {
++            lease: lease.clone(),
++        });
++    }
++    assert_eq!(resume(&mut client, &a).messages, [first.clone()]);
++    assert_eq!(resume(&mut client, &b).messages, [other]);
++    let next = CanonicalMessage::text(MessageRole::User, "next");
++    client.execute(HibernateWriter { lease: a.clone() });
++    client.execute(ReleaseWriter { lease: a.clone() });
++    commit(&mut client, append(still_a.clone(), revision, next.clone()));
++    let SessionStorageResponse::Conversation { conversation } = client.execute(ReadConversation {
++        snapshot,
++        point: StorageHistoryPoint::Current,
++    }) else {
++        panic!()
++    };
++    assert_eq!(conversation.messages, [first.clone()]);
++    client.execute(HibernateWriter {
++        lease: still_a.clone(),
++    });
++    client.execute(ReleaseWriter {
++        lease: still_a.clone(),
++    });
++    let (fresh, _) = acquire(&mut client, &a.session);
++    client.send(&Resume { lease: still_a });
++    assert!(client.receive().get("error").is_some());
++    assert_eq!(resume(&mut client, &fresh).messages, [first, next]);
++}
+diff --git a/storage/session-storage/src/backend/mod.rs b/storage/session-storage/src/backend/mod.rs
+index ad914514b447944817b47b2b8eb2bc7e016be1bd..eff5a28c378480902337356644654c6694c89f3f 100644
+--- a/storage/session-storage/src/backend/mod.rs
++++ b/storage/session-storage/src/backend/mod.rs
+@@ -268,35 +268,9 @@ pub(crate) trait RecordSnapshot: Send {
+ }
+ 
+ pub(crate) trait JournalBackend: Send {
+-    // A prepared Conversation binds its image paths to this writer's owner.
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    fn conversation_root(&self) -> Option<&Path> {
+-        None
+-    }
+-
+-    /// Active Conversation writers maintain their own rolling digest.
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    fn matches_conversation_tip(
+-        &self,
+-        _source: &proteus_contracts::contracts::StorageSnapshot,
+-    ) -> bool {
+-        false
+-    }
+-
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    fn verified_conversation_files(&self) -> bool {
+-        false
+-    }
+-
+     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>>;
+     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
+     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
+-    #[cfg(all(unix, feature = "private-conversation"))]
+-    fn restore_suspended_fold(&mut self, _fold: &Fold) -> bool {
+-        false
+-    }
+-    /// Drop only read projections tied to the suspended fold, never its writer lease.
+-    fn discard_fold_projection(&mut self) {}
+     fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {
+         Ok(None)
+     }
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 353cd614a3788304332952923bd27abea34fd45b..f2e4a7cb07327966faac9464963bbc8f873e85c1 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -86,12 +86,32 @@ struct Writer {
+     // State::writers owns the full locator. No single handle owns this writer.
+     generation: Uuid,
+     tokens: HashSet<Uuid>,
+-    backend: Box<dyn JournalBackend>,
++    backend: WriterSource,
+     fold: Option<Fold>,
+-    head: Option<catalog::WriterHead>,
+     _ownership: SessionWriteOwnership,
+ }
+ 
++// Only a leased Conversation has a prepared owner, a live digest and a
++// resumable stage. Physical journals do not implement dummy versions of them.
++enum WriterSource {
++    Journal {
++        journal: Box<dyn JournalBackend>,
++        head: Option<Box<catalog::WriterHead>>,
++    },
++    #[cfg(all(unix, feature = "private-conversation"))]
++    Conversation(Box<conversation::WriterBackend>),
++}
++
++impl Writer {
++    fn journal_head(&self) -> Option<&catalog::WriterHead> {
++        match &self.backend {
++            WriterSource::Journal { head, .. } => head.as_deref(),
++            #[cfg(all(unix, feature = "private-conversation"))]
++            WriterSource::Conversation(_) => None,
++        }
++    }
++}
++
+ fn lock_for_read<'a, T>(
+     mutex: &'a Mutex<T>,
+     cancelled: &dyn Fn() -> bool,
+@@ -264,7 +284,7 @@ impl StorageService {
+                 writer.tokens.remove(&lease.token);
+                 if writer.tokens.is_empty() {
+                     let mut writer = state.writers.remove(&lease.session).expect("writer exists");
+-                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
++                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.journal_head()) {
+                         state.checkpoint_writer_display(&lease.session, fold, head);
+                     }
+                     state.close_writer(&lease.session, writer);
+@@ -530,6 +550,12 @@ impl State {
+             _ownership,
+             ..
+         } = writer;
++        // The private checkpoint belongs to this writer, not to the durable
++        // generation (which can survive releasing the last lease).
++        #[cfg(all(unix, feature = "private-conversation"))]
++        if matches!(backend, WriterSource::Conversation(_)) {
++            self.discard_suspended_writer(session);
++        }
+         // SQLite may checkpoint and remove its WAL when the last writer
+         // connection closes. Rebind an already verified head while the
+         // session lease still excludes another writer.
+@@ -586,57 +612,73 @@ impl Writer {
+     ) -> Result<&mut Fold> {
+         let dir = &checked_path(session)?;
+         let id = session.session_id;
+-        if self.fold.is_none()
+-            && suspended
+-                .as_ref()
+-                .is_some_and(|saved| saved.session() == session)
++        if let Some(ref mut fold) = self.fold {
++            return Ok(fold);
++        }
++        let (journal, head) = match &mut self.backend {
++            #[cfg(all(unix, feature = "private-conversation"))]
++            WriterSource::Conversation(source) => {
++                let saved = suspended.take_if(|saved| saved.session() == session);
++                let fold = match saved
++                    .filter(|_| !self.tokens.is_empty())
++                    .and_then(|saved| saved.restore_conversation(source))
++                {
++                    Some(fold) => fold,
++                    None => source.restore_fold(id)?,
++                };
++                return Ok(self.fold.insert(fold));
++            }
++            WriterSource::Journal { journal, head } => (journal, head),
++        };
++        if suspended
++            .as_ref()
++            .is_some_and(|saved| saved.session() == session)
+         {
+-            self.backend.recover(dir, id)?;
+-            if let Some((head, fold)) = suspended
++            journal.recover(dir, id)?;
++            if let Some((saved, fold)) = suspended
+                 .take()
+-                .and_then(|saved| saved.restore(dir, kind, self.backend.as_mut()))
++                .and_then(|saved| saved.restore_journal(dir, kind))
+             {
+-                self.fold = Some(fold);
+-                self.head = head;
+-            }
+-        }
+-        if self.fold.is_none() {
+-            self.backend.recover(dir, id)?;
+-            if let Some(fold) = self.backend.restore_fold(id)? {
+-                self.head = None;
++                *head = Some(saved);
+                 return Ok(self.fold.insert(fold));
+             }
+-            let stamps = catalog::source_stamp(dir, kind)?;
+-            let blobs = catalog::durable::blob_stamps(dir);
+-            let (source, fold) = kind.replay_projected::<Fold, false>(
+-                dir,
+-                id,
+-                None,
+-                |_| Fold::default(),
+-                |fold, record, _, _| fold.apply_replayed(id, record, |_| {}),
+-            )?;
+-            self.head = blobs
+-                .filter(|blobs| {
+-                    catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)
+-                        .unwrap_or(false)
+-                })
+-                .map(|blobs| catalog::WriterHead {
++        }
++        journal.recover(dir, id)?;
++        if let Some(fold) = journal.restore_fold(id)? {
++            *head = None;
++            return Ok(self.fold.insert(fold));
++        }
++        let stamps = catalog::source_stamp(dir, kind)?;
++        let blobs = catalog::durable::blob_stamps(dir);
++        let (source, fold) = kind.replay_projected::<Fold, false>(
++            dir,
++            id,
++            None,
++            |_| Fold::default(),
++            |fold, record, _, _| fold.apply_replayed(id, record, |_| {}),
++        )?;
++        *head = blobs
++            .filter(|blobs| {
++                catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)
++                    .unwrap_or(false)
++            })
++            .map(|blobs| {
++                Box::new(catalog::WriterHead {
+                     stamps: Box::new(stamps),
+                     blobs,
+                     extent: source.extent(),
+                     hash: source.read_hash(),
+-                });
+-            self.backend.seed_fold(id, &fold, source.fingerprint())?;
+-            if matches!(kind, BackendKind::Sqlite)
+-                && let Some(head) = &mut self.head
+-            {
+-                // The catalog tracks file stamps. The SQLite seed just wrote
+-                // derived tables after confirming the same canonical digest.
+-                *head.stamps = catalog::source_stamp(dir, kind)?;
+-            }
+-            self.fold = Some(fold);
++                })
++            });
++        journal.seed_fold(id, &fold, source.fingerprint())?;
++        if matches!(kind, BackendKind::Sqlite)
++            && let Some(head) = head
++        {
++            // The catalog tracks file stamps. The SQLite seed just wrote
++            // derived tables after confirming the same canonical digest.
++            *head.stamps = catalog::source_stamp(dir, kind)?;
+         }
+-        Ok(self.fold.as_mut().expect("writer fold initialized"))
++        Ok(self.fold.insert(fold))
+     }
+ }
+ 
+diff --git a/storage/session-storage/src/service/catalog/tests.rs b/storage/session-storage/src/service/catalog/tests.rs
+index 8f3e1dba7bb45a8951e5b13703855612cd3c4a62..fb3ba7de91db7b704728b4ebbca0c97a67e509a9 100644
+--- a/storage/session-storage/src/service/catalog/tests.rs
++++ b/storage/session-storage/src/service/catalog/tests.rs
+@@ -211,7 +211,9 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
+         let dir = f.descriptor.local_path.clone().unwrap();
+         let observe = |fixture: &Fixture| {
+             let state = fixture.service.lock_state().unwrap();
+-            let head = state.writers[&fixture.lease.session].head.as_ref().unwrap();
++            let head = state.writers[&fixture.lease.session]
++                .journal_head()
++                .unwrap();
+             assert!(*head.stamps == source_stamp(&dir, kind).unwrap());
+             (head.stamps.as_ptr(), head.extent)
+         };
+@@ -235,7 +237,7 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
+         drop(marker);
+         f.append(vec![text("ordinary third record")]);
+         let state = f.service.lock_state().unwrap();
+-        assert!(state.writers[&f.lease.session].head.is_none());
++        assert!(state.writers[&f.lease.session].journal_head().is_none());
+     }
+ }
+ 
+diff --git a/storage/session-storage/src/service/commits.rs b/storage/session-storage/src/service/commits.rs
+index 871fafcd7bbf65908b07736cbe9c800c801ef80a..ff28c417c4b6af00769b47bb02f3b84752d3f5cc 100644
+--- a/storage/session-storage/src/service/commits.rs
++++ b/storage/session-storage/src/service/commits.rs
+@@ -49,14 +49,14 @@ impl State {
+         let session = &commit.lease.session;
+         let writer = leased_writer(&mut self.writers, &commit.lease)?;
+         #[cfg(all(unix, feature = "private-conversation"))]
+-        if let Some(root) = writer.backend.conversation_root() {
+-            attachments::bind_image_paths(root, &mut record.entry)?;
++        if let WriterSource::Conversation(source) = &writer.backend {
++            attachments::bind_image_paths(source.root(), &mut record.entry)?;
+         }
+         let fold = writer.recovered_fold(session, self.kind, &mut self.suspended)?;
+         let actual = fold.revision();
+         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
+             #[cfg(all(unix, feature = "private-conversation"))]
+-            let legacy = writer.backend.conversation_root().is_none();
++            let legacy = matches!(writer.backend, WriterSource::Journal { .. });
+             if let Some((before, ack)) =
+                 self.inspect_commit(session, commit.operation_id, &|| false)?
+             {
+@@ -85,27 +85,12 @@ impl State {
+             );
+         }
+         let dir = checked_path(session)?;
+-        // Keep a head only if it covered the old source and the append succeeds.
+-        let head = writer
+-            .head
+-            .take()
+-            .filter(|head| head.matches_source(&dir, self.kind));
+         let fold = writer.fold.as_mut().expect("writer initialized");
+-        let append = match fold
+-            .apply(record.session_id, &record)
+-            .and_then(|()| writer.backend.append(&dir, &record, Some(fold)))
+-        {
+-            Ok(append) => append,
+-            Err(error) => {
+-                // Replay the durable prefix before the next operation.
+-                writer.fold = None;
+-                return Err(error);
+-            }
+-        };
+-        writer.head = head.and_then(|mut head| {
+-            head.advance(&dir, self.kind, append)?;
+-            Some(head)
+-        });
++        if let Err(error) = writer.backend.commit(&dir, self.kind, &record, fold) {
++            // Replay the durable prefix before the next operation.
++            writer.fold = None;
++            return Err(error);
++        }
+         Ok(SessionStorageResponse::Committed {
+             ack: commit_ack(fold.revision(), record),
+         })
+@@ -182,3 +167,32 @@ impl State {
+         Ok(found)
+     }
+ }
++
++impl WriterSource {
++    fn commit(
++        &mut self,
++        dir: &Path,
++        kind: BackendKind,
++        record: &JournalRecord,
++        fold: &mut Fold,
++    ) -> Result<()> {
++        match self {
++            #[cfg(all(unix, feature = "private-conversation"))]
++            Self::Conversation(source) => {
++                fold.apply(record.session_id, record)?;
++                source.append(record, fold)
++            }
++            Self::Journal { journal, head } => {
++                // Keep a head only if it covered the old source and the append succeeds.
++                let previous = head.take().filter(|head| head.matches_source(dir, kind));
++                fold.apply(record.session_id, record)?;
++                let append = journal.append(dir, record, Some(fold))?;
++                *head = previous.and_then(|mut head| {
++                    head.advance(dir, kind, append)?;
++                    Some(head)
++                });
++                Ok(())
++            }
++        }
++    }
++}
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index c251692e8b871d1831b7c319e1e4be487f8dfa91..c38390ec942cc340ffdfed1ff037553f55a44e90 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -2,7 +2,7 @@
+ //! A single projection consumes the sealed base followed by the pinned tail.
+ 
+ use super::{control::ConversationOwner, prepared, *};
+-use crate::backend::{Append, PageCursor, RecordSnapshot};
++use crate::backend::{PageCursor, RecordSnapshot};
+ use record_store::{
+     sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalSnapshot, CanonicalWriter},
+     sqlite_stage::PinnedStage,
+@@ -162,12 +162,7 @@ fn capture(
+ ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext)> {
+     let mut hash = HashContext::new(&SHA256);
+     let (stage, tail) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
+-    let prefix = Arc::new(VerifiedPrefix {
+-        stage: StageMutex::new(stage),
+-        root: Box::from(owner.root.as_path()),
+-        rows: owner.source_revision.session_seq,
+-    });
+-    Ok((prefix, tail, hash))
++    Ok((VerifiedPrefix::pin(owner, stage), tail, hash))
+ }
+ 
+ fn replay_rows(
+@@ -242,6 +237,16 @@ struct VerifiedPrefix {
+     rows: u64,
+ }
+ 
++impl VerifiedPrefix {
++    fn pin(owner: &ConversationOwner, stage: PinnedStage) -> Arc<Self> {
++        Arc::new(Self {
++            stage: StageMutex::new(stage),
++            root: Box::from(owner.root.as_path()),
++            rows: owner.source_revision.session_seq,
++        })
++    }
++}
++
+ pub(super) struct ConversationSnapshot {
+     prefix: Arc<VerifiedPrefix>,
+     tail: CanonicalSnapshot,
+@@ -395,13 +400,25 @@ pub(super) struct WriterBackend {
+     owner: ConversationOwner,
+     writer: CanonicalWriter,
+     activity: std::sync::OnceLock<Option<std::fs::File>>,
+-    verified: Option<(Arc<VerifiedPrefix>, StorageRevision, HashContext)>,
++    verified: Option<(Arc<VerifiedPrefix>, Box<WriterTip>)>,
++}
++
++// The content digest and the optional file witness describe the same
++// revision. A suspended writer moves them into the bounded checkpoint.
++pub(super) struct WriterTip {
++    revision: StorageRevision,
++    hash: HashContext,
+     files: Option<cache::SourceFiles>,
+-    idle_tip: Option<(StorageRevision, HashContext)>,
++}
++
++impl WriterTip {
++    fn verified_files(&self, owner: &ConversationOwner) -> bool {
++        self.files.is_some() && self.files == cache::SourceFiles::observe(owner)
++    }
+ }
+ 
+ impl WriterBackend {
+-    pub(super) fn open(owner: ConversationOwner) -> Result<Box<dyn JournalBackend>> {
++    pub(super) fn open(owner: ConversationOwner) -> Result<Box<Self>> {
+         let binding = prepared::carrier(&owner.launch);
+         let writer =
+             CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq)?;
+@@ -410,66 +427,38 @@ impl WriterBackend {
+             writer,
+             activity: Default::default(),
+             verified: None,
+-            files: None,
+-            idle_tip: None,
+         }))
+     }
+-}
+ 
+-impl JournalBackend for WriterBackend {
+-    fn conversation_root(&self) -> Option<&Path> {
+-        Some(&self.owner.root)
++    pub(super) fn root(&self) -> &Path {
++        &self.owner.root
+     }
+ 
+-    fn verified_conversation_files(&self) -> bool {
+-        self.files.is_some() && self.files == cache::SourceFiles::observe(&self.owner)
++    pub(super) fn verified_files(&self) -> bool {
++        self.verified
++            .as_ref()
++            .is_some_and(|(_, tip)| tip.verified_files(&self.owner))
+     }
+ 
+-    fn matches_conversation_tip(&self, source: &StorageSnapshot) -> bool {
+-        self.verified.as_ref().is_some_and(|(_, revision, hash)| {
++    pub(super) fn matches_tip(&self, source: &StorageSnapshot) -> bool {
++        self.verified.as_ref().is_some_and(|(_, tip)| {
+             source.session.session_id == self.owner.launch.binding.session_id
+-                && source.revision == *revision
+-                && source.content_sha256 == crate::io::digest_hex(hash.clone().finish())
++                && source.revision == tip.revision
++                && source.content_sha256 == crate::io::digest_hex(tip.hash.clone().finish())
+         })
+     }
+ 
+-    fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
+-        if let Some((prefix, previous, hash)) = &self.verified {
+-            let tail = open_tail(&self.owner)?;
+-            ensure!(
+-                revision(tail.head()) == *previous,
+-                "Conversation head differs from the current writer"
+-            );
+-            return Ok(Box::new(ConversationSnapshot::new(
+-                prefix.clone(),
+-                tail,
+-                id,
+-                hash.clone(),
+-            )));
+-        }
+-        Ok(validated_snapshot(&self.owner, id)?.0)
+-    }
+-
+-    fn recover(&mut self, _: &Path, _: SessionId) -> Result<()> {
+-        // SQLite reopens the atomic head and rows. Fold recovery runs below.
+-        Ok(())
+-    }
+-
+-    fn discard_fold_projection(&mut self) {
+-        // Keep the digest, never the pinned stage or decoded messages.
+-        if let Some((_, revision, hash)) = self.verified.take() {
+-            self.idle_tip = Some((revision, hash));
+-        }
++    pub(super) fn suspend(&mut self) -> Option<Box<WriterTip>> {
++        // Pinned snapshots can outlive the writer's own stage.
++        let tip = self.verified.take().map(|(_, tip)| tip);
+         self.writer.release_idle_memory();
++        tip
+     }
+ 
+-    fn restore_suspended_fold(&mut self, fold: &Fold) -> bool {
+-        let Some((saved, hash)) = self.idle_tip.take() else {
+-            return false;
+-        };
+-        if saved != fold.revision()
+-            || !self.verified_conversation_files()
+-            || self.writer.head().map(revision).ok() != Some(saved)
++    pub(super) fn restore_checkpoint(&mut self, tip: Box<WriterTip>, fold: &Fold) -> bool {
++        if tip.revision != fold.revision()
++            || !tip.verified_files(&self.owner)
++            || self.writer.head().map(revision).ok() != Some(tip.revision)
+         {
+             return false;
+         }
+@@ -484,50 +473,65 @@ impl JournalBackend for WriterBackend {
+         let Ok(stage) = artifact.open_stage(|_, _, _| Ok(())) else {
+             return false;
+         };
+-        if !self.verified_conversation_files() {
++        if !tip.verified_files(&self.owner) {
+             return false;
+         }
+-        let prefix = Arc::new(VerifiedPrefix {
+-            stage: StageMutex::new(stage),
+-            root: Box::from(self.owner.root.as_path()),
+-            rows: self.owner.source_revision.session_seq,
+-        });
+-        self.verified = Some((prefix, saved, hash));
++        self.verified = Some((VerifiedPrefix::pin(&self.owner, stage), tip));
+         true
+     }
+ 
+-    fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
+-        self.idle_tip = None;
++    pub(super) fn snapshot(&mut self, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
++        if let Some((prefix, tip)) = &self.verified {
++            let tail = open_tail(&self.owner)?;
++            ensure!(
++                revision(tail.head()) == tip.revision,
++                "Conversation head differs from the current writer"
++            );
++            return Ok(Box::new(ConversationSnapshot::new(
++                prefix.clone(),
++                tail,
++                id,
++                tip.hash.clone(),
++            )));
++        }
++        Ok(validated_snapshot(&self.owner, id)?.0)
++    }
++
++    pub(super) fn restore_fold(&mut self, id: SessionId) -> Result<Fold> {
+         let observed = cache::SourceFiles::observe(&self.owner);
+         let (prefix, _tail, hash, fold) =
+             replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
+                 fold.apply_replayed(id, record.into(), |_| {})
+             })?;
+-        self.files = observed
++        let files = observed
+             .filter(|files| Some(files) == cache::SourceFiles::observe(&self.owner).as_ref());
+-        self.verified = Some((prefix, fold.revision(), hash));
+-        Ok(Some(fold))
++        self.verified = Some((
++            prefix,
++            Box::new(WriterTip {
++                revision: fold.revision(),
++                hash,
++                files,
++            }),
++        ));
++        Ok(fold)
+     }
+ 
+-    fn append(&mut self, _: &Path, record: &JournalRecord, fold: Option<&Fold>) -> Result<Append> {
+-        let Some(fold) = fold else {
+-            bail!("Conversation append requires canonical validation")
+-        };
++    pub(super) fn append(&mut self, record: &JournalRecord, fold: &Fold) -> Result<()> {
+         let bytes = serde_json::to_vec(record)?;
+         let current = position(fold.revision());
+         ensure!(
+             current.session_seq == record.session_seq,
+             "Conversation append revision mismatch"
+         );
+-        let (prefix, checked, mut hash) = self
++        let (prefix, mut tip) = self
+             .verified
+             .take()
+             .context("Conversation writer was not validated")?;
+         // Only carry a verified display witness over this writer's own commits.
+-        let unchanged = self.verified_conversation_files();
++        let unchanged = tip.verified_files(&self.owner);
+         self.writer.append(CanonicalAppend {
+             record_id: record.record_id,
+-            previous: position(checked),
++            previous: position(tip.revision),
+             current,
+             body: &bytes,
+         })?;
+@@ -539,18 +543,15 @@ impl JournalBackend for WriterBackend {
+         {
+             let _ = handle.set_modified(std::time::SystemTime::now());
+         }
+-        self.files = if unchanged {
++        tip.files = if unchanged {
+             cache::SourceFiles::observe(&self.owner)
+         } else {
+             None
+         };
+-        hash.update(&bytes);
+-        self.verified = Some((prefix, fold.revision(), hash));
+-        Ok(Append {
+-            extent: current.session_seq,
+-            bytes,
+-            blobs: Vec::new(),
+-        })
++        tip.hash.update(&bytes);
++        tip.revision = fold.revision();
++        self.verified = Some((prefix, tip));
++        Ok(())
+     }
+ }
+ 
+@@ -656,22 +657,12 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
+         .unwrap();
+     activate_conversation(path, id).unwrap();
+     let owner = owner(path).unwrap().unwrap();
+-    let binding = prepared::carrier(&owner.launch);
+-    let writer =
+-        CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
+-    let mut backend = WriterBackend {
+-        files: None,
+-        idle_tip: None,
+-        activity: Default::default(),
+-        owner,
+-        writer,
+-        verified: None,
+-    };
+-    let revision = backend.restore_fold(id).unwrap().unwrap().revision();
++    let mut backend = WriterBackend::open(owner).unwrap();
++    let revision = backend.restore_fold(id).unwrap().revision();
+     let old_stage = Arc::downgrade(&backend.verified.as_ref().unwrap().0);
+-    let pinned = backend.snapshot(path, id).unwrap();
++    let pinned = backend.snapshot(id).unwrap();
+ 
+-    backend.discard_fold_projection();
++    drop(backend.suspend());
+     assert!(
+         old_stage.upgrade().is_some(),
+         "the pinned snapshot still owns its original stage"
+@@ -682,9 +673,6 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
+         old_stage.upgrade().is_none(),
+         "an idle writer must not keep that stage alive"
+     );
+-    assert_eq!(
+-        backend.restore_fold(id).unwrap().unwrap().revision(),
+-        revision
+-    );
+-    assert_eq!(backend.snapshot(path, id).unwrap().fingerprint(), digest);
++    assert_eq!(backend.restore_fold(id).unwrap().revision(), revision);
++    assert_eq!(backend.snapshot(id).unwrap().fingerprint(), digest);
+ }
+diff --git a/storage/session-storage/src/service/display.rs b/storage/session-storage/src/service/display.rs
+index 6b6de3d4c49a19bcb15b5fa3c35a264fad7589ef..084476a259847065248b06c9a24a7edd4c370e29 100644
+--- a/storage/session-storage/src/service/display.rs
++++ b/storage/session-storage/src/service/display.rs
+@@ -235,7 +235,7 @@ impl StorageService {
+                     extent: prefix.hint.extent,
+                     hash,
+                 };
+-                state.offer_suspended_writer(fold.bind(session.clone(), verified));
++                state.offer_suspended_writer(fold.bind(session.clone(), Box::new(verified)));
+             }
+         }
+         check_cancelled(cancelled)?;
+diff --git a/storage/session-storage/src/service/sessions.rs b/storage/session-storage/src/service/sessions.rs
+index 9da2b42351bc0084a9ca1c3b30fa3dce6ce6b368..67ba6ae9242097698a9051f9f1c41db91bf6990b 100644
+--- a/storage/session-storage/src/service/sessions.rs
++++ b/storage/session-storage/src/service/sessions.rs
+@@ -218,21 +218,24 @@ impl State {
+         // The durable generation is settled. Keep the ownership guard, not
+         // the admission data and delete receipts, through history recovery.
+         drop((control.deletes, descriptor, input));
++        let physical = || WriterSource::Journal {
++            journal: self.kind.backend(),
++            head: None,
++        };
+         #[cfg(all(unix, feature = "private-conversation"))]
+         let backend = match control.conversation {
+-            Some(owner) => conversation::WriterBackend::open(owner)?,
++            Some(owner) => WriterSource::Conversation(conversation::WriterBackend::open(owner)?),
+             None if self.conversation_only => bail!("missing Conversation owner"),
+-            None => self.kind.backend(),
++            None => physical(),
+         };
+         #[cfg(not(all(unix, feature = "private-conversation")))]
+-        let backend = self.kind.backend();
++        let backend = physical();
+         let mut writer = Writer {
+             generation: control.generation,
+             tokens: HashSet::new(),
+             _ownership: ownership,
+             backend,
+             fold: None,
+-            head: None,
+         };
+         // Keep ownership through recovery, but never admit a failed writer.
+         let key = session.clone();
+diff --git a/storage/session-storage/src/service/suspended.rs b/storage/session-storage/src/service/suspended.rs
+index 9e68f053d3483d349e7072db6b2c1304179f90e3..d780eec3beee7cc2abf09736118a7438174c1eb4 100644
+--- a/storage/session-storage/src/service/suspended.rs
++++ b/storage/session-storage/src/service/suspended.rs
+@@ -10,32 +10,43 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
+ 
+ pub(super) struct SuspendedWriter {
+     session: SessionLocator,
+-    // None is the private state of a still-leased Conversation writer.
+-    head: Option<catalog::WriterHead>,
++    head: SavedHead,
+     file: File,
+ }
+ 
++enum SavedHead {
++    Journal(Box<catalog::WriterHead>),
++    #[cfg(all(unix, feature = "private-conversation"))]
++    Conversation(Box<conversation::WriterTip>),
++}
++
+ impl SuspendedWriter {
+     pub(super) fn session(&self) -> &SessionLocator {
+         &self.session
+     }
+ 
+-    pub(super) fn restore(
++    #[cfg(all(unix, feature = "private-conversation"))]
++    pub(super) fn restore_conversation(
++        self,
++        source: &mut conversation::WriterBackend,
++    ) -> Option<Fold> {
++        let SavedHead::Conversation(tip) = self.head else {
++            return None;
++        };
++        let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
++        source.restore_checkpoint(tip, &fold).then_some(fold)
++    }
++
++    pub(super) fn restore_journal(
+         self,
+         dir: &Path,
+         kind: BackendKind,
+-        backend: &mut dyn JournalBackend,
+-    ) -> Option<(Option<catalog::WriterHead>, Fold)> {
+-        #[cfg(all(unix, feature = "private-conversation"))]
+-        if self.head.is_none() {
+-            let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
+-            return backend
+-                .restore_suspended_fold(&fold)
+-                .then_some((None, fold));
+-        }
+-        #[cfg(not(all(unix, feature = "private-conversation")))]
+-        let _ = backend;
+-        let head = self.head?;
++    ) -> Option<(Box<catalog::WriterHead>, Fold)> {
++        let head = match self.head {
++            SavedHead::Journal(head) => head,
++            #[cfg(all(unix, feature = "private-conversation"))]
++            SavedHead::Conversation(_) => return None,
++        };
+         let unchanged = match catalog::source_stamp(dir, kind) {
+             Ok(observed) if &observed == head.stamps.as_ref() => true,
+             // The current file cannot extend this worker-owned fold. Don't
+@@ -48,7 +59,7 @@ impl SuspendedWriter {
+             && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
+             && head.matches_source(dir, kind)
+         {
+-            return Some((Some(head), fold));
++            return Some((head, fold));
+         }
+         let stamps = catalog::source_stamp(dir, kind).ok()?;
+         if !can_extend(kind, &head.stamps, &stamps) {
+@@ -73,7 +84,7 @@ impl SuspendedWriter {
+         }
+         let (extent, hash) = frames.writer_head();
+         Some((
+-            Some(catalog::WriterHead {
++            Box::new(catalog::WriterHead {
+                 stamps: Box::new(stamps),
+                 blobs,
+                 extent,
+@@ -129,11 +140,11 @@ impl StagedFold {
+     pub(super) fn bind(
+         self,
+         session: SessionLocator,
+-        head: catalog::WriterHead,
++        head: Box<catalog::WriterHead>,
+     ) -> SuspendedWriter {
+         SuspendedWriter {
+             session,
+-            head: Some(head),
++            head: SavedHead::Journal(head),
+             file: self.0,
+         }
+     }
+@@ -157,21 +168,27 @@ impl State {
+     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
+         let writer = leased_writer(&mut self.writers, lease)?;
+         let fold = writer.fold.take();
+-        let head = writer.head.take();
+         let had_fold = fold.is_some();
+-        #[cfg(all(unix, feature = "private-conversation"))]
+-        if let Some(fold) = fold.as_ref()
+-            && writer.backend.verified_conversation_files()
+-            && let Ok(dir) = checked_path(&lease.session)
+-            && let Some(staged) = StagedFold::capture(&dir, fold)
+-        {
+-            self.suspended = Some(SuspendedWriter {
+-                session: lease.session.clone(),
+-                head: None,
+-                file: staged.0,
+-            });
+-        }
+-        writer.backend.discard_fold_projection();
++        let head = match &mut writer.backend {
++            WriterSource::Journal { head, .. } => head.take(),
++            #[cfg(all(unix, feature = "private-conversation"))]
++            WriterSource::Conversation(source) => {
++                let staged = fold
++                    .as_ref()
++                    .filter(|_| source.verified_files())
++                    .and_then(|fold| {
++                        StagedFold::capture(&checked_path(&lease.session).ok()?, fold)
++                    });
++                if let (Some(tip), Some(staged)) = (source.suspend(), staged) {
++                    self.suspended = Some(SuspendedWriter {
++                        session: lease.session.clone(),
++                        head: SavedHead::Conversation(tip),
++                        file: staged.0,
++                    });
++                }
++                return Ok(had_fold);
++            }
++        };
+         if matches!(self.kind, BackendKind::Jsonl)
+             && let (Some(fold), Some(head)) = (fold, head)
+         {
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index d1a1ed304dfa11e5bd4abf92e476bf6cbe4266b9..5373d5d9601d63757458b9e203e8232fa46b1728 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -69,9 +69,10 @@ impl State {
+             let mut observed = None;
+             let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
+                 && let Some(fold) = &writer.fold
++                && let WriterSource::Conversation(source) = &mut writer.backend
+             {
+-                let pinned = writer.backend.snapshot(dir, id)?;
+-                if writer.backend.verified_conversation_files() {
++                let pinned = source.snapshot(id)?;
++                if source.verified_files() {
+                     observed = cache::SourceFiles::observe(&owner);
+                 }
+                 (pinned, fold.revision(), false)
+@@ -108,7 +109,7 @@ impl State {
+         let (mut source, revision) = if let Some(cached) = cached {
+             warm(cached)?
+         } else if let Some(writer) = self.writers.get(session)
+-            && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
++            && let (Some(fold), Some(head)) = (&writer.fold, writer.journal_head())
+             && *head.stamps == stamps
+             && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
+         {
+@@ -267,8 +268,10 @@ impl Writer {
+     #[cfg(all(unix, feature = "private-conversation"))]
+     fn conversation_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
+         let fold = self.fold.as_ref()?;
+-        (fold.revision() == snapshot.revision && self.backend.matches_conversation_tip(snapshot))
+-            .then_some(fold)
++        let WriterSource::Conversation(source) = &self.backend else {
++            return None;
++        };
++        (fold.revision() == snapshot.revision && source.matches_tip(snapshot)).then_some(fold)
+     }
+ 
+     // A matching prefix does not by itself establish that the source or its blobs are current.
+@@ -278,7 +281,7 @@ impl Writer {
+         fingerprint: &str,
+     ) -> Option<(&Fold, &catalog::WriterHead)> {
+         let fold = self.fold.as_ref()?;
+-        let head = self.head.as_ref()?;
++        let head = self.journal_head()?;
+         (fold.revision() == revision && head.matches_fingerprint(fingerprint))
+             .then_some((fold, head))
+     }
