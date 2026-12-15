@@ -1,0 +1,250 @@
+diff --git a/crates/proteus-core/src/app_server/session_model.rs b/crates/proteus-core/src/app_server/session_model.rs
+index 2d5f42dbde461d1032b0cb4c315297b16f642924..324944f9e5e98b8033bf5920f3851aab4765d519 100644
+--- a/crates/proteus-core/src/app_server/session_model.rs
++++ b/crates/proteus-core/src/app_server/session_model.rs
+@@ -39,6 +39,7 @@ pub(super) enum Stored {
+ enum Admission {
+     Exact,
+     Picker,
++    Inherit,
+     Restore,
+ }
+ 
+@@ -193,13 +194,23 @@ async fn validate(
+             "reasoning effort must not be empty"
+         );
+     }
++    // An alias can contribute levels only for this exact provider/model pair.
++    let profiles = || {
++        baseline.providers.values().filter(|profile| {
++            profile.provider == selected.model.provider && profile.model == selected.model.model
++        })
++    };
++    // None means no alias declared a list, not an explicitly rejected level.
++    let listed = |effort: &str| {
++        let mut options = profiles().flat_map(|profile| &profile.reasoning_efforts);
++        let first = options.next()?;
++        Some(first == effort || options.any(|item| item == effort))
++    };
+     let catalog = match admission {
+         Admission::Exact => registry.model_catalog().await?.map(Arc::new),
+         Admission::Picker => {
+-            let configured = baseline.providers.values().any(|profile| {
+-                profile.provider == selected.model.provider && profile.model == selected.model.model
+-            });
+-            registry
++            let configured = profiles().next().is_some();
++            let available = registry
+                 .model_catalog_for_choice(&selected.model.provider, configured, |catalog| {
+                     catalog.models.iter().any(|entry| {
+                         entry.id == selected.model.model
+@@ -211,16 +222,21 @@ async fn validate(
+                                 .is_none_or(|effort| entry.reasoning_efforts.contains(effort))
+                     })
+                 })
+-                .await?
++                .await?;
++            ensure!(
++                configured || available.is_some(),
++                "selected model is absent from the configured provider models"
++            );
++            available
+         }
+         // The saved choice passed admission before it was written. The profile
+         // binding and provider descriptor are still checked during restore.
+-        Admission::Restore => registry
++        Admission::Inherit | Admission::Restore => registry
+             .cached_model_catalog(&selected.model.provider)
+             .flatten(),
+     };
+     let mut selected = selected.clone();
+-    match catalog {
++    match &catalog {
+         Some(catalog) => {
+             let entry = catalog
+                 .models
+@@ -245,31 +261,10 @@ async fn validate(
+                 );
+             }
+         }
+-        None if matches!(admission, Admission::Restore) => {}
++        None if matches!(admission, Admission::Inherit | Admission::Restore) => {}
+         None => {
+-            let mut profiles = baseline
+-                .providers
+-                .values()
+-                .filter(|profile| {
+-                    profile.provider == selected.model.provider
+-                        && profile.model == selected.model.model
+-                })
+-                .peekable();
+-            if matches!(admission, Admission::Picker) {
+-                ensure!(
+-                    profiles.peek().is_some(),
+-                    "selected model is absent from the configured provider models"
+-                );
+-            }
+             // With no declarations, the configuration doesn't restrict effort.
+-            let allowed = |effort: &str| {
+-                let mut options = profiles
+-                    .clone()
+-                    .flat_map(|profile| &profile.reasoning_efforts);
+-                options
+-                    .next()
+-                    .is_none_or(|first| first == effort || options.any(|item| item == effort))
+-            };
++            let allowed = |effort: &str| listed(effort).unwrap_or(true);
+             if let Some(effort) =
+                 preferred_effort.filter(|effort| effort.as_deref().is_none_or(allowed))
+             {
+@@ -287,9 +282,25 @@ async fn validate(
+         selected.reasoning.summary = false;
+         selected.reasoning.budget_tokens = None;
+     }
+-    if let Some(capabilities) = registry.model_capabilities(&selected.model)? {
++    if let Some(capabilities) = registry.model_capabilities(&selected.model)?
++        && !capabilities.supports_reasoning_config
++        && selected.reasoning.is_enabled()
++    {
++        // A later session edit (or a same-provider picker default) can save an
++        // effort even when RequestShaper omits it. Keep that preference on
++        // restore only. Never admit an unknown level, summary or token budget.
++        let known_preference = matches!(admission, Admission::Restore)
++            && !selected.reasoning.summary
++            && selected.reasoning.budget_tokens.is_none()
++            && selected.reasoning.effort.as_ref().is_some_and(|effort| {
++                // A fresh catalogue has already checked the exact model and level.
++                catalog.is_some()
++                    || listed(effort).unwrap_or_else(|| {
++                        profiles().any(|profile| profile.reasoning.effort.as_ref() == Some(effort))
++                    })
++            });
+         ensure!(
+-            capabilities.supports_reasoning_config || !selected.reasoning.is_enabled(),
++            known_preference,
+             "selected model does not support reasoning configuration"
+         );
+     }
+@@ -500,7 +511,12 @@ pub(super) async fn restore(
+         return Ok(());
+     }
+     let model = &selected.model;
+-    let Err(error) = apply(server, &baseline, &selected, false, Admission::Restore).await else {
++    let admission = if fresh {
++        Admission::Inherit
++    } else {
++        Admission::Restore
++    };
++    let Err(error) = apply(server, &baseline, &selected, false, admission).await else {
+         if fresh {
+             persist(server, &selected).await?;
+         }
+diff --git a/crates/proteus-core/src/app_server/session_model/tests.rs b/crates/proteus-core/src/app_server/session_model/tests.rs
+index 7f47d76e17f3eb444e11a5e904ce4abc0b0ba17c..1c5b7e320461bef62756f9736e9a79e6eef88ff6 100644
+--- a/crates/proteus-core/src/app_server/session_model/tests.rs
++++ b/crates/proteus-core/src/app_server/session_model/tests.rs
+@@ -631,6 +631,84 @@ async fn scoped_choice_survives_cold_resume_without_changing_another_new_session
+     fresh.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn restore_scoped_picker_default_as_preference_not_an_exact_request() {
++    use crate::domain::new_thread_id;
++    use crate::model_standard::{CanonicalMessage, MessageRole};
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let mut baseline = config();
++    let worker = baseline
++        .module_config
++        .get_mut("model")
++        .unwrap()
++        .get_mut("second")
++        .unwrap();
++    let mut other = worker["descriptor"].clone();
++    other["capabilities"]["supports_reasoning_config"] = json!(false);
++    worker["descriptors"] = json!({"second-default":worker["descriptor"], "second-other":other});
++
++    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
++    let model = ModelRef::new("second", "second-other");
++    select(&server, ModelRef::new("second", "second-default"))
++        .await
++        .unwrap();
++    select(&server, model.clone()).await.unwrap();
++    let effort = ReasoningConfig::new(Some("low".into()), false);
++    assert_eq!(server.runtime.reasoning().await, effort);
++    assert!(
++        server
++            .apply_model_configuration(model.clone(), effort.clone(), true)
++            .await
++            .is_err()
++    );
++    let dir = server.session_dir_path().unwrap();
++    let stored = server.runtime.session_store().unwrap();
++    let messages = [CanonicalMessage::text(MessageRole::User, "durable message")];
++    stored
++        .append_history(new_thread_id(), None, &messages)
++        .await
++        .unwrap();
++    let before = stored.read_metadata_document(FILE).await.unwrap().unwrap();
++    server.shutdown().await;
++    drop(server);
++
++    let resumed = AgentAppServer::launch_resumed(
++        baseline.clone(),
++        cwd.path().into(),
++        Some(&root.path().join("agent.json")),
++        dir,
++    )
++    .await
++    .unwrap();
++    assert_eq!(resumed.runtime.model_ref().await, Some(model));
++    assert_eq!(resumed.runtime.reasoning().await, effort);
++    let store = resumed.runtime.session_store().unwrap();
++    assert_eq!(store.load_messages().unwrap(), messages);
++    let after = store.read_metadata_document(FILE).await.unwrap().unwrap();
++    assert_eq!(before.value, after.value);
++    assert_eq!(before.etag, after.etag);
++    resumed.shutdown().await;
++    drop(resumed);
++    // A new chat is not a recovery path for a rejected profile default.
++    let fresh = launch(baseline, root.path(), cwd.path()).await;
++    assert_eq!(
++        fresh.runtime.model_ref().await,
++        Some(ModelRef::new("first", "first-default"))
++    );
++    assert!(
++        fresh
++            .runtime
++            .session_store()
++            .unwrap()
++            .read_metadata_document(FILE)
++            .await
++            .unwrap()
++            .is_none()
++    );
++    fresh.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn resume_restores_scoped_model_while_catalog_is_unavailable() {
+     use crate::domain::{BehaviorModeDefinition, new_thread_id};
+diff --git a/docs/guides/runtime-and-events.md b/docs/guides/runtime-and-events.md
+index 757a543ef1c1d7b00fe748f0a69a4131f08f1089..b1f023067378c8e4936fcf432cc5b197718ed0c8 100644
+--- a/docs/guides/runtime-and-events.md
++++ b/docs/guides/runtime-and-events.md
+@@ -918,6 +918,15 @@ effort, если каталог подключения допускает это
+ При открытии сессии Core восстанавливает сохранённую модель по привязке к
+ профилю, описанию адаптера и уже доступному свежему каталогу. Если каталога
+ ещё нет, его загрузка не входит в обычный путь открытия чата.
++При открытии существующего чата с `model-configuration.json` сохранённый
++уровень для модели без поддержки этой настройки остаётся неактивным предпочтением.
++Для восстановления такой сессии уровень должен быть подтверждён
++свежим каталогом либо, без каталога, списком уровней той же модели и провайдера
++в профиле. Если список не объявлен ни в одном псевдониме этой пары, подходит
++явный уровень по умолчанию из её пресета.
++Это не разрешает новое точное назначение неподдерживаемой конфигурации,
++summary или бюджета. При создании нового чата и без подтверждения
++по-прежнему действуют прежние правила.
+ 
+ HTTP app-server владеет реестром живых sessions, а выбранный чат принадлежит
+ конкретному клиентскому окну. Глобальной «текущей session» в HTTP API нет.
