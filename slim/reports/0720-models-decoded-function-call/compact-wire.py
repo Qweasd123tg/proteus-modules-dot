@@ -1,0 +1,173 @@
+"""Installed adapter: local PNG file, native hook/SDK model, synthetic host and SSE."""
+import base64, copy, hashlib, json, os, re, select, subprocess, sys, tempfile
+from pathlib import Path
+
+PNG="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+URI="data:image/png;base64,"+PNG
+MID="deepseek-v4.1-flash";KEY="synthetic-key-not-for-output"
+UUID=re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b")
+PRELOAD=r"""
+import { Socket } from 'node:net';
+import { appendFileSync } from 'node:fs';
+Socket.prototype.connect = () => { appendFileSync('network','!'); throw Error('unexpected socket'); };
+globalThis.fetch = async (input, init) => {
+    const r = new Request(input, init);
+    const body = await r.json();
+    appendFileSync('requests', JSON.stringify({path:new URL(r.url).pathname, session:r.headers.get('x-opencode-session-id'), body})+'\n');
+    const chunk=(delta, finish_reason)=>'data: '+JSON.stringify({id:'response',model:body.model,object:'chat.completion.chunk',
+        choices:[{index:0,delta,finish_reason}]})+'\n\n';
+    return new Response(chunk({role:'assistant',content:'synthetic response'},null)+chunk({},'stop')+'data: [DONE]\n\n',
+                        {headers:{'Content-Type':'text/event-stream'}});
+};
+"""
+SUMMARY="## Objective\n- Finish the task.\n\n## Work State\n### Completed\n- Read one image.\n\n## Next Move\n1. Continue the existing task."
+def msg(i,r,payload):
+    return dict(id=i,role=r,parts=[dict(part_id=i+"-1",provenance="model" if r=="Assistant" else "user",scope="conversation",payload=payload)],
+                metadata=None,name=None,phase=None,tool_call_id=None)
+def text(i,r,value):
+    return msg(i,r,dict(Text=dict(text=value)))
+
+def run(prefix):
+    prefix=Path(prefix).resolve()
+    with tempfile.TemporaryDirectory() as temp:
+        root=Path(temp)
+        work=root/"workspace";work.mkdir();(work/".git").mkdir()
+        (work/"pixel.png").write_bytes(base64.b64decode(PNG))
+        (work/"note.txt").write_text("alpha\nbeta\n")
+        (root/"outside-pixel.png").write_bytes(base64.b64decode(PNG))
+        preload=root/"preload.mjs";preload.write_text(PRELOAD)
+        env=dict(HOME=temp,PATH=os.environ["PATH"],LANG="C.UTF-8",TZ="UTC",NODE_OPTIONS="--import="+preload.as_uri(),
+                 XDG_CONFIG_HOME=temp+"/cfg",XDG_DATA_HOME=temp+"/data",XDG_CACHE_HOME=temp+"/cache",XDG_STATE_HOME=temp+"/state",
+                 PROTEUS_OPENCODE_RUNTIME_DIR=temp+"/runtime",OPENCODE_TEST_HOME=temp)
+        exports=[]
+        for name,provider in [("go-local","opencode-go"),("zen-local","opencode")]:
+            model=dict(id=MID,name="Fixture",modality=None,release_date="2026-01-01",modalities=dict(input=["text","image"],output=["text"]),
+                       limit=dict(context=200000,output=8192),reasoning=True,reasoning_options=[dict(type="effort",values=["low","high"])],
+                       tool_call=True,cost=dict(input=0,output=0))
+            source=root/(name+".json")
+            source.write_text(json.dumps({provider:dict(id=provider,name="Fixture",env=[],npm="@ai-sdk/openai-compatible",
+                            api="http://127.0.0.1:1/"+provider+"/v1",models={MID:model})}))
+            exports.append(dict(slot="model",module_id=name,composition="select_one",contract_version="v1",
+                 module_config=dict(provider=provider,models_file=str(source),api_key=KEY),host_features=["model.catalog.v1"]))
+        exports.extend([dict(slot="hook",module_id="opencode_compact",composition="ordered_many",contract_version="v1",module_config={},host_features=[]),
+                        dict(slot="tool",module_id="opencode_tools",composition="ordered_many",contract_version="v1",module_config={},host_features=[])])
+        frames=[];ident={};calls={}
+        with (root/"stderr").open("wb") as err, subprocess.Popen([prefix/"bin/proteus-opencode-module"],env=env,cwd=root,
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,bufsize=0) as child:
+            def send(**kw):
+                child.stdin.write(json.dumps(dict(jsonrpc="2.0",**kw)).encode()+b"\n")
+                child.stdin.flush()
+            def read():
+                assert select.select([child.stdout],[],[],30)[0],(root/"stderr").read_text()[-400:]
+                raw=child.stdout.readline()
+                assert raw and KEY.encode() not in raw,(root/"stderr").read_text()[-450:]
+                frames.append(UUID.sub(lambda x:ident.setdefault(x[0],"<id"+str(len(ident))+">"),raw.decode().replace(temp,"<temp>")))
+                return json.loads(raw)
+            seq=0
+            def invoke(index,method,params,callback=lambda *_:None,cancel=False):
+                nonlocal seq
+                seq+=1
+                binding=exports[index]
+                rid=f"h:8:{seq}"
+                send(id=rid,method=method,params={"export":{k:binding[k] for k in ("slot","module_id")},
+                     "lineage":dict(root_invocation_id=rid,parent_invocation_id=None,depth=0),"params":params})
+                rows=[]
+                while True:
+                    result=read()
+                    if result["id"]==rid:return result,rows
+                    method,p=result["method"],result["params"]
+                    assert p["invocation_id"]==rid
+                    calls[method]=calls.get(method,0)+1
+                    rows.append(method)
+                    ack=callback(method,p["params"])
+                    assert ack is not None,result
+                    if cancel:
+                        send(method="$/cancelRequest",params={"invocation_id":rid,"cause":"user"})
+                    send(id=result["id"],result=ack)
+            def read_file(name,n,with_agent=False):
+                call=dict(id="call-"+str(n),name="read",args=dict(path=str(work/name)),raw_arguments=None,surface="function")
+                attribution=dict(execution_id="execution",agent=dict(session_id="session") if with_agent else None)
+                def metadata(method,p):
+                    assert method=="host.conversation.read" and not p
+                    return dict(message_id="host-selected",conversation=dict(messages=[]))
+                res,rows=invoke(3,"invoke",dict(cwd=str(work),call=call,attribution=attribution),metadata)
+                assert rows==(["host.conversation.read"] if with_agent else [])
+                return call,res["result"]["result"]
+            try:
+                send(id="h:8:0",method="initialize",params=dict(component_id="attachment-fixture",protocol_version="proteus.component/v1",exports=exports))
+                assert [x["module_id"] for x in read()["result"]["exports"]]==[x["module_id"] for x in exports]
+                call,image=read_file("pixel.png",1,True)
+                assert image["ok"] and image["content"]==[dict(type="image",mime_type="image/png",data=PNG)],image
+                _,note=read_file("note.txt",2)
+                assert note["ok"] and "beta" in note["output"] and not note["content"],note
+                for i,path in enumerate(["missing.png","../outside-pixel.png"]):
+                    _,bad=read_file(path,3+i)
+                    assert not bad["ok"] and not bad["content"] and bad["error"],bad
+                for index in [0,1]:
+                    for ok in [True,False]:
+                        result=dict(call_id=call["id"],ok=ok,output="leading",
+                                    content=[dict(type="text",text="before"),*image["content"],dict(type="text",text="after")],
+                                    error=None if ok else "partial read",metadata=None)
+                        history=[text("task","User","Find the color"),msg("assistant","Assistant",dict(ToolCall=dict(call=call))),
+                                 msg("tool","Tool",dict(ToolResult=dict(result=result))),text("latest","User","continue")]
+                        req=dict(model=dict(provider=exports[index]["module_id"],model=MID),operation="Complete",reasoning=dict(effort="high"),
+                                 instructions=[dict(kind="System",text="fixture",priority=50)],tools=[],messages=history,
+                                 tool_choice="None",response_format="Text",sampling=dict(temperature=None,top_p=None),
+                                 cache=dict(cache_context=False,cache_instructions=False,routing_key=None),
+                                 limits=dict(max_input_tokens=200000,max_output_tokens=512),client_metadata=dict(session_id="image-session"))
+                        packet=dict(event=dict(event="before_context",target=dict(revision=1),
+                                  input=dict(request=req,messages=history,token_estimate=180000,window_tokens=200000,reason=None),
+                                  output=dict(messages=history,changed=False,token_estimate=180000)))
+                        def compact(method,args):
+                            assert method=="host.model.complete"
+                            req2=args["request"]
+                            assert req2["model"]==req["model"] and req2["tools"]==[] and req2["tool_choice"]=="None"
+                            tools=[p["payload"]["ToolResult"]["result"] for m in req2["messages"] for p in m["parts"] if "ToolResult" in p["payload"]]
+                            assert tools==[result],tools
+                            return dict(finish_reason="Stop",tool_calls=[],messages=[text("summary","Assistant",SUMMARY)])
+                        good,rows=invoke(2,"hook.invoke",packet,compact)
+                        assert rows==["host.model.complete"] and good["result"]["result"]["action"]=="context_preparation",(good,rows)
+                        if ok:
+                            bad=copy.deepcopy(packet)
+                            bad["event"]["output"]["messages"][2]["parts"][0]["payload"]["ToolResult"]["result"]["content"][1]["mime_type"]="application/pdf"
+                            error,rows=invoke(2,"hook.invoke",bad,compact)
+                            assert not rows and "only text and inline images" in error["error"]["message"],error
+                            canceled,rows=invoke(2,"hook.invoke",packet,compact,True)
+                            assert rows==["host.model.complete"] and canceled["error"]["code"]==-32800,canceled
+                        def emitted(method,args):
+                            assert method=="host.model.emit" and "event" in args
+                            return {}
+                        model,rows=invoke(index,"stream",dict(request=req,stream=ok),emitted)
+                        assert all(row=="host.model.emit" for row in rows) and bool(rows)==ok,(model,rows)
+                        result=model["result"]
+                        assert result["terminal"]["kind"]=="response",result
+                        assert result["event_count"]==len(rows)
+                child.stdin.close()
+                assert child.wait(timeout=20)==0 and not child.stdout.read()
+            finally:
+                if child.poll() is None:child.kill()
+        assert not (root/"network").exists()
+        reads=(root/"requests").read_bytes().replace(temp.encode(),b"<temp>")
+        rows=[json.loads(x) for x in reads.splitlines()]
+        assert len(rows)==4 and KEY.encode() not in reads
+        paths=["/opencode-go/v1/chat/completions"]*2+["/opencode/v1/chat/completions"]*2
+        for i,row in enumerate(rows):
+            assert row["path"]==paths[i] and row["session"]=="image-session"
+            serialized=json.dumps(row["body"])
+            assert URI in serialized,serialized
+            tool=next(m for m in row["body"]["messages"] if m["role"]=="tool")
+            if i%2==0:
+                assert tool["content"]=="leading\nbefore\nafter",tool
+                items=[item for message in row["body"]["messages"] if isinstance(message.get("content"),list)
+                       for item in message["content"] if item["type"]=="image_url"]
+                assert [item["image_url"]["url"] for item in items]==[URI],items
+            else:
+                err=json.loads(tool["content"])
+                assert err["error"]=={"message":"partial read"} and err["content"][2]=={"type":"file","mime":"image/png","uri":URI},err
+        raw="".join(frames).encode()
+        print(prefix.name,"frames",len(frames),len(raw),hashlib.sha256(raw).hexdigest(),
+              "fetch",len(rows),len(reads),hashlib.sha256(reads).hexdigest(),sorted(calls.items()),flush=True)
+        return raw,reads
+if __name__=="__main__":
+    traces=[run(s) for s in sys.argv[1:]]
+    assert len(traces)>=2 and all(pair==traces[0] for pair in traces)
