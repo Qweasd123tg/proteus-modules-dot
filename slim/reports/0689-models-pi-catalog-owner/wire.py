@@ -1,0 +1,158 @@
+"""Installed Pi component; offline synthetic host, no provider or tool execution."""
+import hashlib, json, os, re, select, subprocess, sys, tempfile
+from pathlib import Path
+
+CODEX="openai-codex"
+GO="opencode-go"
+LIMIT={CODEX:272000, GO:1050000}
+SHARED=("gpt-5.6-luna","gpt-6-luna")
+MISSING={CODEX:"deepseek-v4.1-flash", GO:"gpt-6.1-sol"}
+IDS={"workflow":"pi_loop","hook":"pi_compact","context":"pi_context"}
+PRELOAD=r"""
+import { registerHooks } from "node:module";
+import { Socket } from "node:net";
+import { appendFileSync } from "node:fs";
+globalThis.fetch = Socket.prototype.connect = () => { appendFileSync("network","!"); throw Error("unexpected network") };
+registerHooks({load(url, context, next) {
+    const name = url.match(/\/workflow\/pi-runtime\/([^/]+)\.mjs$/);
+    if (name) appendFileSync("modules",name[1]+"\n");
+    return next(url,context);
+}});
+"""
+UUID=re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b')
+def binding(slot,config):
+    return dict(slot=slot,module_id=IDS[slot],contract_version="v1",composition="ordered_many" if slot=="hook" else "select_one",
+                module_config=config,host_features=["hook_shared_context_messages_v1"] if slot=="hook" else [])
+def configured(slot,provider):
+    return binding(slot,dict(catalog_provider=provider) if provider else {})
+def msg(n,text,role="User"):
+    return dict(id="m"+str(n),role=role,name=None,tool_call_id=None,phase=None,metadata=None,
+                parts=[dict(part_id="p"+str(n),provenance="user" if role=="User" else "model",scope="conversation",payload={"Text":{"text":text}})])
+LAST=msg(10,"last user message")
+HISTORY=[msg(n,("line "+str(n)+"\n")*2400,"User" if n%2==0 else "Assistant") for n in range(10)]+[LAST]
+def trial(prefix,exports,mode):
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp)
+        pre=home/"monitor.mjs"; pre.write_text(PRELOAD)
+        env=dict(PATH=os.environ['PATH'],LANG="C.UTF-8",HOME=tmp,PI_OFFLINE="1",TZ="UTC",PI_CODING_AGENT_DIR=tmp+"/pi",
+                 NODE_OPTIONS="--import="+pre.as_uri(),XDG_DATA_HOME=tmp+"/data",XDG_CONFIG_HOME=tmp+"/cfg",XDG_CACHE_HOME=tmp+"/cache")
+        ids={};routing=set();frames=[];runs=compressed=skipped=missing=0
+        with (home/"stderr").open("wb") as err,subprocess.Popen([prefix/"bin/proteus-pi-module"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,env=env,cwd=tmp) as child:
+            def write(**kw):
+                child.stdin.write(json.dumps(dict(jsonrpc="2.0",**kw)).encode()+b"\n")
+                child.stdin.flush()
+            def read():
+                assert select.select([child.stdout],[],[],25)[0],"timeout"
+                raw=child.stdout.readline()
+                assert raw,(home/"stderr").read_text()[-240:]
+                frames.append(UUID.sub(lambda m:ids.setdefault(m[0],"<v"+m[0][14]+"-"+str(len(ids))+">"),raw.decode()))
+                return json.loads(raw)
+            def call(slot,method,params,ref,limit):
+                rid="h:2:"+str(len(frames))
+                lineage=dict(root_invocation_id=rid,parent_invocation_id=None,depth=0)
+                write(id=rid,method=method,params={"lineage":lineage,"params":params,"export":dict(slot=slot,module_id=IDS[slot])})
+                calls=[]
+                while True:
+                    data=read()
+                    if data["id"]==rid:return data,calls
+                    assert data["params"]["invocation_id"]==rid
+                    m=data["method"];args=data["params"]["params"];calls.append(m)
+                    answer=dict(messages=[msg(11,"summary" if slot=="hook" else "ok","Assistant")],tool_calls=[],
+                                finish_reason="Stop",usage=dict(input_tokens=4,output_tokens=3))
+                    if m=="host.model.complete":
+                        assert slot=="hook" and args["request"]["model"]==ref and args["request"]["tools"]==[]
+                        key=args["request"]["cache"]["routing_key"]
+                        assert UUID.fullmatch(key) and key[14]=="7" and key not in routing
+                        routing.add(key)
+                        out=answer
+                    elif m=="host.events.emit":out={}
+                    elif m=="host.context.build":out={"chunks":[]}
+                    elif m=="host.tools.select":out={"output":{"tools":[]}}
+                    elif m=="host.context.prepare":
+                        assert args["input"]["window_tokens"]==limit and args["input"]["request"]["model"]==ref
+                        out={"output":{"changed":False,"messages":args["input"]["messages"]},"target":None}
+                    elif m=="host.model.stream.start":
+                        assert args["request"]["model"]==ref and args["request"]["limits"]==dict(max_input_tokens=limit,max_output_tokens=128000)
+                        out=dict(stream_id="fake")
+                    elif m=="host.model.stream.next":out=dict(type="response",response=answer)
+                    elif m=="host.history.checkpoint":out=dict(revision=None)
+                    else:raise AssertionError(m)
+                    write(id=data["id"],result=out)
+            try:
+                write(id="h:2:0",method="initialize",params=dict(component_id="fixture",protocol_version="proteus.component/v1",exports=exports))
+                hello=read()
+                if mode=="reject":
+                    assert hello["error"]==dict(message="Invalid Pi export binding",code=-32602),hello
+                else:
+                    assert [e["module_id"] for e in hello["result"]["exports"]]==[e["module_id"] for e in exports],hello
+                    if mode=="pair":
+                        for b in exports:
+                            provider=b["module_config"].get("catalog_provider",CODEX)
+                            limit=LIMIT[provider]
+                            for model in [*SHARED,MISSING[provider]]:
+                                ref=dict(provider="pi_codex",model=model)
+                                reasoning=dict(effort="high",summary=True)
+                                bad=model not in SHARED
+                                if b["slot"]=="workflow":
+                                    runtime=dict(model_ref=ref,instructions=[],reasoning=reasoning)
+                                    res,calls=call("workflow","run",dict(task=dict(cwd="/work",text="synthetic"),history=[LAST],runtime=runtime),ref,limit)
+                                    if bad:
+                                        assert not calls and res["result"]["status"]=="error" and provider+"/"+model in res["result"]["failure"]["message"]
+                                        missing+=1
+                                    else:
+                                        assert res["result"]["result"]["output"]["text"]=="ok" and calls.count("host.model.stream.start")==1
+                                        runs+=1
+                                else:
+                                    trigger=limit-16384
+                                    for hint in ([0] if bad else [trigger,trigger+1,300000]):
+                                        shared=hint==300000
+                                        args=dict(event=dict(event="before_context",input=dict(reason="pi_before_sampling",
+                                            request=dict(model=ref,reasoning=reasoning),token_estimate=hint,messages=HISTORY if shared else []),
+                                            output=dict(messages=[] if shared else HISTORY,user_message_replacements=[],changed=False)))
+                                        if shared:args["reuse_input_messages"]=True
+                                        res,calls=call("hook","hook.invoke",args,ref,limit)
+                                        if bad:
+                                            assert not calls and res["error"]["code"]==-32000 and provider+"/"+model in res["error"]["message"]
+                                            missing+=1
+                                        elif hint<=trigger:
+                                            assert not calls and res["result"]["result"]==dict(action="continue")
+                                            skipped+=1
+                                        else:
+                                            result=res["result"]["result"]
+                                            assert result["action"]=="context_preparation" and calls and set(calls)=={"host.model.complete"}
+                                            out=result["output"]
+                                            assert out["trigger_tokens"]==trigger and out["original_token_estimate"]==hint
+                                            assert out["messages"][-1]==LAST and out["summary"]=="summary\n\n---\n\n**Turn Context (split turn):**\n\nsummary",(out["messages"][-1]==LAST,out["summary"][:210])
+                                            compressed+=1
+                child.stdin.close();assert child.wait(timeout=12)==int(mode=="reject") and not child.stdout.read()
+            finally:
+                if child.poll() is None:child.kill()
+        assert not (home/"network").exists()
+        loaded=set((home/"modules").read_text().splitlines())
+        split=(prefix/"share/pi-runtime/workflow/pi-runtime/binding.mjs").is_file()
+        if split and mode!="pair":
+            assert loaded-{"catalogs"}==({"binding"} if mode=="reject" else {"binding","context","sdk-context"}),loaded
+        assert len(routing)==2*compressed
+        return "".join(frames).encode(),(runs,compressed,skipped,missing),loaded
+
+def all_tests(prefix):
+    prefix=Path(prefix).resolve()
+    transcript=hashlib.sha256()
+    stats=[0]*4;n=length=frames=0
+    cases=[([configured("workflow",a),configured("hook",b)],"pair") for a,b in [(None,None),(CODEX,GO),(GO,CODEX),(GO,GO)]]
+    cases+=[([binding("context",{})],"context")]
+    cases+=[([binding(slot,{"catalog_provider":value})],"reject") for slot,value in
+            [("workflow","other"),("hook",[GO]),("workflow",None),("hook","constructor"),("context",CODEX)]]
+    for exports,mode in cases:
+        data,counts,loaded=trial(prefix,exports,mode)
+        if mode=="context": print(prefix.name,"context",sorted(loaded),flush=True)
+        n+=1;length+=len(data);frames+=data.count(b"\n");transcript.update(data)
+        stats=[x+y for x,y in zip(stats,counts)]
+    assert stats==[8,12,12,8],stats
+    summary=[n,*stats,frames,length,transcript.hexdigest()]
+    print(prefix.name,*summary,flush=True)
+    return summary
+if __name__=="__main__":
+    assert len(sys.argv)>=3
+    runs=[all_tests(prefix) for prefix in sys.argv[1:]]
+    assert all(x==runs[0] for x in runs[1:])
