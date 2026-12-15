@@ -1,0 +1,153 @@
+diff --git a/scripts/test.py b/scripts/test.py
+index 0a5d89c2f2ae4fd7e34e9cb9cd1e4c9ab58dfbb7..656aacc38d15014a8e9994234075455c36d7f391 100755
+--- a/scripts/test.py
++++ b/scripts/test.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ """Test implementations against their pinned harness dependency."""
++from functools import cache
+ import json
+ import os
+ from pathlib import Path
+@@ -35,9 +36,22 @@ _REFERENCE_TARGETS = {
+ }
+ 
+ 
+-def required_fixtures(args, env, *, full):
++def selects_member(spec, member, env):
++    # Ask Cargo to resolve both selectors. Only one distinct root means the
++    # requested version selects this workspace member, not a dependency.
++    command = ["cargo", "tree", "--locked", "--offline", "--depth=0", "--prefix=none",
++               "--format=member", "-p", member, "-p", spec]
++    try:
++        roots = subprocess.check_output(command, cwd=ROOT, env=env, stderr=subprocess.DEVNULL)
++    except (OSError, subprocess.CalledProcessError):
++        return False  # Keep the original plan; cargo test owns diagnostics.
++    return roots.strip() == b"member"
++
++
++def required_fixtures(args, env, *, full, workspace):
+     """Select the fixture outputs once, without changing Cargo arguments."""
+     selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
++    local = not any(arg.partition("=")[0] == "--manifest-path" for arg in args)
+     packages = set()
+     broad = False
+     selected = []
+@@ -52,6 +66,12 @@ def required_fixtures(args, env, *, full):
+         if option in selectors:
+             broad = True
+         elif option == "--package":
++            if local and (spec := re.fullmatch(r"([\w-]+)[@:].+", value)):
++                name = spec[1]
++                _, members = workspace()
++                if name in members and selects_member(value, members[name], env):
++                    value = name
++                    arg = "--package=" + name
+             if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", value):
+                 packages.add(value)
+             else:
+@@ -80,15 +100,17 @@ def required_fixtures(args, env, *, full):
+     return (HARNESS,) if broad or not packages or "rg-search" in packages else ()
+ 
+ 
+-def pinned_harness_root(env, *, plain_full):
+-    """Keep the root path, not Cargo's dependency graph, while running fixtures and tests."""
++def pinned_workspace(env, *, plain_full):
++    """Retain only the pinned root and workspace IDs, not the dependency graph."""
+     command = ["cargo", "metadata", "--locked", "--format-version=1"]
+     # The pinned Core dependency is unconditional. Limit only a plain host run.
+     if plain_full and "CARGO_BUILD_TARGET" not in env:
+         command += ["--filter-platform", "host-tuple"]
+     metadata = json.loads(subprocess.check_output(command, cwd=ROOT, env=env, text=True))
+     core = next(package for package in metadata["packages"] if package["name"] == "proteus-core")
+-    return Path(core["manifest_path"]).parents[2]
++    members = set(metadata.get("workspace_members") or ())
++    by_name = {p["name"]: p["id"] for p in metadata["packages"] if p.get("id") in members}
++    return Path(core["manifest_path"]).parents[2], by_name
+ 
+ 
+ def main(args):
+@@ -107,9 +129,15 @@ def main(args):
+         values = [value for value in env.get(key, "").split(",") if value]
+         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
+     cargo_args = args[:args.index("--")] if "--" in args else args
+-    fixtures = required_fixtures(cargo_args, env, full=full)
++
++    # Share one lookup per invocation, including version-qualified selections.
++    @cache
++    def workspace():
++        return pinned_workspace(env, plain_full=plain_full)
++
++    fixtures = required_fixtures(cargo_args, env, full=full, workspace=workspace)
+     if HARNESS in fixtures:
+-        harness = pinned_harness_root(env, plain_full=plain_full)
++        harness, _ = workspace()
+         env[HARNESS] = str(harness)
+     if STORAGE in fixtures:
+         selection = [] if ARTIFACTS in fixtures else ["--package", "session-storage"]
+diff --git a/tests/test_runner_fixtures.py b/tests/test_runner_fixtures.py
+index 0f20e76888b1c6ce9180103c0727cad69f2ec638..570ef688f2f329a84fec52b0627ae3f2cdf94c3f 100644
+--- a/tests/test_runner_fixtures.py
++++ b/tests/test_runner_fixtures.py
+@@ -2,6 +2,7 @@
+ import importlib.util
+ import json
+ import os
++import subprocess
+ from pathlib import Path
+ import unittest
+ from unittest.mock import patch
+@@ -26,12 +27,19 @@ def reference_test_args(target, exact):
+ 
+ 
+ class RunnerFixturesTests(unittest.TestCase):
+-    def invoke(self, args, env=None):
++    def invoke(self, args, env=None, *, roots=b"member\n", members=("ref", "models")):
+         def output(command, **kwargs):
+             if command[:2] == ["cargo", "metadata"]:
+-                return json.dumps({"packages": [
+-                    {"name": "proteus-core", "manifest_path": "/pinned/crates/proteus-core/Cargo.toml"}
++                return json.dumps({"workspace_members": members, "packages": [
++                    {"id": "core", "name": "proteus-core", "manifest_path": "/pinned/crates/proteus-core/Cargo.toml"},
++                    {"id": "ref", "name": "proteus-reference-module"},
++                    {"id": "models", "name": "model-pack"},
++                    {"id": "dep", "name": "proteus-reference-module"},
+                 ]})
++            if command[:2] == ["cargo", "tree"]:
++                if isinstance(roots, Exception):
++                    raise roots
++                return roots
+             return json.dumps({"session-storage": "/fixtures/storage"})
+         with (
+             patch.dict(os.environ, env or {}, clear=True),
+@@ -107,6 +115,30 @@ class RunnerFixturesTests(unittest.TestCase):
+             with self.subTest(package=package):
+                 self.assert_cargo_only(args)
+ 
++    def test_versioned_packages_use_only_confirmed_workspace_members(self):
++        ref = "proteus-reference-module@1.23"
++        args = ["-qp=" + ref, "--test=claude_command_hooks", "--", "-pmodel-pack@2"]
++        for roots, runs in (
++            (b"member\n", 1), (b"member\nmember\n", 0), (b"", 0),
++            (OSError(), 0), (subprocess.CalledProcessError(101, "cargo"), 0),
++        ):
++            with self.subTest(roots=roots):
++                capture, setup, cargo = self.invoke(args, roots=roots)
++                self.assertEqual((capture.call_count, setup.call_count), (2, runs))
++                self.assertEqual(capture.call_args.args[0], [
++                    "cargo", "tree", "--locked", "--offline", "--depth=0", "--prefix=none",
++                    "--format=member", "-p", "ref", "-p", ref,
++                ])
++                self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *args])
++        capture, setup, _ = self.invoke(args, members=())
++        self.assertEqual((capture.call_count, setup.call_count), (1, 0))
++        capture, _, _ = self.invoke(["--package", "model-pack:2.0.0-rc.1"])
++        self.assertEqual(capture.call_args.args[0][2:], [
++            "--profile", "dev", "--package", "session-storage", "--print-artifacts",
++        ])
++        capture, setup, _ = self.invoke(["--manifest-path=elsewhere/Cargo.toml", *args])
++        self.assertEqual((capture.call_count, setup.call_count), (1, 0))
++
+     def test_model_selector_spellings_keep_storage_preparation(self):
+         for args in (
+             ["-p", "model-pack"], ["-pmodel-pack"], ["--package=model-pack"],
