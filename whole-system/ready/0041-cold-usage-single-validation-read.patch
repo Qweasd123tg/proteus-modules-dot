@@ -1,0 +1,211 @@
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index bf7e326..58b5852 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -3,6 +3,8 @@
+ 
+ use super::{control::ConversationOwner, prepared, *};
+ use crate::backend::{PageCursor, RecordSnapshot};
++use proteus_contracts::domain::{ModelRequestUsage, SessionUsageSnapshot};
++use proteus_session_semantics::UsageProjection;
+ use record_store::{
+     sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalSnapshot, CanonicalWriter},
+     sqlite_stage::PinnedStage,
+@@ -63,6 +65,28 @@ pub(super) fn decode(
+     Ok(record)
+ }
+ 
++// Source pinning also validates the journal. Keep only a small detached usage
++// view when it fits; very large usage ledgers keep the original read path.
++const SNAPSHOT_USAGE_BYTES: usize = 16 * 1024;
++
++fn usage_cost(entry: &JournalEntry) -> usize {
++    let JournalEntry::ModelRequestRecorded(request) = entry else {
++        return 0;
++    };
++    // Response facts and statuses fit inside the row. Only these strings
++    // from the request outlive the scan; neither messages nor tool bodies do.
++    let model = &request.request.model;
++    std::mem::size_of::<ModelRequestUsage>()
++        + model.provider.len()
++        + model.model.len()
++        + request
++            .request
++            .reasoning
++            .effort
++            .as_ref()
++            .map_or(0, String::len)
++}
++
+ // Both cold readers need a pinned source, not the whole validation fold.
+ pub(super) fn validated_snapshot(
+     owner: &ConversationOwner,
+@@ -72,6 +96,8 @@ pub(super) fn validated_snapshot(
+     let mut batches = None;
+     let mut revision = StorageRevision::default();
+     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
++    let mut usage_budget = SNAPSHOT_USAGE_BYTES;
++    let mut usage = Some(UsageProjection::default());
+     let (prefix, tail, hash) = capture(owner, id, &|| false, |record, head| {
+         // Each record can advance the history at most once. A session with
+         // one mutation per record has no turn opens or workflow checkpoints.
+@@ -89,7 +115,16 @@ pub(super) fn validated_snapshot(
+                 history_revision: validator.apply(record)?,
+             };
+         } else {
+-            full.apply_validated_owned(id, record)?;
++            full.apply_owned_projected::<false, false>(id, record.into(), |record| {
++                if let Some(projection) = &mut usage {
++                    if let Some(remaining) = usage_budget.checked_sub(usage_cost(&record.entry)) {
++                        usage_budget = remaining;
++                        projection.apply(record);
++                    } else {
++                        usage = None;
++                    }
++                }
++            })?;
+             revision = full.revision();
+         }
+         Ok(revision)
+@@ -99,11 +134,11 @@ pub(super) fn validated_snapshot(
+             full.validation.history(),
+             SESSION_STORAGE_PAGE_BYTE_BUDGET,
+         );
+-    Ok((
+-        Box::new(ConversationSnapshot::new(prefix, tail, id, hash)),
+-        revision,
+-        large,
+-    ))
++    let mut snapshot = ConversationSnapshot::new(prefix, tail, id, hash);
++    // The pure history-batch path admits only history mutations, so its
++    // untouched UsageProjection is also the exact answer.
++    snapshot.usage = usage.map(|projection| Box::new(projection.into_snapshot(id)));
++    Ok((Box::new(snapshot), revision, large))
+ }
+ 
+ // Catalog and commit lookup consume the validated fold, not a readable
+@@ -248,6 +283,7 @@ pub(super) struct ConversationSnapshot {
+     id: SessionId,
+     fingerprint: String,
+     cursor: PageCursor,
++    usage: Option<Box<SessionUsageSnapshot>>,
+ }
+ 
+ impl ConversationSnapshot {
+@@ -264,6 +300,7 @@ impl ConversationSnapshot {
+             id,
+             fingerprint,
+             cursor: PageCursor::fresh(0),
++            usage: None,
+         }
+     }
+ 
+@@ -375,6 +412,12 @@ impl RecordSnapshot for ConversationSnapshot {
+         &self.fingerprint
+     }
+ 
++    fn projected_usage(&self) -> Result<Option<SessionUsageSnapshot>> {
++        // Populated only by exhaustive validation of this immutable read
++        // transaction and sealed prefix, never by writer metadata alone.
++        Ok(self.usage.as_deref().cloned())
++    }
++
+     fn extent(&self) -> u64 {
+         self.tail.head().session_seq
+     }
+diff --git a/storage/session-storage/src/tests/usage.rs b/storage/session-storage/src/tests/usage.rs
+index 5aad61b..4e1ec4c 100644
+--- a/storage/session-storage/src/tests/usage.rs
++++ b/storage/session-storage/src/tests/usage.rs
+@@ -32,6 +32,10 @@ fn commit(f: &mut Fixture, attribution: StorageRecordAttribution, entry: Journal
+ }
+ 
+ fn add_turn(f: &mut Fixture, failed: bool) {
++    add_turn_with_model(f, failed, "usage");
++}
++
++fn add_turn_with_model(f: &mut Fixture, failed: bool, name: &str) {
+     let turn = new_turn_id();
+     let owner = || StorageRecordAttribution {
+         execution_id: Some(new_execution_id()),
+@@ -61,7 +65,7 @@ fn add_turn(f: &mut Fixture, failed: bool) {
+             origin: ModelCallOrigin::Direct,
+             owner: OperationOwner::Workflow,
+             request: CanonicalModelRequest::new(
+-                ModelRef::new("synthetic", "usage"),
++                ModelRef::new("synthetic", name),
+                 vec![text("ordinary model request")],
+             ),
+         }),
+@@ -517,3 +521,71 @@ fn live_conversation_usage_does_not_replay_or_substitute_a_newer_turn() {
+     assert_eq!(read(&f, &old), first);
+     assert!(crate::diagnostics::get().decoded > 0);
+ }
++
++#[cfg(all(unix, feature = "private-conversation"))]
++#[test]
++fn cold_conversation_usage_reuses_only_a_bounded_verified_projection() {
++    use SessionStorageRequest::*;
++    let oversized = "й".repeat(10_000);
++    for (model, expect_scan) in [("meter", false), (oversized.as_str(), true)] {
++        let mut f = Fixture::with_service(StorageService::conversation());
++        f.append(vec![text("ordinary history")]);
++        add_turn(&mut f, false);
++        add_turn_with_model(&mut f, true, model);
++        let live = f.snapshot();
++        let expected = read(&f, &live);
++        f.service
++            .execute(ReleaseWriter {
++                lease: f.lease.clone(),
++            })
++            .unwrap();
++        f.service = StorageService::conversation();
++
++        crate::diagnostics::reset();
++        let pinned = f.snapshot();
++        assert_eq!(pinned.revision, live.revision);
++        assert_eq!(pinned.content_sha256, live.content_sha256);
++        assert_eq!(
++            crate::diagnostics::get().decoded,
++            pinned.revision.session_seq
++        );
++        let page = |after_seq| {
++            f.service
++                .execute(ReadRecords {
++                    snapshot: pinned.clone(),
++                    after_seq,
++                    limit: 1,
++                })
++                .unwrap()
++        };
++        let first = page(0);
++        crate::diagnostics::reset();
++        assert_eq!(read(&f, &pinned), expected);
++        assert_eq!(crate::diagnostics::get().decoded > 0, expect_scan);
++        assert_eq!(page(0), first);
++        let SessionStorageResponse::Records { page: tail } = page(pinned.revision.session_seq - 1)
++        else {
++            panic!("missing final page");
++        };
++        assert_eq!(tail.records.len(), 1);
++        assert!(tail.next_after_seq.is_none());
++
++        let bad_source = StorageSnapshot {
++            content_sha256: "0".repeat(64),
++            ..pinned.clone()
++        };
++        assert!(
++            f.service
++                .execute(ReadUsage {
++                    snapshot: bad_source
++                })
++                .is_err()
++        );
++        f.service
++            .execute(ReleaseSnapshot {
++                snapshot: pinned.clone(),
++            })
++            .unwrap();
++        assert!(f.service.execute(ReadUsage { snapshot: pinned }).is_err());
++    }
++}
