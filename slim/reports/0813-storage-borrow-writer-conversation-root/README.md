@@ -1,0 +1,17 @@
+# ARCH171 — убрать дублирующий Conversation root у живого writer
+
+Writer больше не клонирует и не хранит отдельный PathBuf для корня Conversation. Приватный JournalBackend берёт взаймы тот же root у ConversationOwner, с которым был открыт backend. Только Conversation предоставляет Some(root); legacy JSONL/SQLite по-прежнему возвращают None. Commit получает тот же каталог для привязки вложений и определения legacy-retry, без обращения к диску и без смены владельца. Не менялись свежесть проверки префикса, порядок проверки lease, правила квитанций и durable commit, I/O или публичный контракт. Один владелец пути и минус одна клонированная строка пути на живой Conversation writer; взамен есть приватный вызов через trait. Не замерял экономию памяти и скорость.
+
+| Применение | Один файл патча | Git tree до → после |
+|---|---|---|
+| Чистые Modules f5ac48a1ead6cc7e316a0a8af64f5d9044b41860 | candidate.patch | ad0bb0adfe25818db4d2ce3a698869889de3d700 → 298dbd17d8f818eae7beee691c1383f058f85a54 |
+| Те же Modules + 63 Storage-предшественника через #0807 из Dot 6d3b2b01b31d246aee3f629dabad13147337ffa7 (#0810) | combined.patch | 67e341f560a82dee02bcf34820f1a68bfc9ea2b5 → 3c1efcfba36fde64137ead70fb764fe4a610cc71 |
+| Свежие Modules 756714be3e1fcfaeebcb23b6c9e60ccfa3d54baa, без архива | тот же combined.patch | d28d6576a986f43eabf5e41c8ed58815a630ee90 → 2d5489f04829db372c619aa8e965446ee14f31e2 |
+
+SHA-256 candidate.patch fb56aa38041add1cba22dd69400e5f295a25d4eeb89bc1f1380e170de2af4ea8 (+16/−11), combined.patch 8be846fc17187686cacbb8e97e06a2e7517baad3b53479f033b0bddc37cfaf8d (+12/−11). Ровно один вариант; отличаются текущей формой commit. Проверены точные Git-деревья, применение и полный обратный проход (64 Storage правки), хеши 63 входов из Dot, rustfmt и whitespace. Core dependency остаётся 4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803. В каждый новый сравнительный ELF и native отдельно пересобраны точные локальные record-store, session-storage и интегрирующий воркер (где применимо); stock ELF — доказанная сборка тех же трёх пакетов ARCH149, SHA 350492f7adfdb02ad1e36582284e68c19a6993f96d02c74eff7de792cba12103.
+
+**Проверки.** 4 штатных нативных теста × 6 точных деревьев (24), включая оба legacy backend, повтор сброшенного ACK, миграцию, отказ отката при занятой блокировке и архив/возврат вложений. Дополнительно собственный handback-probe.rs проверяет именно повтор commit с изображением после реального возврата Conversation в legacy, и JSONL, и SQLite, до/после на текущем и архивном дереве: 8 сценариев. Fixture не входит в патч.
+
+Штатный процесс Conversation по stdio: 3 пары баз, 24 пары запусков / 528 ответов (24 ожидаемых отказа изменённого повторного commit). Обычная загрузка, типизированное изображение с текущим либо старым локальным путём, ACK/идемпотентный retry, Hibernate/Resume, перезапуск, ReadConversation/ReadRecords, проверка квитанции, SHA реальной SQLite-базы, media и ledger неизменна после холодных чтений. На каждой сессии дополнительно прочитано сохранённое SQLite body в read-only и сверено с оригинальным ACK и собственным SHA из snapshot. Этот SHA отличается для разных временных путей; в сравнении ответов он заменён только после проверенной точной сверки. Нормализованный transcript SHA-256 ce4dce591081a57e885e1bc16c180d15f61ea68643f0d9dabb9cdb2de9e4c5e5 одинаков для всех трёх пар.
+
+Без full suite, GUI, HTTP/Portable или performance benchmark. Исходные репозитории и Dot не менялись.
