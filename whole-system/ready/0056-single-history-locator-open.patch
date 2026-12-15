@@ -1,0 +1,168 @@
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -163,11 +163,20 @@
+     /// Resolve caller spelling through live descriptors first. This also works
+     /// before an admitted session has materialized its storage directory.
+     pub(super) async fn resolve_session_dir(&self, path: PathBuf) -> anyhow::Result<PathBuf> {
++        Ok(self.resolve_session_read(path).await?.0)
++    }
++
++    /// A successful cold Open supplies both the canonical path and the
++    /// generation-bound reader. Read-only callers can use it after routing.
++    pub(super) async fn resolve_session_read(
++        &self,
++        path: PathBuf,
++    ) -> anyhow::Result<(PathBuf, Option<crate::core::SessionStore>)> {
+         let key = session_key(path.clone());
+         {
+             let servers = self.session_servers.lock().await;
+             if servers.contains_key(key.as_path()) {
+-                return Ok(key);
++                return Ok((key, None));
+             }
+             // The journal locator is a compatibility alias, not a registry key.
+             for (dir, server) in servers.iter() {
+@@ -176,21 +185,22 @@
+                     .session_store()
+                     .is_some_and(|store| session_key(store.journal_path()) == key)
+                 {
+-                    return Ok(dir.to_path_buf());
++                    return Ok((dir.to_path_buf(), None));
+                 }
+             }
+         }
+         let Some(storage) = self.storage.clone() else {
+-            return Ok(key);
++            return Ok((key, None));
+         };
+         let opened =
+             tokio::task::spawn_blocking(move || crate::core::SessionStore::open(storage, path))
+                 .await?;
+         // Missing/deleted paths still need their lifecycle gate before resume
+         // or delete determines the authoritative outcome.
+-        Ok(opened
+-            .map(|store| session_key(store.session_dir().to_owned()))
+-            .unwrap_or(key))
++        Ok(match opened {
++            Ok(store) => (session_key(store.session_dir().to_owned()), Some(store)),
++            Err(_) => (key, None),
++        })
+     }
+ 
+     pub(super) async fn remove_session_server(
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -135,11 +135,29 @@
+     state.resolve_session_dir(path).await
+ }
+ 
++async fn resolve_history_read(
++    state: &HttpAppState,
++    query: Option<&str>,
++) -> Result<(PathBuf, Option<SessionStore>)> {
++    let path = canonicalize_session_dir_path(required_session_query(query)?)?;
++    state.resolve_session_read(path).await
++}
++
++fn history_store(
++    storage: crate::core::StorageService,
++    dir: PathBuf,
++    opened: Option<SessionStore>,
++) -> Result<SessionStore> {
++    // A subsequent ReadCache/OpenSnapshot still checks this locator. Do not
++    // rebind the request to another incarnation at the same path.
++    opened.map_or_else(|| SessionStore::open(storage, dir), Ok)
++}
++
+ pub(super) async fn history_response(
+     state: &HttpAppState,
+     query: Option<&str>,
+ ) -> Result<HttpResponse> {
+-    let session_dir = read_session_dir(state, query).await?;
++    let (session_dir, opened) = resolve_history_read(state, query).await?;
+     if let Some(server) = state.server_for_session_dir(&session_dir).await {
+         return Ok(encoded_json_response(
+             StatusCode::OK,
+@@ -149,7 +167,7 @@
+ 
+     let storage = state.storage_service()?;
+     tokio::task::spawn_blocking(move || {
+-        let store = SessionStore::open(storage, session_dir)?;
++        let store = history_store(storage, session_dir, opened)?;
+         let body = match cached_history_body(&store) {
+             Some(body) => body,
+             None => {
+@@ -265,14 +283,13 @@
+ /// Probe without a lock. Only misses queue for repair, and each caller must
+ /// check its own view again after acquiring the shared per-session guard.
+ async fn read_display<T: Send + 'static>(
+-    storage: crate::core::StorageService,
+-    dir: PathBuf,
++    open: impl FnOnce() -> Result<SessionStore> + Send + 'static,
+     join_error: impl Fn(tokio::task::JoinError) -> anyhow::Error,
+     #[cfg(unix)] probe: impl FnOnce(&SessionStore) -> Result<Option<T>> + Send + 'static,
+     read: impl FnOnce(&SessionStore) -> Result<T> + Send + 'static,
+ ) -> Result<T> {
+     #[cfg(not(unix))]
+-    return tokio::task::spawn_blocking(move || read(&SessionStore::open(storage, dir)?))
++    return tokio::task::spawn_blocking(move || read(&open()?))
+         .await
+         .map_err(join_error)?;
+ 
+@@ -283,7 +300,7 @@
+             Cold(SessionStore),
+         }
+         let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
+-            let store = SessionStore::open(storage, dir)?;
++            let store = open()?;
+             Ok(match probe(&store)? {
+                 Some(value) => Lookup::Ready(value),
+                 None => Lookup::Cold(store),
+@@ -316,9 +333,9 @@
+     }
+ 
+     use crate::app_server::conversation::project_view;
++    let storage = state.storage_service()?;
+     read_display(
+-        state.storage_service()?,
+-        session_dir,
++        move || SessionStore::open(storage, session_dir),
+         |error| anyhow!("cold conversation task failed: {error}"),
+         #[cfg(unix)]
+         |store| {
+@@ -495,7 +512,7 @@
+     state: &HttpAppState,
+     query: Option<&str>,
+ ) -> Result<AppTranscriptPage> {
+-    let dir = read_session_dir(state, query).await?;
++    let (dir, opened) = resolve_history_read(state, query).await?;
+     let [before, revision, limit] = query_params(query, ["before", "revision", "limit"])?;
+     let before = before.map(|value| value.parse::<usize>()).transpose()?;
+     let rows = limit
+@@ -503,9 +520,9 @@
+         .transpose()?
+         .unwrap_or(proteus_contracts::app_protocol::HISTORY_PAGE_ROWS);
+     let window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
++    let storage = state.storage_service()?;
+     read_display(
+-        state.storage_service()?,
+-        dir,
++        move || history_store(storage, dir, opened),
+         |error| anyhow!("history page task failed: {error}"),
+         #[cfg(unix)]
+         move |store| match revision.as_deref() {
+@@ -532,12 +549,12 @@
+     state: &HttpAppState,
+     query: Option<&str>,
+ ) -> Result<AppTranscriptTurns> {
+-    let dir = read_session_dir(state, query).await?;
++    let (dir, opened) = resolve_history_read(state, query).await?;
+     let [revision] = query_params(query, ["revision"])?;
+     let revision = revision.ok_or_else(|| anyhow!("missing required revision query parameter"))?;
+     let storage = state.storage_service()?;
+     tokio::task::spawn_blocking(move || {
+-        SessionStore::open(storage, dir)?
++        history_store(storage, dir, opened)?
+             .saved_transcript_turns(&revision)
+             .ok_or_else(|| anyhow!("history revision unavailable; refresh the session snapshot"))
+     })
