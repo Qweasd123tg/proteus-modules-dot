@@ -1,0 +1,542 @@
+diff --git a/crates/proteus-core/src/core/bound_model_tests/input_estimate.rs b/crates/proteus-core/src/core/bound_model_tests/input_estimate.rs
+index dcb13620363cbb4afe245c4d879dc987b5ec1864..f55682efc04d7db8263e060e823f4b1962d9a5e6 100644
+--- a/crates/proteus-core/src/core/bound_model_tests/input_estimate.rs
++++ b/crates/proteus-core/src/core/bound_model_tests/input_estimate.rs
+@@ -140,12 +140,12 @@ async fn estimate_uses_the_invocation_cancellation_without_canceling_the_executi
+     );
+     let cancellation = CancellationToken::new();
+     cancellation.cancel();
+-    let error = crate::core::model_call_scope::with_operation_scope(
++    let error = crate::core::model_call_scope::OperationFrame::new(
+         crate::contracts::OperationOwner::Workflow,
+         vec![],
+         cancellation,
+-        model.estimate_input(estimate_request()),
+     )
++    .scope(model.estimate_input(estimate_request()))
+     .await
+     .unwrap_err();
+     assert!(error.to_string().contains("canceled"));
+diff --git a/crates/proteus-core/src/core/bound_tools.rs b/crates/proteus-core/src/core/bound_tools.rs
+index 0a827d7acef5a082ec1eeaeba603d81caaf5d04d..20fd3c819ffd1798e27bf16670c989bd8826cf85 100644
+--- a/crates/proteus-core/src/core/bound_tools.rs
++++ b/crates/proteus-core/src/core/bound_tools.rs
+@@ -153,12 +153,6 @@ impl BoundTools {
+         &self.binding
+     }
+ 
+-    pub(crate) fn supports_parallel_tool_calls(&self, name: &str) -> bool {
+-        self.registry
+-            .get(name)
+-            .is_some_and(|tool| tool.spec().supports_parallel_tool_calls)
+-    }
+-
+     pub fn with_hooks(mut self, hooks: Arc<dyn crate::contracts::ExecutionHooks>) -> Self {
+         self.hooks = hooks;
+         self
+@@ -354,14 +348,14 @@ impl BoundTools {
+             .recorder
+             .tool_call_requested(self.binding.attribution, owner, &call)
+             .await?;
+-        with_operation_scope(
++        OperationFrame::new(
+             crate::contracts::OperationOwner::Tool {
+                 call_id: call.id.clone(),
+             },
+             lineage,
+             cancellation,
+-            self.execute_requested(cwd, call, parent_call_id, enrich),
+         )
++        .scope(self.execute_requested(cwd, call, parent_call_id, enrich))
+         .await
+     }
+ 
+diff --git a/crates/proteus-core/src/core/bound_tools/invocation.rs b/crates/proteus-core/src/core/bound_tools/invocation.rs
+index ccfbbdf6ddcd62b4219c13be4535abae69163728..dad4931021f50c9a3d0261e73c7e32848a9866e2 100644
+--- a/crates/proteus-core/src/core/bound_tools/invocation.rs
++++ b/crates/proteus-core/src/core/bound_tools/invocation.rs
+@@ -1,6 +1,12 @@
+ //! Invocation timing, cancellation settlement, and bound extension callbacks.
+ use super::*;
+-use crate::core::cancellation::cancel_and_settle;
++use crate::{
++    contracts::{OperationOwner, ToolHost},
++    core::{cancellation::cancel_and_settle, model_call_scope::OperationFrame},
++    model_standard::{CanonicalModelRequest, CanonicalModelResponse},
++};
++use async_trait::async_trait;
++use futures_util::future::Either;
+ use std::{
+     future,
+     time::{Duration, Instant},
+@@ -49,22 +55,21 @@ impl BoundTools {
+             .presentation
+             .as_ref()
+             .and_then(|turn| turn.terminal_host(&call.id));
+-        tool_ctx.host = Some(Arc::new(
+-            crate::core::extension_operations::DelegatingToolHost {
+-                delegate: self.operations.clone(),
+-                tools: self.clone().with_conversation(
+-                    tool_ctx.conversation.clone(),
+-                    tool_ctx.conversation_session_id,
+-                ),
+-                cwd: cwd.clone(),
+-                owner: crate::contracts::OperationOwner::Tool {
++        tool_ctx.host = Some(Arc::new(DelegatingToolHost {
++            tools: self.clone().with_conversation(
++                tool_ctx.conversation.clone(),
++                tool_ctx.conversation_session_id,
++            ),
++            cwd: cwd.clone(),
++            frame: OperationFrame::new(
++                OperationOwner::Tool {
+                     call_id: call.id.clone(),
+                 },
+-                lineage: crate::core::model_call_scope::current_tool_lineage(),
+-                cancellation: tool_cancellation.clone(),
+-                child_gate: Default::default(),
+-            },
+-        ));
++                crate::core::model_call_scope::current_tool_lineage(),
++                tool_cancellation.clone(),
++            ),
++            child_gate: Default::default(),
++        }));
+         let timeout_future = async move {
+             if timeout_ms == 0 {
+                 future::pending::<()>().await;
+@@ -121,3 +126,55 @@ impl BoundTools {
+         self.finish(&cwd, call, result).await
+     }
+ }
++
++/// The active tool supplies lineage and cancellation rather than trusting a module.
++struct DelegatingToolHost {
++    tools: BoundTools,
++    cwd: PathBuf,
++    frame: OperationFrame,
++    // Sibling callbacks share a gate; descendants receive their own facade so
++    // a serial parent can still await a child without acquiring its own lock.
++    child_gate: tokio::sync::RwLock<()>,
++}
++#[async_trait]
++impl ToolHost for DelegatingToolHost {
++    async fn complete_model(
++        &self,
++        request: CanonicalModelRequest,
++    ) -> Result<CanonicalModelResponse> {
++        let host = self
++            .tools
++            .operations
++            .as_ref()
++            .ok_or_else(|| anyhow!("model callbacks are not bound"))?;
++        self.frame.clone().scope(host.complete_model(request)).await
++    }
++    async fn execute_tool(&self, call: ToolCall) -> Result<ToolResult> {
++        let acquire = async {
++            if self
++                .tools
++                .registry
++                .get(&call.name)
++                .is_some_and(|tool| tool.spec().supports_parallel_tool_calls)
++            {
++                Either::Left(self.child_gate.read().await)
++            } else {
++                Either::Right(self.child_gate.write().await)
++            }
++        };
++        let _permit = tokio::select! {
++            biased;
++            _ = self.frame.cancellation.cancelled() => {
++                return Err(anyhow!("nested tool call canceled before scheduling"));
++            }
++            permit = acquire => permit,
++        };
++        self.frame
++            .clone()
++            .scope(self.tools.execute(self.cwd.clone(), call))
++            .await
++    }
++    fn is_cancelled(&self) -> bool {
++        self.frame.cancellation.is_cancelled()
++    }
++}
+diff --git a/crates/proteus-core/src/core/execution_hooks.rs b/crates/proteus-core/src/core/execution_hooks.rs
+index 137e2dc5032e6f657014f4e0417a9ea9e42a02ad..021747faacac96296b31952d2cd0d28d0a38c376 100644
+--- a/crates/proteus-core/src/core/execution_hooks.rs
++++ b/crates/proteus-core/src/core/execution_hooks.rs
+@@ -161,9 +161,11 @@ impl ExecutionHooks for RuntimeHookChain {
+             let invocation_id = uuid::Uuid::new_v4();
+             let host = Arc::new(super::extension_operations::InvocationOperations {
+                 operations: self.operations.get().cloned(),
+-                owner: crate::contracts::OperationOwner::Hook { invocation_id },
+-                lineage: super::model_call_scope::current_tool_lineage(),
+-                cancellation: cancellation.child_token(),
++                frame: super::model_call_scope::OperationFrame::new(
++                    crate::contracts::OperationOwner::Hook { invocation_id },
++                    super::model_call_scope::current_tool_lineage(),
++                    cancellation.child_token(),
++                ),
+                 cwd: trace.input.cwd.clone(),
+                 model_allowed: !notification,
+                 tools_allowed: !notification
+@@ -176,12 +178,10 @@ impl ExecutionHooks for RuntimeHookChain {
+             let outcome = if cancellation.is_cancelled() {
+                 Err(anyhow!("hook execution canceled"))
+             } else {
+-                let invocation = super::model_call_scope::with_operation_scope(
+-                    crate::contracts::OperationOwner::Hook { invocation_id },
+-                    host.lineage.clone(),
+-                    host.cancellation.clone(),
+-                    handler.invoke(invocation, host.clone()),
+-                );
++                let invocation = host
++                    .frame
++                    .clone()
++                    .scope(handler.invoke(invocation, host.clone()));
+                 tokio::pin!(invocation);
+                 tokio::select! {
+                     biased;
+diff --git a/crates/proteus-core/src/core/extension_operations.rs b/crates/proteus-core/src/core/extension_operations.rs
+index c332653cc5d4f359a73e59f6db6d8ffb515a157b..2141bf2d2e60997205bcb3960790ddc2e0ed4de9 100644
+--- a/crates/proteus-core/src/core/extension_operations.rs
++++ b/crates/proteus-core/src/core/extension_operations.rs
+@@ -1,19 +1,15 @@
+ //! Invocation-bound extension callbacks. The facade retains no strong hook cycle.
+ use super::{
+     BoundTools,
+-    model_call_scope::{with_model_call_origin, with_operation_scope},
++    model_call_scope::{OperationFrame, with_model_call_origin},
+ };
+ use crate::{
+-    contracts::{
+-        CancellationToken, ExecutionHooks, HookEvent, HookHost, HookInput, Model, ModelCallOrigin,
+-        OperationOwner, ToolHost,
+-    },
++    contracts::{ExecutionHooks, HookEvent, HookHost, HookInput, Model, ModelCallOrigin, ToolHost},
+     domain::{ToolCall, ToolResult},
+     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
+ };
+ use anyhow::{Result, anyhow, ensure};
+ use async_trait::async_trait;
+-use futures_util::future::Either;
+ use std::{
+     path::PathBuf,
+     sync::{
+@@ -28,18 +24,20 @@ pub(crate) struct ExtensionOperations {
+     pub tools: BoundTools,
+ }
+ 
+-pub(crate) struct InvocationOperations {
++pub(super) struct InvocationOperations {
+     pub operations: Option<ExtensionOperations>,
+-    pub owner: OperationOwner,
+-    pub lineage: Vec<usize>,
+-    pub cancellation: CancellationToken,
++    pub frame: OperationFrame,
+     pub cwd: PathBuf,
+     pub model_allowed: bool,
+     pub tools_allowed: bool,
+     pub started_child: AtomicBool,
+ }
+-impl InvocationOperations {
+-    async fn model(&self, request: CanonicalModelRequest) -> Result<CanonicalModelResponse> {
++#[async_trait]
++impl HookHost for InvocationOperations {
++    async fn complete_model(
++        &self,
++        request: CanonicalModelRequest,
++    ) -> Result<CanonicalModelResponse> {
+         ensure!(
+             self.model_allowed,
+             "model callback is unavailable in lifecycle notifications"
+@@ -51,15 +49,15 @@ impl InvocationOperations {
+             .ok_or_else(|| anyhow!("no model is configured for this execution"))?;
+         self.started_child.store(true, Ordering::Relaxed);
+         // Captured scope is restored here because broker callbacks run in spawned tasks.
+-        with_operation_scope(
+-            self.owner.clone(),
+-            self.lineage.clone(),
+-            self.cancellation.clone(),
+-            with_model_call_origin(ModelCallOrigin::Auxiliary, model.complete(request)),
+-        )
+-        .await
++        self.frame
++            .clone()
++            .scope(with_model_call_origin(
++                ModelCallOrigin::Auxiliary,
++                model.complete(request),
++            ))
++            .await
+     }
+-    async fn tool(&self, call: ToolCall) -> Result<ToolResult> {
++    async fn execute_tool(&self, call: ToolCall) -> Result<ToolResult> {
+         ensure!(
+             self.tools_allowed,
+             "nested tool callback is unavailable in this hook phase"
+@@ -69,17 +67,11 @@ impl InvocationOperations {
+             .as_ref()
+             .ok_or_else(|| anyhow!("tool callbacks are not bound"))?;
+         self.started_child.store(true, Ordering::Relaxed);
+-        with_operation_scope(
+-            self.owner.clone(),
+-            self.lineage.clone(),
+-            self.cancellation.clone(),
+-            operations.tools.execute(self.cwd.clone(), call),
+-        )
+-        .await
++        self.frame
++            .clone()
++            .scope(operations.tools.execute(self.cwd.clone(), call))
++            .await
+     }
+-}
+-#[async_trait]
+-impl HookHost for InvocationOperations {
+     async fn estimate_model_input(
+         &self,
+         request: crate::contracts::ModelInputEstimateRequest,
+@@ -94,26 +86,14 @@ impl HookHost for InvocationOperations {
+             .as_ref()
+             .and_then(|ops| ops.model.as_ref())
+             .ok_or_else(|| anyhow!("no model is configured for this execution"))?;
+-        with_operation_scope(
+-            self.owner.clone(),
+-            self.lineage.clone(),
+-            self.cancellation.clone(),
+-            model.estimate_input(request),
+-        )
+-        .await
++        self.frame
++            .clone()
++            .scope(model.estimate_input(request))
++            .await
+     }
+ 
+-    async fn complete_model(
+-        &self,
+-        request: CanonicalModelRequest,
+-    ) -> Result<CanonicalModelResponse> {
+-        self.model(request).await
+-    }
+-    async fn execute_tool(&self, call: ToolCall) -> Result<ToolResult> {
+-        self.tool(call).await
+-    }
+     fn is_cancelled(&self) -> bool {
+-        self.cancellation.is_cancelled()
++        self.frame.cancellation.is_cancelled()
+     }
+ }
+ #[async_trait]
+@@ -138,7 +118,7 @@ impl ToolHost for InvocationOperations {
+             .await
+     }
+     fn is_cancelled(&self) -> bool {
+-        self.cancellation.is_cancelled()
++        self.frame.cancellation.is_cancelled()
+     }
+ }
+ 
+@@ -167,65 +147,7 @@ impl ExecutionHooks for WeakExecutionHooks {
+     }
+ }
+ 
+-/// The active tool supplies lineage and cancellation rather than trusting a module.
+-pub(crate) struct DelegatingToolHost {
+-    pub delegate: Option<Arc<dyn ToolHost>>,
+-    pub tools: BoundTools,
+-    pub cwd: PathBuf,
+-    pub owner: OperationOwner,
+-    pub lineage: Vec<usize>,
+-    pub cancellation: CancellationToken,
+-    // Sibling callbacks share a gate; descendants receive their own facade so
+-    // a serial parent can still await a child without acquiring its own lock.
+-    pub child_gate: tokio::sync::RwLock<()>,
+-}
+-#[async_trait]
+-impl ToolHost for DelegatingToolHost {
+-    async fn complete_model(
+-        &self,
+-        request: CanonicalModelRequest,
+-    ) -> Result<CanonicalModelResponse> {
+-        let host = self
+-            .delegate
+-            .as_ref()
+-            .ok_or_else(|| anyhow!("model callbacks are not bound"))?;
+-        with_operation_scope(
+-            self.owner.clone(),
+-            self.lineage.clone(),
+-            self.cancellation.clone(),
+-            host.complete_model(request),
+-        )
+-        .await
+-    }
+-    async fn execute_tool(&self, call: ToolCall) -> Result<ToolResult> {
+-        let acquire = async {
+-            if self.tools.supports_parallel_tool_calls(&call.name) {
+-                Either::Left(self.child_gate.read().await)
+-            } else {
+-                Either::Right(self.child_gate.write().await)
+-            }
+-        };
+-        let _permit = tokio::select! {
+-            biased;
+-            _ = self.cancellation.cancelled() => {
+-                return Err(anyhow!("nested tool call canceled before scheduling"));
+-            }
+-            permit = acquire => permit,
+-        };
+-        with_operation_scope(
+-            self.owner.clone(),
+-            self.lineage.clone(),
+-            self.cancellation.clone(),
+-            self.tools.execute(self.cwd.clone(), call),
+-        )
+-        .await
+-    }
+-    fn is_cancelled(&self) -> bool {
+-        self.cancellation.is_cancelled()
+-    }
+-}
+-
+-pub(crate) struct WeakToolHost(pub Weak<InvocationOperations>);
++pub(super) struct WeakToolHost(pub Weak<InvocationOperations>);
+ #[async_trait]
+ impl ToolHost for WeakToolHost {
+     async fn complete_model(
+diff --git a/crates/proteus-core/src/core/extension_operations_tests.rs b/crates/proteus-core/src/core/extension_operations_tests.rs
+index fd270ce66c8985a6badbc409ce9155cfa649e3e5..adf72729ac5af87a045bb5d6abfa522abaf9cf64 100644
+--- a/crates/proteus-core/src/core/extension_operations_tests.rs
++++ b/crates/proteus-core/src/core/extension_operations_tests.rs
+@@ -289,9 +289,7 @@ fn bind(
+                 .with_hooks(Arc::new(WeakExecutionHooks(Arc::downgrade(&hooks))))
+                 .with_operations(Some(Arc::new(WeakToolHost(weak.clone())))),
+         }),
+-        owner: OperationOwner::Workflow,
+-        lineage: vec![],
+-        cancellation: scope.cancellation.clone(),
++        frame: OperationFrame::new(OperationOwner::Workflow, vec![], scope.cancellation.clone()),
+         cwd: "/tmp".into(),
+         model_allowed: true,
+         tools_allowed: true,
+diff --git a/crates/proteus-core/src/core/model_call_scope.rs b/crates/proteus-core/src/core/model_call_scope.rs
+index e6d6ba1ac3eb0500d78749012c95ffe63980326d..cfa4df1abef3e782ad734357906fbbb3586c231c 100644
+--- a/crates/proteus-core/src/core/model_call_scope.rs
++++ b/crates/proteus-core/src/core/model_call_scope.rs
+@@ -77,26 +77,28 @@ mod tests {
+         let expected_inner = (inner_owner.clone(), vec![4, 9], true);
+         let expected_sibling = (sibling_owner.clone(), vec![8], false);
+ 
+-        let primary = with_operation_scope(outer_owner, vec![4], outer_token.clone(), async {
++        let primary = OperationFrame::new(outer_owner, vec![4], outer_token.clone()).scope(async {
+             assert_eq!(observed(&fallback), expected_outer);
+-            with_operation_scope(inner_owner, vec![4, 9], inner_token.clone(), async {
+-                tokio::task::yield_now().await;
+-                assert_eq!(
+-                    observed(&fallback),
+-                    (expected_inner.0.clone(), vec![4, 9], false)
+-                );
+-                inner_token.cancel();
+-                assert_eq!(observed(&fallback), expected_inner);
+-                assert_eq!(current_model_call_origin(), ModelCallOrigin::Direct);
+-            })
+-            .await;
++            OperationFrame::new(inner_owner, vec![4, 9], inner_token.clone())
++                .scope(async {
++                    tokio::task::yield_now().await;
++                    assert_eq!(
++                        observed(&fallback),
++                        (expected_inner.0.clone(), vec![4, 9], false)
++                    );
++                    inner_token.cancel();
++                    assert_eq!(observed(&fallback), expected_inner);
++                    assert_eq!(current_model_call_origin(), ModelCallOrigin::Direct);
++                })
++                .await;
+             assert_eq!(observed(&fallback), expected_outer);
+         });
+ 
+-        let sibling = with_operation_scope(sibling_owner, vec![8], sibling_token.clone(), async {
+-            tokio::task::yield_now().await;
+-            assert_eq!(observed(&fallback), expected_sibling);
+-        });
++        let sibling =
++            OperationFrame::new(sibling_owner, vec![8], sibling_token.clone()).scope(async {
++                tokio::task::yield_now().await;
++                assert_eq!(observed(&fallback), expected_sibling);
++            });
+         tokio::join!(primary, sibling);
+         assert!(!outer_token.is_cancelled());
+         assert!(!sibling_token.is_cancelled());
+@@ -108,10 +110,29 @@ mod tests {
+ }
+ 
+ // These values belong to one host invocation and are always installed together.
+-struct OperationFrame {
++#[derive(Clone)]
++pub(super) struct OperationFrame {
+     owner: OperationOwner,
+     lineage: Vec<usize>,
+-    cancellation: CancellationToken,
++    pub(super) cancellation: CancellationToken,
++}
++
++impl OperationFrame {
++    pub(super) fn new(
++        owner: OperationOwner,
++        lineage: Vec<usize>,
++        cancellation: CancellationToken,
++    ) -> Self {
++        Self {
++            owner,
++            lineage,
++            cancellation,
++        }
++    }
++
++    pub(super) async fn scope<F: Future>(self, future: F) -> F::Output {
++        OPERATION_FRAME.scope(self, future).await
++    }
+ }
+ 
+ tokio::task_local! {
+@@ -133,20 +154,3 @@ pub(crate) fn operation_cancellation(fallback: &CancellationToken) -> Cancellati
+         .try_with(|frame| frame.cancellation.clone())
+         .unwrap_or_else(|_| fallback.clone())
+ }
+-pub(crate) async fn with_operation_scope<F: Future>(
+-    owner: OperationOwner,
+-    lineage: Vec<usize>,
+-    cancellation: CancellationToken,
+-    future: F,
+-) -> F::Output {
+-    OPERATION_FRAME
+-        .scope(
+-            OperationFrame {
+-                owner,
+-                lineage,
+-                cancellation,
+-            },
+-            future,
+-        )
+-        .await
+-}
+diff --git a/crates/proteus-core/src/core/registry.rs b/crates/proteus-core/src/core/registry.rs
+index c92cb2880253fa45ffa3366516a1ad60f1c85d64..bcf5f536f97f1bdb6d1488ab19746c751d5f904a 100644
+--- a/crates/proteus-core/src/core/registry.rs
++++ b/crates/proteus-core/src/core/registry.rs
+@@ -518,9 +518,11 @@ impl RuntimeRegistry {
+                             super::extension_operations::WeakToolHost(weak.clone()),
+                         ))),
+                 }),
+-                owner: crate::contracts::OperationOwner::Workflow,
+-                lineage: vec![],
+-                cancellation: scope.cancellation.clone(),
++                frame: super::model_call_scope::OperationFrame::new(
++                    crate::contracts::OperationOwner::Workflow,
++                    vec![],
++                    scope.cancellation.clone(),
++                ),
+                 cwd: self.cwd.clone(),
+                 model_allowed: true,
+                 tools_allowed: true,
