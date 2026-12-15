@@ -1,0 +1,532 @@
+diff --git a/crates/proteus-module-protocol/src/v1/broker/drop_tests.rs b/crates/proteus-module-protocol/src/v1/broker/drop_tests.rs
+index 186faf1..b195f9b 100644
+--- a/crates/proteus-module-protocol/src/v1/broker/drop_tests.rs
++++ b/crates/proteus-module-protocol/src/v1/broker/drop_tests.rs
+@@ -1,6 +1,9 @@
+ //! Ownership-only regressions: no child process or Tokio runtime is started.
+ use super::*;
+-use crate::{ProcessExportBinding, v1::pending::PendingInvocation};
++use crate::{
++    ProcessExportBinding,
++    v1::pending::{Dispatch, PendingInvocation},
++};
+ use proteus_contracts::contracts::PROCESS_WORKFLOW_CONTRACT_VERSION;
+ use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+ use serde_json::json;
+@@ -60,6 +63,7 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
+         let broker = owner_rx.recv().unwrap();
+         let (notifications, _receiver) = NotificationSink::channel(options.notification_limits);
+         let id = "h:1:1".to_owned();
++        let (terminal, receiver) = mpsc::channel();
+         state.pending.insert(
+             id.clone(),
+             PendingInvocation {
+@@ -74,19 +78,16 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
+                     deadline: Instant::now() + Duration::from_secs(60),
+                 },
+                 method: "workflow.run".to_owned(),
+-                params: None,
+                 authority: state
+                     .binding
+                     .authority(&state.binding.exports()[0].export_ref())
+                     .unwrap(),
+                 dispatcher: Arc::new(RetainsBroker { _broker: broker }),
+                 executor: None,
+-                terminal: None,
++                terminal: TerminalSender::Blocking(terminal),
+                 notifications,
+-                dispatch: None,
+-                active: false,
++                dispatch: Dispatch::Queued(Value::Null),
+                 cancel: None,
+-                cancel_deadline: None,
+                 outstanding_callbacks: Default::default(),
+             },
+         );
+@@ -96,6 +97,13 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
+             state.finish_without_admission(&id, InvocationTerminal::Canceled);
+         }
+         assert!(thread_stopped.load(Ordering::Acquire));
++        let expected = if reset {
++            InvocationTerminal::ComponentLost(ComponentFailure::Protocol)
++        } else {
++            InvocationTerminal::Canceled
++        };
++        assert_eq!(receiver.try_recv().unwrap(), expected);
++        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+         // The same real loop must exit without attempting another initialization.
+         state.run(root_rx, control_rx, &thread_stopped);
+         assert!(state.pending.is_empty());
+diff --git a/crates/proteus-module-protocol/src/v1/failure.rs b/crates/proteus-module-protocol/src/v1/failure.rs
+index 3f9591d..f45b8b0 100644
+--- a/crates/proteus-module-protocol/src/v1/failure.rs
++++ b/crates/proteus-module-protocol/src/v1/failure.rs
+@@ -9,7 +9,7 @@ use super::{
+         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
+         InvocationTerminal,
+     },
+-    pending::LoopState,
++    pending::{Cancellation, Dispatch, LoopState},
+     wire,
+ };
+ 
+@@ -28,14 +28,12 @@ impl LoopState {
+         let Some(mut pending) = self.pending.remove(id) else {
+             return false;
+         };
+-        if !pending.active && pending.is_root() {
+-            self.queued_roots.retain(|queued| queued != id);
+-        }
+-        if pending.active {
+-            if pending.is_root() {
+-                self.active_roots = self.active_roots.saturating_sub(1);
+-            } else {
+-                self.active_nested = self.active_nested.saturating_sub(1);
++        match (&pending.dispatch, pending.is_root()) {
++            (Dispatch::Queued(_), true) => self.queued_roots.retain(|queued| queued != id),
++            (Dispatch::Queued(_), false) => {}
++            (Dispatch::Active(_), true) => self.active_roots = self.active_roots.saturating_sub(1),
++            (Dispatch::Active(_), false) => {
++                self.active_nested = self.active_nested.saturating_sub(1)
+             }
+         }
+         for callback_id in pending.outstanding_callbacks.drain() {
+@@ -43,9 +41,7 @@ impl LoopState {
+                 callback.abort.abort();
+             }
+         }
+-        if let Some(sender) = pending.terminal.take() {
+-            sender.send(terminal);
+-        }
++        pending.terminal.send(terminal);
+         true
+     }
+ 
+@@ -69,24 +65,18 @@ impl LoopState {
+         let abandoned = self
+             .pending
+             .iter()
+-            .filter(|(_, pending)| {
+-                pending.cancel.is_none()
+-                    && pending
+-                        .terminal
+-                        .as_ref()
+-                        .is_some_and(|sender| sender.receiver_dropped())
+-            })
++            .filter(|(_, pending)| pending.cancel.is_none() && pending.terminal.receiver_dropped())
+             .map(|(id, pending)| (id.clone(), pending.invocation.generation))
+             .collect::<Vec<_>>();
+         for (id, generation) in abandoned {
+             let _ = self.cancel(&id, generation, CancelCause::User);
+         }
+         let now = Instant::now();
+-        if self.pending.values().any(|pending| {
+-            pending
+-                .cancel_deadline
+-                .is_some_and(|deadline| deadline <= now)
+-        }) {
++        if self
++            .pending
++            .values()
++            .any(|pending| pending.cancel.is_some_and(|cancel| cancel.deadline <= now))
++        {
+             self.reset_generation(ComponentFailure::CancelGrace);
+             return;
+         }
+@@ -162,13 +152,14 @@ impl LoopState {
+                 if pending.cancel.is_some() {
+                     continue;
+                 }
+-                pending.cancel = Some(cause);
+-                pending.cancel_deadline = Some(Instant::now() + self.options.cancel_grace);
+-                !pending.active
+-                    || pending
+-                        .dispatch
+-                        .as_ref()
+-                        .is_some_and(|dispatch| dispatch.cancel_before_write())
++                pending.cancel = Some(Cancellation {
++                    cause,
++                    deadline: Instant::now() + self.options.cancel_grace,
++                });
++                match &pending.dispatch {
++                    Dispatch::Queued(_) => true,
++                    Dispatch::Active(frame) => frame.cancel_before_write(),
++                }
+             };
+             if should_finish_without_wire {
+                 // Admission can fail and reset the whole generation. Finish
+@@ -285,14 +276,13 @@ impl LoopState {
+         self.pending_callback_counts.clear();
+         self.active_roots = 0;
+         self.active_nested = 0;
+-        for (_, mut invocation) in pending {
+-            let terminal = invocation.cancel.map_or(
+-                InvocationTerminal::ComponentLost(failure),
+-                InvocationTerminal::canceled,
+-            );
+-            if let Some(sender) = invocation.terminal.take() {
+-                sender.send(terminal);
+-            }
++        for (_, invocation) in pending {
++            let terminal = invocation
++                .cancel
++                .map_or(InvocationTerminal::ComponentLost(failure), |cancel| {
++                    InvocationTerminal::canceled(cancel.cause)
++                });
++            invocation.terminal.send(terminal);
+         }
+         self.last_failure = Some(failure);
+         self.last_failure_reason = reason.map(bounded_failure_reason);
+diff --git a/crates/proteus-module-protocol/src/v1/failure_tests.rs b/crates/proteus-module-protocol/src/v1/failure_tests.rs
+index bf301aa..f02e73b 100644
+--- a/crates/proteus-module-protocol/src/v1/failure_tests.rs
++++ b/crates/proteus-module-protocol/src/v1/failure_tests.rs
+@@ -77,8 +77,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() ->
+         },
+     });
+     let (mut parent, parent_result) = pending(&binding, &options, "h:1:1", None, 1, json!({}))?;
+-    parent.active = true;
+-    parent.dispatch = Some(blocked);
++    parent.dispatch = Dispatch::Active(blocked);
+     state.pending.insert(parent.invocation.id.clone(), parent);
+     state.active_roots = 1;
+ 
+@@ -90,8 +89,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() ->
+             !dispatch.is_started(),
+             "nested frame passed the blocked writer"
+         );
+-        child.active = true;
+-        child.dispatch = Some(dispatch);
++        child.dispatch = Dispatch::Active(dispatch);
+         state.pending.insert(id.to_owned(), child);
+         state.active_nested += 1;
+         nested_results.push(terminal);
+@@ -207,16 +205,13 @@ fn pending(
+                 deadline: Instant::now() + Duration::from_secs(3),
+             },
+             method: PROCESS_CONTEXT_PROVIDER_METHOD.into(),
+-            params: Some(params),
+             authority: binding.authority(&export.export_ref())?,
+             dispatcher: std::sync::Arc::new(NoAsyncHostRequests),
+             executor: None,
+-            terminal: Some(TerminalSender::Blocking(terminal)),
++            terminal: TerminalSender::Blocking(terminal),
+             notifications,
+-            dispatch: None,
+-            active: false,
++            dispatch: Dispatch::Queued(params),
+             cancel: None,
+-            cancel_deadline: None,
+             outstanding_callbacks: Default::default(),
+         },
+         receiver,
+diff --git a/crates/proteus-module-protocol/src/v1/pending.rs b/crates/proteus-module-protocol/src/v1/pending.rs
+index 57f23af..1f437a1 100644
+--- a/crates/proteus-module-protocol/src/v1/pending.rs
++++ b/crates/proteus-module-protocol/src/v1/pending.rs
+@@ -39,20 +39,30 @@ impl TerminalSender {
+     }
+ }
+ 
++/// The writer claim is separate from admission: even an active frame may
++/// still be waiting to be written, and can still be canceled locally.
++pub(super) enum Dispatch {
++    Queued(Value),
++    Active(FrameDispatch),
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct Cancellation {
++    pub cause: CancelCause,
++    pub deadline: Instant,
++}
++
+ pub(super) struct PendingInvocation {
+     pub side_control: bool,
+     pub invocation: InvocationRef,
+     pub method: String,
+-    pub params: Option<Value>,
+     pub authority: ProcessContractAuthority,
+     pub dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
+     pub executor: Option<Handle>,
+-    pub terminal: Option<TerminalSender>,
++    pub terminal: TerminalSender,
+     pub notifications: NotificationSink,
+-    pub dispatch: Option<FrameDispatch>,
+-    pub active: bool,
+-    pub cancel: Option<CancelCause>,
+-    pub cancel_deadline: Option<Instant>,
++    pub dispatch: Dispatch,
++    pub cancel: Option<Cancellation>,
+     pub outstanding_callbacks: HashSet<String>,
+ }
+ 
+@@ -65,19 +75,15 @@ impl PendingInvocation {
+     /// claimed its request. Queued root records already have host-visible ids,
+     /// but the worker cannot legitimately know them yet.
+     pub(super) fn is_visible_to_worker(&self) -> bool {
+-        self.active
+-            && self
+-                .dispatch
+-                .as_ref()
+-                .is_some_and(FrameDispatch::is_started)
++        matches!(&self.dispatch, Dispatch::Active(frame) if frame.is_started())
+     }
+ 
+     pub(super) fn terminal_from_response(
+         &self,
+         result: Result<Value, ProcessModuleRpcError>,
+     ) -> InvocationTerminal {
+-        if let Some(cause) = self.cancel {
+-            return InvocationTerminal::canceled(cause);
++        if let Some(cancel) = self.cancel {
++            return InvocationTerminal::canceled(cancel.cause);
+         }
+         match result {
+             Ok(value) => InvocationTerminal::Success(value),
+diff --git a/crates/proteus-module-protocol/src/v1/runtime.rs b/crates/proteus-module-protocol/src/v1/runtime.rs
+index 7a2eafe..33cccfa 100644
+--- a/crates/proteus-module-protocol/src/v1/runtime.rs
++++ b/crates/proteus-module-protocol/src/v1/runtime.rs
+@@ -16,7 +16,7 @@ use super::{
+         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
+         InvocationRef, InvocationTerminal, StartMeta,
+     },
+-    pending::{LoopState, PendingInvocation, WorkerGeneration},
++    pending::{Dispatch, LoopState, PendingInvocation, WorkerGeneration},
+     signal::CommandReceiver,
+     wire,
+ };
+@@ -99,8 +99,8 @@ impl LoopState {
+                     .values()
+                     .map(|pending| {
+                         pending
+-                            .cancel_deadline
+-                            .unwrap_or(pending.invocation.deadline)
++                            .cancel
++                            .map_or(pending.invocation.deadline, |cancel| cancel.deadline)
+                     })
+                     .min();
+                 self.wake.wait(
+@@ -442,26 +442,21 @@ impl LoopState {
+             invocation: invocation.clone(),
+             pid,
+         };
+-        let is_root = invocation.parent_id.is_none() && !side_control;
+-        self.pending.insert(
+-            id.clone(),
+-            PendingInvocation {
+-                side_control,
+-                invocation,
+-                method: request.method,
+-                params: Some(request.params),
+-                authority,
+-                dispatcher: request.dispatcher,
+-                executor: request.executor,
+-                terminal: Some(request.terminal),
+-                notifications: request.notifications,
+-                dispatch: None,
+-                active: false,
+-                cancel: None,
+-                cancel_deadline: None,
+-                outstanding_callbacks: Default::default(),
+-            },
+-        );
++        let pending = PendingInvocation {
++            side_control,
++            invocation,
++            method: request.method,
++            authority,
++            dispatcher: request.dispatcher,
++            executor: request.executor,
++            terminal: request.terminal,
++            notifications: request.notifications,
++            dispatch: Dispatch::Queued(request.params),
++            cancel: None,
++            outstanding_callbacks: Default::default(),
++        };
++        let is_root = pending.is_root();
++        self.pending.insert(id.clone(), pending);
+         if !request.bootstrap {
+             self.runtime_started = true;
+         }
+@@ -489,20 +484,18 @@ impl LoopState {
+     pub(super) fn activate(&mut self, id: &str) {
+         let pending = self
+             .pending
+-            .get(id)
++            .get_mut(id)
+             .expect("pending invocation disappeared before activation");
+-        assert!(!pending.active, "invocation activated twice");
+-        if let Some(cause) = pending.cancel {
++        let Dispatch::Queued(params) = &mut pending.dispatch else {
++            panic!("invocation activated twice");
++        };
++        if let Some(cancel) = pending.cancel {
+             // Cancellation already visited the tree; inactive records normally
+             // settle immediately. Preserve its recorded cause if one remains.
+-            self.finish_without_admission(id, InvocationTerminal::canceled(cause));
++            self.finish_without_admission(id, InvocationTerminal::canceled(cancel.cause));
+             return;
+         }
+-        let cause = if pending
+-            .terminal
+-            .as_ref()
+-            .is_some_and(|sender| sender.receiver_dropped())
+-        {
++        let cause = if pending.terminal.receiver_dropped() {
+             Some(CancelCause::User)
+         } else if pending.invocation.deadline <= Instant::now() {
+             Some(CancelCause::Timeout)
+@@ -526,38 +519,28 @@ impl LoopState {
+                 .and_then(serde_json::Value::as_bool)
+                 == Some(true)
+         });
+-        let frame = {
+-            let pending = self
+-                .pending
+-                .get_mut(id)
+-                .expect("pending invocation disappeared before activation");
+-            let params = pending
+-                .params
+-                .take()
+-                .expect("invocation params were consumed twice");
+-            match wire::invocation_request(
+-                id,
+-                &pending.method,
+-                &pending.invocation.target,
+-                &pending.invocation.root_id,
+-                pending.invocation.parent_id.as_deref(),
+-                pending.invocation.depth,
+-                supports_budget.then(|| {
+-                    let remaining = pending
+-                        .invocation
+-                        .deadline
+-                        .saturating_duration_since(Instant::now());
+-                    u64::try_from(remaining.as_millis())
+-                        .unwrap_or(u64::MAX)
+-                        .saturating_add(1)
+-                }),
+-                params,
+-            ) {
+-                Ok(frame) => frame,
+-                Err(error) => {
+-                    self.protocol_failure(format!("failed to encode invocation {id}: {error}"));
+-                    return;
+-                }
++        let frame = match wire::invocation_request(
++            id,
++            &pending.method,
++            &pending.invocation.target,
++            &pending.invocation.root_id,
++            pending.invocation.parent_id.as_deref(),
++            pending.invocation.depth,
++            supports_budget.then(|| {
++                let remaining = pending
++                    .invocation
++                    .deadline
++                    .saturating_duration_since(Instant::now());
++                u64::try_from(remaining.as_millis())
++                    .unwrap_or(u64::MAX)
++                    .saturating_add(1)
++            }),
++            params.take(),
++        ) {
++            Ok(frame) => frame,
++            Err(error) => {
++                self.protocol_failure(format!("failed to encode invocation {id}: {error}"));
++                return;
+             }
+         };
+         let dispatch = self
+@@ -574,12 +557,7 @@ impl LoopState {
+                 return;
+             }
+         };
+-        let pending = self
+-            .pending
+-            .get_mut(id)
+-            .expect("pending invocation disappeared after dispatch");
+-        pending.dispatch = Some(dispatch);
+-        pending.active = true;
++        pending.dispatch = Dispatch::Active(dispatch);
+         if pending.is_root() {
+             self.active_roots += 1;
+         } else {
+diff --git a/crates/proteus-module-protocol/src/v1/runtime_tests.rs b/crates/proteus-module-protocol/src/v1/runtime_tests.rs
+index e88ee3c..77a3ef0 100644
+--- a/crates/proteus-module-protocol/src/v1/runtime_tests.rs
++++ b/crates/proteus-module-protocol/src/v1/runtime_tests.rs
+@@ -26,7 +26,7 @@ use crate::v1::{
+         InvocationRef, InvocationTerminal, NoAsyncHostRequests, StartMeta,
+     },
+     notification::NotificationSink,
+-    pending::{LoopState, TerminalSender},
++    pending::{Dispatch, LoopState, TerminalSender},
+ };
+ use crate::{ProcessComponentBinding, ProcessExportBinding};
+ 
+@@ -208,7 +208,7 @@ fn check_abandoned_restart(optional_method: bool) -> Result<()> {
+     let dispatched = state
+         .pending
+         .values()
+-        .any(|pending| pending.dispatch.is_some());
++        .any(|pending| matches!(pending.dispatch, Dispatch::Active(_)));
+     let clean = assert_clean(&state);
+     let generation = state.generation;
+     state.reset_generation(ComponentFailure::Shutdown);
+@@ -252,7 +252,7 @@ fn check_undeliverable_start_ack(asynchronous_ack: bool) -> Result<()> {
+         !state
+             .pending
+             .values()
+-            .any(|pending| pending.dispatch.is_some()),
++            .any(|pending| matches!(pending.dispatch, Dispatch::Active(_))),
+         "undeliverable start ACK reached the frame writer (async={asynchronous_ack})"
+     );
+     assert_clean(&state).context("undeliverable start ACK retained invocation state")?;
+@@ -289,7 +289,10 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
+     queued.terminal = TerminalSender::Async(sender);
+     state.accept_start(queued);
+     let queued = ack.recv_timeout(WAIT)??;
+-    ensure!(!state.pending[queued.invocation.id()].active);
++    ensure!(matches!(
++        state.pending[queued.invocation.id()].dispatch,
++        Dispatch::Queued(_)
++    ));
+     let (child, child_result) = admit(
+         &mut state,
+         json!({"op": "wait_cancel", "notify_started": true}),
+@@ -297,7 +300,10 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
+     )?;
+     let (follower, follower_result) =
+         admit(&mut state, json!({"op": "echo", "value": "last"}), None)?;
+-    ensure!(!state.pending[follower.invocation.id()].active);
++    ensure!(matches!(
++        state.pending[follower.invocation.id()].dispatch,
++        Dispatch::Queued(_)
++    ));
+ 
+     // Hold the incumbent response so queue promotion cannot run yet.
+     // The child progress frame proves that its writer claim already happened.
+@@ -338,14 +344,18 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
+         "rejected queued parent reached activation (abandoned={abandoned})"
+     );
+     ensure!(
+-        state.pending[child.invocation.id()].cancel == Some(cause),
++        state.pending[child.invocation.id()]
++            .cancel
++            .is_some_and(|cancel| cancel.cause == cause),
+         "rejected queued parent orphaned its active child (abandoned={abandoned})"
+     );
+     ensure!(
+-        state.pending[follower.invocation.id()].active,
++        matches!(
++            state.pending[follower.invocation.id()].dispatch,
++            Dispatch::Active(_)
++        ),
+         "rejected queued parent blocked its live follower"
+     );
+-    ensure!(state.pending[follower.invocation.id()].dispatch.is_some());
+     ensure!(state.active_roots == 1 && state.active_nested == 1);
+     if let Some(mut receiver) = receiver {
+         ensure!(receiver.try_recv()? == InvocationTerminal::TimedOut);
