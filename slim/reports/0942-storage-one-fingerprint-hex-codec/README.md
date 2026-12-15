@@ -1,0 +1,22 @@
+# ARCH193 / #0942 — one SQLite projection fingerprint encoder
+
+## Change
+
+The legacy SQLite projection persisted an incremental SHA-256 digest as a fixed-width lowercase hex string. It had a separate formatter even though RecordStore already owns this same representation, including its matching routine used by the projection on reads. Reuse the existing byte encoder; the internal non-publishable RecordStore crate exposes it alongside the existing digest helpers. There is no new runtime, dependency, or state.
+
+The hash inputs, SHA-256 state serialization, checkpoint checksums, SQL expressions and parameters, bounds, read/write ordering, identity/lease checks and on-disk schema remain unchanged. This is **not** a change to the shipping Conversation format. Current +6/−12 product lines; archive +4/−12 (the adjacent import differs). No tests removed.
+
+## Application evidence
+
+- Current Modules: `ab511712b807cbcaf02b171f2c88e7f1fa099ab3`; tree `11d6db9db6fc6f40210194acf25e5764391cb2c5 → 769546bfb9f85fb3d4f7cfb71b306b8745cd3169 → 11d6db9db6fc6f40210194acf25e5764391cb2c5`; apply **current.patch**, SHA256 `23ac9fbe360c40fd8a4dfab51306f8708f52ac334332ac57ddcac98f11d743b1`.
+- Historical stock Modules `f5ac48a1ead6cc7e316a0a8af64f5d9044b41860` with **84** exact Storage ready/context patches through #0936 at Dot `152c0b1860bd131ea808373054ee7f126eb3f45c`: `3990bad499e656920c1978a2ba8f852be9afd01a → ffbf61e0c8fffbe428b7f5d24af3ca39bfc8dd65 → 3990bad499e656920c1978a2ba8f852be9afd01a`; apply **archive.patch** instead, SHA256 `8b2a9eb5e218b5053bb4a20b496c4aaf48eb0a04b352913486f1717bc45696fc`. Full reverse restores the untouched historical stock tree. Exclude optional #0824 and use all historical context alternatives from the evidence manifest.
+- Apply twice is refused without mutating either result; independent filesystem hashing recomputed all Git trees. Exact patch provenance verified byte-for-byte against Dot. Changes use Cargo's locked Core dependency `4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803` (not contextual Core main `438d692256c7ba7816752ce707d71127a6ceed73`).
+- The source-extracted Rust codec produced 11,520 exact serialized values against independent Python, including all 256 single-byte values and 1,024 32-byte digests corresponding byte-for-byte to the removed formatter. Trace SHA256 `a38278f04f4799a787d4b815b46a9c36fd0c8bb7ac97d61b5f6e917095367619`. This only verifies the formatter, not persistence or the product build.
+
+## Native evidence
+
+Native **32/32** (8 targeted tests per current/historical before/after), including normal head recovery, legacy schema, fallback on edited journals, failure precedence and byte-compatible non-hook rows. The actual changed local crates were freshly rebuilt from each proven physical tree. Fixture linking uses the exact fresh RecordStore and SessionStorage artifacts, checked by SHA-256 through the temporary copy process and against the compiler inputs. Cargo report includes the contextual distinction between git pins and the Core dependency actually linked.
+
+The repository's real **legacy SQLite** journal fixture (non-shipping worker, stock SDK stdio) served 732 RPC replies over 24 processes, 540 written rows, and 16 expired-handle refusals. Two deterministic scopes each per variant: a 130-row series crossing its checkpoint at row 128 and a second five-row Unicode/multibyte series, with 2→130/2→5 prefix reads and two process restarts per scope. Every literal stored SQLite head fingerprint matches independent SHA-256 over ordered physical BLOB payloads: **16 exact fingerprints**, plus equal serialized hash state, suffix byte counts, ordered rows, display tail, usage and reopened pages. Normalized transcript SHA256: `42d0b77532a7a137e446d6a2c2b616a99e3f836fcc1ad45ee27318b7879a5e43` on all four variants.
+
+The **separate** fold receipt contains a process-order-dependent pinned Core `im::HashSet` for record IDs and `im::HashMap` keys. Two runs of the same binary on each latest side produce different physical Fold bytes at checkpoint 128, with an independently correct original checksum in each run. We compare the parsed fold by canonical object-key order and sort only the documented unordered `validation.record_ids` set; the stored checkpoint history, canonical rows and replies retain their original array order. Usage checkpoint bytes and checksum are exact. Test files open only synthetic databases; no stock Conversation execution for this legacy projection, performance, app-level memory, HTTP, GPUI, Portable or full-suite claim.
