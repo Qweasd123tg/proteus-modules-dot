@@ -1,0 +1,23 @@
+# ARCH160 / Models: one OpenCode tool-definition projection
+
+Modules `f5ac48a1ead6cc7e316a0a8af64f5d9044b41860`; Dot `90d4f0b2d7319af3f0878415eea6120bade088d6`. No remote writes.
+
+OpenCode model request and durable compaction each independently translated the same `name`, `description`, `input_schema` fields. `components/model-runtime-js/opencode/tool-definition.mjs` now owns that field projection. There is still only one returned definition per input; no intermediate shared object copy. The model path still admits only `function` and `workflow_function` with the same omitted-kind default, validates **before** projecting, and preserves the optional model output schema. The compaction path retains its `type: "tool"` discriminator, does not access or keep the output schema, and passes no durable tools on to the summary model. Registration, repair, selected tool bindings, execution, provider/session scope, credentials, permissions and cancellation are untouched. **+16/−6 production JS lines (+10), +537 installed JS bytes per base**. This is one owner for the wire fields, not an application RAM/speed claim.
+
+## Alternatives: choose one, never both
+
+| Exact input | Artifact | Before → after tree (reverse exact) |
+|---|---|---|
+| Clean stock Modules | [opencode-native-tool-definition.patch](opencode-native-tool-definition.patch), SHA-256 `61ec13ed160d3121730a3d51d0c891e55bbeebc2c7d0f6842b22f3ebcbf54d0c` | `ad0bb0adfe25818db4d2ce3a698869889de3d700` → `297d8fca5ff3f6f40c034bb3ebe7aefc663349f5` |
+| Entire [125-patch proved Modules stack](full-stack.tsv), not arbitrary partial combinations | [opencode-native-tool-definition-after-0621.patch](opencode-native-tool-definition-after-0621.patch), SHA-256 `033eff938720123a7f0f169aca6c413bb79d21c9b89af6f8414542f585a991c2` | `5e6662324c4084fd084e2b4d6fed598c8f8eb226` → `dd9c54d56102c2d8d971a576815abec906d46c48` |
+
+#0621 moves durable projection from `compaction.mjs` to `context-projection.mjs`; the stacked variant also uses the later import order, including #0712 and #0743. The proved order includes the #0744 alternate after #0737. A private Git index applied each selected variant with `--whitespace=error-all`, matched the exact tested tree, rejected double application, and reverted to the exact starting tree. Only the definition owner and its two consumers differ.
+
+## Evidence
+
+- **100 passed, 3 identical skips, no failures in each tested tree** (55 model/worker, 45 workflow/projections). The three skips all require unavailable sibling portable Core: metadata/options/validation and persisted selection; quota identity/Go windows/USD budget; native overflow ack and one tool effect through cold resume. None is claimed covered.
+- [definition-oracle.mjs](definition-oracle.mjs): **492 strict + serialized observations on each base**, common SHA-256 `7554ede3f6b66a928c31dc504d5cef1232c33708a9f531fdecef2912acff607f`. Projections through real SDK converters with read/accessor order, accepted and rejected surfaces, order, opaque nested schemas, optional and null output schema, separate compaction discriminator and cancellation checked.
+- [mutate.py](mutate.py): **4/4** intentional mistakes detected on each base: swapped schema source, substituted description, omitted compaction discriminator, or omitted model output schema. Mutations are isolated scratch copies.
+- [compact-wire.py](compact-wire.py): installed model/compaction plus same-scope synthetic PNG read, **33 normalized stdout frames**, 50,199 bytes `fc243864e4d6064ff8ac45d7c012941eb52cdb85af001a46a5dd13cb0400dc82`; **4 fake SSE requests**, 5,410 bytes `12c8fc2931bef025f58197cce787a6157aaa054d9f5a5a0e007c9afa75d18295`. Same frames on all four trees, including schema-bearing tools before compaction, empty tools in the summary request, invalid content/role refusal and two cancels.
+- [opencode-wire.py](opencode-wire.py): installed independent Go/Zen model profiles and buffering/streaming, **45 normalized stdout frames** (28 callbacks), 19,891 bytes `1e9c5a03e46e4199fd6bdbaec1fff5371e46e584945f34584ec92ae921d6cacd`; **8 fake SSE requests**, 6,288 bytes `74f7166c3afe3ad4a340e838422e6b0d5421f1d74bc26863ab806e083407ff57`. Same on all four trees; function and workflow-function admission, intentionally unsupported surface rejects before transport, two definitions retain order and schema, resumed role/tool payload exact.
+- Installed source bytes match the tested Git indices. Node 24.12.0 and pinned OpenCode 2.0.22 with offline identical-lock dependencies reused (37,263 files verified by inode/prefix); sockets denied in the synthetic runs. No live provider, external credentials or network, full Core/GUI or performance proof.
