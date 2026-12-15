@@ -1,0 +1,330 @@
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 60353c87634935266c8caba8d5ec96b12ca2b637..66b30fb4f3dcfb7dbfa7aa3066ea51bca6e8cfb6 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -133,4 +133,5 @@ impl StorageService {
+         use SessionStorageRequest::*;
+         request.validate()?;
++        let display_page = matches!(&request, ReadDisplayRecords { .. });
+         match request {
+             InspectAttachmentRetention { session } => {
+@@ -220,61 +221,5 @@ impl StorageService {
+                 Ok(SessionStorageResponse::Done)
+             }
+-            request => self.lock_state()?.execute(request),
+-        }
+-    }
+-
+-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+-        self.state
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("storage service lock poisoned"))
+-    }
+-
+-    /// Validate one session and persist its disposable catalog index.
+-    pub fn prime_catalog(&self, path: &Path) -> Result<()> {
+-        let _scan = display::lock_for_read(&self.catalog_scan, &|| false)?;
+-        self.catalog_summary(path, false, &|| false)?;
+-        Ok(())
+-    }
+-}
+-
+-// Cache and catalog files are disposable. Publish the complete file by rename,
+-// without creating directories or requiring a journal durability barrier.
+-fn publish_derived(
+-    temporary: &Path,
+-    write: impl FnOnce(std::fs::File) -> Result<PathBuf>,
+-) -> Result<PathBuf> {
+-    // A failed exclusive create never gives us ownership of the temporary.
+-    let file = std::fs::OpenOptions::new()
+-        .create_new(true)
+-        .write(true)
+-        .open(temporary)?;
+-    write(file)
+-        .and_then(|destination| {
+-            std::fs::rename(temporary, &destination)?;
+-            Ok(destination)
+-        })
+-        .inspect_err(|_| {
+-            let _ = std::fs::remove_file(temporary);
+-        })
+-}
+-
+-fn release_allocator_pages() {
+-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+-    {
+-        unsafe extern "C" {
+-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+-        }
+-        // SAFETY: glibc synchronizes allocator access internally.
+-        unsafe {
+-            malloc_trim(0);
+-        }
+-    }
+-}
+-
+-impl State {
+-    fn execute(&mut self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
+-        use SessionStorageRequest::*;
+-        let display_page = matches!(&request, ReadDisplayRecords { .. });
+-        match request {
++            // These operations remain serialized through their entire read or write.
+             Create {
+                 config_root,
+@@ -282,29 +227,37 @@ impl State {
+                 session_id,
+                 parent_session_id,
+-            } => self.create(config_root, workspace_path, session_id, parent_session_id),
++            } => self.lock_state()?.create(
++                config_root,
++                workspace_path,
++                session_id,
++                parent_session_id,
++            ),
+             Describe { session } => Ok(SessionStorageResponse::Session {
+-                descriptor: self.describe(&session)?,
++                descriptor: self.lock_state()?.describe(&session)?,
+             }),
+             ReleaseWriter { lease } => {
+-                let writer = leased_writer(&mut self.writers, &lease)?;
++                let mut state = self.lock_state()?;
++                let writer = leased_writer(&mut state.writers, &lease)?;
+                 writer.tokens.remove(&lease.token);
+                 if writer.tokens.is_empty() {
+-                    let mut writer = self.writers.remove(&lease.session).expect("writer exists");
++                    let mut writer = state.writers.remove(&lease.session).expect("writer exists");
+                     if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
+-                        self.checkpoint_writer_display(&lease.session, fold, head);
++                        state.checkpoint_writer_display(&lease.session, fold, head);
+                     }
+-                    self.close_writer(&lease.session, writer);
++                    state.close_writer(&lease.session, writer);
+                 }
+                 Ok(SessionStorageResponse::Done)
+             }
+-            Commit { commit } => self.commit(commit),
++            Commit { commit } => self.lock_state()?.commit(commit),
+             OpenSnapshot { session } => {
+-                let prepared = self.prepare_snapshot(session)?;
++                let mut state = self.lock_state()?;
++                let prepared = state.prepare_snapshot(session)?;
+                 Ok(SessionStorageResponse::Snapshot {
+-                    snapshot: self.publish_snapshot(prepared),
++                    snapshot: state.publish_snapshot(prepared),
+                 })
+             }
+             CompareSnapshots { snapshot, prefix } => {
+-                let matches = views::checked_snapshot(&mut self.snapshots, &snapshot)?
++                let mut state = self.lock_state()?;
++                let matches = views::checked_snapshot(&mut state.snapshots, &snapshot)?
+                     .matches_prefix(&prefix)?;
+                 Ok(SessionStorageResponse::SnapshotPrefix { matches })
+@@ -320,10 +273,11 @@ impl State {
+                 limit,
+             } => {
+-                let sole_snapshot = !display_page && self.snapshots.len() == 1;
+-                let state = views::checked_snapshot(&mut self.snapshots, &snapshot)?;
++                let mut state = self.lock_state()?;
++                let sole_snapshot = !display_page && state.snapshots.len() == 1;
++                let reader = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
+                 let (records, next_after_seq) = if display_page {
+-                    state.display_page(after_seq, limit)?
++                    reader.display_page(after_seq, limit)?
+                 } else {
+-                    state.page(after_seq, limit, sole_snapshot)?
++                    reader.page(after_seq, limit, sole_snapshot)?
+                 };
+                 // Reuse the checked handle without retaining spare capacity
+@@ -339,5 +293,5 @@ impl State {
+                     snapshot
+                 } else {
+-                    state.identity.clone()
++                    reader.identity.clone()
+                 };
+                 Ok(SessionStorageResponse::Records {
+@@ -349,16 +303,20 @@ impl State {
+                 })
+             }
+-            ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
+-                conversation: views::checked_snapshot(&mut self.snapshots, &snapshot)?
+-                    .conversation_at(point)?,
+-            }),
++            ReadConversation { snapshot, point } => {
++                let mut state = self.lock_state()?;
++                let source = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
++                let conversation = source.conversation_at(point)?;
++                Ok(SessionStorageResponse::Conversation { conversation })
++            }
+             Resume { lease } => {
+-                let id = lease.session.session_id;
+-                Ok(SessionStorageResponse::Resumed {
+-                    state: self.writer_fold(&lease)?.resume(id),
+-                })
++                let state = self
++                    .lock_state()?
++                    .writer_fold(&lease)?
++                    .resume(lease.session.session_id);
++                Ok(SessionStorageResponse::Resumed { state })
+             }
+             ReadExecutionState { lease } => {
+-                let fold = self.writer_fold(&lease)?;
++                let mut state = self.lock_state()?;
++                let fold = state.writer_fold(&lease)?;
+                 Ok(SessionStorageResponse::ExecutionState {
+                     revision: fold.revision(),
+@@ -371,5 +329,6 @@ impl State {
+                 turn_id,
+             } => {
+-                let fold = self.writer_fold(&lease)?;
++                let mut state = self.lock_state()?;
++                let fold = state.writer_fold(&lease)?;
+                 let (messages, changed_compactions) =
+                     fold.validation.committed_history(thread_id, turn_id);
+@@ -384,9 +343,12 @@ impl State {
+             ReadModelContextBeforeTurn { snapshot, turn_id } => {
+                 Ok(SessionStorageResponse::ModelContext {
+-                    observations: self.read_model_context_before_turn(snapshot, turn_id)?,
++                    observations: self
++                        .lock_state()?
++                        .read_model_context_before_turn(snapshot, turn_id)?,
+                 })
+             }
+             ReadWriterModelContextBeforeTurn { lease, turn_id } => {
+                 let observations = self
++                    .lock_state()?
+                     .writer_fold(&lease)?
+                     .model_context
+@@ -395,18 +357,4 @@ impl State {
+                 Ok(SessionStorageResponse::ModelContext { observations })
+             }
+-            Open { .. }
+-            | InspectAttachmentRetention { .. }
+-            | OpenDisplaySnapshot { .. }
+-            | ReadDisplayTail { .. }
+-            | CommitStatus { .. }
+-            | ReadUsage { .. }
+-            | ReadCache { .. }
+-            | HibernateWriter { .. }
+-            | AcquireWriter { .. }
+-            | ListCandidates { .. }
+-            | List { .. }
+-            | ReleaseSnapshot { .. } => {
+-                unreachable!("handled by StorageService")
+-            }
+             WriteCache {
+                 session,
+@@ -414,6 +362,7 @@ impl State {
+                 source,
+                 value,
+-            } => self.write_cache(session, key, source, value),
++            } => self.lock_state()?.write_cache(session, key, source, value),
+             ReadMetadata { session, key } => {
++                let _state = self.lock_state()?;
+                 let dir = checked_path(&session)?;
+                 Ok(SessionStorageResponse::Metadata {
+@@ -428,5 +377,6 @@ impl State {
+                 value,
+             } => {
+-                let dir = self.writer_path(&lease)?;
++                let mut state = self.lock_state()?;
++                let dir = state.writer_path(&lease)?;
+                 exchange_metadata(&dir, operation_id, key, expected_etag, value)
+             }
+@@ -438,9 +388,10 @@ impl State {
+                 value,
+             } => {
++                let state = self.lock_state()?;
+                 let path = locator::parse(&session)?.path;
+                 ensure!(path.is_dir(), "session has not been materialized");
+                 // State is locked through the write, so a resident writer's
+                 // ownership cannot disappear while this call is in flight.
+-                let _temporary = if self.writers.contains_key(&session) {
++                let _temporary = if state.writers.contains_key(&session) {
+                     None
+                 } else {
+@@ -470,6 +421,9 @@ impl State {
+                 data_base64,
+                 expected,
+-            } => self.put_blob(lease, operation_id, data_base64, expected),
++            } => self
++                .lock_state()?
++                .put_blob(lease, operation_id, data_base64, expected),
+             ReadBlob { session, blob } => {
++                let _state = self.lock_state()?;
+                 objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
+             }
+@@ -478,17 +432,71 @@ impl State {
+                 sha256,
+                 max_bytes,
+-            } => objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes)),
++            } => {
++                let _state = self.lock_state()?;
++                objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes))
++            }
+             Delete {
+                 lease,
+                 operation_id,
+-            } => self.delete(lease, operation_id),
++            } => self.lock_state()?.delete(lease, operation_id),
+             DeleteClosed {
+                 config_root,
+                 session,
+                 operation_id,
+-            } => self.delete_closed(&config_root, session, operation_id),
++            } => self
++                .lock_state()?
++                .delete_closed(&config_root, session, operation_id),
++        }
++    }
++
++    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
++        self.state
++            .lock()
++            .map_err(|_| anyhow::anyhow!("storage service lock poisoned"))
++    }
++
++    /// Validate one session and persist its disposable catalog index.
++    pub fn prime_catalog(&self, path: &Path) -> Result<()> {
++        let _scan = display::lock_for_read(&self.catalog_scan, &|| false)?;
++        self.catalog_summary(path, false, &|| false)?;
++        Ok(())
++    }
++}
++
++// Cache and catalog files are disposable. Publish the complete file by rename,
++// without creating directories or requiring a journal durability barrier.
++fn publish_derived(
++    temporary: &Path,
++    write: impl FnOnce(std::fs::File) -> Result<PathBuf>,
++) -> Result<PathBuf> {
++    // A failed exclusive create never gives us ownership of the temporary.
++    let file = std::fs::OpenOptions::new()
++        .create_new(true)
++        .write(true)
++        .open(temporary)?;
++    write(file)
++        .and_then(|destination| {
++            std::fs::rename(temporary, &destination)?;
++            Ok(destination)
++        })
++        .inspect_err(|_| {
++            let _ = std::fs::remove_file(temporary);
++        })
++}
++
++fn release_allocator_pages() {
++    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    {
++        unsafe extern "C" {
++            fn malloc_trim(pad: usize) -> std::ffi::c_int;
++        }
++        // SAFETY: glibc synchronizes allocator access internally.
++        unsafe {
++            malloc_trim(0);
+         }
+     }
++}
+ 
++impl State {
+     fn close_writer(&mut self, session: &SessionLocator, writer: Writer) {
+         let Writer {
