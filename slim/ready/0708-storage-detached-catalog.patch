@@ -1,0 +1,292 @@
+diff --git a/storage/session-storage/src/service/catalog/tests.rs b/storage/session-storage/src/service/catalog/tests.rs
+index b68425d94ac65a115e8cb2743b9aee52d5582e4e..7018ab2ea3e458e73721baa8a4268af085e7467c 100644
+--- a/storage/session-storage/src/service/catalog/tests.rs
++++ b/storage/session-storage/src/service/catalog/tests.rs
+@@ -239,16 +239,24 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
+     }
+ }
+ 
+-fn pending(f: &Fixture) -> (PathBuf, CatalogRead, Projection) {
++fn pending(f: &Fixture) -> (PathBuf, DetachedCatalog) {
+     let dir = f.descriptor.local_path.clone().unwrap();
+     let descriptor = sessions::open(f.service.kind, &dir).unwrap();
+-    let read = CatalogRead {
++    let source = CatalogRead {
+         descriptor,
+         stamps: Arc::new(source_stamp(&dir, f.service.kind).unwrap()),
+-        blobs: durable::blob_stamps(&dir),
+     };
+-    let result = read.replay(f.service.kind, &dir, &|| false).unwrap();
+-    (dir, read, result)
++    let blobs = durable::blob_stamps(&dir).unwrap();
++    let projection = source.replay(f.service.kind, &dir, Some(&blobs), &|| false);
++    assert!(projection.is_ok());
++    (
++        dir,
++        DetachedCatalog {
++            source,
++            blobs,
++            projection,
++        },
++    )
+ }
+ 
+ #[test]
+@@ -316,13 +324,14 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
+     for kind in backends() {
+         let mut f = Fixture::new(kind);
+         f.append(vec![text("old")]);
+-        let (dir, read, old) = pending(&f);
+-        assert_eq!(old.0.message_count, 1);
+-        assert!(Arc::ptr_eq(&old.1.stamps, &read.stamps));
++        let (dir, read) = pending(&f);
++        let (facts, prefix) = read.projection.as_ref().unwrap();
++        assert_eq!(facts.message_count, 1);
++        assert!(Arc::ptr_eq(&prefix.stamps, &read.source.stamps));
+         f.append(vec![text("new")]);
+         let current = f
+             .service
+-            .finish_catalog(&dir, read, Ok(old), false, &|| false)
++            .finish_catalog(&dir, read, false, &|| false)
+             .unwrap();
+         assert_eq!(current.message_count, 2);
+         let cold = StorageService::new(kind);
+@@ -340,7 +349,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
+     for kind in backends() {
+         let mut f = Fixture::new(kind);
+         f.append(vec![text("retired")]);
+-        let (dir, read, old) = pending(&f);
++        let (dir, read) = pending(&f);
+         f.service
+             .execute(SessionStorageRequest::Delete {
+                 lease: f.lease.clone(),
+@@ -360,7 +369,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
+         else {
+             panic!("expected session")
+         };
+-        assert_ne!(descriptor.session, read.descriptor.session);
++        assert_ne!(descriptor.session, read.source.descriptor.session);
+         f.service
+             .execute(SessionStorageRequest::AcquireWriter {
+                 session: descriptor.session,
+@@ -370,7 +379,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
+         let before = std::fs::read(&index).ok();
+         assert!(
+             f.service
+-                .finish_catalog(&dir, read, Ok(old), false, &|| false)
++                .finish_catalog(&dir, read, false, &|| false)
+                 .is_err()
+         );
+         assert_eq!(before, std::fs::read(&index).ok());
+@@ -410,12 +419,16 @@ fn audit_still_publishes_only_the_verified_prefix() {
+ #[test]
+ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order() {
+     let fixture = Fixture::new(BackendKind::Jsonl);
+-    let (dir, read, projection) = pending(&fixture);
++    let (dir, read) = pending(&fixture);
+     let service = StorageService::new(BackendKind::Jsonl);
+     let mut state = service.lock_state().unwrap();
+-    let summary = read
+-        .finish_locked(&mut state, &dir, Some(projection), true, &|| false)
+-        .unwrap();
++    let summary = read.source.publish(
++        &mut state,
++        &dir,
++        Some(read.blobs),
++        read.projection.unwrap(),
++        true,
++    );
+     let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
+     assert!(state.prefixes.entries.is_empty());
+     let key = |i: usize| SessionLocator {
+@@ -580,7 +593,7 @@ fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
+         std::fs::create_dir_all(&blobs).unwrap();
+         let present = blobs.join("existing");
+         std::fs::write(&present, b"old").unwrap();
+-        let (dir, read, previous) = pending(&f);
++        let (dir, read) = pending(&f);
+         let journal = f.descriptor.record_location.as_ref().unwrap();
+         let bytes = std::fs::read(journal).unwrap();
+ 
+@@ -589,7 +602,7 @@ fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
+         crate::diagnostics::reset();
+         let result = f
+             .service
+-            .finish_catalog(&dir, read, Ok(previous), false, &|| false)
++            .finish_catalog(&dir, read, false, &|| false)
+             .unwrap();
+         assert_eq!(result.message_count, 1);
+         assert_eq!(crate::diagnostics::get().decoded, 1);
+diff --git a/storage/session-storage/src/service/catalog.rs b/storage/session-storage/src/service/catalog.rs
+index 074692dcf4c7de8763915316741be2618f8fce9f..696cc45adf629c8df2960328f1582d466a511e0e 100644
+--- a/storage/session-storage/src/service/catalog.rs
++++ b/storage/session-storage/src/service/catalog.rs
+@@ -294,7 +294,13 @@ impl<V> CatalogCache<V> {
+ struct CatalogRead {
+     descriptor: StorageSessionDescriptor,
+     stamps: Arc<SourceStamp>,
+-    blobs: Option<durable::BlobStamps>,
++}
++
++// Results admitted after a detached replay always have an initial inventory.
++struct DetachedCatalog {
++    source: CatalogRead,
++    blobs: durable::BlobStamps,
++    projection: Result<Projection>,
+ }
+ 
+ // Both replay and a verified sidecar yield the same descriptor-free head.
+@@ -305,6 +311,7 @@ impl CatalogRead {
+         &self,
+         kind: BackendKind,
+         dir: &Path,
++        blobs: Option<&durable::BlobStamps>,
+         cancelled: &dyn Fn() -> bool,
+     ) -> Result<Projection> {
+         check_cancelled(cancelled)?;
+@@ -342,7 +349,7 @@ impl CatalogRead {
+                 stamps: Arc::clone(&self.stamps),
+                 revision: fold.revision(),
+                 hint,
+-                blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
++                blob_digest: blobs.map(durable::blob_stamp_digest),
+             },
+         ))
+     }
+@@ -351,21 +358,25 @@ impl CatalogRead {
+         self,
+         state: &mut State,
+         dir: &Path,
+-        prepared: Option<Projection>,
++        blobs: Option<durable::BlobStamps>,
+         audit: bool,
+         cancelled: &dyn Fn() -> bool,
+     ) -> Result<StorageSessionSummary> {
+-        // An unfenced inventory or a stale result needs one replay under this lock.
+-        let (facts, prefix) = match prepared {
+-            Some(projection) => projection,
+-            None => {
+-                let projection = self.replay(state.kind, dir, cancelled)?;
+-                check_cancelled(cancelled)?;
+-                projection
+-            }
+-        };
++        let projection = self.replay(state.kind, dir, blobs.as_ref(), cancelled)?;
++        check_cancelled(cancelled)?;
++        Ok(self.publish(state, dir, blobs, projection, audit))
++    }
++
++    fn publish(
++        self,
++        state: &mut State,
++        dir: &Path,
++        blobs: Option<durable::BlobStamps>,
++        (facts, prefix): Projection,
++        audit: bool,
++    ) -> StorageSessionSummary {
+         let summary = facts.with_descriptor(self.descriptor);
+-        if !audit && let Some(blobs) = self.blobs {
++        if !audit && let Some(blobs) = blobs {
+             durable::save(state.kind, dir, &summary, &prefix, &blobs);
+         }
+         if audit {
+@@ -375,7 +386,7 @@ impl CatalogRead {
+         } else {
+             state.remember_catalog_head(Cow::Borrowed(&summary), prefix);
+         }
+-        Ok(summary)
++        summary
+     }
+ }
+ 
+@@ -458,58 +469,60 @@ impl StorageService {
+         }
+         check_cancelled(cancelled)?;
+         let dir = dir.to_path_buf();
+-        let read = CatalogRead {
++        let source = CatalogRead {
+             descriptor,
+             stamps: Arc::new(stamps),
+-            blobs: durable::blob_stamps_with_cancellation(&dir, cancelled),
+         };
++        let blobs = durable::blob_stamps_with_cancellation(&dir, cancelled);
+         check_cancelled(cancelled)?;
+-        if read.blobs.is_none() {
++        let Some(blobs) = blobs else {
+             // Without a bounded inventory we cannot fence a detached replay.
+-            return read.finish_locked(&mut state, &dir, None, audit, cancelled);
+-        }
++            return source.finish_locked(&mut state, &dir, None, audit, cancelled);
++        };
+         drop(state);
+-        let projection = read.replay(self.kind, &dir, cancelled);
+-        self.finish_catalog(&dir, read, projection, audit, cancelled)
++        let projection = source.replay(self.kind, &dir, Some(&blobs), cancelled);
++        let detached = DetachedCatalog {
++            source,
++            blobs,
++            projection,
++        };
++        self.finish_catalog(&dir, detached, audit, cancelled)
+     }
+ 
+     fn finish_catalog(
+         &self,
+         dir: &Path,
+-        mut read: CatalogRead,
+-        projection: Result<Projection>,
++        DetachedCatalog {
++            mut source,
++            blobs,
++            projection,
++        }: DetachedCatalog,
+         audit: bool,
+         cancelled: &dyn Fn() -> bool,
+     ) -> Result<StorageSessionSummary> {
+         let mut state = display::lock_for_read(&self.state, cancelled)?;
+         let descriptor = state.open(dir)?;
+         ensure!(
+-            descriptor.session == read.descriptor.session,
++            descriptor.session == source.descriptor.session,
+             "catalog session incarnation changed"
+         );
+         let stamps = source_stamp(dir, self.kind)?;
+-        let same_source = stamps == *read.stamps;
+-        let unchanged = if same_source && let Some(previous) = &mut read.blobs {
+-            match durable::refresh_blob_stamps(dir, previous, cancelled) {
+-                Some(unchanged) => unchanged,
+-                None => {
+-                    read.blobs = None;
+-                    false
+-                }
+-            }
++        let (inventory, unchanged) = if stamps == *source.stamps {
++            let mut blobs = blobs;
++            let refresh = durable::refresh_blob_stamps(dir, &mut blobs, cancelled);
++            (refresh.map(|_| blobs), refresh == Some(true))
+         } else {
+-            read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
+-            same_source && read.blobs.is_none()
++            let observed = durable::blob_stamps_with_cancellation(dir, cancelled);
++            drop(blobs);
++            (observed, false)
+         };
+         check_cancelled(cancelled)?;
+-        let prepared = if unchanged {
+-            Some(projection?)
+-        } else {
+-            // Only retry this candidate; its inventory was refreshed above.
+-            read.stamps = Arc::new(stamps);
+-            None
+-        };
+-        read.descriptor = descriptor;
+-        read.finish_locked(&mut state, dir, prepared, audit, cancelled)
++        source.descriptor = descriptor;
++        if unchanged {
++            return Ok(source.publish(&mut state, dir, inventory, projection?, audit));
++        }
++        // Only retry this candidate; its inventory was refreshed above.
++        source.stamps = Arc::new(stamps);
++        source.finish_locked(&mut state, dir, inventory, audit, cancelled)
+     }
+ }
