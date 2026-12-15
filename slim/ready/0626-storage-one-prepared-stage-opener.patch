@@ -1,0 +1,170 @@
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index 65884e0..dcaad80 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -131,22 +131,15 @@ fn replay_rows(
+     let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
+     let head = revision(tail.head());
+     let mut fold = Fold::default();
+-    let stage = artifact.with_stage_identity(|identity| {
+-        PinnedStage::open(
+-            &artifact.stage_path(),
+-            &identity,
+-            owner.launch.base_seal_sha256.as_str(),
+-            |sequence, key, body| {
+-                ensure!(!cancelled(), "Conversation read canceled");
+-                apply(
+-                    &mut fold,
+-                    decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
+-                    head,
+-                )?;
+-                observe(body);
+-                Ok(())
+-            },
+-        )
++    let stage = artifact.open_stage(|sequence, key, body| {
++        ensure!(!cancelled(), "Conversation read canceled");
++        apply(
++            &mut fold,
++            decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
++            head,
++        )?;
++        observe(body);
++        Ok(())
+     })?;
+     ensure!(
+         stage.rows() == base.session_seq && fold.revision() == base,
+diff --git a/storage/session-storage/src/service/conversation_migration.rs b/storage/session-storage/src/service/conversation_migration.rs
+index 8b113d3..6677087 100644
+--- a/storage/session-storage/src/service/conversation_migration.rs
++++ b/storage/session-storage/src/service/conversation_migration.rs
+@@ -26,7 +26,7 @@ use record_store::{
+         Boundary, ConversationBinding, ExpectedTip, SqliteConversationWriter,
+         reserve_canonical_genesis, verify_quiescent,
+     },
+-    sqlite_stage::{StageIdentity, StageRecord, verify_stage, write_stage_from},
++    sqlite_stage::{PinnedStage, StageIdentity, StageRecord, write_stage_from},
+ };
+ use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+@@ -87,6 +87,23 @@ pub(super) fn stage_path(root: &Path) -> PathBuf {
+     root.join("legacy-history.sqlite")
+ }
+ 
++// Encode the same identity for staging and both kinds of reader.
++fn with_stage_address<T>(
++    root: &Path,
++    binding: Binding,
++    source_manifest: &[u8],
++    use_stage: impl FnOnce(&Path, &StageIdentity<'_>) -> Result<T>,
++) -> Result<T> {
++    let [scope, log_id, incarnation] = &mut [Uuid::encode_buffer(); 3];
++    let identity = StageIdentity {
++        scope: binding.scope.hyphenated().encode_lower(scope),
++        log_id: binding.log_id.into_uuid().hyphenated().encode_lower(log_id),
++        incarnation: binding.incarnation.hyphenated().encode_lower(incarnation),
++        source_manifest,
++    };
++    use_stage(&stage_path(root), &identity)
++}
++
+ /// A legacy session can predate the ledger. Its offline preparation and an
+ /// interrupted activation must remain retryable until the receiver has writes.
+ pub(super) fn check_missing_control(dir: &Path) -> Result<()> {
+@@ -234,15 +251,8 @@ fn write_receiver(
+         incarnation: Uuid::new_v4(),
+     };
+     let mut revision = StorageRevision::default();
+-    let receipt = write_stage_from(
+-        &stage_path(staging),
+-        &StageIdentity {
+-            scope: &binding.scope.to_string(),
+-            log_id: &binding.log_id.into_uuid().to_string(),
+-            incarnation: &binding.incarnation.to_string(),
+-            source_manifest: &source_manifest,
+-        },
+-        |emit| {
++    let receipt = with_stage_address(staging, binding, &source_manifest, |path, id| {
++        write_stage_from(path, id, |emit| {
+             // Only the verified revision is needed when sealing the stage
+             // and creating the new writer. Keep the donor snapshot pinned.
+             let mut fold = Fold::default();
+@@ -266,8 +276,8 @@ fn write_receiver(
+             );
+             revision = fold.revision();
+             Ok(())
+-        },
+-    )?;
++        })
++    })?;
+     ensure!(
+         receipt.rows == revision.session_seq,
+         "staged record count differs"
+@@ -427,18 +437,18 @@ impl PreparedArtifact {
+         Ok(&self.manifest.images)
+     }
+ 
+-    pub(super) fn stage_path(&self) -> PathBuf {
+-        stage_path(&self.root)
+-    }
+-
+-    pub(super) fn with_stage_identity<T>(&self, visit: impl FnOnce(StageIdentity<'_>) -> T) -> T {
+-        let binding = self.prepared.launch.binding;
+-        visit(StageIdentity {
+-            scope: &binding.scope.to_string(),
+-            log_id: &binding.log_id.into_uuid().to_string(),
+-            incarnation: &binding.incarnation.to_string(),
+-            source_manifest: &self.source_manifest,
+-        })
++    // Both consumers authenticate the same bytes. Only a live reader keeps the pin.
++    pub(super) fn open_stage(
++        &self,
++        visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
++    ) -> Result<PinnedStage> {
++        let launch = &self.prepared.launch;
++        with_stage_address(
++            &self.root,
++            launch.binding,
++            &self.source_manifest,
++            |path, id| PinnedStage::open(path, id, launch.base_seal_sha256.as_str(), visit),
++        )
+     }
+ }
+ 
+@@ -510,24 +520,19 @@ fn verify_contents(artifact: &PreparedArtifact) -> Result<()> {
+     );
+ 
+     let mut fold = Fold::default();
+-    let staged = artifact.with_stage_identity(|identity| {
+-        verify_stage(
+-            &artifact.stage_path(),
+-            &identity,
+-            prepared.launch.base_seal_sha256.as_str(),
+-            |sequence, key, bytes| {
+-                let mut record: JournalRecord = serde_json::from_slice(bytes)?;
+-                ensure!(
+-                    sequence == record.session_seq && Uuid::parse_str(key)? == record.record_id,
+-                    "prepared record identity differs"
+-                );
+-                check_images(&manifest.images, &mut record.entry)?;
+-                fold.apply_validated_owned(manifest.session_id, record)
+-            },
+-        )
+-    })?;
++    let rows = artifact
++        .open_stage(|sequence, key, bytes| {
++            let mut record: JournalRecord = serde_json::from_slice(bytes)?;
++            ensure!(
++                sequence == record.session_seq && Uuid::parse_str(key)? == record.record_id,
++                "prepared record identity differs"
++            );
++            check_images(&manifest.images, &mut record.entry)?;
++            fold.apply_validated_owned(manifest.session_id, record)
++        })?
++        .rows();
+     ensure!(
+-        staged.rows == prepared.rows && fold.revision() == prepared.source_revision,
++        rows == prepared.rows && fold.revision() == prepared.source_revision,
+         "prepared conversation revision differs"
+     );
+     Ok(())
