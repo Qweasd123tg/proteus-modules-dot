@@ -1,0 +1,151 @@
+diff --git a/packages/cli-rs/crates/store/src/core.rs b/packages/cli-rs/crates/store/src/core.rs
+--- a/packages/cli-rs/crates/store/src/core.rs
++++ b/packages/cli-rs/crates/store/src/core.rs
+@@ -378,13 +378,12 @@
+ }
+ 
+ impl State {
+-    /// Applies one event (a `handleEvent` arm), and pushes the reads it asks for to `effects`.
++    /// Applies one event (newly captured by the driver, or replayed from a completed head read).
+     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
+         if let Some(delta) = Delta::of(event) {
+             return self.apply_delta(delta);
+         }
+         self.event_seq = event.durable_seq();
+-        self.record_edit(event);
+         match event {
+             V2Event::ServerConnected(_) => {
+                 // Every connection after the first is a reconnect, also one the status watch
+diff --git a/packages/cli-rs/crates/store/src/messages.rs b/packages/cli-rs/crates/store/src/messages.rs
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -4,6 +4,7 @@
+ use serde_json::Value;
+ use std::collections::HashMap;
+ use std::collections::HashSet;
++use std::sync::Arc;
+ 
+ use crate::changes::Touched;
+ use crate::core::{Delta, Effect, Head, Ticket};
+@@ -549,17 +550,10 @@
+         }
+     }
+ 
+-    /// Records a durable edit for the head read of its session in flight, to replay onto the page.
+-    pub(crate) fn record_edit(&mut self, event: &V2Event) {
+-        let Some(read) = edit_session(event)
+-            .and_then(|session| self.sessions.get_mut(session))
+-            .and_then(|session| session.head_read.as_mut())
+-        else {
+-            return;
+-        };
+-        if read.room() {
+-            read.edits.push(event.clone());
+-        }
++    /// The active head read may retain this durable edit before the driver applies it.
++    pub(crate) fn edit_log(&mut self, event: &V2Event) -> Option<&mut Vec<Arc<V2Event>>> {
++        let read = self.sessions.get_mut(edit_session(event)?)?.head_read.as_mut()?;
++        read.room().then_some(&mut read.edits)
+     }
+ 
+     /// The head read `head`, while it is still the active read of its transcript window.
+@@ -1347,7 +1341,7 @@
+ pub(crate) struct HeadRead {
+     ticket: u64,
+     created: Vec<(String, i64)>,
+-    edits: Vec<V2Event>,
++    edits: Vec<Arc<V2Event>>,
+     overflowed: bool,
+ }
+ 
+diff --git a/packages/cli-rs/crates/store/src/payload.rs b/packages/cli-rs/crates/store/src/payload.rs
+--- a/packages/cli-rs/crates/store/src/payload.rs
++++ b/packages/cli-rs/crates/store/src/payload.rs
+@@ -28,6 +28,10 @@
+ pub(crate) enum Kind {
+     Hot(Hot, String),
+     Event(V2Event),
++    // Only edits accepted by a head read become shared. The batch still owns
++    // one reference until its post-flush signal listeners have been checked.
++    Retained(Arc<V2Event>),
++    Moving,
+ }
+ 
+ impl From<V2Event> for Payload {
+@@ -90,8 +94,21 @@
+         }
+         match &mut self.0 {
+             Kind::Event(event) => Some(event),
+-            Kind::Hot(..) => None,
+-        }
++            Kind::Retained(event) => Some(Arc::make_mut(event)),
++            Kind::Hot(..) | Kind::Moving => None,
++        }
++    }
++
++    /// Retain a decoded edit without copying its payload.
++    pub(crate) fn share_edit(&mut self) -> &Arc<V2Event> {
++        if !matches!(self.0, Kind::Retained(_)) {
++            let Kind::Event(event) = std::mem::replace(&mut self.0, Kind::Moving) else {
++                unreachable!("retaining requires a decoded event");
++            };
++            self.0 = Kind::Retained(Arc::new(event));
++        }
++        let Kind::Retained(event) = &self.0 else { unreachable!("edit was retained") };
++        event
+     }
+ 
+     /// The streaming delta it holds, decoded in place; `None` for any other event.
+@@ -211,7 +228,7 @@
+ fn views<'a, V: Deserialize<'a>>(payloads: &'a [Payload]) -> impl Iterator<Item = V> {
+     payloads.iter().map_while(|payload| match &payload.0 {
+         Kind::Hot(_, json) => serde_json::from_str(json).ok(),
+-        Kind::Event(_) => None,
++        Kind::Event(_) | Kind::Retained(_) | Kind::Moving => None,
+     })
+ }
+ 
+diff --git a/packages/cli-rs/crates/store/src/driver/mod.rs b/packages/cli-rs/crates/store/src/driver/mod.rs
+--- a/packages/cli-rs/crates/store/src/driver/mod.rs
++++ b/packages/cli-rs/crates/store/src/driver/mod.rs
+@@ -472,8 +472,15 @@
+                     at = end;
+                     continue;
+                 }
+-                if let Some(event) = batch[at].event() {
+-                    store.state.apply(event, effects);
++                let payload = &mut batch[at];
++                if let Some(event) = payload.event() {
++                    if let Some(edits) = store.state.edit_log(event) {
++                        let event = payload.share_edit();
++                        edits.push(Arc::clone(event));
++                        store.state.apply(event, effects);
++                    } else {
++                        store.state.apply(event, effects);
++                    }
+                 }
+                 at += 1;
+             }
+@@ -481,11 +488,17 @@
+         self.inner.joined.set(text);
+         let mut told = false;
+         for Payload(kind, _) in batch.drain(..) {
+-            let Kind::Event(event) = kind else { continue };
+-            if Delta::of(&event).is_some() {
+-                // A delta of a session whose messages are not loaded changes nothing, and is kept all the same.
+-                told |= self.inner.deltas.keep(event);
+-            } else if self.listens(&event) {
++            let signal = match kind {
++                Kind::Event(event) if Delta::of(&event).is_some() => {
++                    // Keep a listened delta even if its session has no loaded messages.
++                    told |= self.inner.deltas.keep(event);
++                    None
++                }
++                Kind::Event(event) => self.listens(&event).then_some(event),
++                Kind::Retained(event) => self.listens(&event).then(|| Arc::unwrap_or_clone(event)),
++                Kind::Hot(..) | Kind::Moving => None,
++            };
++            if let Some(event) = signal {
+                 self.inner.signals.borrow_mut().push(event);
+                 told = true;
+             }
