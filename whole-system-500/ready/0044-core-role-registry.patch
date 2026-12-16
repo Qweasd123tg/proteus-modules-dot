@@ -1,0 +1,490 @@
+diff --git a/crates/proteus-core/src/core/agent_control/process/config.rs b/crates/proteus-core/src/core/agent_control/process/config.rs
+--- a/crates/proteus-core/src/core/agent_control/process/config.rs
++++ b/crates/proteus-core/src/core/agent_control/process/config.rs
+@@ -1,6 +1,9 @@
+ //! Validation and public profile projection for top-level `agent_control`.
+ 
++use std::{collections::HashMap, sync::Arc};
++
+ use anyhow::{Context, Result, bail};
++use tokio::sync::Semaphore;
+ 
+ use crate::{
+     contracts::{AgentIsolation, AgentProfile},
+@@ -34,35 +37,73 @@
+     }
+ }
+ 
+-pub(super) fn build_agent_profiles(roles: &[ProcessRoleConfig]) -> Result<Vec<AgentProfile>> {
+-    let mut profiles: Vec<AgentProfile> = Vec::with_capacity(roles.len());
+-    for role in roles {
+-        if role.name.trim().is_empty() {
+-            bail!("agent profile name must not be empty");
++/// One registry owns validated role declarations; profile discovery projects
++/// only the public subset, in the order supplied by the author.
++pub(super) struct RoleRegistry {
++    by_name: HashMap<String, usize>,
++    ordered: Vec<RoleState>,
++}
++
++pub(super) struct RoleState {
++    pub(super) config: ProcessRoleConfig,
++    isolation: AgentIsolation,
++    // Bound process leases to the existing per-role cap.
++    pub(super) permits: Arc<Semaphore>,
++}
++
++impl RoleRegistry {
++    pub(super) fn build(roles: Vec<ProcessRoleConfig>) -> Result<Self> {
++        let mut by_name = HashMap::with_capacity(roles.len());
++        let mut validated = Vec::with_capacity(roles.len());
++        for role in roles {
++            if role.name.trim().is_empty() {
++                bail!("agent profile name must not be empty");
++            }
++            if role.config.trim().is_empty() {
++                bail!("agent profile {} must set a child config", role.name);
++            }
++            if role.execution == AgentProfileExecution::Workflow
++                && (!role.args.is_empty() || role.model.is_some())
++            {
++                bail!(
++                    "detached workflow role {} must set its model in the child config and cannot use peer arguments",
++                    role.name
++                );
++            }
++            if by_name.insert(role.name.clone(), validated.len()).is_some() {
++                bail!("duplicate agent profile: {}", role.name);
++            }
++            let isolation = parse_isolation(role.isolation.as_deref())
++                .with_context(|| format!("agent profile {}", role.name))?;
++            validated.push((role, isolation));
+         }
+-        if role.config.trim().is_empty() {
+-            bail!("agent profile {} must set a child config", role.name);
+-        }
+-        if role.execution == AgentProfileExecution::Workflow
+-            && (!role.args.is_empty() || role.model.is_some())
+-        {
+-            bail!(
+-                "detached workflow role {} must set its model in the child config and cannot use peer arguments",
+-                role.name
+-            );
+-        }
+-        if profiles.iter().any(|existing| existing.name == role.name) {
+-            bail!("duplicate agent profile: {}", role.name);
+-        }
+-        let isolation = parse_isolation(role.isolation.as_deref())
+-            .with_context(|| format!("agent profile {}", role.name))?;
+-        profiles.push(
+-            AgentProfile::new(role.name.clone(), role.description.clone())
+-                .with_parallel_safe(role.parallel_safe)
+-                .with_isolation(isolation),
+-        );
++        let ordered = validated
++            .into_iter()
++            .map(|(config, isolation)| RoleState {
++                permits: Arc::new(Semaphore::new(config.effective_max_processes())),
++                config,
++                isolation,
++            })
++            .collect();
++        Ok(Self { by_name, ordered })
+     }
+-    Ok(profiles)
++
++    pub(super) fn get(&self, name: &str) -> Option<&RoleState> {
++        self.by_name
++            .get(name)
++            .map(|position| &self.ordered[*position])
++    }
++
++    pub(super) fn profiles(&self) -> Vec<AgentProfile> {
++        self.ordered
++            .iter()
++            .map(|role| {
++                AgentProfile::new(role.config.name.clone(), role.config.description.clone())
++                    .with_parallel_safe(role.config.parallel_safe)
++                    .with_isolation(role.isolation)
++            })
++            .collect()
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -92,7 +133,7 @@
+         configured.timeout_ms = Some(60_000);
+         configured.max_summary_bytes = Some(2_048);
+ 
+-        let profiles = build_agent_profiles(&[configured]).unwrap();
++        let profiles = RoleRegistry::build(vec![configured]).unwrap().profiles();
+         assert_eq!(profiles.len(), 1);
+         assert_eq!(profiles[0].name, "explore");
+         assert!(profiles[0].parallel_safe);
+@@ -100,8 +141,8 @@
+ 
+     #[test]
+     fn missing_child_config_and_duplicates_are_rejected() {
+-        assert!(build_agent_profiles(&[role("explore", "  ")]).is_err());
++        assert!(RoleRegistry::build(vec![role("explore", "  ")]).is_err());
+         let duplicate = role("explore", "codex-explorer");
+-        assert!(build_agent_profiles(&[duplicate.clone(), duplicate]).is_err());
++        assert!(RoleRegistry::build(vec![duplicate.clone(), duplicate]).is_err());
+     }
+ }
+diff --git a/crates/proteus-core/src/core/agent_control/process/mod.rs b/crates/proteus-core/src/core/agent_control/process/mod.rs
+--- a/crates/proteus-core/src/core/agent_control/process/mod.rs
++++ b/crates/proteus-core/src/core/agent_control/process/mod.rs
+@@ -37,16 +37,14 @@
+ pub(crate) const PROCESS_PEER_EVENTS_ENV: &str = "PROTEUS_PROCESS_PEER_EVENTS";
+ 
+ use std::{
+-    collections::HashMap,
+     path::PathBuf,
+     sync::{Arc, Mutex as StdMutex, MutexGuard},
+     time::Duration,
+ };
+ 
+-use anyhow::{Context, Result, anyhow, bail};
++use anyhow::{Context, Result, anyhow};
+ use async_trait::async_trait;
+ use serde_json::{Value, json};
+-use tokio::sync::Semaphore;
+ 
+ use crate::{
+     contracts::{
+@@ -64,7 +62,7 @@
+     pending::PendingChildren,
+     requested_agent_target,
+ };
+-use config::{ProcessRoleConfig, build_agent_profiles};
++use config::{RoleRegistry, RoleState};
+ use model_selection::ModelChoices;
+ use outcome::finished_event;
+ use pool::{PooledChild, ProcessPool, ReleaseOutcome, ResumeReservation};
+@@ -79,8 +77,7 @@
+ }
+ 
+ struct RunnerInner {
+-    profiles: Vec<AgentProfile>,
+-    roles: HashMap<String, RoleState>,
++    roles: RoleRegistry,
+     binary: PathBuf,
+     remaining_depth: u64,
+     max_parallel: usize,
+@@ -90,18 +87,11 @@
+     models: ModelChoices,
+ }
+ 
+-struct RoleState {
+-    config: ProcessRoleConfig,
+-    /// Конкурентное владение процессами роли: до `max_processes` детей
+-    /// одновременно; остальные ждут свободного permit-а.
+-    permits: Arc<Semaphore>,
+-}
+-
+ /// Результат подготовки запуска (до `SubagentStarted`): спека роли, thread
+ /// ребёнка и resume-цель, если задан валидный `task_id`.
+ struct PreparedProcess {
+     source_binding: Option<SourceCallBinding>,
+-    profile: AgentProfile,
++    role_name: String,
+     child_thread_id: ThreadId,
+     resume: Option<ResumeReservation>,
+     history: HistoryRetention,
+@@ -123,32 +113,16 @@
+                     .all(|role| role.execution == AgentProfileExecution::Session),
+             "detached workflow roles require the task surface"
+         );
+-        let profiles = build_agent_profiles(&parsed.roles)?;
++        let roles = RoleRegistry::build(parsed.roles)?;
+         let binary = match parsed.binary {
+             Some(binary) => binary,
+             None => std::env::current_exe()
+                 .context("failed to resolve current executable for subagent children")?,
+         };
+-        let roles = parsed
+-            .roles
+-            .into_iter()
+-            .map(|role| {
+-                let max_processes = role.effective_max_processes();
+-                (
+-                    role.name.clone(),
+-                    RoleState {
+-                        config: role,
+-                        permits: Arc::new(Semaphore::new(max_processes)),
+-                    },
+-                )
+-            })
+-            .collect();
+-
+         Ok(Self {
+             coordinator,
+             history_notifier,
+             inner: Arc::new(RunnerInner {
+-                profiles,
+                 roles,
+                 binary,
+                 remaining_depth,
+@@ -178,41 +152,34 @@
+             .map_err(|_| anyhow!("agent-control process pool lock poisoned"))
+     }
+ 
+-    fn admit_profile(&self, request: &AgentControlRequest) -> Result<AgentProfile> {
++    fn admit_role(&self, request: &AgentControlRequest) -> Result<&RoleState> {
+         if let Some(source) = request.metadata.get("source_call_id") {
+             anyhow::ensure!(
+                 source.as_str().is_some_and(|source| !source.is_empty()),
+                 "subagent source_call_id must be a nonempty string"
+             );
+         }
+-        let profile = self
+-            .profiles
+-            .iter()
+-            .find(|spec| spec.name == request.role)
+-            .cloned()
++        let role = self
++            .roles
++            .get(&request.role)
+             .ok_or_else(|| anyhow!("unknown agent profile: {}", request.role))?;
+-        if !self.roles.contains_key(&request.role) {
+-            bail!("unknown agent profile: {}", request.role);
+-        }
+ 
+         anyhow::ensure!(
+             self.remaining_depth > 0,
+             "agent-control depth limit reached (remaining budget 0)"
+         );
+-        Ok(profile)
++        Ok(role)
+     }
+ 
+     /// Reserve a resumable peer before publishing the start event. Reserved
+     /// peers cannot be reused or evicted while this task waits its role permit.
+     fn prepare(
+         &self,
++        role: &RoleState,
+         request: &AgentControlRequest,
+         ctx: &AgentWorkflowContext,
+     ) -> Result<PreparedProcess> {
+-        let profile = self.admit_profile(request)?;
+-        let model = self
+-            .models
+-            .resolve(&self.roles[&request.role].config, request, ctx)?;
++        let model = self.models.resolve(&role.config, request, ctx)?;
+ 
+         let (child_thread_id, resume) =
+             match request.metadata.get("task_id").and_then(Value::as_str) {
+@@ -237,7 +204,7 @@
+             .unwrap_or_else(HistoryRetention::new);
+         Ok(PreparedProcess {
+             source_binding: SourceCallBinding::for_request(request, &ctx.tool_recorder),
+-            profile,
++            role_name: role.config.name.clone(),
+             child_thread_id,
+             resume,
+             history,
+@@ -299,7 +266,7 @@
+     /// Терминальный исход без запуска turn-а (отмена до аренды процесса).
+     async fn finish_interrupted(
+         &self,
+-        profile: &AgentProfile,
++        role_name: &str,
+         ctx: &PeerTurnContext,
+         child_thread_id: ThreadId,
+         status: AgentLifecycleStatus,
+@@ -307,7 +274,7 @@
+     ) -> Result<AgentControlResult> {
+         ctx.emit(
+             ctx.parent.thread_id,
+-            finished_event(profile.name.clone(), status, 0, child_thread_id),
++            finished_event(role_name.to_owned(), status, 0, child_thread_id),
+         )
+         .await?;
+         Ok(AgentControlResult::new(String::new(), status)
+@@ -327,7 +294,7 @@
+         mailbox: Arc<ChildMailbox>,
+     ) -> Result<AgentControlResult> {
+         let PreparedProcess {
+-            profile,
++            role_name,
+             child_thread_id,
+             resume,
+             history,
+@@ -336,8 +303,8 @@
+         } = prepared;
+         let role = self
+             .roles
+-            .get(&profile.name)
+-            .ok_or_else(|| anyhow!("unknown agent profile: {}", profile.name))?;
++            .get(&role_name)
++            .ok_or_else(|| anyhow!("unknown agent profile: {role_name}"))?;
+         let is_resume = resume.is_some();
+ 
+         let permit = tokio::select! {
+@@ -355,7 +322,7 @@
+                 }
+                 return self
+                     .finish_interrupted(
+-                        &profile,
++                        &role_name,
+                         &ctx,
+                         child_thread_id,
+                         AgentLifecycleStatus::Cancelled,
+@@ -373,7 +340,7 @@
+         let forwarder = ChildEventForwarder {
+             ctx: &ctx,
+             child_thread_id,
+-            role: profile.name.clone(),
++            role: role_name.clone(),
+             source_attribution: crate::contracts::ExecutionAttribution::for_turn(
+                 ctx.scope.execution_id,
+                 ctx.parent.session_id,
+@@ -383,11 +350,11 @@
+         };
+ 
+         let finished = |status, iterations| {
+-            finished_event(profile.name.clone(), status, iterations, child_thread_id)
++            finished_event(role_name.clone(), status, iterations, child_thread_id)
+         };
+ 
+         let mut leased = match self.lease_process(
+-            &profile.name,
++            &role_name,
+             role,
+             resume.as_ref(),
+             &cwd,
+@@ -410,7 +377,7 @@
+ 
+         let body_result = self
+             .run_leased_turn(
+-                &profile,
++                role.config.timeout_ms,
+                 prompt,
+                 &forwarder,
+                 &mut tracker,
+@@ -490,7 +457,7 @@
+ #[async_trait]
+ impl AgentControl for ProcessAgentControl {
+     fn profiles(&self) -> Vec<AgentProfile> {
+-        self.inner.profiles.clone()
++        self.inner.roles.profiles()
+     }
+ 
+     async fn permits_task_parallelism(&self, count: usize) -> bool {
+@@ -518,15 +485,11 @@
+         request: AgentControlRequest,
+         ctx: AgentWorkflowContext,
+     ) -> Result<AgentControlHandle> {
+-        if self
+-            .inner
+-            .roles
+-            .get(&request.role)
+-            .is_some_and(|role| role.config.execution == AgentProfileExecution::Workflow)
+-        {
+-            return self.spawn_detached_workflow(request, ctx).await;
+-        }
+-        let prepared = self.inner.prepare(&request, &ctx)?;
++        let role = self.inner.admit_role(&request)?;
++        if role.config.execution == AgentProfileExecution::Workflow {
++            return self.spawn_detached_workflow(role, request, ctx).await;
++        }
++        let prepared = self.inner.prepare(role, &request, &ctx)?;
+         let mut reservation =
+             reservation::SpawnReservation::new(self.inner.clone(), prepared.resume.clone());
+         let ctx = PeerTurnContext::from_parent(ctx);
+@@ -554,7 +517,7 @@
+             .emit(
+                 ctx.parent.thread_id,
+                 Event::SubagentStarted {
+-                    role: prepared.profile.name.clone(),
++                    role: prepared.role_name.clone(),
+                     description: request.description.clone(),
+                     child_thread_id: prepared.child_thread_id,
+                 },
+@@ -566,7 +529,7 @@
+ 
+         let handle = AgentControlHandle::new(
+             spawn_id.clone(),
+-            prepared.profile.name.clone(),
++            prepared.role_name.clone(),
+             prepared.child_thread_id,
+         );
+         if let Some(target) = agent_target.as_ref() {
+diff --git a/crates/proteus-core/src/core/agent_control/process/detached.rs b/crates/proteus-core/src/core/agent_control/process/detached.rs
+--- a/crates/proteus-core/src/core/agent_control/process/detached.rs
++++ b/crates/proteus-core/src/core/agent_control/process/detached.rs
+@@ -37,10 +37,10 @@
+ impl ProcessAgentControl {
+     pub(super) async fn spawn_detached_workflow(
+         &self,
++        role: &RoleState,
+         request: AgentControlRequest,
+         parent: AgentWorkflowContext,
+     ) -> Result<AgentControlHandle> {
+-        let profile = self.inner.admit_profile(&request)?;
+         for unsupported in [
+             "task_id",
+             "agent_control_target",
+@@ -63,7 +63,8 @@
+         // The existing UI lifecycle has one logical thread label per child. It
+         // is carried by parent events only and never opens a session or history.
+         let child_thread_id: ThreadId = child_scope.execution_id.into_uuid();
+-        let handle = AgentControlHandle::new(new_call_id(), profile.name, child_thread_id);
++        let handle =
++            AgentControlHandle::new(new_call_id(), role.config.name.clone(), child_thread_id);
+         let mailbox = Arc::new(ChildMailbox::default());
+         mailbox.close_and_discard()?;
+         let mut reservation = SpawnReservation::new(self.inner.clone(), None);
+@@ -100,8 +101,11 @@
+         let owner = self.inner.clone();
+         let role_name = handle.role.clone();
+         let join = tokio::spawn(async move {
+-            call.execute(&owner.roles[&role_name], role_name, child_thread_id)
+-                .await
++            let role = owner
++                .roles
++                .get(&role_name)
++                .with_context(|| format!("unknown agent profile: {role_name}"))?;
++            call.execute(role, role_name, child_thread_id).await
+         });
+         self.inner.lock_pending()?.attach(&handle.spawn_id, join);
+         reservation.transfer();
+diff --git a/crates/proteus-core/src/core/agent_control/process/run_turn.rs b/crates/proteus-core/src/core/agent_control/process/run_turn.rs
+--- a/crates/proteus-core/src/core/agent_control/process/run_turn.rs
++++ b/crates/proteus-core/src/core/agent_control/process/run_turn.rs
+@@ -5,11 +5,7 @@
+     pool::PooledChild,
+     turn::{ChildEventForwarder, TurnEnd, TurnTracker, drive_turn, finish_interrupted},
+ };
+-use crate::{
+-    contracts::{AgentLifecycleStatus, AgentProfile},
+-    core::ModelConfig,
+-    domain::new_call_id,
+-};
++use crate::{contracts::AgentLifecycleStatus, core::ModelConfig, domain::new_call_id};
+ use anyhow::Result;
+ use std::time::Duration;
+ use tokio::time::{Instant, timeout_at};
+@@ -19,7 +15,7 @@
+     /// затем drive до терминального Response с уважением role-таймаута.
+     pub(super) async fn run_leased_turn(
+         &self,
+-        profile: &AgentProfile,
++        timeout_ms: Option<u64>,
+         prompt: String,
+         forwarder: &ChildEventForwarder<'_>,
+         tracker: &mut TurnTracker,
+@@ -28,11 +24,7 @@
+         is_resume: bool,
+         model: Option<&ModelConfig>,
+     ) -> Result<TurnEnd> {
+-        let deadline = self
+-            .roles
+-            .get(&profile.name)
+-            .and_then(|role| role.config.timeout_ms)
+-            .map(|millis| Instant::now() + Duration::from_millis(millis));
++        let deadline = timeout_ms.map(|millis| Instant::now() + Duration::from_millis(millis));
+         leased
+             .child
+             .set_write_budget(deadline, Some(forwarder.ctx.scope.cancellation.clone()));
