@@ -1,0 +1,213 @@
+diff --git a/scripts/settings-migration.py b/scripts/settings-migration.py
+index dd5c6244686d404dd5cbb0a8950d08d820c4d4ec..3e99527b2753cf28dadb4e0f58509cb8e6b44137 100755
+--- a/scripts/settings-migration.py
++++ b/scripts/settings-migration.py
+@@ -160,7 +160,13 @@ def staged_settings_file(destination, publish):
+         with draft:
+             yield draft
+         publish(draft.name, destination)
+-    finally:
++    except BaseException as failure:
++        try:
++            Path(draft.name).unlink(missing_ok=True)
++        except OSError as error:
++            failure.add_note(f'Could not remove {draft.name}: {error}')
++        raise
++    else:
+         Path(draft.name).unlink(missing_ok=True)
+ 
+ 
+@@ -675,6 +681,24 @@ def _changed_settings(data_by_path):
+     return prepared
+ 
+ 
++def _restore_setting(destination, saved):
++    if saved is None:
++        destination.unlink(missing_ok=True)
++        return
++    import errno
++    import shutil
++
++    try:
++        os.replace(saved, destination)
++    except OSError as error:
++        if error.errno != errno.EXDEV:
++            raise
++        # Publish on the config mount; keep the state-side backup for recovery.
++        with staged_settings_file(destination, os.replace) as draft:
++            draft.close()
++            shutil.copy2(saved, draft.name)
++
++
+ def apply_settings(state_dir, data_by_path, dry_run, action='restore'):
+     prepared = _changed_settings(data_by_path)
+     for path, _ in prepared:
+@@ -692,45 +716,44 @@ def apply_settings(state_dir, data_by_path, dry_run, action='restore'):
+ 
+     backup = state_dir / 'Proteus-settings-backups' / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+     backup.mkdir(parents=True, mode=0o700)
+-    manifest_draft = backup / '.manifest.json.next'
+     written = []
++
++    def write(path, data, previous=None):
++        def publish(draft, destination):
++            # Include an interrupted rename if it consumed the temporary file.
++            written.append((destination, previous))
++            try:
++                os.replace(draft, destination)
++            except BaseException:
++                if os.path.lexists(draft):
++                    written.pop()
++                raise
++
++        with staged_settings_file(path, publish) as draft:
++            draft.write(data)
++
+     try:
+         for index, (destination, data) in enumerate(prepared):
+-            saved = backup / str(index)
+-            existed = destination.exists()
+-            if existed:
++            saved = backup / str(index) if destination.exists() else None
++            if saved is not None:
+                 shutil.copy2(destination, saved)
+                 saved.chmod(0o600)
+             destination.parent.mkdir(parents=True, exist_ok=True)
+-            with staged_settings_file(destination, os.replace) as draft:
+-                draft.write(data)
+-            written.append((destination, saved if existed else None))
++            write(destination, data, saved)
+         manifest = {str(saved): str(path) for path, saved in written if saved}
+-        manifest_draft.write_text(json.dumps(manifest, indent=2) + '\n')
+-        os.replace(manifest_draft, backup / 'manifest.json')
+-    except BaseException:
+-        try:
+-            manifest_draft.unlink(missing_ok=True)
+-        except OSError:
+-            # Cleanup must not stop the existing rollback. The draft was not published.
+-            pass
+-        import errno
+-
++        write(backup / 'manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
++    except BaseException as failure:
+         for destination, saved in reversed(written):
+-            if not saved:
+-                destination.unlink()
+-                continue
+             try:
+-                os.replace(saved, destination)
++                _restore_setting(destination, saved)
+             except OSError as error:
+-                if error.errno != errno.EXDEV:
+-                    raise
+-                # State and config may live on different mounts. Reserve a
+-                # private sibling, then publish it on the destination mount.
+-                with staged_settings_file(destination, os.replace) as draft:
+-                    draft.close()
+-                    shutil.copy2(saved, draft.name)
+-                # Keep the state-side backup available for manual recovery.
++                if saved is None:
++                    recovery = 'check whether the new file remains'
++                elif os.path.lexists(saved):
++                    recovery = f'previous file retained at {saved}'
++                else:
++                    recovery = 'backup no longer present; verify the destination'
++                failure.add_note(f'Rollback failed for {destination}: {error}; {recovery}')
+         raise
+     print(f'{past} {len(prepared)} settings files')
+     print(f'Previous files backed up at {backup}')
+@@ -767,7 +790,7 @@ def main(argv=None):
+     try:
+         operations[args.operation](args)
+     except errors as error:
+-        parser.exit(1, f'{error}\n')
++        parser.exit(1, '\n'.join([str(error), *getattr(error, '__notes__', ())]) + '\n')
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/scripts/test_settings_migration.py b/scripts/test_settings_migration.py
+index 1ea611c1106a74d5f337e66498e0dfa6a2aa05bf..a5bc0ae6c21e55dd5f7dce34bf9a04439378b1aa 100644
+--- a/scripts/test_settings_migration.py
++++ b/scripts/test_settings_migration.py
+@@ -1,4 +1,5 @@
+ """Settings transfer must survive home changes without exporting account state."""
++from contextlib import contextmanager
+ import errno
+ from functools import cache
+ import io
+@@ -326,7 +327,8 @@ class SettingsMigrationTests(unittest.TestCase):
+         self.assertEqual((backup / 'manifest.json').read_bytes(), (
+             json.dumps({str(saved[0]): str(target_profile)}, indent=2) + '\n'
+         ).encode())
+-        self.assertFalse((backup / '.manifest.json.next').exists())
++        self.assertFalse(list(backup.glob('.settings-*')))
++        self.assertEqual((backup / 'manifest.json').stat().st_mode & 0o777, 0o600)
+         result = self.run_script('restore', home=self.target)
+         self.assertEqual(result.returncode, 0, result.stderr)
+         self.assertIn('Restored 0', result.stdout)
+@@ -362,17 +364,21 @@ class SettingsMigrationTests(unittest.TestCase):
+         changed = b'model = "changed"\n'
+         added = b'model = "fixture"\n'
+ 
+-        write_text = Path.write_text
++        stage = apply_settings.__globals__['staged_settings_file']
+ 
+-        def fail_backup_manifest(path, *_args, **_kwargs):
+-            self.assertIn('Proteus-settings-backups', path.parts)
+-            self.assertEqual(existing.read_bytes(), changed)
+-            self.assertEqual(created.read_bytes(), added)
+-            write_text(path, '{"partial":')
+-            raise OSError('synthetic backup manifest write failure')
++        @contextmanager
++        def fail_backup_manifest(path, publish):
++            with stage(path, publish) as draft:
++                if path.name == 'manifest.json':
++                    self.assertIn('Proteus-settings-backups', path.parts)
++                    self.assertEqual(existing.read_bytes(), changed)
++                    self.assertEqual(created.read_bytes(), added)
++                    draft.write(b'{"partial":')
++                    raise OSError('synthetic backup manifest write failure')
++                yield draft
+ 
+         state = self.root / 'state'
+-        with patch.object(Path, 'write_text', fail_backup_manifest):
++        with patch.dict(apply_settings.__globals__, staged_settings_file=fail_backup_manifest):
+             with self.assertRaisesRegex(OSError, 'synthetic backup manifest write failure'):
+                 apply_settings(state, {existing: changed, created: added}, False)
+         self.assertEqual(existing.read_bytes(), previous)
+@@ -415,6 +421,35 @@ class SettingsMigrationTests(unittest.TestCase):
+                          {'0': previous[first], '2': previous[last]})
+         self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in previous))
+ 
++    def test_failed_rollback_preserves_cause_and_restores_earlier_files(self):
++        apply_settings = migration_helpers()['apply_settings']
++        state = self.root / 'state'
++        first, created, last = (self.root / f'{name}.toml' for name in ('first', 'new', 'last'))
++        first.write_bytes(b'old first')
++        last.write_bytes(b'old last')
++        real_replace = os.replace
++        original = OSError('interrupted after rename')
++
++        def replace(source, target):
++            if target == last:
++                if Path(source).is_relative_to(state):
++                    raise OSError('cannot recover last')
++                real_replace(source, target)
++                raise original
++            return real_replace(source, target)
++
++        with patch.object(os, 'replace', replace), self.assertRaises(OSError) as caught:
++            apply_settings(state, dict.fromkeys((first, created, last), b'updated'), False)
++        self.assertIs(caught.exception, original)
++        self.assertEqual(first.read_bytes(), b'old first')
++        self.assertFalse(created.exists())
++        saved, = (state / 'Proteus-settings-backups').glob('*/*')
++        self.assertEqual(saved.read_bytes(), b'old last')
++        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
++        notes = '\n'.join(getattr(original, '__notes__', ()))
++        for text in (str(last), str(saved), 'cannot recover last'):
++            self.assertIn(text, notes)
++
+     def test_export_and_restore_agree_on_transformed_member_and_manifest_limits(self):
+         helpers = migration_helpers()
+         export, read = helpers['export_archive'], helpers['read_archive']
