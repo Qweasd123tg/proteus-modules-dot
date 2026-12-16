@@ -1,0 +1,192 @@
+diff --git a/packages/cli-rs/crates/store/src/core.rs b/packages/cli-rs/crates/store/src/core.rs
+index dbfe866f18e3..e587c760ee67 100644
+--- a/packages/cli-rs/crates/store/src/core.rs
++++ b/packages/cli-rs/crates/store/src/core.rs
+@@ -7,7 +7,7 @@
+ 
+ use crate::location::{Catalog, Loaded, Location};
+ use crate::messages::{HeadPages, Older, Page, StreamPart, WindowRead};
+-use crate::reads::{LocationKey, ReadKey};
++use crate::reads::{LocationKey, ReadKey, SessionRead};
+ use crate::sessions::{Outcome, SessionKey};
+ use crate::state::{Error, State};
+ 
+@@ -398,11 +398,9 @@
+                 // Every connection after the first is a reconnect, also one the status watch
+                 // coalesced (`resync`, a queue-full drop): what the old stream left cached is
+                 // stale, and every view must look again.
+-                if self.connected {
+-                    for session in self.sessions.iter_mut() {
+-                        session.seal_anchor();
+-                    }
+-                    self.invalidate_all();
++                let reconnect = self.connected;
++                if reconnect {
++                    self.invalidate_non_session_reads();
+                 } else {
+                     // The first stream opens after the route reads, and the server does not replay what it sent
+                     // before the subscription: a catalog read in that window can have missed the update that
+@@ -416,7 +414,19 @@
+                 let token = self.token();
+                 self.active_updates = Some((token, Default::default()));
+                 effects.extend([Effect::Active(token), Effect::Rehydrate]);
+-                self.job_roots(effects);
++                for session in self.sessions.iter_mut() {
++                    if reconnect {
++                        session.seal_anchor();
++                        session.reads.invalidate();
++                    }
++                    if session.job_tree.is_some() {
++                        // Even the first connection refreshes a tree that a view already read.
++                        if !reconnect {
++                            session.reads[SessionRead::Jobs].invalidate();
++                        }
++                        effects.push(Effect::Jobs(session.id.clone()));
++                    }
++                }
+             }
+             V2Event::SessionCreated(event) => self.on_session_created(&event.data, effects),
+             V2Event::SessionDeleted(event) => self.mark_deleted(&event.data.session_id),
+@@ -533,3 +543,108 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::reads::{Phase, Read, ReadState, SessionRead};
++    use crate::sessions::Anchor;
++
++    /// A first connection refreshes known job trees and unheard reads only. A reconnect additionally seals the
++    /// transcript anchors and invalidates all reads, without skipping or reordering the known job trees.
++    #[test]
++    fn connection_refreshes_each_sessions_state_in_the_existing_effect_order() {
++        let mut state = State::default();
++        let [first, middle, last] = ["ses_z", "ses_m", "ses_a"].map(SessionID::from);
++        for (id, anchor, has_jobs) in
++            [(&first, Anchor::Live, true), (&middle, Anchor::Prefix(1), false), (&last, Anchor::None, true)]
++        {
++            for n in 0..3 {
++                let row = serde_json::from_value(serde_json::json!({
++                    "id": format!("msg_{n}"), "type": "user", "text": "", "time": { "created": 1 }
++                }))
++                .unwrap();
++                state.insert_message(id, row);
++            }
++            let record = state.sessions.get_mut(id).unwrap();
++            record.anchored = anchor;
++            if has_jobs {
++                record.job_tree = Some(Default::default());
++            }
++            record.reads[SessionRead::Info] = ReadState::Done;
++            record.reads[SessionRead::Family] = ReadState::Loading { token: 4, phase: Phase::Queued };
++            record.reads[SessionRead::Pending] = ReadState::Loading { token: 5, phase: Phase::Running };
++            record.reads[SessionRead::Messages] = ReadState::Loading { token: 6, phase: Phase::Stale };
++            record.reads[SessionRead::Jobs] = ReadState::Done;
++        }
++        state.reads.insert(ReadKey::Projects, ReadState::Done);
++        let location = Location::new("/synthetic");
++        let catalog = state.read_key(Read::Catalog(Catalog::Agent, &location));
++        state.reads.insert(catalog, ReadState::Done);
++        let connected: V2Event = serde_json::from_value(serde_json::json!({
++            "id": "evt_connected", "created": 1, "type": "server.connected", "data": {}
++        }))
++        .unwrap();
++
++        let sentinel = SessionID::from("ses_waiting");
++        let mut effects = vec![Effect::Session(sentinel.clone())];
++        state.apply(&connected, &mut effects);
++        assert!(matches!(
++            effects.as_slice(),
++            [Effect::Session(before), Effect::Active(1), Effect::Rehydrate, Effect::Jobs(a), Effect::Jobs(b)]
++                if before == &sentinel && a == &first && b == &last
++        ));
++        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Done)));
++        assert!(matches!(state.reads.get(&catalog), Some(ReadState::Idle)));
++        for (id, expected_anchor, has_jobs) in
++            [(&first, Anchor::Live, true), (&middle, Anchor::Prefix(1), false), (&last, Anchor::None, true)]
++        {
++            let record = state.sessions.get_mut(id).unwrap();
++            assert_eq!(record.anchored, expected_anchor);
++            assert!(matches!(record.reads[SessionRead::Info], ReadState::Done));
++            assert!(matches!(
++                record.reads[SessionRead::Pending],
++                ReadState::Loading { token: 5, phase: Phase::Running }
++            ));
++            assert_eq!(matches!(record.reads[SessionRead::Jobs], ReadState::Idle), has_jobs);
++            record.reads[SessionRead::Jobs] = ReadState::Done;
++        }
++
++        effects.clear();
++        state.apply(&connected, &mut effects);
++        assert!(matches!(
++            effects.as_slice(),
++            [Effect::Active(2), Effect::Rehydrate, Effect::Jobs(a), Effect::Jobs(b)] if a == &first && b == &last
++        ));
++        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Idle)));
++        for (id, expected_anchor) in [(&first, Anchor::Prefix(3)), (&middle, Anchor::Prefix(1)), (&last, Anchor::None)]
++        {
++            let record = state.sessions.get(id).unwrap();
++            assert_eq!(record.anchored, expected_anchor);
++            assert!(matches!(record.reads[SessionRead::Info], ReadState::Idle));
++            assert!(matches!(record.reads[SessionRead::Family], ReadState::Loading { token: 4, phase: Phase::Queued }));
++            assert!(matches!(record.reads[SessionRead::Pending], ReadState::Loading { token: 5, phase: Phase::Stale }));
++            assert!(matches!(
++                record.reads[SessionRead::Messages],
++                ReadState::Loading { token: 6, phase: Phase::Stale }
++            ));
++            assert!(matches!(record.reads[SessionRead::Jobs], ReadState::Idle));
++        }
++    }
++
++    #[test]
++    fn disconnect_invalidation_does_not_seal_an_anchor_before_reconnect() {
++        let mut state = State::default();
++        let session = SessionID::from("ses_test");
++        let record = state.sessions.get_or_insert(&session);
++        record.anchored = Anchor::Live;
++        record.reads[SessionRead::Messages] = ReadState::Done;
++        state.reads.insert(ReadKey::Projects, ReadState::Done);
++
++        state.invalidate_all();
++        let record = state.sessions.get(&session).unwrap();
++        assert_eq!(record.anchored, Anchor::Live);
++        assert!(matches!(record.reads[SessionRead::Messages], ReadState::Idle));
++        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Idle)));
++    }
++}
+diff --git a/packages/cli-rs/crates/store/src/jobs.rs b/packages/cli-rs/crates/store/src/jobs.rs
+index e5fbe6dcd411..8c03bb13b0d3 100644
+--- a/packages/cli-rs/crates/store/src/jobs.rs
++++ b/packages/cli-rs/crates/store/src/jobs.rs
+@@ -113,14 +113,6 @@
+         self.touch(job.session_id(), Touched::JOBS);
+         if let JobInfo::Subagent(job) = job {
+             self.touch(&job.child_session_id, Touched::JOBS);
+-        }
+-    }
+-
+-    /// Reads the synced trees again, after `server.connected`.
+-    pub(crate) fn job_roots(&mut self, effects: &mut Vec<Effect>) {
+-        for session in self.sessions.iter_mut().filter(|session| session.job_tree.is_some()) {
+-            session.reads[SessionRead::Jobs].invalidate();
+-            effects.push(Effect::Jobs(session.id.clone()));
+         }
+     }
+ 
+diff --git a/packages/cli-rs/crates/store/src/reads.rs b/packages/cli-rs/crates/store/src/reads.rs
+index 862775a4d073..932238a0db63 100644
+--- a/packages/cli-rs/crates/store/src/reads.rs
++++ b/packages/cli-rs/crates/store/src/reads.rs
+@@ -259,6 +259,10 @@
+     /// Invalidates every read, as after a disconnect.
+     pub(crate) fn invalidate_all(&mut self) {
+         self.sessions.iter_mut().for_each(|session| session.reads.invalidate());
++        self.invalidate_non_session_reads();
++    }
++
++    pub(crate) fn invalidate_non_session_reads(&mut self) {
+         self.reads.values_mut().for_each(ReadState::invalidate);
+     }
+ 
