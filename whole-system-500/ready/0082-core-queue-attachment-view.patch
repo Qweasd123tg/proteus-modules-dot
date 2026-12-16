@@ -1,0 +1,249 @@
+--- a/crates/proteus-core/src/core/runtime/steering.rs
++++ b/crates/proteus-core/src/core/runtime/steering.rs
+@@ -103,6 +103,8 @@
+     message: CanonicalMessage,
+     // Queue and watch share the text. Keep a String so delivery can reclaim it.
+     text: Arc<String>,
++    // Editing a queued message changes only text parts, not attachments.
++    image_count: usize,
+     origin: TurnId,
+ }
+ 
+@@ -209,6 +211,7 @@
+         let message_id = message.id;
+         state.queued_bytes += text.len();
+         state.queued.push_back(QueuedUserMessage {
++            image_count: message.image_refs().count(),
+             message,
+             text: Arc::new(text.clone()),
+             origin: active_turn_id,
+--- a/crates/proteus-core/src/core/runtime/steering/snapshot.rs
++++ b/crates/proteus-core/src/core/runtime/steering/snapshot.rs
+@@ -6,15 +6,15 @@
+ 
+ use super::{QueuedUserMessage, SessionSteering, SteeringQueueState};
+ use crate::domain::MessageId;
+-use crate::model_standard::ContentPart;
+ 
+ type SnapshotRow = (MessageId, Arc<String>, usize);
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub(crate) struct QueuedMessagesSnapshot {
+     pub(crate) revision: u64,
+-    pub(crate) messages: Vec<SnapshotRow>,
+-    pub(crate) retained: Vec<SnapshotRow>,
++    // One ordered snapshot: live queue first, then retained drafts.
++    pub(crate) queued: usize,
++    pub(crate) rows: Vec<SnapshotRow>,
+ }
+ 
+ impl SessionSteering {
+@@ -23,26 +23,29 @@
+     }
+ 
+     pub(super) fn publish_queue_snapshot(&self, state: &SteeringQueueState) {
+-        let messages: Vec<_> = state.queued.iter().map(snapshot_row).collect();
+-        let retained: Vec<_> = state.retained.iter().map(snapshot_row).collect();
++        let queued = state.queued.len();
++        let rows = state
++            .queued
++            .iter()
++            .chain(&state.retained)
++            .map(snapshot_row)
++            .collect();
+         self.snapshots.send_if_modified(|snapshot| {
+-            if snapshot.messages == messages && snapshot.retained == retained {
++            if snapshot.queued == queued && snapshot.rows == rows {
+                 return false;
+             }
+             snapshot.revision = snapshot.revision.checked_add(1).expect("queue revision");
+-            snapshot.messages = messages;
+-            snapshot.retained = retained;
++            snapshot.queued = queued;
++            snapshot.rows = rows;
+             true
+         });
+     }
+ }
+ 
+ fn snapshot_row(queued: &QueuedUserMessage) -> SnapshotRow {
+-    let image_count = queued
+-        .message
+-        .parts
+-        .iter()
+-        .filter(|part| matches!(part.payload, ContentPart::Image { .. }))
+-        .count();
+-    (queued.message.id, Arc::clone(&queued.text), image_count)
++    (
++        queued.message.id,
++        Arc::clone(&queued.text),
++        queued.image_count,
++    )
+ }
+--- a/crates/proteus-core/src/core/runtime/steering/command_tests.rs
++++ b/crates/proteus-core/src/core/runtime/steering/command_tests.rs
+@@ -53,9 +53,9 @@
+         .unwrap();
+     {
+         let current = snapshots.borrow();
+-        assert_eq!(prior.messages[0].1.len(), MAX_MESSAGE_BYTES);
+-        assert_eq!(current.messages[0].1.as_str(), "short");
+-        assert!(Arc::ptr_eq(&prior.messages[1].1, &current.messages[1].1));
++        assert_eq!(prior.rows[0].1.len(), MAX_MESSAGE_BYTES);
++        assert_eq!(current.rows[0].1.as_str(), "short");
++        assert!(Arc::ptr_eq(&prior.rows[1].1, &current.rows[1].1));
+     }
+     queue
+         .update_pending(third.message_id, Some("longer"))
+@@ -70,7 +70,7 @@
+     );
+     assert_eq!(snapshots.borrow().revision, 6);
+     assert_eq!(
+-        snapshots.borrow().messages,
++        snapshots.borrow().rows,
+         vec![
+             (first.message_id, Arc::new("short".into()), 0),
+             (third.message_id, Arc::new("longer".into()), 1)
+@@ -89,7 +89,7 @@
+     assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
+     assert_eq!(snapshots.borrow().revision, 7);
+     assert_eq!(
+-        snapshots.borrow().messages,
++        snapshots.borrow().rows,
+         vec![(third.message_id, Arc::new("longer".into()), 1)]
+     );
+     assert!(queue.update_pending(first.message_id, None).is_err());
+@@ -111,7 +111,7 @@
+     queue.reserve("canceled".into()).await.unwrap();
+     // Watch retains the current value even when nobody was subscribed.
+     let snapshots = queue.subscribe_queue();
+-    assert_eq!(snapshots.borrow().messages.len(), 2);
++    assert_eq!(snapshots.borrow().queued, 2);
+     let revision = snapshots.borrow().revision;
+     let RootTurnSettlement::FollowUp(next) = queue
+         .settle_and_take_followup(initial.turn_id)
+@@ -128,16 +128,16 @@
+         queue.state.lock().unwrap().queued_bytes,
+         "follow-up".len() + "canceled".len()
+     );
+-    assert_eq!(snapshots.borrow().messages.len(), 1);
++    assert_eq!(snapshots.borrow().queued, 1);
+     assert!(snapshots.borrow().revision > revision);
+     let revision = snapshots.borrow().revision;
+     drop(queue.run_guard());
+-    assert!(snapshots.borrow().messages.is_empty());
++    assert_eq!(snapshots.borrow().queued, 0);
+     assert!(snapshots.borrow().revision > revision);
+     assert_eq!(
+         snapshots
+             .borrow()
+-            .retained
++            .rows
+             .iter()
+             .map(|(_, text, _)| text.as_str())
+             .collect::<Vec<_>>(),
+@@ -168,8 +168,9 @@
+         .unwrap();
+     let snapshots = queue.subscribe_queue();
+     drop(queue.run_guard());
+-    assert_eq!(snapshots.borrow().retained[0].0, id);
+-    assert_eq!(snapshots.borrow().retained[0].2, 1);
++    assert_eq!(snapshots.borrow().queued, 0);
++    assert_eq!(snapshots.borrow().rows[0].0, id);
++    assert_eq!(snapshots.borrow().rows[0].2, 1);
+     assert_eq!(queue.queued_count.load(Ordering::Acquire), 0);
+ 
+     let UserMessageReservation::Start(unrelated) = queue.reserve("new input".into()).await.unwrap()
+@@ -188,7 +189,8 @@
+             .is_err()
+     );
+     drop(queue.run_guard());
+-    assert_eq!(snapshots.borrow().retained[0].0, id);
++    assert_eq!(snapshots.borrow().queued, 0);
++    assert_eq!(snapshots.borrow().rows[0].0, id);
+ 
+     let resend = || {
+         let options = crate::domain::RunOptions {
+@@ -205,13 +207,14 @@
+         assert_eq!(resend.delivery, Some(SteeringDeliveryKind::FollowUp));
+         assert_eq!(resend.intent.as_deref(), Some("review"));
+         assert_eq!(resend.message.image_refs().collect::<Vec<_>>(), [&image]);
+-        assert!(snapshots.borrow().retained.is_empty());
++        assert!(snapshots.borrow().rows.is_empty());
+     };
+     resend();
+     drop(queue.run_guard());
+-    assert_eq!(snapshots.borrow().retained[0].0, id);
++    assert_eq!(snapshots.borrow().queued, 0);
++    assert_eq!(snapshots.borrow().rows[0].0, id);
+     resend();
+     queue.confirm_admitted(id);
+     drop(queue.run_guard());
+-    assert!(snapshots.borrow().retained.is_empty());
++    assert!(snapshots.borrow().rows.is_empty());
+ }
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -201,15 +201,7 @@
+         {
+             let _ = self.events.send(AppServerEvent::UserMessageSubmitted {
+                 text: reserved.text.clone(),
+-                images: reserved
+-                    .message
+-                    .parts
+-                    .iter()
+-                    .filter_map(|p| match &p.payload {
+-                        crate::model_standard::ContentPart::Image { image } => Some(image.clone()),
+-                        _ => None,
+-                    })
+-                    .collect(),
++                images: reserved.message.image_refs().cloned().collect(),
+             });
+         }
+     }
+--- a/crates/proteus-core/src/app_server/events.rs
++++ b/crates/proteus-core/src/app_server/events.rs
+@@ -433,15 +433,14 @@
+         }
+         pending.queue_revision = queue.revision;
+         let queued = queue
+-            .messages
++            .rows
+             .iter()
+-            .map(|row| (row, false))
+-            .chain(queue.retained.iter().map(|row| (row, true)))
+-            .map(|((id, text, image_count), retained)| AppQueuedUserMessage {
++            .enumerate()
++            .map(|(index, (id, text, image_count))| AppQueuedUserMessage {
+                 message_id: *id,
+                 text: text.as_str().to_owned(),
+                 image_count: *image_count,
+-                retained,
++                retained: index >= queue.queued,
+             })
+             .collect();
+         Some(queued)
+--- a/crates/proteus-core/src/app_server/events/tests.rs
++++ b/crates/proteus-core/src/app_server/events/tests.rs
+@@ -8,8 +8,8 @@
+     let id = crate::domain::new_message_id();
+     queue.send_replace(QueuedMessagesSnapshot {
+         revision: 1,
+-        messages: vec![(id, Arc::new("queued".into()), 2)],
+-        retained: vec![],
++        queued: 1,
++        rows: vec![(id, Arc::new("queued".into()), 2)],
+     });
+ 
+     // No yield yet: the late subscription must synchronize the queue itself.
+@@ -32,8 +32,8 @@
+ 
+     queue.send_replace(QueuedMessagesSnapshot {
+         revision: 2,
+-        messages: Vec::new(),
+-        retained: vec![(id, Arc::new("queued".into()), 2)],
++        queued: 0,
++        rows: vec![(id, Arc::new("queued".into()), 2)],
+     });
+     // No snapshot read: the background task must still publish the new state.
+     tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())
