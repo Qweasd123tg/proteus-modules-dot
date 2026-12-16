@@ -1,0 +1,481 @@
+diff --git a/crates/client-common/src/stream_revision.rs b/crates/client-common/src/stream_revision.rs
+--- a/crates/client-common/src/stream_revision.rs
++++ b/crates/client-common/src/stream_revision.rs
+@@ -4,7 +4,7 @@
+ #[derive(Debug)]
+ pub(super) struct StreamRevision<S> {
+     pub(super) session: S,
+-    stream: String,
++    pub(super) stream: String,
+     seq: u64,
+ }
+ 
+diff --git a/crates/client-common/src/sync.rs b/crates/client-common/src/sync.rs
+--- a/crates/client-common/src/sync.rs
++++ b/crates/client-common/src/sync.rs
+@@ -4,36 +4,78 @@
+ use super::stream_revision::StreamRevision;
+ 
+ #[derive(Debug, Default)]
++enum Phase {
++    #[default]
++    Opening,
++    Live,
++    Lagged,
++}
++
++/// How an accepted snapshot relates to the last admitted one, even across a reconnect.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct PreviousSnapshot {
++    pub same_session: bool,
++    pub same_stream: bool,
++}
++
++#[derive(Debug, Default)]
+ pub struct SessionCursor {
+     revision: Option<StreamRevision<SessionId>>,
+-    awaiting_snapshot: bool,
++    phase: Phase,
+ }
+ 
+ impl SessionCursor {
+     pub fn begin_connection(&mut self) {
+-        self.revision = None;
+-        self.awaiting_snapshot = true;
++        self.phase = Phase::Opening;
++    }
++
++    /// The last admitted durable identity, also while waiting for a new baseline.
++    pub fn session_id(&self) -> Option<SessionId> {
++        self.revision.as_ref().map(|revision| revision.session)
+     }
+ 
+     /// A connection or lag must establish a complete baseline before deltas.
+     /// Pending has its own revision; activity may address background sessions.
+     pub fn accept(&mut self, event: &AppServerEvent) -> bool {
+-        match event {
++        self.accept_with_previous(event).is_some()
++    }
++
++    /// Also returns the prior relation for an accepted snapshot.
++    /// Other admitted events do not carry a prior snapshot relation.
++    pub fn accept_with_previous(&mut self, event: &AppServerEvent) -> Option<PreviousSnapshot> {
++        let accepted = match event {
+             AppServerEvent::SessionSnapshot { snapshot } => {
++                let previous =
++                    self.revision
++                        .as_ref()
++                        .map_or(PreviousSnapshot::default(), |revision| {
++                            let same_session = revision.session == snapshot.session_id;
++                            PreviousSnapshot {
++                                same_session,
++                                same_stream: same_session && revision.stream == snapshot.stream_id,
++                            }
++                        });
++                if matches!(self.phase, Phase::Opening) {
++                    // An explicit connection may establish a different incarnation.
++                    self.revision = None;
++                }
+                 if !StreamRevision::accept(
+                     &mut self.revision,
+                     &snapshot.session_id,
+                     &snapshot.stream_id,
+                     snapshot.seq,
+-                    self.awaiting_snapshot,
++                    matches!(self.phase, Phase::Lagged),
+                 ) {
+-                    return false;
++                    return None;
+                 }
+-                self.awaiting_snapshot = false;
+-                true
++                self.phase = Phase::Live;
++                return Some(previous);
+             }
+             AppServerEvent::EventStreamLagged { .. } => {
+-                self.awaiting_snapshot = true;
++                // Lag before the first baseline must not pin the previous connection.
++                if matches!(self.phase, Phase::Live) {
++                    self.phase = Phase::Lagged;
++                }
+                 true
+             }
+             AppServerEvent::PendingRequestsUpdated { .. }
+@@ -42,14 +84,11 @@
+             | AppServerEvent::Error { .. }
+             | AppServerEvent::Shutdown => true,
+             AppServerEvent::Runtime { envelope } => {
+-                !self.awaiting_snapshot
+-                    && self
+-                        .revision
+-                        .as_ref()
+-                        .is_some_and(|revision| revision.session == envelope.session_id)
++                matches!(self.phase, Phase::Live) && self.session_id() == Some(envelope.session_id)
+             }
+-            _ => !self.awaiting_snapshot && self.revision.is_some(),
+-        }
++            _ => matches!(self.phase, Phase::Live),
++        };
++        accepted.then_some(PreviousSnapshot::default())
+     }
+ }
+ 
+diff --git a/src/ui/chat/feedback_routing_tests.rs b/src/ui/chat/feedback_routing_tests.rs
+--- a/src/ui/chat/feedback_routing_tests.rs
++++ b/src/ui/chat/feedback_routing_tests.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ use proteus_contracts::app_protocol::{
+-    AppRun, AppRunStatus, AppTranscriptMessage, AppTranscriptTool,
++    AppRun, AppRunStatus, AppServerEvent, AppTranscriptMessage, AppTranscriptTool,
+ };
+ use proteus_contracts::domain::{EventContext, ModelRef, ToolResult};
+ use uuid::Uuid;
+@@ -90,8 +90,8 @@
+         }),
+         last: None,
+     };
+-    session.apply_snapshot(
+-        AppSessionSnapshot {
++    let event = AppServerEvent::SessionSnapshot {
++        snapshot: Box::new(AppSessionSnapshot {
+             session_id: Uuid::from_u128(1),
+             stream_id: "synthetic".into(),
+             seq: 1,
+@@ -120,9 +120,16 @@
+                     metadata: serde_json::Value::Null,
+                 }),
+             }],
+-        },
+-        &mut History::default(),
+-    );
++        }),
++    };
++    let previous = session
++        .cursor
++        .accept_with_previous(&event)
++        .expect("accepted baseline");
++    let AppServerEvent::SessionSnapshot { snapshot } = event else {
++        unreachable!()
++    };
++    session.apply_snapshot(*snapshot, previous, &mut History::default());
+     assert!(
+         !session.thinking(),
+         "approved tool is executing after reconnect"
+diff --git a/src/ui/chat/history/height_key.rs b/src/ui/chat/history/height_key.rs
+--- a/src/ui/chat/history/height_key.rs
++++ b/src/ui/chat/history/height_key.rs
+@@ -71,7 +71,7 @@
+ mod tests {
+     use super::*;
+     use crate::ui::chat::history::History;
+-    use proteus_contracts::app_protocol::AppSessionSnapshot;
++    use proteus_contracts::app_protocol::{AppServerEvent, AppSessionSnapshot};
+     use uuid::Uuid;
+ 
+     #[test]
+@@ -96,9 +96,26 @@
+             history: Some(cursor.clone()),
+             execution: Default::default(),
+         };
++        let deliver = |session: &mut Session, history: &mut History, snapshot| {
++            let event = AppServerEvent::SessionSnapshot {
++                snapshot: Box::new(snapshot),
++            };
++            let previous = session
++                .cursor
++                .accept_with_previous(&event)
++                .expect("accepted baseline");
++            let AppServerEvent::SessionSnapshot { snapshot } = event else {
++                unreachable!()
++            };
++            session.apply_snapshot(*snapshot, previous, history);
++        };
+         let id = Uuid::from_u128(1);
+         // Actual Core idle restore: the progress projector has no root yet.
+-        session.apply_snapshot(snapshot(id, "first-process", None), &mut history);
++        deliver(
++            &mut session,
++            &mut history,
++            snapshot(id, "first-process", None),
++        );
+         for before in [0, 1, 2] {
+             let cursor = AppTranscriptCursor {
+                 before,
+@@ -111,30 +128,43 @@
+         }
+         let saved = key(&session, history.cursor.as_ref().unwrap())
+             .expect("idle restored chat must connect its persisted geometry");
+-        session.apply_snapshot(snapshot(id, "second-process", None), &mut history);
+-        assert_eq!(
+-            key(&session, history.cursor.as_ref().unwrap()),
+-            Some(saved.clone())
+-        );
+-        session.apply_snapshot(
+-            snapshot(id, "second-process", Some(Uuid::from_u128(10))),
++        session.cursor.begin_connection();
++        deliver(
++            &mut session,
+             &mut history,
++            snapshot(id, "second-process", None),
+         );
+         assert_eq!(
+             key(&session, history.cursor.as_ref().unwrap()),
+             Some(saved.clone())
+         );
+-        session.apply_snapshot(
+-            snapshot(id, "third-process", Some(Uuid::from_u128(20))),
++        deliver(
++            &mut session,
+             &mut history,
++            AppSessionSnapshot {
++                seq: 1,
++                ..snapshot(id, "second-process", Some(Uuid::from_u128(10)))
++            },
+         );
+         assert_eq!(
+             key(&session, history.cursor.as_ref().unwrap()),
+             Some(saved.clone())
+         );
+-        session.apply_snapshot(
++        session.cursor.begin_connection();
++        deliver(
++            &mut session,
++            &mut history,
++            snapshot(id, "third-process", Some(Uuid::from_u128(20))),
++        );
++        assert_eq!(
++            key(&session, history.cursor.as_ref().unwrap()),
++            Some(saved.clone())
++        );
++        session.cursor.begin_connection();
++        deliver(
++            &mut session,
++            &mut history,
+             snapshot(Uuid::from_u128(2), "third-process", None),
+-            &mut history,
+         );
+         assert_ne!(
+             key(&session, history.cursor.as_ref().unwrap())
+diff --git a/src/ui/chat/mobile/projection.rs b/src/ui/chat/mobile/projection.rs
+--- a/src/ui/chat/mobile/projection.rs
++++ b/src/ui/chat/mobile/projection.rs
+@@ -99,12 +99,12 @@
+             BatchItem::Barrier(PumpItem::Event(event)) => *event,
+         };
+         let session = &mut self.session;
+-        if !session.cursor.accept(&event) {
++        let Some(previous) = session.cursor.accept_with_previous(&event) else {
+             return Ok(false);
+-        }
++        };
+         match event {
+             AppServerEvent::SessionSnapshot { snapshot } => {
+-                self.history_has_earlier = session.apply_tail_snapshot(*snapshot);
++                self.history_has_earlier = session.apply_tail_snapshot(*snapshot, previous);
+                 self.baseline = true;
+             }
+             AppServerEvent::EventStreamLagged { .. } => {
+diff --git a/src/ui/chat/pump.rs b/src/ui/chat/pump.rs
+--- a/src/ui/chat/pump.rs
++++ b/src/ui/chat/pump.rs
+@@ -165,9 +165,9 @@
+             return false;
+         }
+         let session = &mut self.session;
+-        if !session.cursor.accept(&event) {
++        let Some(previous) = session.cursor.accept_with_previous(&event) else {
+             return false;
+-        }
++        };
+         let state_changed = match &event {
+             AppServerEvent::Runtime { envelope } => {
+                 matches!(envelope.event, RuntimeEvent::TokenUsageUpdated { .. })
+@@ -193,14 +193,12 @@
+                 {
+                     cx.emit(ChatEvent::DraftSubmitted);
+                 }
+-                let settled = session.snapshot_settled_run(&snapshot);
++                let settled = session.snapshot_settled_run(&snapshot, previous);
+                 let error = settled.and_then(settled_error);
+                 let settled = settled.is_some();
+                 let cancelled = self.history.request_pending();
+                 let scroller = self.scroller.read(cx);
+-                let trim = if scroller.reading_paused()
+-                    && session.durable_id() == Some(snapshot.session_id)
+-                {
++                let trim = if scroller.reading_paused() && previous.same_session {
+                     self.history.retain_evicted_reader(
+                         &session.transcript,
+                         snapshot.history.as_ref(),
+@@ -209,7 +207,8 @@
+                 } else {
+                     None
+                 };
+-                let (change, mut display) = session.apply_snapshot(*snapshot, &mut self.history);
++                let (change, mut display) =
++                    session.apply_snapshot(*snapshot, previous, &mut self.history);
+                 if let Some(trim) = trim {
+                     display.insert(0, trim);
+                 }
+diff --git a/src/ui/chat/session.rs b/src/ui/chat/session.rs
+--- a/src/ui/chat/session.rs
++++ b/src/ui/chat/session.rs
+@@ -2,7 +2,7 @@
+ 
+ use gpui_kit::SharedString;
+ use proteus_client_common::pending::PendingCursor;
+-use proteus_client_common::sync::SessionCursor;
++use proteus_client_common::sync::{PreviousSnapshot, SessionCursor};
+ use proteus_contracts::app_protocol::config::ConfigSummary;
+ use proteus_contracts::app_protocol::{
+     AppExecutionState, AppPendingRequests, AppRun, AppRunStatus, AppServerEvent,
+@@ -34,7 +34,6 @@
+     pub context: Option<ContextUsage>,
+     pub(super) generation: super::generation_metrics::Meter,
+     pub(super) root_thread: Option<ThreadId>,
+-    snapshot_identity: Option<(SessionId, String)>,
+     pub(super) feedback: super::feedback::Feedback,
+ }
+ 
+@@ -66,7 +65,7 @@
+ 
+     /// Durable session identity, independent of stream/reconnect generations.
+     pub(super) fn durable_id(&self) -> Option<SessionId> {
+-        self.snapshot_identity.as_ref().map(|(id, _)| *id)
++        self.cursor.session_id()
+     }
+ 
+     pub(super) fn new(dir: PathBuf) -> Self {
+@@ -86,7 +85,6 @@
+             context: None,
+             generation: Default::default(),
+             root_thread: None,
+-            snapshot_identity: None,
+             feedback: super::feedback::Feedback::default(),
+         }
+     }
+@@ -172,9 +170,9 @@
+     pub(super) fn snapshot_settled_run<'a>(
+         &self,
+         snapshot: &'a AppSessionSnapshot,
++        previous: PreviousSnapshot,
+     ) -> Option<&'a AppRun> {
+-        let (session_id, stream_id) = self.snapshot_identity.as_ref()?;
+-        if *session_id != snapshot.session_id || stream_id != &snapshot.stream_id {
++        if !previous.same_stream {
+             return None;
+         }
+         self.settled_run(&snapshot.execution)
+@@ -198,16 +196,21 @@
+     pub(super) fn apply_snapshot(
+         &mut self,
+         snapshot: AppSessionSnapshot,
++        previous: PreviousSnapshot,
+         history: &mut History,
+     ) -> (Change, Vec<Change>) {
+-        let (messages, cursor) = self.restore_snapshot(snapshot);
++        let (messages, cursor) = self.restore_snapshot(snapshot, previous);
+         history.apply(&mut self.transcript, messages, cursor)
+     }
+ 
+     /// A phone receives replacement states and never operates the native page window.
+     /// Keep only whether the restored tail has an earlier prefix.
+-    pub(super) fn apply_tail_snapshot(&mut self, snapshot: AppSessionSnapshot) -> bool {
+-        let (messages, cursor) = self.restore_snapshot(snapshot);
++    pub(super) fn apply_tail_snapshot(
++        &mut self,
++        snapshot: AppSessionSnapshot,
++        previous: PreviousSnapshot,
++    ) -> bool {
++        let (messages, cursor) = self.restore_snapshot(snapshot, previous);
+         self.transcript.replace_snapshot(messages);
+         cursor.is_some_and(|cursor| cursor.before > 0)
+     }
+@@ -215,6 +218,7 @@
+     fn restore_snapshot(
+         &mut self,
+         snapshot: AppSessionSnapshot,
++        previous: PreviousSnapshot,
+     ) -> (Vec<AppTranscriptMessage>, Option<AppTranscriptCursor>) {
+         self.feedback.snapshot(
+             &snapshot.execution,
+@@ -233,18 +237,14 @@
+                     .any(|entry| entry.message_id == Some(id))
+             },
+         );
+-        if self.durable_id() != Some(snapshot.session_id) {
++        if !previous.same_session {
+             self.generation.reset_session();
+         } else if self.root_thread != snapshot.root_thread_id
+             || snapshot.execution.active.is_none()
+-            || self
+-                .snapshot_identity
+-                .as_ref()
+-                .is_some_and(|(_, stream)| *stream != snapshot.stream_id)
++            || !previous.same_stream
+         {
+             self.generation.finish();
+         }
+-        self.snapshot_identity = Some((snapshot.session_id, snapshot.stream_id));
+         self.execution = snapshot.execution;
+         self.root_thread = snapshot.root_thread_id;
+         self.transcript.set_root_thread(snapshot.root_thread_id);
+diff --git a/src/ui/chat/snapshot_tests.rs b/src/ui/chat/snapshot_tests.rs
+--- a/src/ui/chat/snapshot_tests.rs
++++ b/src/ui/chat/snapshot_tests.rs
+@@ -45,13 +45,11 @@
+     history: &mut History,
+     event: AppServerEvent,
+ ) -> Option<(Change, Vec<Change>)> {
+-    if !session.cursor.accept(&event) {
+-        return None;
+-    }
++    let previous = session.cursor.accept_with_previous(&event)?;
+     let AppServerEvent::SessionSnapshot { snapshot } = event else {
+         panic!("expected snapshot");
+     };
+-    Some(session.apply_snapshot(*snapshot, history))
++    Some(session.apply_snapshot(*snapshot, previous, history))
+ }
+ 
+ fn runtime(session: &mut Session, thread: ThreadId, event: Event) -> Option<Change> {
+@@ -540,14 +538,14 @@
+ 
+ /// Same accepted-baseline decision and ordering as the pump; no GPUI required.
+ fn deliver_settlement(session: &mut Session, history: &mut History, event: AppServerEvent) -> bool {
+-    if !session.cursor.accept(&event) {
++    let Some(previous) = session.cursor.accept_with_previous(&event) else {
+         return false;
+-    }
++    };
+     let AppServerEvent::SessionSnapshot { snapshot } = event else {
+         unreachable!();
+     };
+-    let settled = session.snapshot_settled_run(&snapshot).is_some();
+-    session.apply_snapshot(*snapshot, history);
++    let settled = session.snapshot_settled_run(&snapshot, previous).is_some();
++    session.apply_snapshot(*snapshot, previous, history);
+     settled
+ }
+ 
+diff --git a/src/ui/chat/stream_batch/tests.rs b/src/ui/chat/stream_batch/tests.rs
+--- a/src/ui/chat/stream_batch/tests.rs
++++ b/src/ui/chat/stream_batch/tests.rs
+@@ -51,11 +51,14 @@
+ }
+ 
+ fn apply_snapshot(session: &mut Session, history: &mut History, event: AppServerEvent) {
+-    assert!(session.cursor.accept(&event));
++    let previous = session
++        .cursor
++        .accept_with_previous(&event)
++        .expect("accepted baseline");
+     let AppServerEvent::SessionSnapshot { snapshot } = event else {
+         panic!("expected snapshot");
+     };
+-    session.apply_snapshot(*snapshot, history);
++    session.apply_snapshot(*snapshot, previous, history);
+ }
+ 
+ fn ready() -> (Session, History) {
