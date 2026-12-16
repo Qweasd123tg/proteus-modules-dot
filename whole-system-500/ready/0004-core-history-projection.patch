@@ -1,0 +1,330 @@
+diff --git a/crates/proteus-core/src/app_server.rs b/crates/proteus-core/src/app_server.rs
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -119,16 +119,6 @@
+ // Completed transcript pages retain this many rows of the named archive.
+ const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
+ 
+-enum FullTranscript {
+-    Resident(events::TranscriptParts),
+-    Owned(Vec<AppTranscriptMessage>),
+-    #[cfg(unix)]
+-    Archived {
+-        rows: Vec<AppTranscriptMessage>,
+-        tail: Vec<AppTranscriptMessage>,
+-    },
+-}
+-
+ impl AppServerHandle {
+     pub(crate) fn storage_service(&self) -> Result<StorageService> {
+         self.storage
+@@ -366,16 +356,21 @@
+     }
+ 
+     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
+-        Ok(match self.read_transcript().await? {
+-            FullTranscript::Resident(parts) => parts.into_rows(),
+-            FullTranscript::Owned(rows) => rows,
+-            #[cfg(unix)]
+-            FullTranscript::Archived { mut rows, tail } => {
+-                rows.reserve_exact(tail.len());
+-                rows.extend(tail);
+-                rows
+-            }
+-        })
++        self.project_transcript(
++            events::TranscriptParts::into_rows,
++            |store, _revision, tail| {
++                #[cfg(unix)]
++                if let Some(revision) = _revision {
++                    let mut rows = read_model::transcript_at_revision(store, revision)?;
++                    rows.reserve_exact(tail.len());
++                    rows.extend(tail);
++                    return Ok(rows);
++                }
++                debug_assert!(tail.is_empty());
++                read_model::current_transcript(store)
++            },
++        )
++        .await
+     }
+ 
+     #[cfg(unix)]
+@@ -394,7 +389,19 @@
+         Ok(Some((store, revision.to_owned())))
+     }
+ 
+-    async fn read_transcript(&self) -> Result<FullTranscript> {
++    // Capture the resident state once. Keep storage reads and their projection
++    // on the blocking pool; only structural callers need a complete row vector.
++    async fn project_transcript<T: Send + 'static>(
++        &self,
++        resident: impl FnOnce(events::TranscriptParts) -> T,
++        stored: impl FnOnce(
++            &crate::core::SessionStore,
++            Option<&str>,
++            Vec<AppTranscriptMessage>,
++        ) -> Result<T>
++        + Send
++        + 'static,
++    ) -> Result<T> {
+         if self.events.history_is_provisional() {
+             self.wait_for_display_refresh().await?;
+         }
+@@ -404,22 +411,17 @@
+                 .session_store()
+                 .cloned()
+                 .context("missing preview source")?;
+-            let rows = tokio::task::spawn_blocking(move || read_model::current_transcript(&store))
+-                .await??;
+-            return Ok(FullTranscript::Owned(rows));
++            return tokio::task::spawn_blocking(move || stored(&store, None, Vec::new())).await?;
+         };
+         #[cfg(unix)]
+         if let Some((store, revision)) = self.archived_source(&parts.history)? {
+-            // The named archive supplies the completed page. Keep only the live
++            // A named archive covers the completed page. Keep only the live
+             // tail so a concurrent refresh can release the old page during I/O.
+             let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
+-            let rows = tokio::task::spawn_blocking(move || {
+-                read_model::transcript_at_revision(&store, &revision)
+-            })
+-            .await??;
+-            return Ok(FullTranscript::Archived { rows, tail });
+-        }
+-        Ok(FullTranscript::Resident(parts))
++            return tokio::task::spawn_blocking(move || stored(&store, Some(&revision), tail))
++                .await?;
++        }
++        Ok(resident(parts))
+     }
+ 
+     async fn wait_for_display_refresh(&self) -> Result<()> {
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -17,3 +17,4 @@
+ use crate::app_server::{
+-    AppContextUsageSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
++    AppContextUsageSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
++    AppTranscriptMessage,
+ };
+@@ -145,3 +146,5 @@
+             StatusCode::OK,
+-            server.read_transcript().await?.into_json(),
++            server
++                .project_transcript(|parts| encode_rows(parts.rows()), history_body)
++                .await?,
+         ));
+@@ -153,8 +156,2 @@
+-        let body = match cached_history_body(&store) {
+-            Some(body) => body,
+-            None => {
+-                let rows = crate::app_server::read_model::rebuild_current_transcript(&store)?;
+-                encode_rows(rows)
+-            }
+-        };
++        let body = history_body(&store, None, Vec::new())?;
+         Ok(encoded_json_response(StatusCode::OK, body))
+@@ -165,3 +162,20 @@
+ 
+-fn cached_history_body(store: &SessionStore) -> Option<serde_json::Result<Vec<u8>>> {
++fn history_body(
++    store: &SessionStore,
++    revision: Option<&str>,
++    tail: Vec<AppTranscriptMessage>,
++) -> Result<serde_json::Result<Vec<u8>>> {
++    if let Some(body) = cached_history_body(store, revision, &tail) {
++        return Ok(body);
++    }
++    // A late miss discards the entire partial buffer before rebuilding.
++    let rows = crate::app_server::read_model::rebuild_full_transcript(store, revision)?;
++    Ok(encode_rows(rows.into_iter().chain(tail)))
++}
++
++fn cached_history_body(
++    store: &SessionStore,
++    revision: Option<&str>,
++    tail: &[AppTranscriptMessage],
++) -> Option<serde_json::Result<Vec<u8>>> {
+     let mut body = Vec::with_capacity(128);
+@@ -172,3 +186,3 @@
+     // pages and the final source identity check have succeeded.
+-    store.visit_fresh_transcript(|row| {
++    let mut encode = |row: &AppTranscriptMessage| {
+         if error.is_none() {
+@@ -176,3 +190,5 @@
+         }
+-    })?;
++    };
++    store.visit_cached_transcript(revision, &mut encode)?;
++    tail.iter().for_each(encode);
+     Some(match error {
+@@ -181,14 +197,2 @@
+     })
+-}
+-
+-impl FullTranscript {
+-    fn into_json(self) -> serde_json::Result<Vec<u8>> {
+-        match self {
+-            // A resident view is shared; archived and rebuilt rows belong to this read.
+-            Self::Resident(parts) => encode_rows(parts.rows()),
+-            Self::Owned(rows) => encode_rows(rows),
+-            #[cfg(unix)]
+-            Self::Archived { rows, tail } => encode_rows(rows.into_iter().chain(tail)),
+-        }
+-    }
+ }
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -106,7 +106,7 @@
+     if let Some(messages) = store.saved_transcript(revision) {
+         return Ok(messages);
+     }
+-    Ok(rebuild_transcript(store, Some(revision), |rows| rows)?.1)
++    rebuild_full_transcript(store, Some(revision))
+ }
+ 
+ #[cfg(unix)]
+@@ -220,13 +220,23 @@
+ ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
+     match store.fresh_read_transcript() {
+         Some(transcript) => Ok(transcript),
+-        None => rebuild_current_transcript(store),
+-    }
+-}
+-
+-pub(super) fn rebuild_current_transcript(
+-    store: &SessionStore,
++        None => rebuild_full_transcript(store, None),
++    }
++}
++
++pub(super) fn rebuild_full_transcript(
++    store: &SessionStore,
++    revision: Option<&str>,
+ ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
++    #[cfg(unix)]
++    if revision.is_some() {
++        return Ok(rebuild_transcript(store, revision, |rows| rows)?.1);
++    }
++    #[cfg(not(unix))]
++    anyhow::ensure!(
++        revision.is_none(),
++        "named history requires a source fingerprint"
++    );
+     store
+         .project_sourced_transcript(None, journal_transcript_from_source)
+         .map(|(_, transcript)| transcript)
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -309,11 +309,26 @@
+         cache::load_transcript(self)
+     }
+ 
+-    /// A projection is usable only if this returns Some after the final source check.
+-    pub(crate) fn visit_fresh_transcript(
+-        &self,
+-        visit: impl FnMut(&AppTranscriptMessage),
++    /// On a miss discard all rows already visited, including on late corruption.
++    pub(crate) fn visit_cached_transcript(
++        &self,
++        revision: Option<&str>,
++        mut visit: impl FnMut(&AppTranscriptMessage),
+     ) -> Option<()> {
++        if let Some(revision) = revision {
++            if let Some(pending) = self.publishing_transcript(Some(revision)) {
++                match &pending.rows {
++                    DisplayRows::Full(rows) => rows.iter().for_each(visit),
++                    DisplayRows::Text(rows) => {
++                        for row in rows {
++                            visit(&row.clone().into_full());
++                        }
++                    }
++                }
++                return Some(());
++            }
++            return cache::visit_named_transcript(self, revision, visit).map(|_| ());
++        }
+         cache::visit_transcript(self, visit)
+     }
+ 
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -561,18 +561,28 @@
+     Some(header.transcript)
+ }
+ 
++pub(super) fn visit_named_transcript(
++    store: &RemoteSessionStore,
++    revision: &str,
++    mut visit: impl FnMut(&AppTranscriptMessage),
++) -> Option<usize> {
++    let section = named_transcript_section(store, revision)?;
++    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
++        visit(&row);
++        Some(())
++    })?;
++    Some(section.rows)
++}
++
+ pub(super) fn load_named_transcript_summary(
+     store: &RemoteSessionStore,
+     revision: &str,
+ ) -> Option<(usize, TextPreview)> {
+-    let section = named_transcript_section(store, revision)?;
+     let mut preview = TextPreview::default();
+-    // Visit every typed row to preserve the full-read integrity checks.
+-    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
++    let count = visit_named_transcript(store, revision, |row| {
+         preview.observe(row.role == "user", &row.text);
+-        Some(())
+     })?;
+-    Some((section.rows, preview))
++    Some((count, preview))
+ }
+ 
+ /// Keep the navigation index separate so page reads and startup never decode it.
+diff --git a/crates/proteus-core/src/app_server/http/tests/session_reads.rs b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -324,6 +324,23 @@
+                 .is_err()
+         );
+     }
++    // The HTTP encoder must discard all previously encoded rows on a late miss.
++    let url = format!("/history?session_dir={}", store.session_dir().display());
++    let request = || route_request(state.clone(), authed_get_request(&url));
++    let reads = faults.content_reads();
++    let expected = serde_json::to_vec(&full).unwrap();
++    let response = request().await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(response_bytes(response).await.as_ref(), expected);
++    let leaves = faults.content_reads() - reads;
++    assert!(leaves >= 3);
++    faults.corrupt_nth_content_read(leaves);
++    let journal_reads = faults.journal_reads();
++    let response = request().await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(response_bytes(response).await.as_ref(), expected);
++    assert!(faults.journal_reads() > journal_reads);
++
+     // Full active-session reads and revision-bound pages must both survive a
+     // disposable-index failure. Exercise each path independently: the first
+     // recovery must not mask the second by repairing its cache beforehand.
+@@ -388,6 +405,12 @@
+     let live = server.transcript().await.unwrap();
+     assert_eq!(live.len(), full.len() + 1);
+     assert_eq!(live.last().unwrap().text, "pending live row");
++    let response = request().await.unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert_eq!(
++        response_bytes(response).await.as_ref(),
++        serde_json::to_vec(&live).unwrap()
++    );
+     assert_eq!(
+         server.transcript_summary().await.unwrap(),
+         (122, Some("row 0".into()))
