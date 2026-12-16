@@ -1,0 +1,167 @@
+diff --git a/scripts/package_publication.py b/scripts/package_publication.py
+index 7ae58bf0a148a42bf65223b1292841073679f574..7d8ce07abecb8d52c8083e2d9ecac479352d790a 100644
+--- a/scripts/package_publication.py
++++ b/scripts/package_publication.py
+@@ -1,8 +1,11 @@
+ """Publish individual files and locked package directories."""
+ from contextlib import contextmanager
++import errno
++import os
+ from pathlib import Path
+ import shutil
+ import stat
++import sys
+ import tempfile
+ 
+ 
+@@ -41,24 +44,76 @@ def _publish_state(destination):
+         raise SystemExit(f"Unresolved previous package at {previous}; inspect it before retrying")
+     # Only a directory can be moved aside and retired by rmtree after commit.
+     try:
+-        mode = destination.lstat().st_mode
++        installed = destination.lstat()
+     except FileNotFoundError:
+-        return previous, False
+-    if not stat.S_ISDIR(mode):
++        return previous, None
++    if not stat.S_ISDIR(installed.st_mode):
+         raise SystemExit(f"Expected package directory at {destination}; inspect it before retrying")
+-    return previous, True
++    return previous, installed
+ 
+ 
+-def publish(stage, destination):
+-    """Rollback on a failed final rename; the old package survives all build failures."""
+-    previous, had_previous = _publish_state(destination)
+-    if had_previous:
+-        destination.rename(previous)
++def _exchange(stage, destination):
++    """Linux directory exchange, as in src/declarative/generation.rs."""
++    if sys.platform != "linux":
++        return False
+     try:
+-        stage.rename(destination)
+-    except BaseException:
+-        if had_previous:
++        import ctypes
++        rename = ctypes.CDLL(None, use_errno=True).renameat2
++    except (ImportError, AttributeError):
++        return False
++    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
++    rename.restype = ctypes.c_int
++    at_fdcwd, rename_exchange = -100, 2
++    if rename(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(destination), rename_exchange) == 0:
++        return True
++    code = ctypes.get_errno()
++    if code in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
++        return False
++    raise OSError(code, os.strerror(code), stage, None, destination)
++
++
++def _recover(destination, previous, installed, staged, failure):
++    # A handled interruption can arrive either side of a successful rename.
++    try:
++        current = destination.lstat()
++    except FileNotFoundError:
++        if os.path.samestat(previous.lstat(), installed):
+             previous.rename(destination)
++        else:
++            failure.add_note(f"Unexpected backup at {previous}; check {destination}")
++    else:
++        if os.path.samestat(current, staged):
++            failure.add_note(f"New package is already live at {destination}; check for {previous}")
++        elif not os.path.samestat(current, installed):
++            failure.add_note(f"Unexpected package at {destination}; check for {previous}")
++
++
++def publish(stage, destination):
++    """Keep the public name present across replacements where exchange is supported."""
++    previous, installed = _publish_state(destination)
++    staged = stage.lstat()
++    if not stat.S_ISDIR(staged.st_mode) or (installed and os.path.samestat(staged, installed)):
++        raise SystemExit(f"Expected a separate staging directory at {stage}")
++    if installed is None:
++        stage.rename(destination)
++        return
++    try:
++        if _exchange(stage, destination):
++            stage.rename(previous)  # Retire the old tree under the usual recovery name.
++        else:
++            destination.rename(previous)
++            stage.rename(destination)
++    except BaseException as failure:
++        try:
++            _recover(destination, previous, installed, staged, failure)
++        except OSError as error:
++            failure.add_note(f"Cannot restore {destination} from {previous}: {error}")
+         raise
+-    if had_previous:
++    # No rollback once retirement starts: the old tree may be incomplete.
++    try:
++        if not os.path.samestat(previous.lstat(), installed):
++            raise OSError(f"Refusing to remove an unexpected package at {previous}")
+         shutil.rmtree(previous)
++    except BaseException as failure:
++        failure.add_note(f"New package is already live at {destination}; check for {previous}")
++        raise
+diff --git a/scripts/test_release_cargo_binary.py b/scripts/test_release_cargo_binary.py
+index eb5b7570ddb73776c72eb4a7edd9f95d71bf3dcc..7e2684c420b574531ecd75befeacd6e56b180ebb 100644
+--- a/scripts/test_release_cargo_binary.py
++++ b/scripts/test_release_cargo_binary.py
+@@ -691,12 +691,55 @@ class PortableSelectionTests(unittest.TestCase):
+             if path == stage:
+                 raise OSError("fake publish failure")
+             return original(path, target)
+-        with patch.object(Path, "rename", rename), self.assertRaisesRegex(OSError, "fake publish"):
++        with patch("package_publication._exchange", return_value=False), \
++                patch.object(Path, "rename", rename), self.assertRaisesRegex(OSError, "fake publish"):
+             publish(stage, destination)
+         self.assertEqual((destination / "working").read_text(), "old")
+         self.assertFalse(destination.with_name("published.previous").exists())
+ 
+ 
++    def test_publication_interrupted_after_moving_old_package_restores_it(self):
++        import package_publication as publication
++        destination, stage = self.root / "published", self.root / "stage"
++        destination.mkdir()
++        stage.mkdir()
++        (destination / "working").write_text("old")
++        original = Path.rename
++
++        def interrupt(path, target):
++            result = original(path, target)
++            if path == destination:
++                raise KeyboardInterrupt
++            return result
++
++        with patch.object(publication, "_exchange", return_value=False, create=True), \
++                patch.object(Path, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
++            publication.publish(stage, destination)
++        self.assertEqual((destination / "working").read_text(), "old")
++        self.assertFalse(self.root.joinpath("published.previous").exists())
++
++    def test_publication_swaps_before_retiring_the_old_tree(self):
++        import package_publication as publication
++        destination, stage = self.root / "публикация", self.root / "next release"
++        for path, label in [(destination, "old"), (stage, "new")]:
++            path.mkdir()
++            (path / "working").write_text(label)
++        exchange = publication._exchange
++
++        def observe(left, right):
++            swapped = exchange(left, right)
++            if swapped:
++                self.assertEqual((right / "working").read_text(), "new")
++                self.assertEqual((left / "working").read_text(), "old")
++            return swapped
++
++        with patch.object(publication, "_exchange", side_effect=observe) as attempt:
++            publication.publish(stage, destination)
++        attempt.assert_called_once_with(stage, destination)
++        self.assertEqual((destination / "working").read_text(), "new")
++        self.assertFalse(stage.exists())
++        self.assertFalse(destination.with_name("публикация.previous").exists())
++
+     def test_offline_core_dependency_error_reaches_portable_cli(self):
+         script = self.native / "scripts/portable.py"
+         script.parent.mkdir()
