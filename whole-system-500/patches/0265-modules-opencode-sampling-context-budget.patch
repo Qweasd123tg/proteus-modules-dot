@@ -1,0 +1,132 @@
+diff --git a/workflow/opencode-runtime/workflow.mjs b/workflow/opencode-runtime/workflow.mjs
+index 767217bed376076a3d74cb09a94db0b91f9ebac6..8b5fcadbae0e3d2ba9a22ae097e6a28337c281d8 100644
+--- a/workflow/opencode-runtime/workflow.mjs
++++ b/workflow/opencode-runtime/workflow.mjs
+@@ -20,9 +20,11 @@
+ import { createRetryDelay } from "./retry.mjs";
+ import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
+ 
+-function withContext(messages, chunks) {
+-    if (!chunks.length) return messages;
+-    const anchor = messages.findIndex((m) => m.role === "User");
++function samplingContext(messages, chunks, preview = false) {
++    if (!chunks.length) return;
++    // Preview must not preempt native history errors or a replacement user.
++    const anchor = messages.findIndex((m) => (!preview || m != null) && m.role === "User");
++    if (preview && typeof messages[anchor]?.id !== "string") return;
+     if (anchor === -1) throw new Error("OpenCode conversation has no user message");
+     // Context is projected only for sampling. Stable identifiers also allow
+     // journal replay to compare the complete model request.
+@@ -33,7 +35,7 @@
+         metadata: null,
+         parts: chunks.map((chunk, i) => requestContextPart(contextId(key + i), { Context: { chunk } })),
+     };
+-    return messages.toSpliced(anchor, 0, msg);
++    return { anchor, msg };
+ }
+ 
+ function nativeEvents(reply, fragments) {
+@@ -142,12 +144,17 @@
+                 reason: "opencode_before_sampling",
+             });
+             const { request } = input;
+-            // Reuse the native estimator for unmeasured content; a provider
+-            // usage observation is an anchor for the next preparation.
+-            const estimate = estimateContext(await nativeContext(input, messages));
++            // Only the JSON broker has detached, typed context. Direct callbacks
++            // may mutate it or expose getters; keep their projection after prepare.
++            let contextRow;
++            if (jsonBroker && Array.isArray(context.chunks) && context.chunks.every(c => typeof c?.content === "string"))
++                contextRow = samplingContext(messages, context.chunks, true);
++            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow));
+             input.token_estimate = lastUsage == null ? estimate : Math.max(estimate, lastUsage);
+-            await prepare(input);
+-            request.messages = withContext(messages, context.chunks);
++            const changed = await prepare(input);
++            // Never put the sampling-only row in prepare/checkpoint history.
++            if (changed || !contextRow) contextRow = samplingContext(messages, context.chunks);
++            request.messages = contextRow ? messages.toSpliced(contextRow.anchor, 0, contextRow.msg) : messages;
+             let reply;
+             try {
+                 reply = await receiveModelResponse(
+diff --git a/workflow/opencode-runtime/context-projection.mjs b/workflow/opencode-runtime/context-projection.mjs
+index 985d53450e28177d10e4e09c97b4f3a415e18179..33d1136f54bf2ef1e64d3d5a2af079b8fb95d36d 100644
+--- a/workflow/opencode-runtime/context-projection.mjs
++++ b/workflow/opencode-runtime/context-projection.mjs
+@@ -21,7 +21,7 @@
+ }
+ 
+ /** Canonical -> native durable message shapes. No private database or HTTP. */
+-export async function nativeContext(input, messages, config = {}) {
++export async function nativeContext(input, messages, config = {}, contextRow) {
+     const request = input.request;
+     const ref = nativeModelRef(request.model);
+     const { providerID, id: modelID } = ref;
+@@ -43,9 +43,9 @@
+         });
+     });
+     const native = [];
+-    for (const message of messages) {
++    function project(message) {
+         const previous = message.metadata?.opencode_compaction;
+-        if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); continue; }
++        if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); return; }
+         const common = { id: message.id, metadata: message.metadata ?? undefined };
+         if (message.role === "User") {
+             const files = [];
+@@ -79,6 +79,12 @@
+                 ...(message.metadata?.opencode_tokens ? { tokens: message.metadata.opencode_tokens } : {}) });
+         } else if (message.role !== "Tool") throw new Error(`Unsupported canonical role ${message.role}`);
+     }
++    // Insert while projecting: no second history vector or new tool-result pass.
++    let index = 0;
++    for (const message of messages) {
++        if (contextRow?.anchor === index++) project(contextRow.msg);
++        project(message);
++    }
+     const tools = { definitions: (request.tools ?? []).map(tool => nativeToolDefinition(tool, true)) };
+     const system = await nativeSystemPrompt(request.model, tools.definitions.map(tool => tool.name));
+     const context = { session: { id: "proteus-compaction" }, agent: { id: "build", info: { system } },
+diff --git a/workflow/opencode-runtime/tests/sample-estimate.test.mjs b/workflow/opencode-runtime/tests/sample-estimate.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b20cd8ead12e6999af7392515655a55dade20e5
+--- /dev/null
++++ b/workflow/opencode-runtime/tests/sample-estimate.test.mjs
+@@ -0,0 +1,37 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { estimateContext } from "@opencode/core/session/compaction";
++import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
++import { nativeContext } from "../context-projection.mjs";
++import { createBrokerWorkflowExport } from "../workflow.mjs";
++
++test("estimate includes initial context but preparation still sees canonical history", async () => {
++    const history = [canonical("User", { Text: { text: "Task" } }, "user")];
++    const runtime = { model_ref: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
++        max_input_tokens: 50000, instructions: [], reasoning: { effort: "high" } };
++    let prepared, request;
++    const broker = createBrokerWorkflowExport({ slot: "workflow", module_id: "opencode_loop",
++        contract_version: "v1", composition: "select_one", module_config: {} });
++    await broker.invoke("run", { task: { text: "Task", cwd: "/work" }, history, runtime }, {
++        signal: new AbortController().signal,
++        async hostCall(method, p) {
++            if (method === "host.events.emit") return {};
++            if (method === "host.context.build") return { chunks: [
++                { source: "opencode:instructions", content: "project notes ".repeat(512), render_mode: "verbatim" },
++            ] };
++            if (method === "host.tools.select") return { output: { tools: [] } };
++            if (method === "host.context.prepare") {
++                prepared = structuredClone(p.input);
++                return { output: { messages: p.input.messages, changed: false } };
++            }
++            if (method === "host.model.stream.start") request = structuredClone(p.request);
++            throw new Error("stop before sampling");
++        },
++    });
++    assert.deepEqual(prepared.messages, history);
++    assert.deepEqual(prepared.request.messages, history);
++    assert.equal(request.messages.length, 2);
++    const input = { ...prepared, request, token_estimate: null };
++    assert.equal(prepared.token_estimate, estimateContext(await nativeContext(input, request.messages)));
++    assert.ok(prepared.token_estimate > estimateContext(await nativeContext(input, history)));
++});
