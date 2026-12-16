@@ -1,0 +1,157 @@
+diff --git a/src/declarative/process.rs b/src/declarative/process.rs
+index 02d93ab8c6bdb8078414444604bac4bce50c70b1..00dbe680ee74ee2d4264c8a80c0b092d28dd9ba6 100644
+--- a/src/declarative/process.rs
++++ b/src/declarative/process.rs
+@@ -70,7 +70,6 @@ impl Delivery {
+ 
+ pub struct Signals {
+     incoming: async_channel::Receiver<Delivery>,
+-    failure: async_channel::Receiver<String>,
+     state: Arc<State>,
+ }
+ 
+@@ -78,7 +77,7 @@ impl Signals {
+     /// Failure also closes `incoming`, so it wakes a pending receive. Check it
+     /// on both sides of receiving to prioritize it over a full data queue.
+     pub async fn recv(&self) -> Result<Delivery, async_channel::RecvError> {
+-        if let Ok(error) = self.failure.try_recv() {
++        if let Some(error) = self.state.take_failure() {
+             return Ok(terminal(error));
+         }
+         let delivery = self.incoming.recv().await;
+@@ -89,9 +88,9 @@ impl Signals {
+         &self,
+         delivery: Result<Delivery, async_channel::RecvError>,
+     ) -> Result<Delivery, async_channel::RecvError> {
+-        match self.failure.try_recv() {
+-            Ok(error) => Ok(terminal(error)),
+-            Err(_) => delivery,
++        match self.state.take_failure() {
++            Some(error) => Ok(terminal(error)),
++            None => delivery,
+         }
+     }
+ 
+@@ -99,7 +98,7 @@ impl Signals {
+     fn recv_blocking(&self) -> Result<Delivery, async_channel::RecvError> {
+         let deadline = std::time::Instant::now() + Duration::from_secs(5);
+         loop {
+-            if let Ok(error) = self.failure.try_recv() {
++            if let Some(error) = self.state.take_failure() {
+                 return Ok(terminal(error));
+             }
+             match self.incoming.try_recv() {
+@@ -158,19 +157,28 @@ struct State {
+     queued_messages: async_channel::Receiver<Delivery>,
+     writer: async_channel::Sender<Frame>,
+     queued_writes: async_channel::Receiver<Frame>,
+-    failure: async_channel::Sender<String>,
++    // The only out-of-band delivery: a failed shutdown supersedes normal
++    // FIFO data. Closing messages wakes receivers; no second queue is needed.
++    failure: Mutex<Option<String>>,
+ }
+ 
+ impl State {
++    fn take_failure(&self) -> Option<String> {
++        if !self.closed.load(Ordering::Acquire) {
++            return None;
++        }
++        self.failure.lock().unwrap().take()
++    }
++
+     fn stop(&self, failure: Option<String>) {
++        let mut pending = self.failure.lock().unwrap();
+         if self.closed.swap(true, Ordering::AcqRel) {
+             return;
+         }
+-        if let Some(failure) = failure {
+-            // A separate one-slot control channel never competes with views.
+-            let _ = self.failure.try_send(failure);
+-        }
+-        self.failure.close();
++        // The reason and closed flag become visible together to a receiver
++        // before closing the pipe queue wakes it up.
++        *pending = failure;
++        drop(pending);
+         self.messages.close();
+         self.writer.close();
+         self.incoming.close(&self.closed);
+@@ -277,7 +285,6 @@ impl Process {
+         let stderr = child.stderr.take().expect("piped stderr");
+         let (messages, incoming) = async_channel::bounded(QUEUE_COUNT);
+         let (writer, lines) = async_channel::bounded::<Frame>(QUEUE_COUNT);
+-        let (failure, errors) = async_channel::bounded(1);
+         let state = Arc::new(State {
+             child: Mutex::new(Some(RunningChild {
+                 process: child,
+@@ -291,7 +298,7 @@ impl Process {
+             queued_messages: incoming.clone(),
+             writer,
+             queued_writes: lines.clone(),
+-            failure,
++            failure: Mutex::new(None),
+         });
+         let log = Arc::new(Mutex::new(VecDeque::new()));
+         {
+@@ -396,11 +403,7 @@ impl Process {
+             Self {
+                 state: state.clone(),
+             },
+-            Signals {
+-                incoming,
+-                failure: errors,
+-                state,
+-            },
++            Signals { incoming, state },
+         ))
+     }
+ 
+diff --git a/src/declarative/process/tests.rs b/src/declarative/process/tests.rs
+index b5cf0ea5a85e910d3718c342649d706ca1aff874..de1cec6fc31c2dc208fd266cd7ee556f78dbb323 100644
+--- a/src/declarative/process/tests.rs
++++ b/src/declarative/process/tests.rs
+@@ -422,7 +422,7 @@ fn blocked_writer_rejects_overflow_without_stopping_the_process() {
+         started.elapsed() < Duration::from_secs(1),
+         "UI must not wait for the pipe"
+     );
+-    assert!(signals.failure.is_empty());
++    assert!(signals.state.take_failure().is_none());
+     assert!(!process.state.closed.load(Ordering::Acquire));
+     drop((process, signals));
+     wait_for(|| child_gone(child));
+@@ -563,3 +563,35 @@ fn exchanges_lines_and_reports_the_exit() {
+     };
+     assert!(text.ends_with("bye"), "{text}");
+ }
++
++#[test]
++fn priority_shutdown_wakes_pending_receive_and_reports_only_the_first_failure() {
++    use std::future::Future;
++    use std::task::{Context, Poll, Wake, Waker};
++    struct WakeCount(std::sync::atomic::AtomicUsize);
++    impl Wake for WakeCount {
++        fn wake(self: Arc<Self>) {
++            self.0.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    let (process, signals) =
++        Process::spawn_with_budgets(&fixture("import time; time.sleep(30)"), budgets(2)).unwrap();
++    let child = pid(&process);
++    let count = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
++    let waker = Waker::from(count.clone());
++    let mut context = Context::from_waker(&waker);
++    let mut pending = std::pin::pin!(signals.recv());
++    assert!(pending.as_mut().poll(&mut context).is_pending());
++
++    process.state.stop(Some("first fixture failure".into()));
++    process.state.stop(Some("second fixture failure".into()));
++    assert!(count.0.load(Ordering::Relaxed) > 0);
++    let Poll::Ready(Ok(delivery)) = pending.as_mut().poll(&mut context) else {
++        panic!("the pending operation must wake for the first failure");
++    };
++    delivery.with_signal(|signal| {
++        assert!(matches!(signal, Signal::Exited(text) if text == "first fixture failure"))
++    });
++    assert!(signals.recv_blocking().is_err());
++    wait_for(|| child_gone(child));
++}
