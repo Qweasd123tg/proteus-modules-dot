@@ -1,0 +1,157 @@
+diff --git a/crates/proteus-tui/src/conversation/inbox.rs b/crates/proteus-tui/src/conversation/inbox.rs
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -42,6 +42,23 @@
+     bytes: usize,
+ }
+ 
++/// Charge the existing compact JSON representation without retaining it.
++fn compact_json_len(value: &Value) -> usize {
++    use std::fmt::{self, Write as _};
++
++    #[derive(Default)]
++    struct Count(usize);
++    impl fmt::Write for Count {
++        fn write_str(&mut self, chunk: &str) -> fmt::Result {
++            self.0 += chunk.len();
++            Ok(())
++        }
++    }
++    let mut count = Count::default();
++    write!(&mut count, "{value}").expect("Value must format as compact JSON");
++    count.0
++}
++
+ impl Item {
+     fn prepare(
+         input: &Value,
+@@ -99,7 +116,7 @@
+             !text.trim().is_empty() || !images.is_empty(),
+             "Введите сообщение"
+         );
+-        let bytes = title.len() + files.to_string().len();
++        let bytes = title.len() + compact_json_len(&files);
+         let inbox = json!({"id":key,"sessionID":session,"type":"user","time":{"created":now()},
+             "delivery":delivery.name(),"payload":{"text":title,"files":files,"agents":[]}});
+         Ok((
+@@ -536,6 +553,120 @@
+     }
+ 
+     #[tokio::test]
++    async fn held_routes_preserve_compact_attachment_weight_and_echoes() {
++        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
++        let chat = chat();
++        let mut events = chat.output.tx.subscribe();
++        let text = "Привет 🧪";
++        let mention = json!({"start":0.0,"end":4.0,"text":"«я»"});
++        let files = json!([
++            {"uri":"data:text/plain,a%20b%2Bc","name":"ёлка \"a\".txt",
++                "description":"описание\\путь","mention":mention},
++            {"uri":format!("data:image/png;base64,{PNG}"),"name":"clipboard"},
++        ]);
++        let expected = json!([
++            {"source":{"type":"inline"},"name":"ёлка \"a\".txt",
++                "description":"описание\\путь","mention":mention,"mime":"text/plain","data":"YSBiK2M="},
++            {"source":{"type":"inline"},"name":"clipboard","mime":"image/png","data":PNG},
++        ]);
++        let prompt = json!({"id":"msg_weight_prompt","delivery":"queue","text":text,"files":files});
++        let response = chat
++            .route("POST", &["prompt"], "", prompt.clone())
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(response["data"]["payload"]["text"], text);
++        assert_eq!(
++            response["data"]["payload"]["files"].to_string(),
++            expected.to_string()
++        );
++        let command = json!({"id":"msg_weight_command","delivery":"queue",
++            "name":"/synthetic","text":"привет  ","files":files});
++        let response = chat.route("POST", &["command"], "", command).await.unwrap();
++        assert_eq!(response, Some(Value::Null));
++        assert!(!chat.running().await);
++        {
++            let state = chat.state.lock().await;
++            assert_eq!(state.submitted.len(), 2);
++            for (i, title) in [text, "/synthetic привет"].into_iter().enumerate() {
++                let item = &state.submitted[i];
++                assert_eq!(item.inbox["payload"]["text"], title);
++                assert_eq!(
++                    item.inbox["payload"]["files"].to_string(),
++                    expected.to_string()
++                );
++                assert_eq!(item.bytes, title.len() + expected.to_string().len());
++                let frame = events.try_recv().unwrap();
++                let event: Value =
++                    serde_json::from_slice(frame.strip_prefix(b"data: ").unwrap()).unwrap();
++                assert_eq!(event["type"], "session.inbox.enqueued");
++                assert_eq!(event["data"]["item"]["payload"], item.inbox["payload"]);
++                assert_eq!(event["data"]["inboxID"], item.inbox["id"]);
++            }
++        }
++        let duplicate = chat
++            .route("POST", &["prompt"], "", prompt)
++            .await
++            .unwrap_err();
++        assert_eq!(duplicate.to_string(), "Сообщение уже принято");
++        let malformed = json!({"id":"msg_bad","delivery":"queue","text":text,
++            "files":[{"uri":"data:,one"},{"uri":"data:text/plain;base64,!"}]});
++        let error = chat
++            .route("POST", &["prompt"], "", malformed)
++            .await
++            .unwrap_err();
++        assert_eq!(error.to_string(), "Некорректное вложение base64");
++        assert_eq!(chat.state.lock().await.submitted.len(), 2);
++        assert!(events.try_recv().is_err());
++    }
++
++    #[tokio::test]
++    async fn held_aggregate_cap_counts_exact_normalized_bytes_and_keeps_duplicate_precedence() {
++        const CAP: usize = 16 * 1024 * 1024;
++        let input = json!({"id":"msg_cap","text":"тест","delivery":"queue",
++            "files":[{"uri":"data:,a","name":"ё.txt"}]});
++        let expected = json!([{"source":{"type":"inline"},"name":"ё.txt",
++            "mime":"text/plain","data":"YQ=="}]);
++        let charge = "тест".len() + expected.to_string().len();
++        for (headroom, accepted) in [(charge + 1, true), (charge, true), (charge - 1, false)] {
++            let chat = chat();
++            {
++                let mut state = chat.state.lock().await;
++                let mut prior = test_item("msg_existing");
++                // Threshold arithmetic only. No large payload or network call.
++                prior.bytes = CAP - headroom;
++                state.enqueue(&chat.output, prior);
++            }
++            let result = chat.route("POST", &["prompt"], "", input.clone()).await;
++            if accepted {
++                assert!(result.is_ok());
++                assert_eq!(chat.state.lock().await.submitted[1].bytes, charge);
++            } else {
++                assert_eq!(
++                    result.unwrap_err().to_string(),
++                    "Очередь заполнена. Отправьте или удалите ожидающие сообщения."
++                );
++                assert_eq!(chat.state.lock().await.submitted.len(), 1);
++                let mut duplicate = input.clone();
++                duplicate["id"] = json!("msg_existing");
++                let error = chat
++                    .route("POST", &["prompt"], "", duplicate)
++                    .await
++                    .unwrap_err();
++                assert_eq!(error.to_string(), "Сообщение уже принято");
++            }
++        }
++        let chat = chat();
++        for n in 0..=32 {
++            let tiny = json!({"id":format!("msg_tiny_{n}"),"delivery":"queue","text":"x"});
++            let result = chat.route("POST", &["prompt"], "", tiny).await;
++            assert_eq!(result.is_ok(), n < 32);
++        }
++        assert_eq!(chat.state.lock().await.submitted.len(), 32);
++        assert!(!chat.running().await);
++    }
++
++    #[tokio::test]
+     async fn idle_queue_and_command_do_not_start_core_and_delete_is_final() {
+         // Any accidental transport to Core will fail at the unused fixture address.
+         let chat = chat();
