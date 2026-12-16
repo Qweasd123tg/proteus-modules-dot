@@ -1,0 +1,203 @@
+diff --git a/crates/proteus-core/src/app_server/profile_watch.rs b/crates/proteus-core/src/app_server/profile_watch.rs
+--- a/crates/proteus-core/src/app_server/profile_watch.rs
++++ b/crates/proteus-core/src/app_server/profile_watch.rs
+@@ -1,7 +1,7 @@
+ //! Cheap metadata polling with bounded-age semantic revalidation.
+ use super::{AppServerHandle, prepare_assembly};
+ use crate::{
+-    core::{AppConfig, ConfigInputs},
++    core::{AppConfig, ConfigInputs, agent_plugins},
+     digest_hex::json_digest,
+ };
+ use anyhow::Result;
+@@ -47,7 +47,7 @@
+ impl Fingerprint {
+     fn new(config: &AppConfig, cwd: &Path) -> Result<Self> {
+         let mut packages = Digest::new(&SHA256);
+-        for documents in crate::core::agent_plugins::fingerprint_documents(&config.addons, cwd) {
++        for documents in agent_plugins::fingerprint_documents(&config.addons, cwd) {
+             // Fixed-width digests preserve package order and boundaries. Only
+             // one package's metadata is live while computing the fingerprint.
+             packages.update(json_digest(&documents)?.as_ref());
+@@ -77,12 +77,17 @@
+ }
+ 
+ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling: Polling) {
+-    let (mut applied, mut addons) = {
++    let (mut applied, mut plugin_paths) = {
+         let config = handle.authored_profile().await;
+         let Ok(applied) = Fingerprint::new(&config, &handle.cwd) else {
+             return;
+         };
+-        (applied, config.addons.clone())
++        // Retain source paths to keep observing a last readable profile
++        // when the next profile read fails. The addon settings are not needed.
++        let plugin_paths = agent_plugins::configured_roots(&config.addons)
++            .map(Path::to_path_buf)
++            .collect::<Vec<_>>();
++        (applied, plugin_paths)
+     };
+     let owner = std::sync::Arc::downgrade(&handle.inner);
+     let stop = handle.profile_stop.clone();
+@@ -126,16 +131,29 @@
+             let mut observed = ConfigInputs::watching();
+             let input = match AppConfig::load_observed(Some(&path), &mut observed).await {
+                 Ok(config) => {
+-                    observed.observe_plugins(&config.addons, &cwd);
++                    agent_plugins::observe_inputs(
++                        &mut observed,
++                        agent_plugins::configured_roots(&config.addons),
++                        &cwd,
++                    );
+                     let fingerprint = Fingerprint::new(&config, &cwd);
+-                    addons = config.addons;
++                    plugin_paths = config
++                        .addons
++                        .plugins
++                        .into_iter()
++                        .map(|plugin| plugin.path)
++                        .collect();
+                     match fingerprint {
+                         Ok(value) => Input::Valid(value),
+                         Err(error) => Input::Invalid(format!("{error:#}")),
+                     }
+                 }
+                 Err(error) => {
+-                    observed.observe_plugins(&addons, &cwd);
++                    agent_plugins::observe_inputs(
++                        &mut observed,
++                        plugin_paths.iter().map(PathBuf::as_path),
++                        &cwd,
++                    );
+                     Input::Invalid(format!("{error:#}"))
+                 }
+             };
+diff --git a/crates/proteus-core/src/core/config/inputs.rs b/crates/proteus-core/src/core/config/inputs.rs
+--- a/crates/proteus-core/src/core/config/inputs.rs
++++ b/crates/proteus-core/src/core/config/inputs.rs
+@@ -75,15 +75,6 @@
+             .as_ref()
+             .is_some_and(|files| files.iter().all(|(path, stamp)| read(path) == *stamp))
+     }
+-
+-    pub(crate) fn observe_plugins(&mut self, config: &crate::domain::AddonConfig, cwd: &Path) {
+-        for plugin in &config.plugins {
+-            let root = super::expand_user_path_from(Some(cwd), plugin.path.as_path());
+-            self.observe(&root);
+-            self.observe(&root.join("plugin.json"));
+-            self.observe(&root.join("mcp.json"));
+-        }
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/proteus-core/src/core/config/inputs/tests.rs b/crates/proteus-core/src/core/config/inputs/tests.rs
+--- a/crates/proteus-core/src/core/config/inputs/tests.rs
++++ b/crates/proteus-core/src/core/config/inputs/tests.rs
+@@ -107,17 +107,14 @@
+ #[test]
+ fn tracks_new_plugin_metadata_and_does_not_hide_writes_during_a_load() {
+     let root = tempfile::tempdir().unwrap();
+-    let mut config = crate::domain::AddonConfig::default();
+-    config
+-        .plugins
+-        .push(serde_json::from_value(serde_json::json!({"path":"plugin"})).unwrap());
++    let source = Path::new("plugin");
+     let plugin = root.path().join("plugin");
+     std::fs::create_dir(&plugin).unwrap();
+     let mut inputs = ConfigInputs::watching();
+-    inputs.observe_plugins(&config, root.path());
++    crate::core::agent_plugins::observe_inputs(&mut inputs, [source], root.path());
+     assert!(inputs.is_current());
+     std::fs::write(plugin.join("plugin.json"), "{}").unwrap();
+-    inputs.observe_plugins(&config, root.path());
++    crate::core::agent_plugins::observe_inputs(&mut inputs, [source], root.path());
+     assert!(
+         !inputs.is_current(),
+         "later observations must not mask concurrent writes"
+diff --git a/crates/proteus-core/src/core/agent_plugins/mod.rs b/crates/proteus-core/src/core/agent_plugins/mod.rs
+--- a/crates/proteus-core/src/core/agent_plugins/mod.rs
++++ b/crates/proteus-core/src/core/agent_plugins/mod.rs
+@@ -6,7 +6,7 @@
+ #[cfg(test)]
+ mod tests;
+ 
+-use super::config::expand_user_path_from;
++use super::{ConfigInputs, config::expand_user_path_from};
+ use crate::domain::{
+     AddonConfig, ConfiguredMcpServerConfig, SkillPackageRoot, SkillRuntimeSettings,
+ };
+@@ -14,10 +14,32 @@
+ use proteus_contracts::app_protocol::addons::AppAgentPluginState;
+ use std::{collections::BTreeSet, path::Path};
+ 
++const MANIFEST_FILE: &str = "plugin.json";
++const MCP_FILE: &str = "mcp.json";
++const INPUT_DOCUMENTS: [&str; 2] = [MANIFEST_FILE, MCP_FILE];
++
+ pub(crate) struct ResolvedAddons {
+     pub skills: SkillRuntimeSettings,
+     pub servers: Vec<ConfiguredMcpServerConfig>,
+     pub plugins: Vec<AppAgentPluginState>,
++}
++
++pub(crate) fn configured_roots(config: &AddonConfig) -> impl Iterator<Item = &Path> {
++    config.plugins.iter().map(|plugin| plugin.path.as_path())
++}
++
++pub(crate) fn observe_inputs<'a>(
++    inputs: &mut ConfigInputs,
++    roots: impl IntoIterator<Item = &'a Path>,
++    cwd: &Path,
++) {
++    for root in roots {
++        let root = expand_user_path_from(Some(cwd), root);
++        inputs.observe(&root);
++        for name in INPUT_DOCUMENTS {
++            inputs.observe(&root.join(name));
++        }
++    }
+ }
+ 
+ /// Read only fixed package metadata, with the same containment as loading.
+@@ -26,13 +48,13 @@
+     config: &'a AddonConfig,
+     cwd: &'a Path,
+ ) -> impl Iterator<Item = Vec<serde_json::Value>> + 'a {
+-    config.plugins.iter().map(move |plugin| {
+-        let path = expand_user_path_from(Some(cwd), plugin.path.as_path());
++    configured_roots(config).map(move |path| {
++        let path = expand_user_path_from(Some(cwd), path);
+         match path.canonicalize() {
+-            Ok(root) => ["plugin.json", "mcp.json"]
+-                .iter()
++            Ok(root) => INPUT_DOCUMENTS
++                .into_iter()
+                 .map(|name| {
+-                    if *name == "mcp.json" && std::fs::symlink_metadata(root.join(name)).is_err() {
++                    if name == MCP_FILE && std::fs::symlink_metadata(root.join(name)).is_err() {
+                         return serde_json::Value::Null;
+                     }
+                     match paths::read_json(&root, name) {
+@@ -80,7 +102,7 @@
+                 bail!("plugin data_key must not be empty");
+             }
+             let manifest =
+-                manifest::parse(paths::read_json(&root, "plugin.json")?, &mut state.warnings)?;
++                manifest::parse(paths::read_json(&root, MANIFEST_FILE)?, &mut state.warnings)?;
+             if !names.insert(manifest.name.clone()) {
+                 bail!("duplicate Agent Plugin name: {}", manifest.name);
+             }
+@@ -106,10 +128,10 @@
+                             .push("invalid plugin skills directory".into()),
+                     }
+                 }
+-                if std::fs::symlink_metadata(root.join("mcp.json")).is_ok() {
++                if std::fs::symlink_metadata(root.join(MCP_FILE)).is_ok() {
+                     let loaded = (|| -> Result<mcp::McpFile> {
+                         let file: mcp::McpFile =
+-                            serde_json::from_value(paths::read_json(&root, "mcp.json")?)?;
++                            serde_json::from_value(paths::read_json(&root, MCP_FILE)?)?;
+                         if file.schema != mcp::MCP_SCHEMA {
+                             bail!("unsupported or mismatched Agent Plugins MCP schema");
+                         }
