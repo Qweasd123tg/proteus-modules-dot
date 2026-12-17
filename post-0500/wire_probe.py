@@ -35,4 +35,5 @@ def run(binary, n):
     return dict(initial_source=rows[0]["source"], added=len((part*64).encode()), frames=len(tail),
         total_request=sum(x["request"] for x in tail), total_reply=sum(x["reply"] for x in tail), first_frame=rows[0])
 
-print(json.dumps([run(sys.argv[1], n) for n in [4096,16384,65536]],indent=2))
+if __name__ == "__main__":
+    print(json.dumps([run(sys.argv[1], n) for n in [4096,16384,65536]],indent=2))
