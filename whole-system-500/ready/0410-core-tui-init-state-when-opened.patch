@@ -1,0 +1,206 @@
+diff --git a/crates/proteus-tui/src/conversation.rs b/crates/proteus-tui/src/conversation.rs
+index bea51162bae7e4e4cbb75774474ad9eda352c966..4627f900fc04df168d15369fc6a648f76a2bfa67 100644
+--- a/crates/proteus-tui/src/conversation.rs
++++ b/crates/proteus-tui/src/conversation.rs
+@@ -28,7 +28,7 @@ use std::{
+     sync::{Arc, Weak},
+     time::Duration,
+ };
+-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
++use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell, mpsc, oneshot};
+ 
+ struct State {
+     config: Arc<ConfigSummary>,
+@@ -46,6 +46,47 @@ struct State {
+     advance: bool,
+ }
+ 
++// A catalog scan may discover many chats it never opens. Preserve the first
++// observed seed under the same lock, but allocate execution state on demand.
++enum StateSlot {
++    Seed {
++        config: Arc<ConfigSummary>,
++        title: Option<String>,
++        at: u64,
++    },
++    Live(Box<State>),
++}
++
++struct ChatState(Mutex<StateSlot>);
++
++impl ChatState {
++    async fn lock(&self) -> MappedMutexGuard<'_, State> {
++        MutexGuard::map(self.0.lock().await, |slot| {
++            if let StateSlot::Seed { config, title, at } = slot {
++                *slot = StateSlot::Live(Box::new(State {
++                    config: config.clone(),
++                    title: title.take(),
++                    created: *at,
++                    updated: *at,
++                    active: None,
++                    outcome: None,
++                    answer: None,
++                    advance: false,
++                    transcript: Transcript::default(),
++                    pending: Pending::default(),
++                    live: Live::default(),
++                    submitted: VecDeque::new(),
++                    seen_ids: VecDeque::new(),
++                }));
++            }
++            match slot {
++                StateSlot::Live(state) => state.as_mut(),
++                StateSlot::Seed { .. } => unreachable!("execution state initialized above"),
++            }
++        })
++    }
++}
++
+ fn chat_title(raw: &str) -> Option<String> {
+     let first = raw.trim().lines().next()?;
+     let name = crate::text::printable_prefix(first, 110);
+@@ -176,7 +217,7 @@ pub struct Chat {
+     dir: PathBuf,
+     opened: bool,
+     watching: OnceCell<tokio::task::JoinHandle<()>>,
+-    state: Mutex<State>,
++    state: ChatState,
+     writes: Mutex<()>,
+ }
+ 
+@@ -245,21 +286,11 @@ impl Chat {
+             opened,
+             watching: OnceCell::new(),
+             writes: Mutex::new(()),
+-            state: Mutex::new(State {
++            state: ChatState(Mutex::new(StateSlot::Seed {
+                 config: cfg.clone(),
+                 title: summary.and_then(|v| v.preview.as_deref().and_then(chat_title)),
+-                created: updated,
+-                updated,
+-                active: None,
+-                outcome: None,
+-                answer: None,
+-                advance: false,
+-                transcript: Transcript::default(),
+-                pending: Pending::default(),
+-                live: Live::default(),
+-                submitted: VecDeque::new(),
+-                seen_ids: VecDeque::new(),
+-            }),
++                at: updated,
++            })),
+         }
+     }
+     pub async fn ready(self: &Arc<Self>) -> Result<()> {
+@@ -358,18 +389,30 @@ impl Chat {
+     }
+ 
+     pub(crate) async fn session_card(&self) -> SessionCard {
+-        let state = self.state.lock().await;
++        let slot = self.state.0.lock().await;
++        let (config, title, created, updated, busy, outcome, usage) = match &*slot {
++            StateSlot::Seed { config, title, at } => (config, title, *at, *at, false, None, None),
++            StateSlot::Live(state) => (
++                &state.config,
++                &state.title,
++                state.created,
++                state.updated,
++                state.active.is_some(),
++                state.outcome,
++                state.live.usage.as_ref(),
++            ),
++        };
+         SessionCard {
+             id: self.output.id.clone(),
+             project: self.project.clone(),
+             location: self.output.location.clone(),
+-            created: state.created,
+-            updated: state.updated,
+-            busy: state.active.is_some(),
+-            outcome: state.outcome,
+-            title: state.title.clone(),
+-            model: catalog::selection(&state.config),
+-            tokens: state.live.usage.clone().unwrap_or_else(|| tokens(0, 0)),
++            created,
++            updated,
++            busy,
++            outcome,
++            title: title.clone(),
++            model: catalog::selection(config),
++            tokens: usage.cloned().unwrap_or_else(|| tokens(0, 0)),
+         }
+     }
+ 
+@@ -378,14 +421,20 @@ impl Chat {
+     }
+ 
+     pub async fn updated(&self) -> u64 {
+-        self.state.lock().await.updated
++        match &*self.state.0.lock().await {
++            StateSlot::Seed { at, .. } => *at,
++            StateSlot::Live(state) => state.updated,
++        }
+     }
+ 
+     pub async fn running(&self) -> bool {
+-        self.state.lock().await.active.is_some()
++        matches!(&*self.state.0.lock().await, StateSlot::Live(state) if state.active.is_some())
+     }
+     pub async fn requests(&self, kind: &str) -> Vec<Value> {
+-        self.state.lock().await.pending.list(kind)
++        match &*self.state.0.lock().await {
++            StateSlot::Seed { .. } => Vec::new(),
++            StateSlot::Live(state) => state.pending.list(kind),
++        }
+     }
+     async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
+         // Snapshot only this window and release the session before HTTP.
+diff --git a/crates/proteus-tui/src/conversation/inbox.rs b/crates/proteus-tui/src/conversation/inbox.rs
+index fe63bb816d03a44f30a696f6485f5781a7943648..071e6733e084c3d669cb520aeb5109c9d91b41b4 100644
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -560,6 +560,43 @@ mod tests {
+         )
+     }
+ 
++    #[tokio::test]
++    async fn dormant_catalog_reads_and_promotion_keep_same_card() {
++        use super::super::StateSlot;
++        use std::mem::size_of;
++        let chat = chat();
++        assert!(size_of::<StateSlot>() < size_of::<State>());
++        assert!(matches!(
++            &*chat.state.0.lock().await,
++            StateSlot::Seed { .. }
++        ));
++        // Catalog reads never allocate execution state or open the fixture.
++        let cold = chat.info().await;
++        assert_eq!(cold["time"]["updated"], chat.updated().await);
++        assert!(!chat.running().await);
++        assert!(chat.requests("form").await.is_empty());
++        assert!(chat.requests("permission").await.is_empty());
++        assert!(matches!(
++            &*chat.state.0.lock().await,
++            StateSlot::Seed { .. }
++        ));
++        let read_address = || async { (&*chat.state.lock().await as *const State) as usize };
++        let (first, second) = tokio::join!(read_address(), read_address());
++        assert_eq!(first, second);
++        assert!(matches!(&*chat.state.0.lock().await, StateSlot::Live(_)));
++        assert_eq!(
++            serde_json::to_vec(&cold).unwrap(),
++            serde_json::to_vec(&chat.info().await).unwrap()
++        );
++        assert!(!chat.running().await);
++        eprintln!(
++            "state sizes: eager={} slot={} chat={}",
++            size_of::<State>(),
++            size_of::<StateSlot>(),
++            size_of::<Chat>()
++        );
++    }
++
+     fn test_item(id: &str) -> Item {
+         Item::prepare(
+             &json!({"id":id,"text":"повтор","delivery":"queue"}),
