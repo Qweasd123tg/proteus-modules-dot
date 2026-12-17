@@ -1,0 +1,256 @@
+diff --git a/crates/proteus-tui/src/conversation.rs b/crates/proteus-tui/src/conversation.rs
+index 4627f900fc04df168d15369fc6a648f76a2bfa67..22a39d1121ad0532fced8f686e2b5e359a9fac6d 100644
+--- a/crates/proteus-tui/src/conversation.rs
++++ b/crates/proteus-tui/src/conversation.rs
+@@ -13,6 +13,7 @@ use crate::{
+ };
+ use anyhow::{Context, Result, bail, ensure};
+ mod inbox;
++use futures_util::StreamExt as _;
+ use inbox::Item;
+ use proteus_contracts::{
+     app_protocol::{
+@@ -28,7 +29,7 @@ use std::{
+     sync::{Arc, Weak},
+     time::Duration,
+ };
+-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell, mpsc, oneshot};
++use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell, oneshot};
+ 
+ struct State {
+     config: Arc<ConfigSummary>,
+@@ -328,35 +329,32 @@ impl Chat {
+     async fn observe(weak: Weak<Self>, api: Client, dir: PathBuf, ready: oneshot::Sender<()>) {
+         let mut ready = Some(ready);
+         loop {
+-            let (tx, mut rx) = mpsc::channel(64);
+-            let read = api.events(&dir, &tx);
+-            tokio::pin!(read);
+-            loop {
+-                let message = tokio::select! {
+-                    biased;
+-                    Some(Ok(message))=rx.recv()=>message,
+-                    _=&mut read=>break,
+-                };
+-                let Some(chat) = weak.upgrade() else { return };
+-                if matches!(*message, AppServerEvent::Shutdown) {
+-                    return;
+-                }
+-                let snapshot = matches!(*message, AppServerEvent::SessionSnapshot { .. });
+-                let advance = {
+-                    let mut state = chat.state.lock().await;
+-                    state.apply(&chat.output, *message);
+-                    std::mem::take(&mut state.advance) && state.next_held().is_some()
+-                };
+-                if advance {
+-                    let worker = Arc::downgrade(&chat);
+-                    tokio::spawn(async move {
+-                        if let Some(chat) = worker.upgrade() {
+-                            chat.deliver_one().await;
+-                        }
+-                    });
+-                }
+-                if snapshot && let Some(ready) = ready.take() {
+-                    let _ = ready.send(());
++            {
++                let events = api.events(&dir);
++                tokio::pin!(events);
++                // Consume each decoded event before polling for EOF or an error.
++                while let Some(Ok(message)) = events.next().await {
++                    let Some(chat) = weak.upgrade() else { return };
++                    if matches!(*message, AppServerEvent::Shutdown) {
++                        return;
++                    }
++                    let snapshot = matches!(*message, AppServerEvent::SessionSnapshot { .. });
++                    let advance = {
++                        let mut state = chat.state.lock().await;
++                        state.apply(&chat.output, *message);
++                        std::mem::take(&mut state.advance) && state.next_held().is_some()
++                    };
++                    if advance {
++                        let worker = Arc::downgrade(&chat);
++                        tokio::spawn(async move {
++                            if let Some(chat) = worker.upgrade() {
++                                chat.deliver_one().await;
++                            }
++                        });
++                    }
++                    if snapshot && let Some(ready) = ready.take() {
++                        let _ = ready.send(());
++                    }
+                 }
+             }
+             if weak.strong_count() == 0 {
+diff --git a/crates/proteus-tui/src/conversation/inbox.rs b/crates/proteus-tui/src/conversation/inbox.rs
+index 071e6733e084c3d669cb520aeb5109c9d91b41b4..139f32f047d01702fa293ef1a95da6159c8cdf02 100644
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -597,6 +597,106 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn finite_sse_streams_deliver_queued_events_and_shutdown_in_order() {
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, StdioOutput};
++        use tokio::{
++            io::{AsyncReadExt, AsyncWriteExt},
++            net::TcpListener,
++        };
++        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = socket.local_addr().unwrap();
++        let snapshot = AppSessionSnapshot {
++            session_id: "00000000-0000-0000-0000-000000000102".parse().unwrap(),
++            stream_id: "fixture".into(),
++            seq: 0,
++            root_thread_id: None,
++            transcript: vec![],
++            history: None,
++            execution: Default::default(),
++        };
++        let wire = |event| {
++            format!(
++                "data: {}\n\n",
++                serde_json::to_string(&StdioOutput::Event {
++                    event: Box::new(event)
++                })
++                .unwrap()
++            )
++        };
++        let submitted = |text: &str| AppServerEvent::UserMessageSubmitted {
++            text: text.into(),
++            images: vec![],
++        };
++        let first = wire(submitted("retained across EOF"));
++        let last = format!(
++            "{}{}{}",
++            wire(AppServerEvent::SessionSnapshot {
++                snapshot: Box::new(snapshot)
++            }),
++            wire(AppServerEvent::Shutdown),
++            wire(submitted("ignored after shutdown"))
++        );
++        let config = serde_json::to_string(&ConfigSummary::default()).unwrap();
++        let server = tokio::spawn(async move {
++            for (path, body) in [
++                ("/config/local", config),
++                ("/events", first),
++                ("/events", last),
++            ] {
++                let (mut stream, _) = socket.accept().await.unwrap();
++                let mut buf = Vec::new();
++                let mut chunk = [0u8; 1024];
++                while !buf.windows(4).any(|x| x == b"\r\n\r\n") {
++                    let len = stream.read(&mut chunk).await.unwrap();
++                    assert!(len > 0 && buf.len() + len <= 4096);
++                    buf.extend_from_slice(&chunk[..len]);
++                }
++                let line = std::str::from_utf8(buf.split(|b| *b == b'\n').next().unwrap()).unwrap();
++                assert_eq!(
++                    line.split_ascii_whitespace()
++                        .nth(1)
++                        .unwrap()
++                        .split('?')
++                        .next()
++                        .unwrap(),
++                    path
++                );
++                let response = format!(
++                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                stream.write_all(response.as_bytes()).await.unwrap();
++            }
++        });
++        let chat = Arc::new(Chat::new(
++            Client::new(address, "fixture".into()),
++            "synthetic".into(),
++            Output {
++                children: Default::default(),
++                id: "ses_finite".into(),
++                location: json!({}),
++                tx: broadcast::channel(32).0,
++                sequence: Default::default(),
++            },
++            "project",
++            &Arc::new(ConfigSummary::default()),
++            None,
++            true,
++        ));
++        tokio::time::timeout(Duration::from_secs(3), async {
++            chat.ready().await.unwrap();
++            server.await.unwrap();
++            while !chat.watching.get().unwrap().is_finished() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("finite stream must deliver the snapshot and then stop");
++        assert_eq!(chat.info().await["title"], "retained across EOF");
++        assert!(chat.state.lock().await.transcript.rows.is_empty());
++    }
++
+     fn test_item(id: &str) -> Item {
+         Item::prepare(
+             &json!({"id":id,"text":"повтор","delivery":"queue"}),
+diff --git a/crates/proteus-tui/src/transport.rs b/crates/proteus-tui/src/transport.rs
+index a69d95d629cc451ea9c7aa74a2e30f81f5c096f6..d4e057e435f9452180da0401b6d163d5b05eb561 100644
+--- a/crates/proteus-tui/src/transport.rs
++++ b/crates/proteus-tui/src/transport.rs
+@@ -16,7 +16,7 @@ use proteus_contracts::app_protocol::{
+ };
+ use serde::{Serialize, de::DeserializeOwned};
+ use serde_json::Value;
+-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
++use tokio::{net::TcpStream, time::timeout};
+ 
+ const MAX_BYTES: usize = 128 * 1024 * 1024;
+ const READ_TIMEOUT: Duration = Duration::from_secs(90);
+@@ -185,28 +185,30 @@ impl Client {
+         Ok(page)
+     }
+ 
+-    pub async fn events(
+-        &self,
+-        dir: &Path,
+-        tx: &mpsc::Sender<Result<Box<AppServerEvent>>>,
+-    ) -> Result<()> {
+-        let mut body = timeout(READ_TIMEOUT, self.request(&route("/events", dir)?, None)).await??;
+-        let mut decoder = Decoder::default();
+-        // The server emits a keep-alive every 15 seconds.
+-        while let Some(frame) = timeout(Duration::from_secs(45), body.frame()).await? {
+-            let Ok(data) = frame?.into_data() else {
+-                continue;
+-            };
+-            for part in data.split_inclusive(|b| *b == b'\n') {
+-                if let Some(event) = decoder.push(part)? {
+-                    let stop = matches!(*event, AppServerEvent::Shutdown);
+-                    if tx.send(Ok(event)).await.is_err() || stop {
+-                        return Ok(());
++    pub fn events<'a>(
++        &'a self,
++        dir: &'a Path,
++    ) -> impl futures_util::Stream<Item = Result<Box<AppServerEvent>>> + 'a {
++        async_stream::try_stream! {
++            let mut body = timeout(READ_TIMEOUT, self.request(&route("/events", dir)?, None)).await??;
++            let mut decoder = Decoder::default();
++            // The server emits a keep-alive every 15 seconds.
++            while let Some(frame) = timeout(Duration::from_secs(45), body.frame()).await? {
++                let Ok(data) = frame?.into_data() else {
++                    continue;
++                };
++                for part in data.split_inclusive(|b| *b == b'\n') {
++                    if let Some(event) = decoder.push(part)? {
++                        let stop = matches!(*event, AppServerEvent::Shutdown);
++                        yield event;
++                        if stop {
++                            return;
++                        }
+                     }
+                 }
+             }
++            Err(anyhow::anyhow!("поток Core закрыт"))?;
+         }
+-        bail!("поток Core закрыт");
+     }
+ }
+ 
