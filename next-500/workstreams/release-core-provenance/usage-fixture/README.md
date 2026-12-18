@@ -41,4 +41,4 @@ Expected new Core history:
 
 `prove_stdio.py` ran the actual Python worker through native newline JSON-RPC v1 (initialize, describe, positive two-exchange cases, refused unapproved path and mismatched tool call ID). Requests, responses, descriptors and usage are encoded/decoded using native Rust canonical DTOs in `wire_oracle.rs`, and the configured metrics use the exact newer Core accumulator and JSON fields. The isolated oracle synthesizes the tool result; the separate Portable driver asks the actual packaged Workflow to produce it. No assembled archive or real provider was run on this stand.
 
-The timestamp in `stdio-receipt.json` is from the deterministic Rust oracle. The JSON is evidence for the two-exchange protocol and metrics only. The packaged probe must independently attest its archive before any release use.
+The nonzero `elapsed_ms` duration in `stdio-receipt.json` is from the deterministic Rust oracle. The JSON is evidence for the two-exchange protocol and metrics only. The packaged probe must independently attest its archive before any release use.
