@@ -1,0 +1,206 @@
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -1425,7 +1425,7 @@
+ }
+ 
+ impl State {
+-    /// The managed bridge just confirmed an older prefix behind a cursorless head.
++    /// The managed bridge confirmed an older prefix behind a cursorless or tagged provisional head.
+     /// This is a hint, not a message, and must never create or reset a chat.
+     pub(crate) fn history_archive_ready(&mut self, session: &str, effects: &mut Vec<Effect>) {
+         let Some(record) = self.sessions.get_mut(session).filter(|record| {
+@@ -1433,7 +1433,7 @@
+                 && matches!(&record.life, Life::Known)
+                 && ((record.anchored == Anchor::Live && record.transcript.is_some())
+                     || record.head_read.is_some())
+-                && record.cursor.is_none()
++                && record.cursor.as_deref().is_none_or(provisional_history_cursor)
+                 && record.newer.is_none()
+                 && !record.reattaching
+                 && record.window_read == 0
+@@ -1445,6 +1445,21 @@
+         self.refresh_history_archive(session, effects);
+     }
+ 
++    /// A client that missed the hint can learn the same fact from the rejection of
++    /// its exact outstanding provisional page. Other HTTP errors are not hints.
++    pub(crate) fn stale_history_page(
++        &mut self, session: &SessionID, page: &Page, token: u64, effects: &mut Vec<Effect>,
++    ) {
++        if self.sessions.get(session).is_some_and(|record| {
++            record.incarnation == page.incarnation
++                && record.message_load == Some(token)
++                && record.cursor.as_deref() == Some(page.cursor.as_str())
++                && record.cursor_asc == page.asc
++        }) {
++            self.history_archive_ready(session.as_str(), effects);
++        }
++    }
++
+     pub(crate) fn refresh_history_archive(&mut self, session: &str, effects: &mut Vec<Effect>) {
+         let Some(record) = self.sessions.get_mut(session).filter(|record| {
+             record.archive_hint == ArchiveHint::Waiting && record.status != Some(SessionStatus::Running)
+@@ -1596,7 +1611,12 @@
+     /// Begins an older-page load of `session` from its cursor, if any, registering it for joiners.
+     pub(crate) fn begin_older(&mut self, session: &SessionID) -> Option<(u64, Page)> {
+         let key = self.sessions.key(session)?;
+-        let cursor = self.sessions[key].cursor.clone()?;
++        let record = &self.sessions[key];
++        let cursor = record.cursor.as_ref()?;
++        if provisional_history_cursor(cursor) && matches!(record.archive_hint, ArchiveHint::Waiting | ArchiveHint::Reading) && record.newer.is_none() {
++            return None;
++        }
++        let cursor = cursor.clone();
+         let token = self.token();
+         let record = &mut self.sessions[key];
+         // No view reads `messages_loading` (the transcript keeps its own flag), so it logs no change.
+@@ -1611,6 +1631,16 @@
+         let record = self.sessions.get(session);
+         let current = record.and_then(|session| session.cursor.as_ref());
+         let incarnation = self.incarnation(session);
++        // Do not prepend a retired page or silently chase the new HEAD for
++        // a user gesture made against the old provisional coordinate space.
++        if let Some(epoch) = provisional_history_epoch(&page.cursor)
++            && (current.and_then(|cursor| provisional_history_epoch(cursor)) != Some(epoch)
++                || record.is_some_and(|record| {
++                    matches!(record.archive_hint, ArchiveHint::Waiting | ArchiveHint::Reading) && record.newer.is_none()
++                }))
++        {
++            return Some(None);
++        }
+         if current == Some(&page.cursor) && incarnation == page.incarnation {
+             return None;
+         }
+@@ -1654,6 +1684,26 @@
+     }
+ }
+ 
++/// The managed bridge's opt-in cursor; generic and confirmed cursors stay opaque.
++pub(crate) fn provisional_history_cursor(cursor: &str) -> bool {
++    provisional_history_epoch(cursor).is_some()
++}
++
++fn provisional_history_epoch(cursor: &str) -> Option<u128> {
++    let (offset, epoch) = cursor.split_once(".p")?;
++    let (direction, position) = offset.split_once('_')?;
++    if !matches!(direction, "ab" | "aa" | "db" | "da")
++        || position.is_empty()
++        || !position.bytes().all(|byte| byte.is_ascii_digit())
++        || position.parse::<usize>().is_err()
++        || epoch.is_empty()
++        || !epoch.bytes().all(|byte| byte.is_ascii_digit())
++    {
++        return None;
++    }
++    epoch.parse().ok().filter(|epoch| *epoch != 0)
++}
++
+ /// Where an older-page load reads from: a cursor of the transcript window it began in, and whether its pages list
+ /// oldest first.
+ #[derive(Debug, Clone)]
+@@ -2056,6 +2106,47 @@
+         assert_eq!(effects.len(), 1);
+     }
+ 
++    #[test]
++    fn retired_provisional_page_neither_prepends_nor_retries_a_confirmed_cursor() {
++        let (mut state, session, ticket) = archive_session();
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
++        let (token, old) = state.begin_older(&session).unwrap();
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_2.p7".into());
++        assert_eq!(state.page_moved(&session, &old).flatten().unwrap().cursor, "db_2.p7");
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
++        let mut effects = Vec::new();
++        state.stale_history_page(&session, &old, token + 1, &mut effects);
++        assert!(effects.is_empty());
++        state.apply(&archive_hint(session.as_str(), "evt_new_head"), &mut effects);
++        assert!(state.begin_older(&session).is_none());
++        let page = || Older { fetched: vec![message("old")], cuts: vec![], next: None, keep: None };
++        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Ok(HeadPages {
++            data: vec![message("same")], next: Some("db_18.n8".into()), previous: None, refreshed: HashMap::new()
++        }), &mut effects);
++        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
++        assert!(state.message(&session, "old").is_none());
++        assert_eq!(state.older_messages(&session), Some(("db_18.n8", false)));
++    }
++
++    #[test]
++    fn failed_archive_head_does_not_disable_a_still_valid_provisional_page() {
++        let (mut state, session, ticket) = archive_session();
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
++        let mut effects = Vec::new();
++        state.apply(&archive_hint(session.as_str(), "evt_failed"), &mut effects);
++        assert!(state.begin_older(&session).is_none());
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Err(Arc::new(opencode_api::error::Error::Transport("offline".into()))), &mut effects);
++        let (_, current) = state.begin_older(&session).unwrap();
++        let page = Older { fetched: vec![message("older")], cuts: vec![], next: None, keep: None };
++        assert!(state.complete_older(&session, &current, page).is_none());
++        assert!(state.message(&session, "older").is_some());
++        state.apply(&archive_hint(session.as_str(), "evt_duplicate"), &mut effects);
++        assert_eq!(effects.len(), 1);
++    }
++
+     fn message(id: &str) -> SessionMessageInfo {
+         serde_json::from_value(serde_json::json!({ "id": id, "type": "user", "text": "", "time": { "created": 1 } }))
+             .unwrap()
+--- a/packages/cli-rs/crates/store/src/driver/requests.rs
++++ b/packages/cli-rs/crates/store/src/driver/requests.rs
+@@ -17,7 +17,7 @@
+ use crate::forms::GLOBAL;
+ use crate::inbox::Admission;
+ use crate::location::{Catalog, Loaded, Location, SETTLE};
+-use crate::messages::{BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, page_cuts};
++use crate::messages::{BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, page_cuts, provisional_history_cursor};
+ use crate::reads::{Read, ReadKey, SessionRead};
+ use crate::sessions::{CreateSession, Creation};
+ use crate::state::{Error, MESSAGE_PAGE, SessionStatus, State, is_tag};
+@@ -504,7 +504,7 @@
+         let id = session.clone();
+         let task = self.spawn(async move {
+             let cancel = options.cancel;
+-            let result = load_pages(&remote, &id, page, (options.all, options.keep), cancel.as_ref()).await;
++            let result = load_pages(&remote, &id, token, page, (options.all, options.keep), cancel.as_ref()).await;
+             let ended = remote.call(move |data| {
+                 data.complete(Completion::OlderEnded { session: id, token }, |tasks| {
+                     tasks.loads.remove(&token);
+@@ -580,6 +580,7 @@
+ async fn load_pages(
+     remote: &Remote,
+     session: &SessionID,
++    token: u64,
+     mut page: Page,
+     (all, keep): (bool, Option<Keep>),
+     cancel: Option<&CancellationToken>,
+@@ -606,8 +607,27 @@
+                     response = request => response,
+                     _ = token.cancelled() => return Ok(false),
+                 },
+-            }
+-            .map_err(Arc::new)?;
++            };
++            let response = match response {
++                Ok(response) => response,
++                Err(error) => {
++                    if !cancel.is_some_and(CancellationToken::is_cancelled)
++                        && input.cursor.as_deref() == Some(page.cursor.as_str())
++                        && provisional_history_cursor(&page.cursor)
++                        && error.declared().is_some_and(|declared| {
++                            declared.status == 400 && declared.tag.as_deref() == Some("ProteusHistoryCursorStale")
++                        })
++                    {
++                        let (id, rejected) = (session.clone(), page.clone());
++                        let _ = remote
++                            .call(move |data| data.write_effects(|store, effects| {
++                                store.state.stale_history_page(&id, &rejected, token, effects);
++                            }))
++                            .await;
++                    }
++                    return Err(Arc::new(error));
++                }
++            };
+             if cancel.is_some_and(CancellationToken::is_cancelled) {
+                 return Ok(false);
+             }
