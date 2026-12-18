@@ -1,0 +1,226 @@
+--- a/src/ui/extensions/declarative/runtime/commands.rs
++++ b/src/ui/extensions/declarative/runtime/commands.rs
+@@ -1,12 +1,16 @@
+ //! Ordered session commands with correlated success/failure replies.
+ 
+ use super::Runtime;
++use crate::api::Api;
+ use crate::declarative::protocol::{Outgoing, SessionSetting};
++use crate::ui::chat::Chat;
+ use crate::ui::extensions::host::Host;
+ use gpui_kit::*;
+ use proteus_contracts::app_protocol::config::ConfigSummary;
+ use std::{path::PathBuf, sync::Arc};
+ 
++const CORE_CHANGED: &str = "Core connection changed; check the current session settings";
++
+ pub(super) struct Setting {
+     bytes: usize,
+     receipt: Receipt,
+@@ -17,6 +21,7 @@
+ // the UI; a view can move or disappear while the HTTP request is in flight.
+ struct Receipt {
+     generation: u64,
++    connection: Option<u64>,
+     context: String,
+     view: Option<String>,
+     id: String,
+@@ -38,6 +43,41 @@
+         Some((context, host))
+     }
+ 
++    fn setting_api(&self, route: Option<(&str, &Host)>, cx: &App) -> Option<Api> {
++        let (_, host) = route?;
++        let (_, api) = host.session_api(cx, Some(&self.session))?;
++        self.receipt_chat(route, api.connection_id(), cx).ok()?;
++        Some(api)
++    }
++
++    fn dispatch_api(&self, route: Option<(&str, &Host)>, cx: &App) -> Option<Api> {
++        let expected = self.connection?;
++        self.setting_api(route, cx)
++            .filter(|api| api.connection_id() == expected)
++    }
++
++    fn receipt_chat(
++        &self,
++        route: Option<(&str, &Host)>,
++        connection: u64,
++        cx: &App,
++    ) -> Result<Option<Entity<Chat>>, ()> {
++        let (_, host) = route.ok_or(())?;
++        if !host.owns_core_connection(connection, cx) {
++            return Err(());
++        }
++        let chat = (host.session_dir(cx).as_ref() == Some(&self.session))
++            .then(|| host.chat(cx))
++            .flatten();
++        if chat
++            .as_ref()
++            .is_some_and(|chat| chat.read(cx).core_connection() != Some(connection))
++        {
++            return Err(());
++        }
++        Ok(chat)
++    }
++
+     fn result(
+         self,
+         route: Option<(&str, &Host)>,
+@@ -75,8 +115,9 @@
+             .saturating_add(id.len())
+             .saturating_add(view.as_ref().map_or(0, String::len))
+             .saturating_add(session.as_os_str().len());
+-        let receipt = Receipt {
++        let mut receipt = Receipt {
+             generation: self.generation,
++            connection: None,
+             context,
+             view,
+             id,
+@@ -91,6 +132,11 @@
+             ));
+             return;
+         }
++        // Queued intent belongs to the Core that was live at admission, not
++        // whichever Core later presents the same session path.
++        receipt.connection = receipt
++            .setting_api(receipt.route(self), cx)
++            .map(|api| api.connection_id());
+         self.settings_bytes += bytes;
+         self.settings.push_back(Setting {
+             bytes,
+@@ -118,18 +164,17 @@
+                 continue;
+             }
+             let route = request.route(self);
+-            let api = route
+-                .as_ref()
+-                .and_then(|(_, host)| host.session_api(cx, Some(&request.session)))
+-                .map(|(_, api)| api);
+-            if let Some(api) = api {
++            if let Some(api) = request.dispatch_api(route, cx) {
+                 break (request, setting, api);
+             }
+-            self.send(&request.result(
+-                route,
+-                None,
+-                Some("session command targets an inactive session".into()),
+-            ));
++            let error = if request.connection.is_some_and(|connection| {
++                request.receipt_chat(route, connection, cx).is_err()
++            }) {
++                CORE_CHANGED
++            } else {
++                "session command targets an inactive session"
++            };
++            self.send(&request.result(route, None, Some(error.into())));
+         };
+         self.setting_running = true;
+         cx.spawn(async move |this, cx| {
+@@ -149,14 +194,19 @@
+                     return;
+                 }
+                 let route = request.route(this);
++                let connection = request.connection.expect("admitted session setting");
++                let Ok(chat) = request.receipt_chat(route, connection, cx) else {
++                    // The old write might have committed. Retire only its
++                    // optimistic receipt, without applying its result or retrying it.
++                    this.send(&request.result(route, None, Some(CORE_CHANGED.into())));
++                    this.next_setting(cx);
++                    return;
++                };
+                 let (config, catalog_pending, error) = match result {
+                     Ok((config, pending)) => (Some(config), pending, None),
+                     Err(error) => (None, false, Some(format!("{error:#}"))),
+                 };
+-                let config = if let Some((_, host)) = &route
+-                    && host.session_dir(cx).as_ref() == Some(&request.session)
+-                    && let Some(chat) = host.chat(cx)
+-                {
++                let config = if let Some(chat) = chat {
+                     chat.update(cx, |chat, cx| match config {
+                         Some(config) if catalog_pending => {
+                             Some(chat.apply_local_config(config, cx))
+@@ -272,6 +322,60 @@
+         });
+     }
+ 
++    #[::core::prelude::v1::test]
++    fn retained_setting_receipt_checks_the_current_core_slot_before_window_rebind() {
++        use super::{Api, Host, Receipt};
++        use crate::tabs::ChatKey;
++        use crate::ui::workspace::Workspace;
++        use gpui_kit::AppContext as _;
++
++        let mut cx = ::gpui::TestAppContext::single();
++        cx.update(|cx| {
++            gpui_kit::init(cx);
++            crate::ui::prefs::init_in_memory(cx);
++        });
++        let window = cx.add_empty_window();
++        window.update(|window, cx| {
++            let old = Api::new("http://127.0.0.1:1", "fixture");
++            // A new lease is distinct even when it uses the same endpoint.
++            let new = Api::new("http://127.0.0.1:1", "fixture");
++            let workspace = cx.new(|cx| Workspace::test_empty(window, cx));
++            workspace.update(cx, |workspace, _| {
++                workspace.test_set_api(old.clone());
++                workspace.test_set_core(old.clone());
++            });
++            let session = std::path::PathBuf::from("/fixture");
++            let host = Host::new(workspace.downgrade(), "fixture")
++                .for_space(ChatKey::Proteus(session.clone()));
++            let route = Some(("fixture-context", &host));
++            let mut receipt = Receipt {
++                generation: 7,
++                connection: None,
++                context: "fixture-context".into(),
++                view: None,
++                id: "setting-37".into(),
++                session,
++            };
++            receipt.connection = receipt.setting_api(route, cx).map(|api| api.connection_id());
++            assert_eq!(receipt.connection, Some(old.connection_id()));
++            assert!(receipt.dispatch_api(route, cx).is_some());
++
++            workspace.update(cx, |workspace, _| workspace.test_set_core(new.clone()));
++            // The old Workspace API is still present while restoration runs.
++            assert!(host.session_api(cx, Some(&receipt.session)).is_some());
++            assert!(receipt.dispatch_api(route, cx).is_none());
++            assert!(receipt.receipt_chat(route, old.connection_id(), cx).is_err());
++
++            workspace.update(cx, |workspace, _| workspace.test_set_api(new.clone()));
++            assert!(receipt.dispatch_api(route, cx).is_none());
++            assert!(receipt.receipt_chat(route, old.connection_id(), cx).is_err());
++            assert_eq!(
++                receipt.setting_api(route, cx).map(|api| api.connection_id()),
++                Some(new.connection_id())
++            );
++        });
++    }
++
+     #[::core::prelude::v1::test]
+     fn a_blocked_session_writer_bounds_secondary_commands_and_reset_frees_them() {
+         use gpui_kit::AppContext as _;
+--- a/src/ui/extensions/host.rs
++++ b/src/ui/extensions/host.rs
+@@ -363,6 +363,18 @@
+         Some((session, api))
+     }
+ 
++    /// A retained scope can outlive the Core lease shown by its workspace.
++    /// The group may replace that lease before a window's API catches up.
++    pub(in crate::ui) fn owns_core_connection(&self, connection: u64, cx: &App) -> bool {
++        self.workspace.upgrade().is_some_and(|workspace| {
++            let workspace = workspace.read(cx);
++            workspace.has_core_connection(connection)
++                && workspace
++                    .api()
++                    .is_some_and(|api| api.connection_id() == connection)
++        })
++    }
++
+     /// Immutable host identity is safe to inspect while its Chat is rendering.
+     /// Do not route metadata reads through Host::read: that leases the Chat again.
+     pub(in crate::ui) fn session_dir(&self, cx: &App) -> Option<PathBuf> {
