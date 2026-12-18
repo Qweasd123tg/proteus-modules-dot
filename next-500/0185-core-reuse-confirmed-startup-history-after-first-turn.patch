@@ -1,0 +1,289 @@
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -416,13 +416,18 @@
+         Ok(resident(parts))
+     }
+ 
+-    async fn wait_for_display_refresh(&self) -> Result<()> {
+-        if let Some(mut refresh) = self.display_refresh.clone()
+-            && let Some(Err(error)) = refresh.wait_for(Option::is_some).await?.as_ref()
+-        {
+-            anyhow::bail!("{error}");
++    async fn wait_for_display_refresh(
++        &self,
++    ) -> Result<Option<crate::core::session_read_cache::SourceFingerprint>> {
++        let Some(mut refresh) = self.display_refresh.clone() else {
++            return Ok(None);
++        };
++        let ready = refresh.wait_for(Option::is_some).await?;
++        match ready.as_ref() {
++            Some(Ok(receipt)) => Ok(receipt.clone()),
++            Some(Err(error)) => anyhow::bail!("{error}"),
++            None => Ok(None),
+         }
+-        Ok(())
+     }
+ 
+     pub(in crate::app_server) async fn transcript_summary(
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -5,7 +5,7 @@
+ };
+ use crate::{
+     contracts::ConversationSnapshot,
+-    core::{SessionReadView, SessionStore, summarize_context_history},
++    core::{SessionReadView, SessionStore, session_read_cache::SourceFingerprint, summarize_context_history},
+ };
+ 
+ use proteus_contracts::app_protocol::{
+@@ -278,8 +278,8 @@
+     result
+ }
+ 
+-pub(super) type DisplayRefresh =
+-    tokio::sync::watch::Receiver<Option<Result<(), std::sync::Arc<str>>>>;
++type StartupDisplayResult = Result<Option<SourceFingerprint>, std::sync::Arc<str>>;
++pub(super) type DisplayRefresh = tokio::sync::watch::Receiver<Option<StartupDisplayResult>>;
+ 
+ /// Coalesce turns sent during cold recovery. Only the latest idle window
+ /// can replace its rows. The execution queue never joins this work.
+@@ -298,7 +298,7 @@
+         {
+             committed = None;
+         }
+-        let _ = server.wait_for_display_refresh().await;
++        let receipt = server.wait_for_display_refresh().await.ok().flatten();
+         // Let an immediately following /send acquire its reservation. Never
+         // hold the display repair lock while waiting for a run to finish.
+         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+@@ -328,9 +328,20 @@
+         if !current() {
+             return;
+         }
+-        let result =
+-            tokio::task::spawn_blocking(move || project_committed_transcript(&store, committed))
+-                .await;
++        let result = tokio::task::spawn_blocking(move || {
++            #[cfg(unix)]
++            if committed.is_none()
++                && let Some(view) = receipt
++                    .as_ref()
++                    .and_then(|source| store.current_startup_receipt_view(source))
++            {
++                return Ok(CompletedTranscript::from_projection(view, false));
++            }
++            #[cfg(not(unix))]
++            let _ = receipt;
++            project_committed_transcript(&store, committed)
++        })
++        .await;
+         match result {
+             Ok(Ok(history)) => {
+                 let _ = server.events.refresh_idle_history(&ticket, history);
+@@ -344,16 +355,16 @@
+ pub(super) fn refresh_in_background(
+     server: &AppServerHandle,
+     restore: crate::core::DisplayRestore,
+-    ready: tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>,
++    ready: tokio::sync::watch::Sender<Option<StartupDisplayResult>>,
+ ) {
+     let server = server.clone();
+     let Some(baseline) = server.events.completed_history_identity() else {
+         return;
+     };
+     tokio::spawn(async move {
+-        let result: anyhow::Result<()> = async {
++        let result: anyhow::Result<Option<SourceFingerprint>> = async {
+             let Some(store) = server.runtime.session_store().cloned() else {
+-                return Ok(());
++                return Ok(None);
+             };
+             let Some(display) = server
+                 .runtime
+@@ -366,9 +377,9 @@
+                 })
+                 .await?
+             else {
+-                return Ok(());
++                return Ok(None);
+             };
+-            let (transcript, source) = tokio::task::spawn_blocking(move || {
++            let (transcript, source, receipt) = tokio::task::spawn_blocking(move || {
+                 use crate::core::RefreshedDisplay;
+                 let source = match &display {
+                     RefreshedDisplay::ConfirmedPreview(source, _) => source.revision(),
+@@ -379,13 +390,13 @@
+                         .revision()
+                     }
+                 };
+-                let view = match display {
+-                    RefreshedDisplay::ConfirmedPreview(_, view) => Ok(view),
++                let (view, receipt) = match display {
++                    RefreshedDisplay::ConfirmedPreview(_, view) => Ok((view, None)),
+                     RefreshedDisplay::Project(read) => {
+                         // A verified preview refresh can serve the same pinned
+                         // pages as initial startup while its disk cache fills.
+                         let large = read.history().len() >= 4_096;
+-                        let result = store.project_startup_view(
++                        let result = store.project_startup_view_with_receipt(
+                             read,
+                             cfg!(unix),
+                             true,
+@@ -397,19 +408,19 @@
+                         result
+                     }
+                 }?;
+-                Ok::<_, anyhow::Error>((CompletedTranscript::from_projection(view, false), source))
++                Ok::<_, anyhow::Error>((CompletedTranscript::from_projection(view, false), source, receipt))
+             })
+             .await??;
+             server
+                 .events
+                 .refresh_startup_history(&baseline, transcript, source.as_deref())?;
+-            Ok(())
++            Ok(receipt)
+         }
+         .await;
+         ready.send_replace(Some(
+             result
+                 .as_ref()
+-                .map(|_| ())
++                .map(Clone::clone)
+                 .map_err(|error| format!("{error:#}").into()),
+         ));
+         if let Err(error) = result {
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -166,6 +166,21 @@
+             &mut dyn FnMut(usize, &mut CompactTextRow),
+         ) -> Result<DisplayRows>,
+     ) -> Result<SessionReadView> {
++        self.project_startup_view_with_receipt(read, paged, defer_publication, render)
++            .map(|(view, _)| view)
++    }
++
++    pub(crate) fn project_startup_view_with_receipt(
++        &self,
++        read: RemoteValidatedRead,
++        paged: bool,
++        defer_publication: bool,
++        render: impl FnOnce(
++            &mut RemoteJournalSnapshot,
++            &[ModelRequestUsage],
++            &mut dyn FnMut(usize, &mut CompactTextRow),
++        ) -> Result<DisplayRows>,
++    ) -> Result<(SessionReadView, Option<RemoteCacheSource>)> {
+         #[cfg(feature = "memory-diagnostics")]
+         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
+         let source = RemoteCacheSource::from_cursor(read.cursor());
+@@ -259,7 +274,7 @@
+                 drop(pending);
+                 crate::release_unused_allocator_pages();
+             });
+-            return Ok(SessionReadView::from_page(summary, revision, page));
++            return Ok((SessionReadView::from_page(summary, revision, page), None));
+         }
+         #[cfg(feature = "memory-diagnostics")]
+         trace.sample("startup.display.cache_publish.begin", &[]);
+@@ -286,7 +301,7 @@
+                 .page(None.into())
+                 .expect("tail of validated transcript");
+             *self.handles.publishing.lock().unwrap() = Some(pending);
+-            return Ok(SessionReadView::from_page(summary, revision, page));
++            return Ok((SessionReadView::from_page(summary, revision, page), None));
+         }
+         // Reading the named page can decode the same request ledger again.
+         drop(usage);
+@@ -304,13 +319,19 @@
+             None
+         };
+         Ok(match page {
+-            Some(page) => SessionReadView::from_page(summary, revision, page),
+-            None => SessionReadView {
+-                summary,
+-                revision,
+-                transcript: transcript.into_full(),
+-                cursor: None,
+-            },
++            Some(page) => (
++                SessionReadView::from_page(summary, revision, page),
++                saved.is_some().then_some(source),
++            ),
++            None => (
++                SessionReadView {
++                    summary,
++                    revision,
++                    transcript: transcript.into_full(),
++                    cursor: None,
++                },
++                None,
++            ),
+         })
+     }
+ 
+@@ -394,6 +415,14 @@
+         let _ = cache::save_model(self, source, model, None);
+     }
+ 
++    #[cfg(unix)]
++    pub(crate) fn current_startup_receipt_view(
++        &self,
++        expected: &RemoteCacheSource,
++    ) -> Option<SessionReadView> {
++        cache::load_startup_receipt_view(self, expected)
++    }
++
+     pub(super) fn cached_startup_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
+         cache::load_startup_view(self)
+     }
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -367,7 +367,13 @@
+     store: &RemoteSessionStore,
+     key: &str,
+ ) -> Option<CheckedHeader<SessionId>> {
+-    let mut value = read_value(store, key)?;
++    check_header_without_ledger(store, read_value(store, key)?)
++}
++
++fn check_header_without_ledger(
++    store: &RemoteSessionStore,
++    mut value: Value,
++) -> Option<CheckedHeader<SessionId>> {
+     if let Some(Value::Array(rows)) = value
+         .get_mut("usage")
+         .and_then(|usage| usage.get_mut("requests"))
+@@ -710,6 +716,33 @@
+     (expected.display_is_current(store)).then_some(view)
+ }
+ 
++#[cfg(unix)]
++pub(super) fn load_startup_receipt_view(
++    store: &RemoteSessionStore,
++    expected: &RemoteCacheSource,
++) -> Option<SessionReadView> {
++    if store.publishing_transcript(None).is_some() {
++        return None;
++    }
++    let revision = expected.revision()?;
++    // Startup publishes identical named and HEAD values, including usage,
++    // context, tool indexes and the original base. Compare the actual bodies
++    // one at a time, not metadata hints from the worker.
++    let head_digest = hash(&read_value(store, HEAD)?)?;
++    let named = read_value(store, &format!("display-revision-{revision}"))?;
++    if hash(&named)? != head_digest {
++        return None;
++    }
++    let checked = check_header_without_ledger(store, named)?;
++    if &checked.0.source != expected {
++        return None;
++    }
++    let (_, view) = read_saved_view(store, checked)?;
++    // A source witness is only authoritative after the actual named tail read.
++    (expected.display_is_current(store) && store.publishing_transcript(None).is_none())
++        .then_some(view)
++}
++
+ pub(super) fn load_startup_view(
+     store: &RemoteSessionStore,
+ ) -> Option<(RemoteCacheSource, SessionReadView)> {
