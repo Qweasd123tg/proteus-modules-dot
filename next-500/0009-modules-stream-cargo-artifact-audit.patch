@@ -1,0 +1,158 @@
+--- a/package.py
++++ b/package.py
+@@ -44,29 +44,6 @@
+             "sha256": file_sha256(executable)}
+ 
+ 
+-def cargo_lines(text):
+-    """Split LF-delimited Cargo JSON without splitting Unicode string data."""
+-    batch = 64 * 1024
+-    start = 0
+-    size = len(text)
+-    while start < size:
+-        limit = min(start + batch, size)
+-        end = text.rfind("\n", start, limit)
+-        if end != -1:
+-            for line in text[start:end].split("\n"):
+-                yield line.removesuffix("\r")
+-            start = end + 1
+-            continue
+-        # Oversized events still need only one complete-line copy.
+-        end = text.find("\n", limit)
+-        if end == -1:
+-            yield text[start:]
+-            return
+-        line_end = end - 1 if text[end - 1] == "\r" else end
+-        yield text[start:line_end]
+-        start = end + 1
+-
+-
+ def _collect_cargo_artifacts(stdout, selected, root, diagnostics):
+     """Observe Cargo stdout without launching a build or publishing records."""
+     manifests = {package.manifest: package for package in selected}
+@@ -75,7 +52,8 @@
+     finished = []
+     targets = set()
+     invalid = False
+-    for line in cargo_lines(stdout):
++    for line in stdout:
++        line = line.removesuffix("\n").removesuffix("\r")
+         try:
+             record = json.loads(line)
+         except ValueError:
+@@ -121,13 +99,14 @@
+     if target_dir is not None:
+         command += ["--target-dir", str(Path(target_dir).resolve())]
+     print("+ " + " ".join(command), file=sys.stderr, flush=True)
+-    result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
+-    outputs, finished, targets, invalid = _collect_cargo_artifacts(
+-        result.stdout, selected, root, sys.stderr)
+-    if result.returncode:
+-        raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout)
+-    # Only a failed Cargo process needs the full transcript. Release it before hashing artifacts.
+-    del result
++    # Only the artifact observations outlive a successful build. Read the
++    # pipe by line, rather than carrying Cargo's complete transcript in RAM.
++    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True) as process:
++        outputs, finished, targets, invalid = _collect_cargo_artifacts(
++            process.stdout, selected, root, sys.stderr)
++        status = process.wait()
++    if status:
++        raise subprocess.CalledProcessError(status, command)
+     if invalid or len(finished) != 1 or finished[0] is not True:
+         raise SystemExit("Cargo did not report a successful module build")
+     for identity, paths in outputs.items():
+--- a/tests/test_package.py
++++ b/tests/test_package.py
+@@ -53,8 +53,10 @@
+         if records is None:
+             records = [cargo_artifact(item, self.outputs[item.identity]) for item in selected]
+             records.append({"reason": "build-finished", "success": True})
+-        result = subprocess.CompletedProcess(["cargo"], status, "\n".join(map(json.dumps, records)))
+-        with patch.object(package.subprocess, "run", return_value=result) as run:
++        with patch.object(package.subprocess, "Popen") as run:
++            child = run.return_value.__enter__.return_value
++            child.stdout = StringIO("\n".join(map(json.dumps, records)))
++            child.wait.return_value = status
+             outputs = package._build_artifacts(selected, "release", root=self.root)
+         return outputs, run.call_args
+ 
+@@ -95,7 +97,7 @@
+         ]
+ 
+         self.assertEqual(
+-            package._collect_cargo_artifacts("\r\n".join(lines), [selected], self.root, diagnostics),
++            package._collect_cargo_artifacts(StringIO("\r\n".join(lines)), [selected], self.root, diagnostics),
+             ({"one": [self.outputs["one"]]}, [True], {selected.binary, "transitive"}, True),
+         )
+         self.assertEqual(diagnostics.getvalue(), "first diagnostic\nmalformed Cargo output\n")
+@@ -105,7 +107,7 @@
+         item = self.packages["one"]
+         name = self.root / "generated\u2028on\u2029build"
+         name.write_bytes(b"valid fixture")
+-        # The first event exceeds two batching windows. The artifact after it
++        # The first event exceeds a typical pipe buffer. The artifact after it
+         # must still be recognized and the rendered diagnostic left intact.
+         rendered = "warning\u2028here\u2029" + "x" * (3 * 64 * 1024) + "\n"
+         records = [
+@@ -116,11 +118,50 @@
+         diagnostics = StringIO()
+         wire = "\r\n".join(json.dumps(event, ensure_ascii=False) for event in records)
+         self.assertEqual(
+-            package._collect_cargo_artifacts(wire, [item], self.root, diagnostics),
++            package._collect_cargo_artifacts(StringIO(wire), [item], self.root, diagnostics),
+             ({"one": [name]}, [True], {item.binary}, False),
+         )
+         self.assertEqual(diagnostics.getvalue(), rendered)
+ 
++    @unittest.skipUnless(os.name == "posix", "fixture uses a Cargo executable script")
++    def test_build_observes_diagnostic_before_cargo_exits(self):
++        item = self.packages["one"]
++        notice = "first diagnostic"
++        acknowledged = self.root / "diagnostic-seen"
++        cargo = self.root / "cargo"
++        records = (
++            {"reason": "compiler-message", "message": {"rendered": notice}},
++            cargo_artifact(item, self.outputs["one"]),
++            {"reason": "build-finished", "success": True},
++        )
++        cargo.write_text(
++            f"#!{sys.executable}\n"
++            "import json, pathlib, sys, time\n"
++            f"records = {records!r}\n"
++            f"path = pathlib.Path({str(acknowledged)!r})\n"
++            "print(json.dumps(records[0]), flush=True)\n"
++            "deadline = time.monotonic() + 3\n"
++            "while not path.exists():\n"
++            "    if time.monotonic() > deadline:\n"
++            "        sys.exit(42)\n"
++            "    time.sleep(0.01)\n"
++            "print(json.dumps(records[1]))\n"
++            "print(json.dumps(records[2]))\n"
++        )
++        cargo.chmod(0o755)
++
++        class Sink(StringIO):
++            def write(self, text):
++                if text == notice:
++                    acknowledged.touch()
++                return super().write(text)
++
++        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
++        with patch.object(package.sys, "stderr", Sink()):
++            outputs = package._build_artifacts([item], "release", env=env, root=self.root)
++        self.assertEqual(outputs["one"].path, self.outputs["one"])
++        self.assertTrue(acknowledged.exists())
++
+     def test_failed_build_never_replaces_recorded_outputs(self):
+         self.build(["one"])
+         path = package.index_path("release", self.root)
+@@ -143,7 +184,7 @@
+ 
+     def test_reuse_uses_recorded_external_path_without_cargo(self):
+         self.build(["one"])
+-        with patch.object(package.subprocess, "run") as run:
++        with patch.object(package.subprocess, "Popen") as run:
+             self.assertEqual(package._reuse_artifacts([self.packages["one"]], "release", self.root),
+                              {"one": package.VerifiedArtifact(self.outputs["one"],
+                                                                package.file_sha256(self.outputs["one"]))})
