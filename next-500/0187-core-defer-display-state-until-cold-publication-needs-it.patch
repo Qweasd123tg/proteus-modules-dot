@@ -1,0 +1,283 @@
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -286,11 +286,11 @@
+ pub(super) fn refresh_after_turn(
+     server: &AppServerHandle,
+     ticket: std::sync::Weak<CompletedTranscript>,
+-    mut committed: Option<crate::core::CommittedDisplay>,
++    mut committed: Option<crate::core::FinishedDisplayCapture>,
+ ) {
+     let server = server.clone();
+     tokio::spawn(async move {
+-        // Don't retain multiple whole resume states behind a cold read.
++        // Do not hydrate or retain another capture behind a cold read.
+         if server
+             .display_refresh
+             .as_ref()
+@@ -323,6 +323,10 @@
+         let Some(store) = server.runtime.session_store().cloned() else {
+             return;
+         };
++        let committed = match committed {
++            Some(capture) => server.runtime.hydrate_run_display(capture).await,
++            None => None,
++        };
+         #[cfg(unix)]
+         let _repair = store.lock_display_repair().await;
+         if !current() {
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -413,13 +413,21 @@
+                 if let Some(pause) = pause {
+                     let _ = pause.await;
+                 }
+-                let display = server.runtime.finish_run_display(keep_warm).await;
++                let startup_pending = server
++                    .display_refresh
++                    .as_ref()
++                    .is_some_and(|refresh| refresh.borrow().is_none());
++                let display = server.runtime.finish_run_display(keep_warm, startup_pending).await;
+                 // A cache miss while the initial projection is pending would
+                 // queue another complete scan behind it and block the next turn.
+                 let provisional = server.events.settle_preview();
+                 let (history, deferred) = if provisional.is_some() {
+                     (None, display)
+                 } else {
++                    let display = match display {
++                        Some(capture) => server.runtime.hydrate_run_display(capture).await,
++                        None => None,
++                    };
+                     (
+                         Some(
+                             completed_transcript_from_commit(server.runtime.clone(), display).await,
+--- a/crates/proteus-core/src/core/mod.rs
++++ b/crates/proteus-core/src/core/mod.rs
+@@ -94,7 +94,7 @@
+ #[cfg(unix)]
+ pub(crate) use session_store::subscribe_catalog_updates;
+ pub(crate) use session_store::{
+-    CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
++    CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows, FinishedDisplayCapture,
+     PrefixIdentities, PreparedSession, RefreshedDisplay, SessionReadView, SessionTranscriptAppend,
+     StagedRenderRecord, StagedTextRow, TranscriptRowRef, delete_stored_session,
+     prepare_latest_workspace_session,
+--- a/crates/proteus-core/src/core/runtime/turn.rs
++++ b/crates/proteus-core/src/core/runtime/turn.rs
+@@ -1,4 +1,4 @@
+-use std::{error::Error as StdError, fmt, sync::Arc};
++use std::{error::Error as StdError, fmt, sync::{Arc, atomic::Ordering}};
+ 
+ use anyhow::Result;
+ use tokio::time::{Duration, timeout};
+@@ -7,7 +7,7 @@
+     contracts::{
+         CancellationToken, ExecutionAttribution, ExecutionScope, WorkflowHistoryInterruption,
+     },
+-    core::SessionConfigSnapshot,
++    core::{CommittedDisplay, FinishedDisplayCapture, SessionConfigSnapshot},
+     domain::{AgentOutput, AgentTask, Event, EventContext},
+     model_standard::CanonicalMessage,
+ };
+@@ -104,7 +104,7 @@
+             })
+             .await?;
+         if capture_display && !completion.canceled_during_preparation {
+-            self.finish_run_display(false).await;
++            self.finish_run_display(false, false).await;
+         }
+         Ok(completion)
+     }
+@@ -225,10 +225,15 @@
+     pub(crate) async fn finish_run_display(
+         &self,
+         keep_warm: bool,
+-    ) -> Option<crate::core::CommittedDisplay> {
++        startup_pending: bool,
++    ) -> Option<FinishedDisplayCapture> {
+         let _run_guard = self.session.run_lock.lock().await;
+         let display = match &self.session.session_store {
+-            Some(store) => store.finish_display_capture().await,
++            Some(store) if keep_warm && startup_pending => store
++                .defer_display_capture()
++                .await
++                .map(FinishedDisplayCapture::Deferred),
++            Some(store) => store.finish_display_capture().await.map(FinishedDisplayCapture::Ready),
+             None => None,
+         };
+         if !keep_warm {
+@@ -237,6 +242,24 @@
+         display
+     }
+ 
++    pub(crate) async fn hydrate_run_display(
++        &self,
++        capture: FinishedDisplayCapture,
++    ) -> Option<CommittedDisplay> {
++        match capture {
++            FinishedDisplayCapture::Ready(ready) => Some(ready),
++            FinishedDisplayCapture::Deferred(sealed) => {
++                // A hibernated writer can retain the same lease token. Only
++                // this still-resident idle runtime may hydrate its old capture.
++                let _run_guard = self.session.run_lock.try_lock().ok()?;
++                if !self.session.history_resident.load(Ordering::SeqCst) {
++                    return None;
++                }
++                self.session.session_store.as_ref()?.hydrate_display_capture(sealed).await
++            }
++        }
++    }
++
+     async fn run_one_turn(
+         &self,
+         mut reserved: ReservedUserMessage,
+--- a/crates/proteus-core/src/core/session_store.rs
++++ b/crates/proteus-core/src/core/session_store.rs
+@@ -25,7 +25,7 @@
+     },
+     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
+     view::{
+-        CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionReadView,
++        CommittedDisplay, CompactTextRow, DisplayRows, FinishedDisplayCapture, PrefixIdentities, SessionReadView,
+         SessionTranscriptAppend, TranscriptRowRef, transcript_role,
+     },
+ };
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -20,7 +20,7 @@
+ mod cache;
+ mod committed;
+ mod incremental;
+-pub(crate) use committed::CommittedDisplay;
++pub(crate) use committed::{CommittedDisplay, FinishedDisplayCapture, SealedDisplayCapture};
+ mod prefix;
+ mod publishing;
+ use proteus_session_semantics::session_preview::TextPreview;
+--- a/crates/proteus-core/src/core/session_store/remote/view/committed.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/committed.rs
+@@ -3,7 +3,7 @@
+ use crate::core::history_message_sha256;
+ use proteus_contracts::{
+     app_protocol::AppTranscriptBase,
+-    contracts::{StorageResumeState, StorageSnapshot},
++    contracts::{StorageResumeState, StorageSnapshot, StorageWriterLease},
+ };
+ 
+ use super::super::{
+@@ -26,6 +26,18 @@
+     pub(in crate::core::session_store::remote) records: DisplayRecords,
+ }
+ 
++pub(crate) enum FinishedDisplayCapture {
++    Ready(CommittedDisplay),
++    Deferred(SealedDisplayCapture),
++}
++
++pub(crate) struct SealedDisplayCapture {
++    pub(in crate::core::session_store::remote) start: StorageSnapshot,
++    pub(in crate::core::session_store::remote) end: StorageSnapshot,
++    pub(in crate::core::session_store::remote) lease: StorageWriterLease,
++    pub(in crate::core::session_store::remote) records: DisplayRecords,
++}
++
+ impl RemoteSessionStore {
+     /// A shutdown in the middle of a turn leaves a valid index behind the
+     /// journal head. Recover only the missing records against a fixed snapshot.
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -21,8 +21,8 @@
+ };
+ 
+ use super::{
+-    snapshot::{DisplayRecordWriter, is_display_kind},
+-    view::CommittedDisplay,
++    snapshot::{DisplayRecordWriter, DisplayRecords, is_display_kind},
++    view::{CommittedDisplay, SealedDisplayCapture},
+ };
+ 
+ #[cfg(test)]
+@@ -233,6 +233,31 @@
+         }
+     }
+ 
++    fn seal_display_records(&mut self) -> Option<(StorageSnapshot, StorageWriterLease, DisplayRecords)> {
++        let capture = self.take_display_capture()?;
++        if self.revision == capture.start.revision {
++            return None;
++        }
++        let lease = self.lease.clone()?;
++        // A vetoed or failed stage cannot publish an append.
++        Some((capture.start, lease, capture.records.finish()?))
++    }
++
++    async fn read_committed_display(
++        &self,
++        start: StorageSnapshot,
++        lease: StorageWriterLease,
++        records: DisplayRecords,
++    ) -> Option<CommittedDisplay> {
++        let Response::Resumed { state } =
++            self.service.execute(Request::Resume { lease }).await.ok()?
++        else {
++            return None;
++        };
++        let end = self.display_source().await?;
++        Some(CommittedDisplay { start, end, state, records })
++    }
++
+     async fn display_source(&self) -> Option<StorageSnapshot> {
+         let Response::Snapshot { snapshot } = self
+             .service
+@@ -478,29 +503,32 @@
+ 
+     pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {
+         let mut writer = self.handles.writer.lock().await;
+-        let capture = writer.take_display_capture()?;
+-        if writer.revision == capture.start.revision {
++        let (start, lease, records) = writer.seal_display_records()?;
++        writer.read_committed_display(start, lease, records).await
++    }
++
++    pub(crate) async fn defer_display_capture(&self) -> Option<SealedDisplayCapture> {
++        let mut writer = self.handles.writer.lock().await;
++        let (start, lease, records) = writer.seal_display_records()?;
++        let end = writer.display_source().await?;
++        Some(SealedDisplayCapture { start, end, lease, records })
++    }
++
++    pub(crate) async fn hydrate_display_capture(
++        &self,
++        sealed: SealedDisplayCapture,
++    ) -> Option<CommittedDisplay> {
++        let SealedDisplayCapture { start, end, lease, records } = sealed;
++        let writer = self.handles.writer.try_lock().ok()?;
++        if writer.lease.as_ref() != Some(&lease) || writer.revision != end.revision {
+             return None;
+         }
+-        let lease = writer.lease.clone()?;
+-        // A vetoed, refused or unflushable stage cannot publish an append.
+-        // Do not fetch the full resume state just to discard it.
+-        let records = capture.records.finish()?;
+-        let Response::Resumed { state } = writer
+-            .service
+-            .execute(Request::Resume { lease })
+-            .await
+-            .ok()?
+-        else {
+-            return None;
+-        };
+-        let end = writer.display_source().await?;
+-        Some(CommittedDisplay {
+-            start: capture.start,
+-            end,
+-            state,
+-            records,
+-        })
++        let ready = writer.read_committed_display(start, lease, records).await?;
++        // The handle is disposable. The sealed content identity is not.
++        let expected = view::RemoteCacheSource { snapshot: end };
++        (expected.matches_snapshot_source(&ready.end)
++            && ready.state.conversation.revision == ready.end.revision)
++            .then_some(ready)
+     }
+ 
+     pub async fn append_journal_entry(
