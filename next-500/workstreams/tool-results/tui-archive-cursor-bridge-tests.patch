@@ -1,0 +1,168 @@
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -706,14 +706,163 @@
+         assert_eq!(chat.archive_hint().await.as_ref(), Some(&hint));
+         let current = chat.page("", 1).await.unwrap();
+         assert_eq!(current["data"][0]["text"],"mounted tail");
+-        assert_eq!(current["cursor"]["next"],"db_2");
+-        let old = chat.page("cursor=db_2", 1).await.unwrap();
++        let cursor = current["cursor"]["next"].as_str().unwrap();
++        assert!(cursor.starts_with("db_2.n"));
++        let old = chat.page(&format!("cursor={cursor}"), 1).await.unwrap();
+         assert_eq!(old["data"][0]["text"],"older row");
+         assert_ne!(old["data"][0]["id"],current["data"][0]["id"]);
+         server.await.unwrap();
+     }
+ 
+     #[tokio::test]
++    async fn a_provisional_cut_cannot_read_different_named_rows_after_confirmation() {
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptCursor};
++        use tokio::{
++            io::{AsyncReadExt, AsyncWriteExt},
++            net::TcpListener,
++            time::timeout,
++        };
++        let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut chat = chat();
++        chat.api = Client::new(sock.local_addr().unwrap(), "fixture".into());
++        let row = |n: usize| -> Value { json!({
++            "message_id":null,"timestamp_ms":null,"phase":null,
++            "role":"user","text":format!("row-{n}"),"images":[],"tool":null,"subagent":null,
++            "streaming":false,"turn_metrics":null
++        }) };
++        let apply = |seq, history, end: usize| AppServerEvent::SessionSnapshot {
++            snapshot: Box::new(AppSessionSnapshot {
++                session_id: "00000000-0000-0000-0000-000000000101".parse().unwrap(),
++                stream_id: "same-open-chat".into(),
++                seq,
++                root_thread_id: None,
++                transcript: (4..end).map(|n|serde_json::from_value(row(n)).unwrap()).collect(),
++                history,
++                execution:Default::default(),
++            }),
++        };
++        let result_rows = |page: &Value| -> Vec<String> {
++            page["data"].as_array().unwrap().iter()
++                .filter_map(|item|item["text"].as_str().map(str::to_owned)).collect()
++        };
++
++        chat.state.lock().await.apply(&chat.output,apply(1,None,8));
++        let old_head = chat.page("",2).await.unwrap();
++        assert_eq!(result_rows(&old_head), ["row-7","row-6"]);
++        let old = old_head["cursor"]["next"].as_str().unwrap();
++        let old_query = format!("cursor={old}");
++        let adjacent = chat.page(&old_query,2).await.unwrap();
++        assert_eq!(result_rows(&adjacent), ["row-5","row-4"]);
++
++        // The provisional tail growing by appending a row does not move its cuts.
++        chat.state.lock().await.apply(&chat.output,apply(2,None,9));
++        assert_eq!(chat.page(&old_query,2).await.unwrap(),adjacent);
++        chat.state.lock().await.apply(&chat.output,apply(3,Some(AppTranscriptCursor{
++            revision:"sealed".into(),before:4,base:None
++        }),9));
++        let (stale, unexpected) = tokio::select! {
++            response = chat.page(&old_query,2) => (Some(response),None),
++            listener = sock.accept() => (None,Some(listener)),
++        };
++        assert!(unexpected.is_none(), "stale cursor reached named storage");
++        assert!(stale.unwrap().unwrap_err().is::<crate::history::StaleCursor>());
++
++        let fresh = chat.page("",3).await.unwrap();
++        assert_eq!(result_rows(&fresh), ["row-8","row-7","row-6"]);
++        let fresh_cut = fresh["cursor"]["next"].as_str().unwrap();
++        let adjacent = chat.page(&format!("cursor={fresh_cut}"),2).await.unwrap();
++        assert_eq!(result_rows(&adjacent), ["row-5","row-4"]);
++        let archived_cut = adjacent["cursor"]["next"].as_str().unwrap();
++        let response = json!({"revision":"sealed","start":2,"total":4,"messages":[row(2),row(3)],"base":null}).to_string();
++        let witness = tokio::spawn(async move {
++            let (mut conn, _) = timeout(Duration::from_secs(2), sock.accept()).await.unwrap().unwrap();
++            let mut req = Vec::new();
++            let mut bytes = [0u8;512];
++            while !req.windows(4).any(|w|w==b"\r\n\r\n") {
++                let n = conn.read(&mut bytes).await.unwrap();
++                assert!(n != 0 && req.len() < 4096);
++                req.extend_from_slice(&bytes[..n]);
++            }
++            let text=String::from_utf8(req).unwrap();
++            let target=text.lines().next().unwrap().split_whitespace().nth(1).unwrap();
++            assert!(target.starts_with("/history/page?") && target.contains("&revision=sealed&before=4&limit=2"),"{target}");
++            conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
++        });
++        let older = chat.page(&format!("cursor={archived_cut}"),2).await.unwrap();
++        assert_eq!(result_rows(&older), ["row-3","row-2"]);
++        witness.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn in_flight_named_page_is_rejected_only_when_its_coordinate_space_changes() {
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptCursor};
++        use tokio::{
++            io::{AsyncReadExt, AsyncWriteExt},
++            net::TcpListener,
++            sync::Notify,
++            time::timeout,
++        };
++        for rebase in [false,true] {
++            timeout(Duration::from_secs(5), async {
++                let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let mut chat = chat();
++                chat.api = Client::new(sock.local_addr().unwrap(), "fixture".into());
++                let chat = Arc::new(chat);
++                let row = |n: usize| -> Value { json!({
++                    "message_id":null,"timestamp_ms":null,"phase":null,"role":"user","text":format!("held-{n}"),
++                    "images":[],"tool":null,"subagent":null,"streaming":false,"turn_metrics":null
++                }) };
++                let snap = |seq, named, end: usize|AppServerEvent::SessionSnapshot {
++                    snapshot: Box::new(AppSessionSnapshot{
++                        session_id:"00000000-0000-0000-0000-000000000101".parse().unwrap(),
++                        stream_id:"first-stream".into(),seq,root_thread_id:None,
++                        transcript:(4..end).map(|n|serde_json::from_value(row(n)).unwrap()).collect(),
++                        history:if named {Some(AppTranscriptCursor{revision:"sealed".into(),before:4,base:None})}else{None},
++                        execution:Default::default(),
++                    }),
++                };
++                chat.state.lock().await.apply(&chat.output,snap(1,true,8));
++                let head = chat.page("",4).await.unwrap();
++                let query = format!("cursor={}",head["cursor"]["next"].as_str().unwrap());
++                let submitted=Arc::new(Notify::new());
++                let release=Arc::new(Notify::new());
++                let page=json!({"revision":"sealed","start":2,"total":4,"messages":[row(2),row(3)],"base":null}).to_string();
++                let waiter=Arc::clone(&submitted);
++                let gate=Arc::clone(&release);
++                let peer=tokio::spawn(async move {
++                    let (mut socket,_)=sock.accept().await.unwrap();
++                    let mut req=Vec::new();
++                    let mut bytes=[0;512];
++                    while !req.windows(4).any(|v|v==b"\r\n\r\n") {
++                        let n=socket.read(&mut bytes).await.unwrap();
++                        assert!(n>0&&req.len()<4096);
++                        req.extend_from_slice(&bytes[..n]);
++                    }
++                    assert!(String::from_utf8_lossy(&req).contains("&revision=sealed&before=4&limit=2"));
++                    waiter.notify_one();
++                    gate.notified().await;
++                    let wire=format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",page.len());
++                    socket.write_all(wire.as_bytes()).await.unwrap();
++                });
++                let request = Arc::clone(&chat);
++                let read=tokio::spawn(async move {request.page(&query,2).await});
++                submitted.notified().await;
++                chat.state.lock().await.apply(&chat.output,snap(2,!rebase,9));
++                release.notify_one();
++                let result=read.await.unwrap();
++                if rebase {
++                    assert!(result.unwrap_err().is::<crate::history::StaleCursor>());
++                } else {
++                    let older=result.unwrap();
++                    assert_eq!(older["data"][0]["text"],"held-3");
++                    assert_eq!(older["data"][1]["text"],"held-2");
++                }
++                peer.await.unwrap();
++            }).await.unwrap();
++        }
++    }
++
++    #[tokio::test]
+     async fn dormant_catalog_reads_and_promotion_keep_same_card() {
+         use super::super::StateSlot;
+         use std::mem::size_of;
