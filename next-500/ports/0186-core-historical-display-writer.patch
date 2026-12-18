@@ -1,0 +1,166 @@
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -10,7 +10,10 @@
+     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
+ };
+ use proteus_module_protocol::v1::ComponentFailure;
+-use std::collections::HashMap;
++use std::{
++    collections::HashMap,
++    sync::atomic::{AtomicBool, Ordering},
++};
+ 
+ use crate::{
+     core::history_requires_full_display,
+@@ -61,6 +64,7 @@
+     revision: StorageRevision,
+     retired: bool,
+     display_capture: Option<DisplayCapture>,
++    display_writer_live: Arc<AtomicBool>,
+     draft_metadata: Option<HashMap<String, DraftMetadata>>,
+     promoted_etags: HashMap<String, (String, String)>,
+ }
+@@ -68,6 +72,7 @@
+ // A newly opened read handle and a live runtime can address the same session.
+ pub(super) struct SessionHandles {
+     writer: Arc<tokio::sync::Mutex<RemoteWriter>>,
++    display_writer_live: Arc<AtomicBool>,
+     pub(super) publishing: std::sync::Mutex<Option<Arc<view::PublishingTranscript>>>,
+     // No result lives here. Only competing cold HTTP display repairs use this lock.
+     #[cfg(unix)]
+@@ -94,11 +99,10 @@
+         return writer;
+     }
+     writers.retain(|_, writer| writer.strong_count() != 0);
++    let writer = RemoteWriter::new(service.clone(), session.clone());
+     let writer = Arc::new(SessionHandles {
+-        writer: Arc::new(tokio::sync::Mutex::new(RemoteWriter::new(
+-            service.clone(),
+-            session.clone(),
+-        ))),
++        display_writer_live: writer.display_writer_live.clone(),
++        writer: Arc::new(tokio::sync::Mutex::new(writer)),
+         publishing: Default::default(),
+         #[cfg(unix)]
+         display_repair: Default::default(),
+@@ -119,11 +123,28 @@
+             revision: StorageRevision::default(),
+             retired: false,
+             display_capture: None,
++            display_writer_live: Arc::new(AtomicBool::new(false)),
+             draft_metadata: None,
+             promoted_etags: HashMap::new(),
+         }
+     }
+ 
++    fn begin_live_display_capture(&mut self, capture: DisplayCapture) {
++        debug_assert!(self.lease.is_some() && self.display_capture.is_none());
++        self.display_capture = Some(capture);
++        self.display_writer_live.store(true, Ordering::Release);
++    }
++
++    fn take_display_capture(&mut self) -> Option<DisplayCapture> {
++        self.display_writer_live.store(false, Ordering::Release);
++        self.display_capture.take()
++    }
++
++    fn clear_lease(&mut self) {
++        self.take_display_capture();
++        self.lease = None;
++    }
++
+     async fn acquire(&mut self) -> Result<StorageWriterLease> {
+         ensure!(!self.retired, "session writer has been retired");
+         let mut lease = match &self.lease {
+@@ -166,7 +187,7 @@
+     }
+ 
+     async fn acquire_lease(&mut self) -> Result<StorageWriterLease> {
+-        self.display_capture = None;
++        self.take_display_capture();
+         match self
+             .service
+             .execute(Request::AcquireWriter {
+@@ -204,7 +225,7 @@
+         let lease = self.acquire().await?;
+         match self.service.execute(request(lease)).await {
+             Err(error) if lease_lost(&error) => {
+-                self.lease = None;
++                self.clear_lease();
+                 let lease = self.acquire().await?;
+                 self.service.execute(request(lease)).await
+             }
+@@ -246,9 +267,10 @@
+                 Ok(_) => bail!("storage returned an unexpected commit response"),
+                 Err(error) => error,
+             };
+-            self.display_capture = None;
+             if lease_lost(&original) {
+-                self.lease = None;
++                self.clear_lease();
++            } else {
++                self.take_display_capture();
+             }
+             let (detail, retry) = if can_retry && invalid_writer_lease(&original) {
+                 // The storage writer rejects a stale token before appending.
+@@ -362,6 +384,7 @@
+ 
+ impl Drop for RemoteWriter {
+     fn drop(&mut self) {
++        self.take_display_capture();
+         let Some(lease) = self.lease.take() else {
+             return;
+         };
+@@ -394,10 +417,9 @@
+     // A running turn already has a current usage projection. Its published
+     // display page is generally one or more commits behind.
+     pub(crate) fn has_live_display_writer(&self) -> bool {
+-        self.handles
+-            .writer
+-            .try_lock()
+-            .is_ok_and(|writer| writer.display_capture.is_some() && writer.lease.is_some())
++        // The writer alone publishes its capture transitions. A busy mutex
++        // neither proves a live capture nor makes an existing one disappear.
++        self.handles.display_writer_live.load(Ordering::Acquire)
+     }
+ 
+     pub(super) fn read_current_usage_blocking(
+@@ -440,18 +462,18 @@
+ 
+     pub(crate) async fn begin_display_capture(&self) {
+         let mut writer = self.handles.writer.lock().await;
+-        writer.display_capture = None;
++        writer.take_display_capture();
+         if writer.lease.is_some()
+             && let Some(records) = DisplayRecordWriter::new()
+             && let Some(start) = writer.display_source().await
+         {
+-            writer.display_capture = Some(DisplayCapture { start, records });
++            writer.begin_live_display_capture(DisplayCapture { start, records });
+         }
+     }
+ 
+     pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {
+         let mut writer = self.handles.writer.lock().await;
+-        let capture = writer.display_capture.take()?;
++        let capture = writer.take_display_capture()?;
+         if writer.revision == capture.start.revision {
+             return None;
+         }
+@@ -857,6 +879,7 @@
+                     "session has an active local writer"
+                 );
+                 if writer.lease.is_none() && writer.draft_metadata.take().is_some() {
++                    writer.take_display_capture();
+                     writer.retired = true;
+                     return Ok(());
+                 }
+@@ -870,7 +893,7 @@
+                     .await?
+                 {
+                     Response::Done => {
+-                        writer.lease = None;
++                        writer.clear_lease();
+                         writer.retired = true;
+                         super::catalog::notify_update();
+                         Ok(())
