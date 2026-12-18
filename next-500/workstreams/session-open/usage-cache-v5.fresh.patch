@@ -1,0 +1,628 @@
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index f8556b7..a1bbafb 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -442,7 +442,7 @@ impl RemoteSessionStore {
+     ) -> T {
+         // Keep only the report, not the display rows or publication permit, through projection.
+         let publishing = if last_published {
+-            if let Some(usage) = cache::header(self).map(|header| header.usage) {
++            if let Some(usage) = cache::usage(self, true) {
+                 return project(Some(Cow::Owned(usage)));
+             }
+             self.publishing_transcript(None)
+@@ -453,7 +453,7 @@ impl RemoteSessionStore {
+         project(match publishing.as_deref() {
+             Some(usage) => Some(Cow::Borrowed(usage)),
+             None if last_published => None,
+-            None => cache::fresh_header(self).map(|header| Cow::Owned(header.usage)),
++            None => cache::usage(self, false).map(Cow::Owned),
+         })
+     }
+ 
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index bb1e3be..c87990f 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -23,8 +23,8 @@ use super::*;
+ use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
+ pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
+ 
+-// Rebuild older projections so completed turns display model usage from the journal.
+-const FORMAT: u32 = 3;
++// v5 separates usage and invalidates projections without split token counters.
++const FORMAT: u32 = 5;
+ pub(super) const PAGE_ROWS: usize = 50;
+ const HEAD: &str = "display-view-v2-head";
+ const PREFIX: &str = "display-view-v2-prefix";
+@@ -102,8 +102,7 @@ impl RemoteCacheSource {
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+-// Reads own the usage report. A save can serialize the already available report.
+-pub(super) struct Header<U = SessionUsageSnapshot> {
++pub(super) struct Header<U = UsageRef> {
+     pub(super) format: u32,
+     pub(super) source: RemoteCacheSource,
+     pub(super) summary: AppSessionSummary,
+@@ -120,6 +119,24 @@ pub(super) struct Header<U = SessionUsageSnapshot> {
+     pub(super) prefix: Option<String>,
+ }
+ 
++/// Identifies an independently disposable ledger for this display header.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct UsageRef {
++    session_id: SessionId,
++    revision: u64,
++    digest: String,
++}
++
++impl UsageRef {
++    fn read(&self, store: &RemoteSessionStore) -> Option<SessionUsageSnapshot> {
++        let value = read_value(store, &format!("display-usage-{}", self.digest))?;
++        (hash(&value).as_deref() == Some(self.digest.as_str())).then_some(())?;
++        let usage: SessionUsageSnapshot = serde_json::from_value(value).ok()?;
++        (usage.session_id == self.session_id && usage.revision == self.revision).then_some(usage)
++    }
++}
++
+ impl<U> Header<U> {
+     /// Retain the validated header sections while replacing their usage owner.
+     pub(super) fn with_usage<V>(self, usage: V) -> Header<V> {
+@@ -309,16 +326,19 @@ fn write_content_value(
+     write_value(store, source, &key, value)
+ }
+ 
+-fn matches<U: Borrow<SessionUsageSnapshot>>(
+-    store: &RemoteSessionStore,
+-    header: &Header<U>,
+-) -> bool {
++fn matches(store: &RemoteSessionStore, header: &Header) -> bool {
+     header.format == FORMAT
+-        && header.source.snapshot.session == store.descriptor.session
++        && matches_identity(store, header, header.usage.session_id)
++        && header.usage.digest.len() == 64
++        && header.usage.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
++}
++
++fn matches_identity<U>(store: &RemoteSessionStore, header: &Header<U>, session_id: SessionId) -> bool {
++    header.source.snapshot.session == store.descriptor.session
+         && summary_matches(&store.descriptor, &header.summary)
+         && header.summary.message_count == header.conversation.rows
+         && header.revision == header.source.snapshot.revision.history_revision
+-        && header.usage.borrow().session_id == store.session_id()
++        && session_id == store.session_id()
+         && [&header.conversation, &header.transcript, &header.context]
+             .into_iter()
+             .all(valid_section)
+@@ -327,18 +347,22 @@ fn matches<U: Borrow<SessionUsageSnapshot>>(
+ 
+ // Paging may use a section without rescanning it, but only after the
+ // complete source and section checks on this owned, immutable header.
+-struct CheckedHeader<U = SessionUsageSnapshot>(Header<U>);
++struct CheckedHeader(Header);
+ 
+ struct CheckedSection<'a>(&'a Section);
+ 
+ impl CheckedHeader {
+     fn read(store: &RemoteSessionStore, key: &str) -> Option<Self> {
+-        let header = serde_json::from_value(read_value(store, key)?).ok()?;
++        Self::decode(store, read_value(store, key)?)
++    }
++
++    fn decode(store: &RemoteSessionStore, value: Value) -> Option<Self> {
++        let header = serde_json::from_value(value).ok()?;
+         matches(store, &header).then_some(Self(header))
+     }
+ }
+ 
+-impl<U> CheckedHeader<U> {
++impl CheckedHeader {
+     fn conversation(&self) -> CheckedSection<'_> {
+         CheckedSection(&self.0.conversation)
+     }
+@@ -358,56 +382,50 @@ impl<U> CheckedHeader<U> {
+     }
+ }
+ 
++#[cfg(test)]
+ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
+     CheckedHeader::read(store, HEAD).map(|checked| checked.0)
+ }
+ 
+-/// Append writers replace usage; display readers only need its validated identity.
+-fn checked_header_without_ledger(
++pub(super) fn usage(
+     store: &RemoteSessionStore,
+-    key: &str,
+-) -> Option<CheckedHeader<SessionId>> {
+-    let mut value = read_value(store, key)?;
+-    if let Some(Value::Array(rows)) = value
+-        .get_mut("usage")
+-        .and_then(|usage| usage.get_mut("requests"))
+-    {
+-        // Leave the field present as an empty array. The existing header reader
+-        // still validates the surrounding schema and usage identity. Non-object
+-        // encodings fall through to the same full decoder.
+-        for row in std::mem::take(rows) {
+-            let _: proteus_contracts::domain::ModelRequestUsage =
+-                serde_json::from_value(row).ok()?;
+-        }
++    last_published: bool,
++) -> Option<SessionUsageSnapshot> {
++    let value = read_value(store, HEAD)?;
++    // Older display rows are not admitted, but their typed inline usage
++    // remains valid under the same identity and freshness rules.
++    if matches!(value.get("format").and_then(Value::as_u64), Some(3 | 4)) {
++        let legacy: Header<SessionUsageSnapshot> = serde_json::from_value(value).ok()?;
++        return (matches_identity(store, &legacy, legacy.usage.session_id)
++            && (last_published || legacy.source.display_is_current(store)))
++            .then_some(legacy.usage);
+     }
+-    let header: Header = serde_json::from_value(value).ok()?;
+-    if !matches(store, &header) {
+-        return None;
+-    }
+-    let usage_id = header.usage.session_id;
+-    Some(CheckedHeader(header.with_usage(usage_id)))
++    let checked = CheckedHeader::decode(store, value)?;
++    let usage = checked.0.usage.read(store)?;
++    // cache-only deliberately accepts the last published (possibly stale) HEAD.
++    (last_published || checked.0.source.display_is_current(store)).then_some(usage)
+ }
+ 
+ pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>> {
+-    Some(checked_header_without_ledger(store, HEAD)?.0.with_usage(()))
++    Some(CheckedHeader::read(store, HEAD)?.0.with_usage(()))
+ }
+ 
+ #[cfg(test)]
+ pub(super) fn header_at_revision(
+     store: &RemoteSessionStore,
+     revision: &str,
+-) -> Option<Header<SessionId>> {
++) -> Option<Header> {
+     checked_header_at_revision(store, revision).map(|(checked, _)| checked.0)
+ }
+ 
+ fn checked_header_at_revision(
+     store: &RemoteSessionStore,
+     revision: &str,
+-) -> Option<(CheckedHeader<SessionId>, String)> {
++) -> Option<(CheckedHeader, String)> {
+     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+         return None;
+     }
+-    let header = checked_header_without_ledger(store, &format!("display-revision-{revision}"))?;
++    let header = CheckedHeader::read(store, &format!("display-revision-{revision}"))?;
+     let verified_revision = header.0.source.revision()?;
+     (verified_revision == revision).then_some((header, verified_revision))
+ }
+@@ -421,26 +439,51 @@ fn fresh_checked_header(store: &RemoteSessionStore) -> Option<CheckedHeader> {
+     (checked.0.source.display_is_current(store)).then_some(checked)
+ }
+ 
+-pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
++pub(super) fn publish<U: Borrow<SessionUsageSnapshot>>(
+     store: &RemoteSessionStore,
+-    header: &Header<U>,
+-) -> Option<()> {
++    header: Header<U>,
++) -> Option<Header> {
++    let usage = header.usage.borrow();
++    if usage.session_id != store.session_id() {
++        return None;
++    }
++    let value = bounded_value(usage)?;
++    let digest = hash(&value)?;
++    let reference = UsageRef {
++        session_id: usage.session_id,
++        revision: usage.revision,
++        digest,
++    };
++    let header = header.with_usage(reference);
++    matches(store, &header).then_some(())?;
++    write_value(
++        store,
++        &header.source,
++        &format!("display-usage-{}", header.usage.digest),
++        value,
++    )?;
++    publish_header(store, &header)?;
++    Some(header)
++}
++
++pub(super) fn publish_header(store: &RemoteSessionStore, header: &Header) -> Option<()> {
+     if !matches(store, header) {
+         return None;
+     }
+     let revision = header.source.revision()?;
++    let value = bounded_value(header)?;
+     write_value(
+         store,
+         &header.source,
+         &format!("display-revision-{revision}"),
+-        serde_json::to_value(header).ok()?,
++        value.clone(),
+     )?;
+     // Readers only use sections referenced by the final committed header.
+     write_value(
+         store,
+         &header.source,
+         HEAD,
+-        serde_json::to_value(header).ok()?,
++        value,
+     )?;
+     if store.service.supports_display_tail() {
+         super::super::catalog::notify_update();
+@@ -450,9 +493,9 @@ pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
+ 
+ fn load_cached<T>(
+     store: &RemoteSessionStore,
+-    read: impl FnOnce(&CheckedHeader<SessionId>) -> Option<(T, usize)>,
++    read: impl FnOnce(&CheckedHeader) -> Option<(T, usize)>,
+ ) -> Option<T> {
+-    let checked = checked_header_without_ledger(store, HEAD)?;
++    let checked = CheckedHeader::read(store, HEAD)?;
+     if RemoteCacheSource::read(store).as_ref() != Some(&checked.0.source) {
+         return None;
+     }
+@@ -460,9 +503,9 @@ fn load_cached<T>(
+     checked.confirm_read(store, message_count).then_some(value)
+ }
+ 
+-fn read_conversation<U>(
++fn read_conversation(
+     store: &RemoteSessionStore,
+-    checked: &CheckedHeader<U>,
++    checked: &CheckedHeader,
+ ) -> Option<ConversationSnapshot> {
+     Some(ConversationSnapshot {
+         revision: checked.0.revision,
+@@ -478,11 +521,13 @@ pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel>
+     let transcript = checked.transcript().read_full(store)?;
+     checked.confirm_read(store, conversation.messages.len()).then_some(())?;
+     let CheckedHeader(header) = checked;
++    let usage = header.usage.read(store)?;
++    header.source.display_is_current(store).then_some(())?;
+     Some(SessionReadModel {
+         summary: header.summary,
+         conversation,
+         transcript,
+-        usage: header.usage,
++        usage,
+         prefix: None,
+     })
+ }
+@@ -604,7 +649,7 @@ pub(super) struct StoredTranscript<'a> {
+ impl<'a> StoredTranscript<'a> {
+     fn from_header(
+         store: &'a RemoteSessionStore,
+-        checked: CheckedHeader<SessionId>,
++        checked: CheckedHeader,
+         verified_revision: Option<String>,
+     ) -> Self {
+         let CheckedHeader(header) = checked;
+@@ -701,7 +746,7 @@ pub(super) fn load_published_view(
+     store: &RemoteSessionStore,
+     expected: &RemoteCacheSource,
+ ) -> Option<SessionReadView> {
+-    let checked = checked_header_without_ledger(store, HEAD)?;
++    let checked = CheckedHeader::read(store, HEAD)?;
+     if &checked.0.source != expected {
+         return None;
+     }
+@@ -722,12 +767,12 @@ pub(super) fn load_startup_view(
+ pub(super) fn read_saved_startup_view(
+     store: &RemoteSessionStore,
+ ) -> Option<(RemoteCacheSource, SessionReadView)> {
+-    read_saved_view(store, checked_header_without_ledger(store, HEAD)?)
++    read_saved_view(store, CheckedHeader::read(store, HEAD)?)
+ }
+ 
+ fn read_saved_view(
+     store: &RemoteSessionStore,
+-    checked: CheckedHeader<SessionId>,
++    checked: CheckedHeader,
+ ) -> Option<(RemoteCacheSource, SessionReadView)> {
+     // The tail page needs only its validated section and the returned metadata.
+     // Release usage, other section inventories and tools before worker I/O.
+@@ -752,7 +797,7 @@ pub(super) fn latest_transcript_page(
+     window: crate::core::session_read_cache::TranscriptWindow,
+     stale_display: bool,
+ ) -> Option<CachedTranscriptPage> {
+-    let head = StoredTranscript::from_header(store, checked_header_without_ledger(store, HEAD)?, None);
++    let head = StoredTranscript::from_header(store, CheckedHeader::read(store, HEAD)?, None);
+     if stale_display {
+         return head.page(window);
+     }
+@@ -1019,8 +1064,7 @@ fn save_model_sections(
+     ) {
+         return None;
+     }
+-    // As for an append, validate the old HEAD without retaining its model
+-    // request ledger. Only its source and transcript establish the base.
++    // Only the previous HEAD source and transcript establish the base.
+     let previous = header_for_append(store).map(|header| (header.source, header.transcript));
+     let (conversation, context_summary) = messages.write(store, source)?;
+     let transcript = match rows {
+@@ -1065,8 +1109,7 @@ fn save_model_sections(
+         tools,
+         prefix: prefix.and_then(|index| index.write(store, source)),
+     };
+-    publish(store, &header)?;
+-    Some(header.context_summary)
++    Some(publish(store, header)?.context_summary)
+ }
+ 
+ fn common_prefix<T: Serialize>(
+@@ -1287,7 +1330,7 @@ fn rebuild_tools(
+         return None;
+     }
+     header.tools = tools;
+-    let _ = publish(store, &header);
++    let _ = publish_header(store, &header);
+     Some(AppLatestToolState {
+         revision: header.source.revision()?,
+         tool: requested,
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/committed.rs b/crates/proteus-core/src/core/session_store/remote/view/committed.rs
+index ba965a6..4fcbb96 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/committed.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/committed.rs
+@@ -194,9 +194,8 @@ impl RemoteSessionStore {
+             next.prefix = cache::write_prefix(self, source, &prefix);
+             drop(prefix);
+             cache::update_tools(self, source, &mut next.tools, &added.transcript)?;
+-            cache::publish(self, &next)?;
++            cache::publish(self, next)?;
+             // Read-back validates a fresh header; do not retain both inventories.
+-            drop(next);
+             cache::load_published_view(self, source)
+         };
+         publish().or_else(|| {
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/incremental.rs b/crates/proteus-core/src/core/session_store/remote/view/incremental.rs
+index 7040055..3918bcc 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/incremental.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/incremental.rs
+@@ -85,8 +85,7 @@ impl RemoteSessionStore {
+                 // A failed publish or read-back renders the validated snapshot,
+                 // not this suffix. Keep neither the rows nor two page indexes.
+                 drop(suffix.transcript);
+-                cache::publish(self, &next)?;
+-                drop(next);
++                cache::publish(self, next)?;
+                 cache::load_published_view(self, &source)
+             };
+             if let Some(view) = publish() {
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/tests.rs b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+index 0106077..45387d4 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/tests.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+@@ -148,7 +148,7 @@ fn saved_plan_index_repairs_old_unconfirmed_rows_without_scanning_the_journal()
+         let digest =
+             cache::write_content(&store, &source, &AppToolState::from(&interrupted)).unwrap();
+         header.tools.insert("update_plan".into(), digest.clone());
+-        cache::publish(&store, &header).unwrap();
++        cache::publish_header(&store, &header).unwrap();
+         let reads = backend.0.lock().unwrap().record_reads;
+         check(store.saved_tool_state("update_plan").unwrap());
+ 
+@@ -435,12 +435,19 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
+     let body_reads = std::mem::take(&mut backend.0.lock().unwrap().cache_reads);
+     current_reads.extend(body_reads.iter().cloned());
+ 
++    let usage_key = {
++        let state = backend.0.lock().unwrap();
++        format!("display-usage-{}", state.cache["display-view-v2-head"]["usage"]["digest"]
++            .as_str().unwrap())
++    };
++    let mut full_reads = current_reads.clone();
++    full_reads.push(usage_key);
+     let current = store.fresh_read_model().unwrap();
+     assert_eq!(current.conversation, model.conversation);
+     assert_eq!(serde_json::to_value(current.transcript).unwrap(), rows);
+     assert_eq!(
+         std::mem::take(&mut backend.0.lock().unwrap().cache_reads),
+-        current_reads,
++        full_reads,
+     );
+     assert_eq!(
+         serde_json::to_value(store.fresh_read_transcript().unwrap()).unwrap(),
+@@ -762,3 +769,164 @@ fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
+     backend.append(1);
+     assert!(cache::latest_transcript_page(&store, None.into(), false).is_none());
+ }
++
++#[test]
++fn heavy_usage_is_written_once_and_never_read_for_a_page_or_tool_state() {
++    use proteus_contracts::{
++        contracts::ModelCallOrigin,
++        domain::{ModelRef, ModelRequestUsage, ModelUsageStatus, new_exchange_id},
++    };
++
++    const HEAD: &str = "display-view-v2-head";
++    let (backend, store) = Backend::store();
++    backend.append(51);
++    let (mut model, _) = store.project_read_model(full).unwrap();
++    let source = RemoteCacheSource::read(&store).unwrap();
++    // Compare the same publisher with the same projection metadata. Only the
++    // usage ledger changes; project_read_model can publish a different prefix.
++    store.save_read_model(&source, &model);
++    let small = serde_json::to_vec(&backend.0.lock().unwrap().cache[HEAD]).unwrap().len();
++    model.usage.requests = (0..512)
++        .map(|index| ModelRequestUsage {
++            exchange_id: new_exchange_id(),
++            turn_id: None,
++            model: ModelRef::new("local", "fake"),
++            origin: ModelCallOrigin::Direct,
++            started_at_ms: index,
++            finished_at_ms: Some(index + 1),
++            status: ModelUsageStatus::Completed,
++            finish_reason: None,
++            usage: None,
++            message_count: 1,
++            tool_count: 0,
++            reasoning_effort: Some("x".repeat(512)),
++            max_output_tokens: None,
++        })
++        .collect();
++    backend.0.lock().unwrap().writes.clear();
++    store.save_read_model(&source, &model);
++    let ledger_key = {
++        let mut state = backend.0.lock().unwrap();
++        let named = format!("display-revision-{}", source.revision().unwrap());
++        let head = &state.cache[HEAD];
++        let key = format!("display-usage-{}", head["usage"]["digest"].as_str().unwrap());
++        assert_eq!(state.cache[&named], *head);
++        assert_eq!(serde_json::to_vec(head).unwrap().len(), small);
++        assert!(serde_json::to_vec(&state.cache[&key]).unwrap().len() > 256 * 1024);
++        assert_eq!(state.writes.iter().filter(|key| key.starts_with("display-usage-")).count(), 1);
++        assert_eq!(&state.writes[state.writes.len() - 3..], [key.clone(), named, HEAD.to_owned()]);
++        state.cache_reads.clear();
++        key
++    };
++
++    assert_eq!(store.saved_transcript_page(None, None).unwrap().total, 51);
++    assert!(store.saved_tool_state("not-present").unwrap().tool.is_none());
++    assert!(!backend.0.lock().unwrap().cache_reads.contains(&ledger_key));
++    backend.0.lock().unwrap().cache_reads.clear();
++    assert_eq!(cache::usage(&store, false), Some(model.usage.clone()));
++    assert_eq!(backend.0.lock().unwrap().cache_reads, [HEAD.to_owned(), ledger_key.clone()]);
++
++    // A source change while fetching the body cannot promote a stale report
++    // to fresh; explicit cache-only continues to select the old HEAD.
++    backend.0.lock().unwrap().append_on_cache_read = Some(ledger_key);
++    assert!(cache::usage(&store, false).is_none());
++    assert_eq!(cache::usage(&store, true), Some(model.usage));
++}
++
++#[test]
++fn legacy_report_and_missing_split_report_do_not_admit_wrong_data() {
++    const HEAD: &str = "display-view-v2-head";
++    let (backend, store) = Backend::store();
++    backend.append(51);
++    let (model, _) = store.project_read_model(full).unwrap();
++    let split = {
++        let mut state = backend.0.lock().unwrap();
++        let head = state.cache[HEAD].clone();
++        let ledger_key = format!("display-usage-{}", head["usage"]["digest"].as_str().unwrap());
++        state.cache.remove(&ledger_key).unwrap();
++        head
++    };
++    assert!(cache::usage(&store, true).is_none());
++    assert!(cache::usage(&store, false).is_none());
++    assert_eq!(store.saved_transcript_page(None, None).unwrap().total, 51);
++
++    // v3/v4 readers used the same inline usage shape. In both modes it
++    // should take one HEAD request, never another lookup for the ledger.
++    for version in [3, 4] {
++        let mut legacy = split.clone();
++        legacy["format"] = serde_json::json!(version);
++        legacy["usage"] = serde_json::to_value(&model.usage).unwrap();
++        let before = {
++            let mut state = backend.0.lock().unwrap();
++            state.cache.insert(HEAD.to_owned(), legacy);
++            state.cache_reads.clear();
++            state.handles
++        };
++        assert_eq!(cache::usage(&store, false), Some(model.usage.clone()));
++        {
++            let mut state = backend.0.lock().unwrap();
++            assert_eq!(state.handles, before + 1);
++            assert_eq!(std::mem::take(&mut state.cache_reads), [HEAD.to_owned()]);
++        }
++        assert_eq!(cache::usage(&store, true), Some(model.usage.clone()));
++        {
++            let mut state = backend.0.lock().unwrap();
++            assert_eq!(state.handles, before + 1);
++            assert_eq!(std::mem::take(&mut state.cache_reads), [HEAD.to_owned()]);
++        }
++        assert!(store.saved_transcript_page(None, None).is_none());
++    }
++    backend.0.lock().unwrap().append_on_cache_read = Some(HEAD.to_owned());
++    assert!(cache::usage(&store, false).is_none());
++    assert_eq!(cache::usage(&store, true), Some(model.usage));
++}
++
++#[test]
++fn failed_usage_or_head_write_preserves_prior_usage_when_cache_keeps_it() {
++    const HEAD: &str = "display-view-v2-head";
++    for fail_usage in [false, true] {
++        let (backend, store) = Backend::store();
++        backend.append(51);
++        let (old, _) = store.project_read_model(full).unwrap();
++        let old_head = backend.0.lock().unwrap().cache[HEAD].clone();
++        backend.append(1);
++        let mut next = SessionReadModel::from_validated(
++            &store,
++            RemoteValidatedRead::open(store.clone()).unwrap(),
++            full,
++        )
++        .unwrap();
++        // Ensure the next report has a different address even though the
++        // synthetic append itself wrote messages, not a model exchange.
++        next.usage.revision = old.usage.revision + 1;
++        let source = RemoteCacheSource::read(&store).unwrap();
++        let named_key = format!("display-revision-{}", source.revision().unwrap());
++        let digest = proteus_contracts::contracts::storage_value_etag(
++            &serde_json::to_value(&next.usage).unwrap(),
++        )
++        .unwrap();
++        let usage_key = format!("display-usage-{digest}");
++        {
++            let mut state = backend.0.lock().unwrap();
++            state.fail_usage = fail_usage;
++            state.fail_head = !fail_usage;
++            state.writes.clear();
++        }
++
++        store.save_read_model(&source, &next);
++        {
++            let state = backend.0.lock().unwrap();
++            assert_eq!(state.cache[HEAD], old_head);
++            assert_eq!(state.cache.contains_key(&named_key), !fail_usage);
++            assert_eq!(state.cache.contains_key(&usage_key), !fail_usage);
++            if !fail_usage {
++                assert_eq!(
++                    &state.writes[state.writes.len() - 2..],
++                    [usage_key, named_key],
++                );
++            }
++        }
++        assert!(cache::usage(&store, false).is_none());
++        assert_eq!(cache::usage(&store, true), Some(old.usage));
++    }
++}
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/tests/support.rs b/crates/proteus-core/src/core/session_store/remote/view/tests/support.rs
+index cb8a0b0..81420c0 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/tests/support.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/tests/support.rs
+@@ -31,6 +31,7 @@ pub(super) struct State {
+     pub(super) cache_reads: Vec<String>,
+     pub(super) record_reads: usize,
+     pub(super) fail_head: bool,
++    pub(super) fail_usage: bool,
+     pub(super) append_on_cache_read: Option<String>,
+     pub(super) handles: u64,
+     pub(super) display_tail: bool,
+@@ -63,6 +64,7 @@ impl Backend {
+             handles: 0,
+             display_tail: false,
+             fail_head: false,
++            fail_usage: false,
+             append_on_cache_read: None,
+         })));
+         let store =
+@@ -202,7 +204,10 @@ impl SessionStorage for Backend {
+             Request::WriteCache {
+                 key, source, value, ..
+             } => {
+-                if !current(&state, &source) || (state.fail_head && key == "display-view-v2-head") {
++                if !current(&state, &source)
++                    || (state.fail_head && key == "display-view-v2-head")
++                    || (state.fail_usage && key.starts_with("display-usage-"))
++                {
+                     return Ok(Response::CacheWritten { etag: None });
+                 }
+                 state.writes.push(key.clone());
