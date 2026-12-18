@@ -1,0 +1,311 @@
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -9,7 +9,7 @@
+ use crate::changes::Touched;
+ use crate::core::{Delta, Effect, Head, Ticket};
+ use crate::driver::Window;
+-use crate::sessions::{Anchor, ArchiveHint, Life, SessionKey};
++use crate::sessions::{Anchor, ArchiveHint, ArchiveRefresh, Life, SessionKey};
+ use crate::state::{Error, OVERLAY_LIMIT, SessionStatus, State};
+ 
+ /// Sizes of the older pages that a new read of the newest page may read to reach the loaded history
+@@ -1428,44 +1428,60 @@
+     /// The managed bridge confirmed an older prefix behind a cursorless or tagged provisional head.
+     /// This is a hint, not a message, and must never create or reset a chat.
+     pub(crate) fn history_archive_ready(&mut self, session: &str, effects: &mut Vec<Effect>) {
++        self.queue_archive_refresh(session, ArchiveRefresh::Boot, effects);
++    }
++
++    fn queue_archive_refresh(&mut self, session: &str, target: ArchiveRefresh, effects: &mut Vec<Effect>) {
+         let Some(record) = self.sessions.get_mut(session).filter(|record| {
+             record.info.is_some()
+                 && matches!(&record.life, Life::Known)
+                 && ((record.anchored == Anchor::Live && record.transcript.is_some())
+                     || record.head_read.is_some())
+-                && record.cursor.as_deref().is_none_or(provisional_history_cursor)
++                && target.matches(record.cursor.as_deref())
+                 && record.newer.is_none()
+                 && !record.reattaching
+                 && record.window_read == 0
+         }) else { return };
+-        if record.archive_hint != ArchiveHint::None {
+-            return;
++        match record.archive_hint {
++            ArchiveHint::None => {}
++            ArchiveHint::Handled(prior) if matches!(target, ArchiveRefresh::Named(_)) && target != prior => {}
++            _ => return,
+         }
+-        record.archive_hint = ArchiveHint::Waiting;
++        record.archive_hint = ArchiveHint::Waiting(target);
+         self.refresh_history_archive(session, effects);
+     }
+ 
+     /// A client that missed the hint can learn the same fact from the rejection of
+-    /// its exact outstanding provisional page. Other HTTP errors are not hints.
++    /// its exact outstanding managed page. Other HTTP errors are not hints.
+     pub(crate) fn stale_history_page(
+         &mut self, session: &SessionID, page: &Page, token: u64, effects: &mut Vec<Effect>,
+     ) {
++        let Some(scope) = managed_history_cursor(&page.cursor) else { return };
+         if self.sessions.get(session).is_some_and(|record| {
+             record.incarnation == page.incarnation
+                 && record.message_load == Some(token)
+                 && record.cursor.as_deref() == Some(page.cursor.as_str())
+                 && record.cursor_asc == page.asc
+         }) {
+-            self.history_archive_ready(session.as_str(), effects);
++            let target = match scope {
++                HistoryScope::Provisional(_) => ArchiveRefresh::Boot,
++                HistoryScope::Named(epoch) => ArchiveRefresh::Named(epoch),
++            };
++            self.queue_archive_refresh(session.as_str(), target, effects);
+         }
+     }
+ 
+     pub(crate) fn refresh_history_archive(&mut self, session: &str, effects: &mut Vec<Effect>) {
+         let Some(record) = self.sessions.get_mut(session).filter(|record| {
+-            record.archive_hint == ArchiveHint::Waiting && record.status != Some(SessionStatus::Running)
++            record.status != Some(SessionStatus::Running)
+                 && record.newer.is_none() && !record.reattaching && record.window_read == 0
+         }) else { return };
+-        record.archive_hint = ArchiveHint::Reading;
++        let ArchiveHint::Waiting(target) = record.archive_hint else { return };
++        if !target.matches(record.cursor.as_deref()) {
++            record.archive_hint = ArchiveHint::Handled(target);
++            return;
++        }
++        record.archive_hint = ArchiveHint::Reading(target);
+         record.head_read = None;
+         record.reads[crate::reads::SessionRead::Messages].invalidate();
+         if !effects.iter().any(|effect| matches!(effect, Effect::Messages(id) if id == &record.id)) {
+@@ -1478,7 +1494,7 @@
+         let read = self.token();
+         let record = &mut self.sessions[ticket.session()];
+         record.head_read = Some(HeadRead {
+-            ticket: read, archive_rebase: record.archive_hint == ArchiveHint::Reading, ..HeadRead::default()
++            ticket: read, archive_rebase: matches!(record.archive_hint, ArchiveHint::Reading(_)), ..HeadRead::default()
+         });
+         Head { ticket, session: record.id.clone(), read, incarnation: record.incarnation }
+     }
+@@ -1493,21 +1509,23 @@
+     ) {
+         let session = &head.session;
+         let read = HeadRead::take(self, session, head.read);
+-        if let Some(record) = self.sessions.get_mut(session).filter(|record| record.archive_hint == ArchiveHint::Reading) {
++        if let Some(record) = self.sessions.get_mut(session)
++            && let ArchiveHint::Reading(target) = record.archive_hint
++        {
+             let Some(read) = &read else { return };
+             if read.archive_rebase && (record.status == Some(SessionStatus::Running) || record.window_read != 0 || record.newer.is_some()) {
+                 record.archive_hint = if record.newer.is_some() || record.window_read != 0 {
+-                    ArchiveHint::Handled
++                    ArchiveHint::Handled(target)
+                 } else {
+-                    ArchiveHint::Waiting
++                    ArchiveHint::Waiting(target)
+                 };
+                 record.reads[crate::reads::SessionRead::Messages].invalidate();
+                 return;
+             }
+             if read.archive_rebase {
+                 // Neither a false (still cursorless) reply nor a failed read
+-                // lets another unsolicited hint loop on this incarnation.
+-                record.archive_hint = ArchiveHint::Handled;
++                // lets the same retired coordinate space keep asking.
++                record.archive_hint = ArchiveHint::Handled(target);
+                 if result.is_ok() {
+                     record.cuts.clear();
+                 }
+@@ -1613,7 +1631,7 @@
+         let key = self.sessions.key(session)?;
+         let record = &self.sessions[key];
+         let cursor = record.cursor.as_ref()?;
+-        if provisional_history_cursor(cursor) && matches!(record.archive_hint, ArchiveHint::Waiting | ArchiveHint::Reading) && record.newer.is_none() {
++        if record.archive_hint.fences(cursor) && record.newer.is_none() {
+             return None;
+         }
+         let cursor = cursor.clone();
+@@ -1632,12 +1650,10 @@
+         let current = record.and_then(|session| session.cursor.as_ref());
+         let incarnation = self.incarnation(session);
+         // Do not prepend a retired page or silently chase the new HEAD for
+-        // a user gesture made against the old provisional coordinate space.
+-        if let Some(epoch) = provisional_history_epoch(&page.cursor)
+-            && (current.and_then(|cursor| provisional_history_epoch(cursor)) != Some(epoch)
+-                || record.is_some_and(|record| {
+-                    matches!(record.archive_hint, ArchiveHint::Waiting | ArchiveHint::Reading) && record.newer.is_none()
+-                }))
++        // a user gesture made against a retired coordinate space.
++        if let Some(scope) = managed_history_cursor(&page.cursor)
++            && (current.and_then(|cursor| managed_history_cursor(cursor)) != Some(scope)
++                || record.is_some_and(|record| record.archive_hint.fences(&page.cursor) && record.newer.is_none()))
+         {
+             return Some(None);
+         }
+@@ -1684,24 +1700,52 @@
+     }
+ }
+ 
+-/// The managed bridge's opt-in cursor; generic and confirmed cursors stay opaque.
+-pub(crate) fn provisional_history_cursor(cursor: &str) -> bool {
+-    provisional_history_epoch(cursor).is_some()
++/// The managed bridge's cursor has an opt-in coordinate space.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum HistoryScope {
++    Provisional(u128),
++    Named(u128),
+ }
+ 
+-fn provisional_history_epoch(cursor: &str) -> Option<u128> {
+-    let (offset, epoch) = cursor.split_once(".p")?;
++pub(crate) fn managed_history_cursor(cursor: &str) -> Option<HistoryScope> {
++    let (offset, scope) = cursor.split_once('.')?;
+     let (direction, position) = offset.split_once('_')?;
+     if !matches!(direction, "ab" | "aa" | "db" | "da")
+         || position.is_empty()
+         || !position.bytes().all(|byte| byte.is_ascii_digit())
+         || position.parse::<usize>().is_err()
+-        || epoch.is_empty()
+-        || !epoch.bytes().all(|byte| byte.is_ascii_digit())
+     {
+         return None;
+     }
+-    epoch.parse().ok().filter(|epoch| *epoch != 0)
++    let epoch = scope.get(1..)?;
++    if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
++        return None;
++    }
++    let epoch = epoch.parse().ok().filter(|epoch| *epoch != 0)?;
++    match scope.as_bytes()[0] {
++        b'p' => Some(HistoryScope::Provisional(epoch)),
++        b'n' => Some(HistoryScope::Named(epoch)),
++        _ => None,
++    }
++}
++
++impl ArchiveRefresh {
++    fn matches(self, cursor: Option<&str>) -> bool {
++        match (self, cursor, cursor.and_then(managed_history_cursor)) {
++            (Self::Boot, None, _) | (Self::Boot, Some(_), Some(HistoryScope::Provisional(_))) => true,
++            (Self::Named(expected), Some(_), Some(HistoryScope::Named(epoch))) => expected == epoch,
++            _ => false,
++        }
++    }
++}
++
++impl ArchiveHint {
++    fn fences(self, cursor: &str) -> bool {
++        match self {
++            Self::Waiting(target) | Self::Reading(target) => target.matches(Some(cursor)),
++            _ => false,
++        }
++    }
+ }
+ 
+ /// Where an older-page load reads from: a cursor of the transcript window it began in, and whether its pages list
+@@ -2057,7 +2101,7 @@
+         state.set_status(&session, SessionStatus::Running);
+         state.apply(&event, &mut effects);
+         assert!(effects.is_empty());
+-        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::Waiting);
++        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::Waiting(ArchiveRefresh::Boot));
+         state.set_status(&session, SessionStatus::Idle);
+         state.refresh_history_archive(session.as_str(), &mut effects);
+         let fresh = state.begin_messages(ticket);
+@@ -2147,6 +2191,48 @@
+         assert_eq!(effects.len(), 1);
+     }
+ 
++    #[test]
++    fn named_retirement_coalesces_by_epoch_and_fences_an_old_success_while_active() {
++        let (mut state, session, ticket) = archive_session();
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.n8".into());
++        // Boot already succeeded. A named source can still need its own repair.
++        state.sessions.get_mut(&session).unwrap().archive_hint = ArchiveHint::Handled(ArchiveRefresh::Boot);
++        let (token, old) = state.begin_older(&session).unwrap();
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_2.n8".into());
++        assert_eq!(state.page_moved(&session, &old).flatten().unwrap().cursor, "db_2.n8");
++        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.n8".into());
++        state.set_status(&session, SessionStatus::Running);
++        let mut effects = Vec::new();
++        state.stale_history_page(&session, &old, token, &mut effects);
++        assert!(effects.is_empty());
++        let page = || Older { fetched: vec![message("retired")], cuts: vec![], next: None, keep: None };
++        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
++        assert!(state.message(&session, "same").is_some());
++        state.set_status(&session, SessionStatus::Idle);
++        state.refresh_history_archive(session.as_str(), &mut effects);
++        assert!(matches!(effects.as_slice(), [Effect::Messages(id)] if id == &session));
++        // The real driver drains the prior turn's effect before beginning its read.
++        effects.clear();
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Ok(HeadPages {
++            data: vec![message("same")], next: Some("db_8.n9".into()), previous: None, refreshed: HashMap::new(),
++        }), &mut effects);
++        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
++        let (token, current) = state.begin_older(&session).unwrap();
++        state.stale_history_page(&session, &current, token, &mut effects);
++        assert!(matches!(effects.as_slice(), [Effect::Messages(id)] if id == &session));
++        effects.clear();
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Ok(HeadPages {
++            data: vec![message("same")], next: Some("db_8.n9".into()), previous: None, refreshed: HashMap::new(),
++        }), &mut effects);
++        // A false recovery does not lead to polling or forbid explicit reads of a valid token.
++        let (token, current) = state.begin_older(&session).unwrap();
++        state.stale_history_page(&session, &current, token, &mut effects);
++        assert!(effects.is_empty());
++        assert!(matches!(state.sessions.get(&session).unwrap().archive_hint, ArchiveHint::Handled(ArchiveRefresh::Named(9))));
++    }
++
+     fn message(id: &str) -> SessionMessageInfo {
+         serde_json::from_value(serde_json::json!({ "id": id, "type": "user", "text": "", "time": { "created": 1 } }))
+             .unwrap()
+--- a/packages/cli-rs/crates/store/src/sessions.rs
++++ b/packages/cli-rs/crates/store/src/sessions.rs
+@@ -55,14 +55,20 @@
+     Prefix(usize),
+ }
+ 
+-/// The managed bridge can give this transcript incarnation one positive archive hint.
+-#[derive(Default, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ArchiveRefresh {
++    Boot,
++    Named(u128),
++}
++
++/// One recovery at a time, remembering the last completed coordinate space.
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
+ pub(crate) enum ArchiveHint {
+     #[default]
+     None,
+-    Waiting,
+-    Reading,
+-    Handled,
++    Waiting(ArchiveRefresh),
++    Reading(ArchiveRefresh),
++    Handled(ArchiveRefresh),
+ }
+ 
+ /// Everything the store holds of one session.
+--- a/packages/cli-rs/crates/store/src/driver/requests.rs
++++ b/packages/cli-rs/crates/store/src/driver/requests.rs
+@@ -17,7 +17,7 @@
+ use crate::forms::GLOBAL;
+ use crate::inbox::Admission;
+ use crate::location::{Catalog, Loaded, Location, SETTLE};
+-use crate::messages::{BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, page_cuts, provisional_history_cursor};
++use crate::messages::{BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, page_cuts, managed_history_cursor};
+ use crate::reads::{Read, ReadKey, SessionRead};
+ use crate::sessions::{CreateSession, Creation};
+ use crate::state::{Error, MESSAGE_PAGE, SessionStatus, State, is_tag};
+@@ -613,7 +613,7 @@
+                 Err(error) => {
+                     if !cancel.is_some_and(CancellationToken::is_cancelled)
+                         && input.cursor.as_deref() == Some(page.cursor.as_str())
+-                        && provisional_history_cursor(&page.cursor)
++                        && managed_history_cursor(&page.cursor).is_some()
+                         && error.declared().is_some_and(|declared| {
+                             declared.status == 400 && declared.tag.as_deref() == Some("ProteusHistoryCursorStale")
+                         })
