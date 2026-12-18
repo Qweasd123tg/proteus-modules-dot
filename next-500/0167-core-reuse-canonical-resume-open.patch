@@ -1,0 +1,274 @@
+--- a/crates/proteus-core/src/app_server.rs
++++ b/crates/proteus-core/src/app_server.rs
+@@ -536,6 +536,11 @@
+ pub struct AgentAppServer;
+ type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
+ 
++enum ResumeSource {
++    Path { dir: PathBuf, provisional_tail: bool },
++    GatedHttpStore(crate::core::SessionStore),
++}
++
+ // Only child sessions can forward process-peer events. The child can still
+ // use the ordinary session bridge when the parent did not request forwarding.
+ struct StdioChild<'a> {
+@@ -705,12 +710,38 @@
+         preview: Option<ResumePreview>,
+         provisional_tail: bool,
+     ) -> Result<AppServerHandle> {
++        Self::launch_resume_source(
++            config,
++            cwd,
++            config_path,
++            storage,
++            preview,
++            ResumeSource::Path {
++                dir: session_dir,
++                provisional_tail,
++            },
++        )
++        .await
++    }
++
++    async fn launch_resume_source(
++        config: Arc<AppConfig>,
++        cwd: PathBuf,
++        config_path: Option<&Path>,
++        storage: StorageService,
++        preview: Option<ResumePreview>,
++        source: ResumeSource,
++    ) -> Result<AppServerHandle> {
+         let selected = storage.clone();
+-        let resumed = tokio::task::spawn_blocking(move || {
+-            if provisional_tail {
+-                crate::core::PreparedSession::from_dir_for_http(selected, session_dir)
+-            } else {
+-                crate::core::PreparedSession::from_dir(selected, session_dir)
++        let resumed = tokio::task::spawn_blocking(move || match source {
++            ResumeSource::GatedHttpStore(store) => {
++                crate::core::PreparedSession::from_store_for_http(store)
++            }
++            ResumeSource::Path { dir, provisional_tail: true } => {
++                crate::core::PreparedSession::from_dir_for_http(selected, dir)
++            }
++            ResumeSource::Path { dir, provisional_tail: false } => {
++                crate::core::PreparedSession::from_dir(selected, dir)
+             }
+         })
+         .await
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -12,7 +12,7 @@
+ use super::responses::{ndjson_line, ndjson_response};
+ use super::state::HttpAppState;
+ use crate::{
+-    app_server::{AgentAppServer, AppServerHandle, ResumePreview, StdioOutput, command_response},
++    app_server::{AgentAppServer, AppServerHandle, ResumePreview, ResumeSource, StdioOutput, command_response},
+     core::{canonicalize_session_dir_path, config_store_root, delete_stored_session},
+ };
+ 
+@@ -213,24 +213,40 @@
+     session_dir: PathBuf,
+     preview: Option<ResumePreview>,
+ ) -> Result<Value> {
+-    let session_dir = state
+-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
+-        .await?;
+-    let _lifecycle = state.lock_session_lifecycle(&session_dir).await;
++    let requested_key = canonicalize_session_dir_path(session_dir)?;
++    let requested_gate = state.lock_session_lifecycle(&requested_key).await;
++    let (session_dir, opened) = state.resolve_session_read(requested_key.clone()).await?;
++    let (_lifecycle, opened) = if session_dir == requested_key {
++        // This successful Open was already protected by the same gate used
++        // by delete. Keep its locator through preparation and registration.
++        (requested_gate, opened)
++    } else {
++        // A storage/journal alias may resolve to a different key. Its reader
++        // was not protected by the canonical gate; never reuse it there.
++        drop(opened);
++        drop(requested_gate);
++        (state.lock_session_lifecycle(&session_dir).await, None)
++    };
+     if let Some(existing) = state.server_for_session_dir(&session_dir).await {
+         return session_opened(&existing).await;
+     }
+     let launch = &state.launch;
+     let config = current_launch_config(state).await?;
+     ensure_storage_binding(state, &config)?;
+-    let next = AgentAppServer::launch_resumed_with_preview(
++    let source = match opened {
++        Some(store) => ResumeSource::GatedHttpStore(store),
++        None => ResumeSource::Path {
++            dir: session_dir,
++            provisional_tail: true,
++        },
++    };
++    let next = AgentAppServer::launch_resume_source(
+         config,
+         launch.cwd.clone(),
+         launch.config_path.as_deref(),
+-        session_dir,
+         state.storage_service()?,
+         preview,
+-        true,
++        source,
+     )
+     .await?;
+     state.remember_server(next.clone()).await;
+--- a/crates/proteus-core/src/app_server/http/tests/session_reads.rs
++++ b/crates/proteus-core/src/app_server/http/tests/session_reads.rs
+@@ -115,7 +115,76 @@
+ async fn assert_streamed_resume_history(cache: ResumeCache) {
+     use proteus_contracts::app_protocol::http::ResumeUpdate;
+ 
+-    let (state, server, root) = test_state().await;
++    use crate::contracts::{SessionStorage, SessionStorageRequest, SessionStorageResponse};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    struct CountingStorage {
++        inner: crate::core::StorageService,
++        opens: Arc<AtomicUsize>,
++    }
++
++    #[async_trait::async_trait]
++    impl SessionStorage for CountingStorage {
++        fn supports_model_request_summary(&self) -> bool {
++            self.inner.supports_model_request_summary()
++        }
++
++        fn supports_checkpoint_suffix(&self) -> bool {
++            self.inner.supports_checkpoint_suffix()
++        }
++
++        fn supports_display_projection(&self) -> bool {
++            self.inner.supports_display_projection()
++        }
++
++        fn supports_display_tail(&self) -> bool {
++            self.inner.supports_display_tail()
++        }
++
++        fn supports_workspace_health(&self) -> bool {
++            self.inner.supports_workspace_health()
++        }
++
++        fn supports_attachment_retention(&self) -> bool {
++            self.inner.supports_attachment_retention()
++        }
++
++        fn supports_delete_closed(&self) -> bool {
++            self.inner.supports_delete_closed()
++        }
++
++        async fn execute(
++            &self,
++            request: SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            if matches!(request, SessionStorageRequest::Open { .. }) {
++                self.opens.fetch_add(1, Ordering::SeqCst);
++            }
++            self.inner.execute(request).await
++        }
++
++        async fn execute_borrowed(
++            &self,
++            request: &SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            if matches!(request, SessionStorageRequest::Open { .. }) {
++                self.opens.fetch_add(1, Ordering::SeqCst);
++            }
++            self.inner.execute_borrowed(request).await
++        }
++
++        fn execute_blocking(
++            &self,
++            request: SessionStorageRequest,
++        ) -> anyhow::Result<SessionStorageResponse> {
++            if matches!(request, SessionStorageRequest::Open { .. }) {
++                self.opens.fetch_add(1, Ordering::SeqCst);
++            }
++            self.inner.execute_blocking(request)
++        }
++    }
++
++    let (mut state, server, root) = test_state().await;
+     let storage = server.storage.clone().unwrap();
+     let supports_display_tail = storage.supports_display_tail();
+     let store = crate::core::SessionStore::new(
+@@ -170,12 +239,21 @@
+         store.saved_display_page().is_some(),
+         cache != ResumeCache::Missing
+     );
+-    let before = std::fs::read(store.journal_path()).unwrap();
++    let dir = store.session_dir().to_owned();
++    let journal = store.journal_path().to_owned();
++    let session_id = store.session_id();
++    let before = std::fs::read(&journal).unwrap();
++    drop(store);
++    let opens = Arc::new(AtomicUsize::new(0));
++    state.storage = Some(Arc::new(CountingStorage {
++        inner: state.storage_service().unwrap(),
++        opens: opens.clone(),
++    }));
+     let request = Request::post("/resume/stream")
+         .header(AUTHORIZATION, "Bearer session-secret")
+         .body(Full::new(Bytes::from(
+             serde_json::to_vec(&json!({
+-                "id": "streamed-open", "session_dir": store.session_dir()
++                "id": "streamed-open", "session_dir": dir
+             }))
+             .unwrap(),
+         )))
+@@ -191,7 +269,7 @@
+     assert_eq!(matches!(first, ResumeUpdate::History { .. }), expects_page);
+     let (page, finished) = match first {
+         ResumeUpdate::History { session_dir, page } => {
+-            assert_eq!(session_dir, store.session_dir());
++            assert_eq!(session_dir, dir);
+             assert_eq!((page.start, page.total), (0, total));
+             let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
+             (Some(page), serde_json::from_slice(&done).unwrap())
+@@ -203,10 +281,16 @@
+             response: StdioOutput::Response { ok: true, id: Some(id), .. }
+         } if id == "streamed-open"));
+     assert!(body.frame().await.is_none());
++    assert_eq!(
++        opens.load(Ordering::SeqCst),
++        1,
++        "cold canonical resume must reuse the gated Open"
++    );
+     let live = state
+-        .server_for_session_dir(store.session_dir())
++        .server_for_session_dir(&dir)
+         .await
+         .unwrap();
++    assert_eq!(live.session_id(), session_id);
+     let rows = live.transcript().await.unwrap();
+     assert_eq!(rows.len(), total);
+     assert_eq!(rows.last().unwrap().text, "cold streamed history");
+@@ -219,7 +303,7 @@
+             serde_json::to_vec(&page.messages).unwrap(),
+         );
+     }
+-    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
++    assert_eq!(std::fs::read(journal).unwrap(), before);
+     shutdown_test_servers(&state).await;
+ }
+ 
+--- a/crates/proteus-core/src/core/session_store/remote/prepared.rs
++++ b/crates/proteus-core/src/core/session_store/remote/prepared.rs
+@@ -124,6 +124,14 @@
+ 
+     fn open(service: StorageService, session_dir: PathBuf, preview: bool) -> Result<Self> {
+         let store = RemoteSessionStore::open(service, session_dir)?;
++        Self::from_store_for_resume(store, preview)
++    }
++
++    pub(crate) fn from_store_for_http(store: RemoteSessionStore) -> Result<Self> {
++        Self::from_store_for_resume(store, true)
++    }
++
++    fn from_store_for_resume(store: RemoteSessionStore, preview: bool) -> Result<Self> {
+         if preview && store.service.supports_display_tail() {
+             let cached = store.saved_startup_candidate();
+             let (records, source_matches) = store
