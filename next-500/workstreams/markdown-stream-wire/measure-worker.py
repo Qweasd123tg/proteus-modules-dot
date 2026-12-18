@@ -109,17 +109,18 @@ def run(binary,kind,size,mode,chunks, trial):
     finally:
         h.stop()
 
-parser=argparse.ArgumentParser()
-parser.add_argument("binary")
-parser.add_argument("--repeat",type=int,default=3)
-args=parser.parse_args()
-output=[]
-for kind,size in [("prose",22000),("mixed",22000),("mixed",66000)]:
-    for mode in ("legacy","ack"):
-        for frames in (1,32):
-            runs=[run(str(Path(args.binary).resolve()),kind,size,mode,frames,i) for i in range(args.repeat)]
-            item=runs[0]; item["p50_rtt_us"]=median(v["p50_rtt_us"] for v in runs)
-            assert all((r["warm_in"],r["warm_out_roots"],r["warm_out_done"],r["digest"])==
-                       (item["warm_in"],item["warm_out_roots"],item["warm_out_done"],item["digest"]) for r in runs)
-            output.append({"kind":kind,"mode":mode,**item})
-print(json.dumps(output,ensure_ascii=False,indent=2))
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--repeat",type=int,default=3)
+    args=parser.parse_args()
+    output=[]
+    for kind,size in [("prose",22000),("mixed",22000),("mixed",66000)]:
+        for mode in ("legacy","ack"):
+            for frames in (1,32):
+                runs=[run(str(Path(args.binary).resolve()),kind,size,mode,frames,i) for i in range(args.repeat)]
+                item=runs[0]; item["p50_rtt_us"]=median(v["p50_rtt_us"] for v in runs)
+                assert all((r["warm_in"],r["warm_out_roots"],r["warm_out_done"],r["digest"])==
+                           (item["warm_in"],item["warm_out_roots"],item["warm_out_done"],item["digest"]) for r in runs)
+                output.append({"kind":kind,"mode":mode,**item})
+    print(json.dumps(output,ensure_ascii=False,indent=2))
