@@ -1,0 +1,238 @@
+--- a/crates/proteus-tui/src/bridge.rs
++++ b/crates/proteus-tui/src/bridge.rs
+@@ -744,6 +744,108 @@
+         }
+     }
+ 
++    #[tokio::test]
++    async fn late_subscriber_receives_the_same_archive_hint_without_a_new_core_read() {
++        use base64::{Engine, engine::general_purpose::STANDARD};
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptCursor, AppServerEvent, StdioOutput};
++        use tokio::{
++            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
++            net::{TcpListener, TcpStream},
++            sync::oneshot,
++            time::{Duration, timeout},
++        };
++
++        timeout(Duration::from_secs(5), async {
++            let core = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let address = core.local_addr().unwrap();
++            let aliases = tempfile::tempdir().unwrap();
++            let bridge = Arc::new(Bridge {
++                root: "/fixture-root".into(),
++                resume: None,
++                events: broadcast::channel(4).0,
++                stream_id: "fixture".into(),
++                project: "fixture-root".into(),
++                api: Client::new(address, "test".into()),
++                initial: "/fixture-chat".into(),
++                config: Arc::new(ConfigSummary::default()),
++                models: OnceCell::new(),
++                aliases: Aliases(aliases.path().into()),
++                registry: Mutex::new(Registry {
++                    unused: false,
++                    chats: HashMap::new(),
++                    paths: HashMap::new(),
++                }),
++                children: Default::default(),
++            });
++            let chat = {
++                let mut registry = bridge.registry.lock().await;
++                bridge.register(&mut registry,"ses_fixture".into(),bridge.initial.clone(),&bridge.root,None,true);
++                registry.chats.get("ses_fixture").unwrap().clone()
++            };
++            let (go, gate) = oneshot::channel();
++            let publish = |seq, history| format!("data: {}\n\n", serde_json::to_string(&StdioOutput::Event {
++                event: Box::new(AppServerEvent::SessionSnapshot { snapshot:Box::new(AppSessionSnapshot {
++                    session_id: "00000000-0000-0000-0000-000000000102".parse().unwrap(),
++                    stream_id: "one-watch".into(),
++                    seq, root_thread_id:None, transcript:vec![], history, execution:Default::default(),
++                })}),
++            }).unwrap());
++            let send = tokio::spawn(async move {
++                for (endpoint, config) in [("/config/local", true), ("/events", false)] {
++                    let (tcp, _) = core.accept().await.unwrap();
++                    let mut reader = BufReader::new(tcp);
++                    let mut line = String::new();
++                    reader.read_line(&mut line).await.unwrap();
++                    assert!(line.split_whitespace().nth(1).unwrap().starts_with(endpoint), "{line}");
++                    loop {
++                        line.clear();
++                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
++                        if line == "\r\n" { break; }
++                    }
++                    let mut tcp = reader.into_inner();
++                    if config {
++                        let body = serde_json::to_string(&ConfigSummary::default()).unwrap();
++                        tcp.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
++                    } else {
++                        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
++                        tcp.write_all(publish(1, None).as_bytes()).await.unwrap();
++                        gate.await.unwrap();
++                        tcp.write_all(publish(2, Some(AppTranscriptCursor {
++                            revision:"confirmed".into(),before:25,base:None,
++                        })).as_bytes()).await.unwrap();
++                        let shutdown = serde_json::to_string(&StdioOutput::Event{event:Box::new(AppServerEvent::Shutdown)}).unwrap();
++                        tcp.write_all(format!("data: {shutdown}\n\n").as_bytes()).await.unwrap();
++                        break;
++                    }
++                }
++            });
++            chat.ready().await.unwrap();
++            assert!(bridge.archive_hints().await.is_empty());
++            go.send(()).unwrap();
++            let retained = loop {
++                if let Some(frame) = bridge.archive_hints().await.pop() { break frame; }
++                tokio::task::yield_now().await;
++            };
++            assert_eq!(bridge.events.receiver_count(),0);
++            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let here = listener.local_addr().unwrap();
++            let adapter = tokio::spawn(crate::api::serve(listener,bridge.clone(),"test".into()));
++            let mut client = TcpStream::connect(here).await.unwrap();
++            let basic = STANDARD.encode("opencode:test");
++            client.write_all(format!("GET /api/event HTTP/1.1\r\nHost: {here}\r\nAuthorization: Basic {basic}\r\n\r\n").as_bytes()).await.unwrap();
++            let mut response = Vec::new();
++            let mut block = [0u8;4096];
++            while !response.windows(retained.len()).any(|bytes| bytes==retained.as_ref()) {
++                let n = client.read(&mut block).await.unwrap();
++                assert!(n > 0 && response.len() < 16384);
++                response.extend_from_slice(&block[..n]);
++            }
++            assert!(String::from_utf8_lossy(&response).contains("\"server.connected\""));
++            adapter.abort();
++            send.await.unwrap();
++        }).await.unwrap();
++    }
++
+     #[test]
+     fn root_sessions_are_distinct_from_children() {
+         for query in [
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -596,6 +596,124 @@
+     }
+ 
+     #[tokio::test]
++    async fn archive_hint_follows_only_same_chat_gaining_an_older_page() {
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptCursor};
++        use tokio::sync::broadcast::error::TryRecvError;
++
++        let chat = chat();
++        let mut output = chat.output.tx.subscribe();
++        let mut state = chat.state.lock().await;
++        let first = "00000000-0000-0000-0000-000000000101".parse().unwrap();
++        let second = "00000000-0000-0000-0000-000000000102".parse().unwrap();
++        let mut seq = 0;
++        let mut next = |session_id, before: Option<usize>| {
++            seq += 1;
++            AppServerEvent::SessionSnapshot {
++                snapshot: Box::new(AppSessionSnapshot {
++                    session_id,
++                    stream_id: "fixture".into(),
++                    seq,
++                    root_thread_id: None,
++                    transcript: vec![],
++                    history: before.map(|before| AppTranscriptCursor {
++                        revision: format!("revision-{seq}"),
++                        before,
++                        base: None,
++                    }),
++                    execution: Default::default(),
++                }),
++            }
++        };
++        for event in [next(first, None), next(first, Some(0))] {
++            state.apply(&chat.output, event);
++            assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
++        }
++        state.apply(&chat.output, next(first, Some(40)));
++        assert_eq!(state.transcript.cursor.as_ref().unwrap().before, 40);
++        let bytes = output.try_recv().unwrap();
++        let event: Value = serde_json::from_slice(bytes.strip_prefix(b"data: ").unwrap()).unwrap();
++        assert_eq!(event["type"], "proteus.history.archive_ready");
++        assert_eq!(event["data"], json!({"sessionID":"ses_one"}));
++        assert!(event.get("durable").is_none());
++
++        // Neither another confirmed revision nor an unrelated first
++        // snapshot should manufacture a new history refresh.
++        for event in [next(first, Some(41)), next(second, Some(80)), next(second, None)] {
++            state.apply(&chat.output, event);
++            assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
++        }
++    }
++
++    #[tokio::test]
++    async fn late_archive_hint_enables_an_exact_older_page_in_the_same_chat() {
++        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptCursor};
++        use tokio::{
++            io::{AsyncReadExt, AsyncWriteExt},
++            net::TcpListener,
++            time::timeout,
++        };
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut chat = chat();
++        chat.api = Client::new(listener.local_addr().unwrap(), "fixture".into());
++        let row = |text: &str| json!({
++            "message_id":null,"timestamp_ms":null,"phase":null,
++            "role":"user","text":text,"images":[],"tool":null,"subagent":null,
++            "streaming":false,"turn_metrics":null
++        });
++        let newest = row("mounted tail");
++        let page = json!({"revision":"confirmed","start":1,"total":3,"messages":[row("older row")],"base":null});
++        let server = tokio::spawn(async move {
++            let (mut conn, _) = timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
++            let mut request = Vec::new();
++            let mut bytes = [0u8; 512];
++            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
++                let n = conn.read(&mut bytes).await.unwrap();
++                assert!(n != 0 && request.len() < 4096);
++                request.extend_from_slice(&bytes[..n]);
++            }
++            let request = String::from_utf8(request).unwrap();
++            let target = request.lines().next().unwrap().split_whitespace().nth(1).unwrap();
++            assert!(target.starts_with("/history/page?"));
++            assert!(target.contains("&revision=confirmed&before=2&limit=1"), "{target}");
++            let payload = page.to_string();
++            let reply = format!(
++                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{payload}",
++                payload.len()
++            );
++            conn.write_all(reply.as_bytes()).await.unwrap();
++        });
++        let mut output = chat.output.tx.subscribe();
++        let event = |seq, history| AppServerEvent::SessionSnapshot {
++            snapshot: Box::new(AppSessionSnapshot {
++                session_id: "00000000-0000-0000-0000-000000000101".parse().unwrap(),
++                stream_id: "same-open-chat".into(),
++                seq,
++                root_thread_id: None,
++                transcript: vec![serde_json::from_value(newest.clone()).unwrap()],
++                history,
++                execution: Default::default(),
++            }),
++        };
++        chat.state.lock().await.apply(&chat.output,event(1, None));
++        assert!(chat.page("", 1).await.unwrap()["cursor"]["next"].is_null());
++        // A provisional user row may also supply the initial chat title.
++        while output.try_recv().is_ok() {}
++        chat.state.lock().await.apply(&chat.output, event(2, Some(AppTranscriptCursor {
++            revision:"confirmed".into(), before:2, base:None,
++        })));
++        let hint = output.try_recv().expect("mounted reader was not told that the archive became available");
++        assert!(String::from_utf8_lossy(&hint).contains("\"proteus.history.archive_ready\""));
++        assert_eq!(chat.archive_hint().await.as_ref(), Some(&hint));
++        let current = chat.page("", 1).await.unwrap();
++        assert_eq!(current["data"][0]["text"],"mounted tail");
++        assert_eq!(current["cursor"]["next"],"db_2");
++        let old = chat.page("cursor=db_2", 1).await.unwrap();
++        assert_eq!(old["data"][0]["text"],"older row");
++        assert_ne!(old["data"][0]["id"],current["data"][0]["id"]);
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
+     async fn dormant_catalog_reads_and_promotion_keep_same_card() {
+         use super::super::StateSlot;
+         use std::mem::size_of;
