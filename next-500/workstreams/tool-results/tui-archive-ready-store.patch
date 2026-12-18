@@ -1,0 +1,292 @@
+--- a/packages/cli-rs/crates/store/src/core.rs
++++ b/packages/cli-rs/crates/store/src/core.rs
+@@ -380,6 +380,15 @@
+ impl State {
+     /// Applies one event (newly captured by the driver, or replayed from a completed head read).
+     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
++        if let V2Event::Unknown(raw) = event
++            && raw["type"].as_str() == Some("proteus.history.archive_ready")
++        {
++            if let Some(session) = raw["data"]["sessionID"].as_str().filter(|session| !session.is_empty())
++            {
++                self.history_archive_ready(session, effects);
++            }
++            return;
++        }
+         if let Some(delta) = Delta::of(event) {
+             return self.apply_delta(delta);
+         }
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -9,8 +9,8 @@
+ use crate::changes::Touched;
+ use crate::core::{Delta, Effect, Head, Ticket};
+ use crate::driver::Window;
+-use crate::sessions::{Anchor, SessionKey};
+-use crate::state::{Error, OVERLAY_LIMIT, State};
++use crate::sessions::{Anchor, ArchiveHint, Life, SessionKey};
++use crate::state::{Error, OVERLAY_LIMIT, SessionStatus, State};
+ 
+ /// Sizes of the older pages that a new read of the newest page may read to reach the loaded history
+ /// (`bridgePageLimits`). They grow: a short gap costs one small page, and the longest gap closed costs three requests.
+@@ -598,7 +598,7 @@
+     /// `durable.seq`).
+     fn history_for_head<'a>(&'a self, session: &SessionID, read: &'a HeadRead) -> Option<HeadHistory<'a>> {
+         let record = self.sessions.get(session)?;
+-        if read.overflowed {
++        if read.overflowed || read.archive_rebase {
+             return None;
+         }
+         let transcript = record.transcript.as_ref()?;
+@@ -1371,6 +1371,7 @@
+ #[derive(Default)]
+ pub(crate) struct HeadRead {
+     ticket: u64,
++    archive_rebase: bool,
+     created: Vec<(String, i64)>,
+     edits: Vec<Arc<V2Event>>,
+     overflowed: bool,
+@@ -1424,11 +1425,46 @@
+ }
+ 
+ impl State {
++    /// The managed bridge just confirmed an older prefix behind a cursorless head.
++    /// This is a hint, not a message, and must never create or reset a chat.
++    pub(crate) fn history_archive_ready(&mut self, session: &str, effects: &mut Vec<Effect>) {
++        let Some(record) = self.sessions.get_mut(session).filter(|record| {
++            record.info.is_some()
++                && matches!(&record.life, Life::Known)
++                && ((record.anchored == Anchor::Live && record.transcript.is_some())
++                    || record.head_read.is_some())
++                && record.cursor.is_none()
++                && record.newer.is_none()
++                && !record.reattaching
++                && record.window_read == 0
++        }) else { return };
++        if record.archive_hint != ArchiveHint::None {
++            return;
++        }
++        record.archive_hint = ArchiveHint::Waiting;
++        self.refresh_history_archive(session, effects);
++    }
++
++    pub(crate) fn refresh_history_archive(&mut self, session: &str, effects: &mut Vec<Effect>) {
++        let Some(record) = self.sessions.get_mut(session).filter(|record| {
++            record.archive_hint == ArchiveHint::Waiting && record.status != Some(SessionStatus::Running)
++                && record.newer.is_none() && !record.reattaching && record.window_read == 0
++        }) else { return };
++        record.archive_hint = ArchiveHint::Reading;
++        record.head_read = None;
++        record.reads[crate::reads::SessionRead::Messages].invalidate();
++        if !effects.iter().any(|effect| matches!(effect, Effect::Messages(id) if id == &record.id)) {
++            effects.push(Effect::Messages(record.id.clone()));
++        }
++    }
++
+     /// Begins a read of the newest transcript page of the session of `ticket`, opening a log of what overtakes it.
+     pub(crate) fn begin_messages(&mut self, ticket: Ticket) -> Head {
+         let read = self.token();
+         let record = &mut self.sessions[ticket.session()];
+-        record.head_read = Some(HeadRead { ticket: read, ..HeadRead::default() });
++        record.head_read = Some(HeadRead {
++            ticket: read, archive_rebase: record.archive_hint == ArchiveHint::Reading, ..HeadRead::default()
++        });
+         Head { ticket, session: record.id.clone(), read, incarnation: record.incarnation }
+     }
+ 
+@@ -1442,6 +1478,26 @@
+     ) {
+         let session = &head.session;
+         let read = HeadRead::take(self, session, head.read);
++        if let Some(record) = self.sessions.get_mut(session).filter(|record| record.archive_hint == ArchiveHint::Reading) {
++            let Some(read) = &read else { return };
++            if read.archive_rebase && (record.status == Some(SessionStatus::Running) || record.window_read != 0 || record.newer.is_some()) {
++                record.archive_hint = if record.newer.is_some() || record.window_read != 0 {
++                    ArchiveHint::Handled
++                } else {
++                    ArchiveHint::Waiting
++                };
++                record.reads[crate::reads::SessionRead::Messages].invalidate();
++                return;
++            }
++            if read.archive_rebase {
++                // Neither a false (still cursorless) reply nor a failed read
++                // lets another unsolicited hint loop on this incarnation.
++                record.archive_hint = ArchiveHint::Handled;
++                if result.is_ok() {
++                    record.cuts.clear();
++                }
++            }
++        }
+         let pages = match result {
+             Ok(pages) => pages,
+             Err(error) => {
+@@ -1900,6 +1956,106 @@
+         assert!(!state.has_more_messages(&session) && matches!(effects[..], [Effect::Messages(_)]));
+     }
+ 
++    fn archive_hint(session: &str, hint: &str) -> V2Event {
++        serde_json::from_value(serde_json::json!({
++            "id": hint, "type": "proteus.history.archive_ready", "data": { "sessionID": session }
++        })).unwrap()
++    }
++
++    fn archive_session() -> (State, SessionID, Ticket) {
++        let (mut state, session) = (State::default(), SessionID::from("ses_cold"));
++        state.remember(SessionInfo { id: session.clone(), ..Default::default() });
++        state.transcript_mut(&session).append(message("same"));
++        let key = state.sessions.key(&session).unwrap();
++        state.sessions[key].anchored = Anchor::Live;
++        (state, session, Ticket { key: crate::reads::ReadKey::Session(key, crate::reads::SessionRead::Messages), token: 1 })
++    }
++
++    #[test]
++    fn archive_hint_installs_fresh_cursor_even_when_head_ids_overlap() {
++        let (mut state, session, ticket) = archive_session();
++        let key = state.transcript(&session).unwrap().key("same").unwrap();
++        let stale = state.begin_messages(ticket);
++        let mut effects = Vec::new();
++        let event = archive_hint(session.as_str(), "evt_archive");
++        state.apply(&event, &mut effects);
++        state.apply(&event, &mut effects);
++        assert!(matches!(&effects[..], [Effect::Messages(id)] if id == &session));
++        let pages = |next| HeadPages {
++            data: vec![message("same")], next, previous: None, refreshed: HashMap::new()
++        };
++        state.complete_messages(stale, Ok(pages(None)), &mut effects);
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Ok(pages(Some("db_12".into()))), &mut effects);
++        assert_eq!(state.older_messages(&session), Some(("db_12", false)));
++        assert_eq!(state.transcript(&session).unwrap().key("same"), Some(key));
++        state.apply(&archive_hint(session.as_str(), "evt_different"), &mut effects);
++        assert_eq!(effects.len(), 1);
++    }
++
++    #[test]
++    fn archive_hint_waits_for_idle_and_ignores_other_or_detached_sessions() {
++        let (mut state, session, ticket) = archive_session();
++        let mut effects = Vec::new();
++        state.apply(&archive_hint("ses_foreign", "evt_foreign"), &mut effects);
++        assert!(state.sessions.get("ses_foreign").is_none());
++        let event = archive_hint(session.as_str(), "evt_archive");
++        state.sessions.get_mut(&session).unwrap().newer = Some(("da_5".into(), false));
++        state.apply(&event, &mut effects);
++        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::None);
++        state.sessions.get_mut(&session).unwrap().newer = None;
++        state.set_status(&session, SessionStatus::Running);
++        state.apply(&event, &mut effects);
++        assert!(effects.is_empty());
++        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::Waiting);
++        state.set_status(&session, SessionStatus::Idle);
++        state.refresh_history_archive(session.as_str(), &mut effects);
++        let fresh = state.begin_messages(ticket);
++        state.set_status(&session, SessionStatus::Running);
++        state.complete_messages(fresh, Ok(HeadPages {
++            data: vec![message("new")], next: Some("db_3".into()), previous: None, refreshed: HashMap::new()
++        }), &mut effects);
++        assert!(state.message(&session, "same").is_some());
++        assert!(state.message(&session, "new").is_none());
++        assert!(!state.has_more_messages(&session));
++    }
++
++    #[test]
++    fn archive_hint_fences_the_first_head_before_any_transcript_was_loaded() {
++        let (mut state, session, ticket) = archive_session();
++        let record = state.sessions.get_mut(&session).unwrap();
++        record.transcript = None;
++        record.anchored = Anchor::None;
++        let stale = state.begin_messages(ticket);
++        let mut effects = Vec::new();
++        state.apply(&archive_hint(session.as_str(), "evt_during_first_head"), &mut effects);
++        state.complete_messages(stale, Ok(HeadPages {
++            data: vec![message("provisional")], next: None, previous: None, refreshed: HashMap::new()
++        }), &mut effects);
++        assert!(state.transcript(&session).is_none());
++        assert!(matches!(&effects[..], [Effect::Messages(id)] if id == &session));
++        let fresh = state.begin_messages(ticket);
++        state.complete_messages(fresh, Ok(HeadPages {
++            data: vec![message("confirmed")], next: Some("db_5".into()), previous: None, refreshed: HashMap::new()
++        }), &mut effects);
++        assert!(state.message(&session, "confirmed").is_some());
++        assert_eq!(state.older_messages(&session), Some(("db_5", false)));
++    }
++
++    #[test]
++    fn a_cursorless_archive_reply_does_not_loop_on_distinct_hint_ids() {
++        let (mut state, session, ticket) = archive_session();
++        let mut effects = Vec::new();
++        state.apply(&archive_hint(session.as_str(), "evt_once"), &mut effects);
++        let head = state.begin_messages(ticket);
++        state.complete_messages(head, Ok(HeadPages {
++            data: vec![message("same")], next: None, previous: None, refreshed: HashMap::new()
++        }), &mut effects);
++        assert!(!state.has_more_messages(&session));
++        state.apply(&archive_hint(session.as_str(), "evt_distinct"), &mut effects);
++        assert_eq!(effects.len(), 1);
++    }
++
+     fn message(id: &str) -> SessionMessageInfo {
+         serde_json::from_value(serde_json::json!({ "id": id, "type": "user", "text": "", "time": { "created": 1 } }))
+             .unwrap()
+--- a/packages/cli-rs/crates/store/src/sessions.rs
++++ b/packages/cli-rs/crates/store/src/sessions.rs
+@@ -55,6 +55,16 @@
+     Prefix(usize),
+ }
+ 
++/// The managed bridge can give this transcript incarnation one positive archive hint.
++#[derive(Default, PartialEq, Eq)]
++pub(crate) enum ArchiveHint {
++    #[default]
++    None,
++    Waiting,
++    Reading,
++    Handled,
++}
++
+ /// Everything the store holds of one session.
+ #[derive(Default)]
+ pub(crate) struct Session {
+@@ -97,6 +107,8 @@
+     pub(crate) pending_read: Option<(u64, IndexMap<String, PendingUpdate>)>,
+     /// The head read in flight, with what overtook it.
+     pub(crate) head_read: Option<HeadRead>,
++    /// A private archive-ready hint waits until the running turn settles.
++    pub(crate) archive_hint: ArchiveHint,
+     /// The token of the older-page load in flight.
+     pub(crate) message_load: Option<u64>,
+     /// The token of the last admission: each admission waits for the previous one to settle.
+@@ -190,6 +202,7 @@
+ }
+ 
+ impl Session {
++
+     /// Marks a potential gap at the end of the current transcript: items already here stay anchored, while later
+     /// live events sit past the gap until the next head read closes it.
+     pub(crate) fn seal_anchor(&mut self) {
+@@ -229,6 +242,7 @@
+             dirty,
+             pending_read,
+             head_read,
++            archive_hint: _,
+             message_load,
+             sending,
+             compacting,
+@@ -848,6 +862,7 @@
+             self.invalidate(Read::Session(id.as_str(), SessionRead::Messages));
+             effects.push(Effect::Messages(id.clone()));
+         }
++        self.refresh_history_archive(id.as_str(), effects);
+         // An event can overtake the first read; revalidate when that read is still active.
+         self.revalidate(id, effects);
+     }
+--- a/packages/cli-rs/crates/store/src/state.rs
++++ b/packages/cli-rs/crates/store/src/state.rs
+@@ -216,6 +216,7 @@
+         self.ended.shift_remove(&key);
+         self.ended.insert(key);
+         self.sessions[key].incarnation = token;
++        self.sessions[key].archive_hint = Default::default();
+         if self.ended.len() > DELETED_LIMIT
+             && let Some(oldest) = self.ended.shift_remove_index(0)
+         {
