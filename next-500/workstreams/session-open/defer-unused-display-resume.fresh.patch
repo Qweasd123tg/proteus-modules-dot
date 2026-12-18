@@ -1,0 +1,401 @@
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 551e4cd..2d860ee 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -323,6 +323,10 @@ pub(super) fn refresh_after_turn(
+         let Some(store) = server.runtime.session_store().cloned() else {
+             return;
+         };
++        let committed = match committed {
++            Some(capture) => store.hydrate_display_capture(capture).await,
++            None => None,
++        };
+         #[cfg(unix)]
+         let _repair = store.lock_display_repair().await;
+         if !current() {
+diff --git a/crates/proteus-core/src/app_server/runs.rs b/crates/proteus-core/src/app_server/runs.rs
+index 96bdda0..e8d447c 100644
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -413,13 +413,20 @@ impl AppServerHandle {
+                 if let Some(pause) = pause {
+                     let _ = pause.await;
+                 }
+-                let display = server.runtime.finish_run_display(keep_warm).await;
++                let display = server
++                    .runtime
++                    .finish_run_display(keep_warm, server.display_refresh.is_some())
++                    .await;
+                 // A cache miss while the initial projection is pending would
+                 // queue another complete scan behind it and block the next turn.
+                 let provisional = server.events.settle_preview();
+                 let (history, deferred) = if provisional.is_some() {
+                     (None, display)
+                 } else {
++                    let display = match (server.runtime.session_store(), display) {
++                        (Some(store), Some(capture)) => store.hydrate_display_capture(capture).await,
++                        _ => None,
++                    };
+                     (
+                         Some(
+                             completed_transcript_from_commit(server.runtime.clone(), display).await,
+diff --git a/crates/proteus-core/src/core/runtime/turn.rs b/crates/proteus-core/src/core/runtime/turn.rs
+index 079c00d..6a6f5e0 100644
+--- a/crates/proteus-core/src/core/runtime/turn.rs
++++ b/crates/proteus-core/src/core/runtime/turn.rs
+@@ -104,7 +104,7 @@ impl AgentRuntime {
+             })
+             .await?;
+         if capture_display && !completion.canceled_during_preparation {
+-            self.finish_run_display(false).await;
++            self.finish_run_display(false, false).await;
+         }
+         Ok(completion)
+     }
+@@ -225,10 +225,11 @@ impl AgentRuntime {
+     pub(crate) async fn finish_run_display(
+         &self,
+         keep_warm: bool,
++        defer: bool,
+     ) -> Option<crate::core::CommittedDisplay> {
+         let _run_guard = self.session.run_lock.lock().await;
+         let display = match &self.session.session_store {
+-            Some(store) => store.finish_display_capture().await,
++            Some(store) => store.finish_display_capture(keep_warm && defer).await,
+             None => None,
+         };
+         if !keep_warm {
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/committed.rs b/crates/proteus-core/src/core/session_store/remote/view/committed.rs
+index ba965a6..72021ea 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/committed.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/committed.rs
+@@ -3,7 +3,7 @@ use super::*;
+ use crate::core::history_message_sha256;
+ use proteus_contracts::{
+     app_protocol::AppTranscriptBase,
+-    contracts::{StorageResumeState, StorageSnapshot},
++    contracts::{StorageResumeState, StorageRevision, StorageSnapshot, StorageWriterLease},
+ };
+ 
+ use super::super::{
+@@ -21,9 +21,19 @@ type RenderAppend = fn(
+ 
+ pub(crate) struct CommittedDisplay {
+     pub(in crate::core::session_store::remote) start: StorageSnapshot,
+-    pub(in crate::core::session_store::remote) end: StorageSnapshot,
+-    pub(in crate::core::session_store::remote) state: StorageResumeState,
+     pub(in crate::core::session_store::remote) records: DisplayRecords,
++    pub(in crate::core::session_store::remote) source: CommittedDisplaySource,
++}
++
++pub(in crate::core::session_store::remote) enum CommittedDisplaySource {
++    Ready {
++        end: StorageSnapshot,
++        state: StorageResumeState,
++    },
++    Deferred {
++        lease: StorageWriterLease,
++        revision: StorageRevision,
++    },
+ }
+ 
+ impl RemoteSessionStore {
+@@ -94,10 +104,12 @@ impl RemoteSessionStore {
+     ) -> Option<SessionReadView> {
+         let CommittedDisplay {
+             start,
+-            end,
+-            state,
+             records,
++            source,
+         } = committed;
++        let CommittedDisplaySource::Ready { end, state } = source else {
++            return None;
++        };
+         let previous = cache::header_for_append(self)?;
+         let baseline_source = RemoteCacheSource { snapshot: start };
+         let source = RemoteCacheSource { snapshot: end };
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/tests.rs b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+index 0106077..9032265 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/tests.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/tests.rs
+@@ -190,16 +190,18 @@ fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
+         .publish_committed_view(
+             CommittedDisplay {
+                 start,
+-                end: end.clone(),
+-                state: StorageResumeState {
+-                    conversation: StorageConversation {
+-                        messages,
+-                        revision: end.revision,
+-                        model_context: vec![],
++                source: super::committed::CommittedDisplaySource::Ready {
++                    end: end.clone(),
++                    state: StorageResumeState {
++                        conversation: StorageConversation {
++                            messages,
++                            revision: end.revision,
++                            model_context: vec![],
++                        },
++                        usage: baseline.usage,
++                        last_history_turn: None,
++                        interrupted_turns: vec![],
+                     },
+-                    usage: baseline.usage,
+-                    last_history_turn: None,
+-                    interrupted_turns: vec![],
+                 },
+                 records: records.finish().unwrap(),
+             },
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index f8556b7..1ec6fef 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -21,6 +21,7 @@ mod cache;
+ mod committed;
+ mod incremental;
+ pub(crate) use committed::CommittedDisplay;
++pub(super) use committed::CommittedDisplaySource;
+ mod prefix;
+ mod publishing;
+ use proteus_session_semantics::session_preview::TextPreview;
+--- a/crates/proteus-core/src/core/session_store/remote/writer/tests.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer/tests.rs
+@@ -23,6 +23,9 @@
+     Found,
+     Unknown,
+     Release,
++    ResumeDisplay(StorageWriterLease),
++    OpenDisplay(StorageSnapshot),
++    ReleaseDisplay(StorageSnapshot),
+ }
+ 
+ struct Script {
+@@ -120,6 +123,34 @@
+                 }
+             }
+             (Step::Release, Request::ReleaseWriter { .. }) => Ok(Response::Done),
++            (Step::ResumeDisplay(expected), Request::Resume { lease }) => {
++                assert_eq!(lease, expected);
++                Ok(Response::Resumed {
++                    state: StorageResumeState {
++                        conversation: proteus_contracts::contracts::StorageConversation {
++                            messages: vec![],
++                            revision: START,
++                            model_context: vec![],
++                        },
++                        usage: proteus_contracts::domain::SessionUsageSnapshot {
++                            session_id: lease.session.session_id,
++                            revision: 0,
++                            latest_turn_id: None,
++                            requests: vec![],
++                        },
++                        last_history_turn: None,
++                        interrupted_turns: vec![],
++                    },
++                })
++            }
++            (Step::OpenDisplay(snapshot), Request::OpenSnapshot { session }) => {
++                assert_eq!(session, snapshot.session);
++                Ok(Response::Snapshot { snapshot })
++            }
++            (Step::ReleaseDisplay(expected), Request::ReleaseSnapshot { snapshot }) => {
++                assert_eq!(snapshot, expected);
++                Ok(Response::Done)
++            }
+             _ => panic!("unexpected operation in recovery sequence"),
+         }
+     }
+@@ -290,3 +321,102 @@
+     .unwrap_err();
+     assert!(error.to_string().contains("operation not found"));
+ }
++
++#[tokio::test]
++async fn deferred_display_only_resumes_with_same_writer_generation_and_revision() {
++    for invalidate in ["drop", "token", "generation", "revision", "unchanged"] {
++        let fixture = Arc::new(Fixture(Mutex::new(Script {
++            steps: VecDeque::new(),
++            submitted: None,
++        })));
++        let session = SessionLocator {
++            session_id: Uuid::from_u128(42),
++            key: "deferred-display-fixture".into(),
++        };
++        let store = RemoteSessionStore::from_descriptor(
++            fixture.clone(),
++            proteus_contracts::contracts::StorageSessionDescriptor {
++                session: session.clone(),
++                parent_session_id: None,
++                workspace_path: PathBuf::from("/workspace"),
++                local_path: Some(PathBuf::from("/deferred-display-fixture")),
++                record_location: None,
++                created_at_ms: 1,
++                updated_at_ms: 1,
++            },
++        );
++        let lease = StorageWriterLease {
++            session: session.clone(),
++            token: Uuid::from_u128(1),
++            generation: Uuid::from_u128(99),
++        };
++        let base = StorageSnapshot {
++            session: session.clone(),
++            snapshot_id: "before".into(),
++            revision: StorageRevision {
++                session_seq: START.session_seq - 1,
++                history_revision: START.history_revision,
++            },
++            content_sha256: format!("{:064x}", 1),
++        };
++        let end = StorageSnapshot {
++            session,
++            snapshot_id: "after".into(),
++            revision: START,
++            content_sha256: format!("{:064x}", 2),
++        };
++        {
++            let mut writer = store.handles.writer.lock().await;
++            writer.revision = START;
++            writer.lease = Some(lease.clone());
++            writer.display_capture = Some(DisplayCapture {
++                start: base.clone(),
++                records: DisplayRecordWriter::new().unwrap(),
++            });
++        }
++
++        // No storage call is queued yet: a premature Resume, scope probe or
++        // reacquire panics inside the script.
++        let capture = store.finish_display_capture(true).await.unwrap();
++        assert_eq!(capture.start, base);
++        if invalidate == "drop" {
++            drop(capture);
++            assert!(fixture.0.lock().unwrap().steps.is_empty());
++            fixture.0.lock().unwrap().steps.push_back(Step::Release);
++            drop(store);
++            assert!(fixture.0.lock().unwrap().steps.is_empty());
++            continue;
++        }
++        {
++            let mut writer = store.handles.writer.lock().await;
++            match invalidate {
++                "token" => writer.lease.as_mut().unwrap().token = Uuid::from_u128(2),
++                "generation" => writer.lease.as_mut().unwrap().generation = Uuid::from_u128(100),
++                "revision" => writer.revision.session_seq += 1,
++                "unchanged" => {}
++                _ => unreachable!(),
++            }
++        }
++        if invalidate == "unchanged" {
++            fixture.0.lock().unwrap().steps.extend([
++                Step::ResumeDisplay(lease),
++                Step::OpenDisplay(end.clone()),
++                Step::ReleaseDisplay(end.clone()),
++            ]);
++            let hydrated = store.hydrate_display_capture(capture).await.unwrap();
++            // A ready receipt can be handed through without hydrating twice.
++            let hydrated = store.hydrate_display_capture(hydrated).await.unwrap();
++            let CommittedDisplaySource::Ready { end: actual, state } = hydrated.source else {
++                panic!("expected hydrated display");
++            };
++            assert_eq!(actual, end);
++            assert_eq!(state.conversation.revision, START);
++        } else {
++            assert!(store.hydrate_display_capture(capture).await.is_none());
++        }
++        assert!(fixture.0.lock().unwrap().steps.is_empty());
++        fixture.0.lock().unwrap().steps.push_back(Step::Release);
++        drop(store);
++        assert!(fixture.0.lock().unwrap().steps.is_empty());
++    }
++}
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer.rs b/crates/proteus-core/src/core/session_store/remote/writer.rs
+index 205aa39..d538842 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -16,7 +16,7 @@ use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
+ 
+ use super::{
+     snapshot::{DisplayRecordWriter, is_display_kind},
+-    view::CommittedDisplay,
++    view::{CommittedDisplay, CommittedDisplaySource},
+ };
+ 
+ #[cfg(test)]
+@@ -209,6 +209,18 @@ impl RemoteWriter {
+         }
+     }
+ 
++    async fn read_committed_display(
++        &self,
++        lease: StorageWriterLease,
++    ) -> Option<CommittedDisplaySource> {
++        let Response::Resumed { state } = self.service.execute(Request::Resume { lease }).await.ok()?
++        else {
++            return None;
++        };
++        let end = self.display_source().await?;
++        Some(CommittedDisplaySource::Ready { end, state })
++    }
++
+     async fn display_source(&self) -> Option<StorageSnapshot> {
+         let Response::Snapshot { snapshot } = self
+             .service
+@@ -444,7 +456,7 @@ impl RemoteSessionStore {
+         None
+     }
+ 
+-    pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {
++    pub(crate) async fn finish_display_capture(&self, defer: bool) -> Option<CommittedDisplay> {
+         let mut writer = self.handles.writer.lock().await;
+         let capture = writer.display_capture.take()?;
+         if writer.revision == capture.start.revision {
+@@ -454,23 +466,38 @@ impl RemoteSessionStore {
+         // A refused or unflushable stage cannot publish a display. Do not
+         // fetch the full resume state just to discard it in that case.
+         let records = capture.records.finish()?;
+-        let Response::Resumed { state } = writer
+-            .service
+-            .execute(Request::Resume { lease })
+-            .await
+-            .ok()?
+-        else {
+-            return None;
++        let source = if defer {
++            CommittedDisplaySource::Deferred {
++                lease,
++                revision: writer.revision,
++            }
++        } else {
++            writer.read_committed_display(lease).await?
+         };
+-        let end = writer.display_source().await?;
+         Some(CommittedDisplay {
+             start: capture.start,
+-            end,
+-            state,
+             records,
++            source,
+         })
+     }
+ 
++    pub(crate) async fn hydrate_display_capture(
++        &self,
++        mut capture: CommittedDisplay,
++    ) -> Option<CommittedDisplay> {
++        let CommittedDisplaySource::Deferred { lease, revision } = &capture.source else {
++            return Some(capture);
++        };
++        let writer = self.handles.writer.lock().await;
++        // A later turn, a new worker lease, or hibernation invalidates the
++        // staged append. Never reacquire ownership to read a deferred display.
++        if writer.lease.as_ref() != Some(lease) || writer.revision != *revision {
++            return None;
++        }
++        capture.source = writer.read_committed_display(lease.clone()).await?;
++        Some(capture)
++    }
++
+     pub async fn append_journal_entry(
+         &self,
+         thread_id: ThreadId,
