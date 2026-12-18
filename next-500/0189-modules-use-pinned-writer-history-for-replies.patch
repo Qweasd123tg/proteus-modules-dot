@@ -1,0 +1,215 @@
+diff --git a/components/session-storage-module/src/display_reply.rs b/components/session-storage-module/src/display_reply.rs
+--- a/components/session-storage-module/src/display_reply.rs
++++ b/components/session-storage-module/src/display_reply.rs
+@@ -2,7 +2,7 @@
+ use anyhow::{Context, Result, ensure};
+ use proteus_module_sdk::contracts::{
+     contracts::SessionStorageResponse,
+-    model_standard::CanonicalPart,
++    model_standard::{CanonicalMessage, CanonicalPart},
+     storage::journal::{JournalEntry, JournalRecord, ModelResponseOutcome},
+ };
+ use serde_json::Value;
+@@ -30,6 +30,29 @@
+     }
+ }
+ 
++/// The storage lock has been released; only this invocation pins the read
++/// while constructing the ordinary Value consumed by the transport.
++pub(super) fn writer_history_into_value(
++    response: SessionStorageResponse,
++    history: &[CanonicalMessage],
++) -> Result<Value> {
++    let path: &[&str] = match &response {
++        SessionStorageResponse::Resumed { .. } => &["state", "conversation", "messages"],
++        SessionStorageResponse::CommittedTurn { .. } => &["state", "messages"],
++        _ => anyhow::bail!("not a writer history response"),
++    };
++    let mut wire = serde_json::to_value(response)?;
++    let slot = slot_at(&mut wire, path)
++        .and_then(Value::as_array_mut)
++        .context("serialized writer history omitted its messages array")?;
++    ensure!(slot.is_empty(), "serialized writer history slot changed");
++    *slot = history
++        .iter()
++        .map(serde_json::to_value)
++        .collect::<serde_json::Result<Vec<_>>>()?;
++    Ok(wire)
++}
++
+ pub(super) fn into_value(mut response: SessionStorageResponse, route: Route) -> Result<Value> {
+     let slot: MessageSlot = match &mut response {
+         SessionStorageResponse::Sessions { sessions } => {
+@@ -69,11 +92,15 @@
+             *slot = payload;
+             return Ok(result);
+         }
++        // Legacy owned-reply baseline for the wire parity tests. The live
++        // writer routes these two replies through the pinned StorageService path.
++        #[cfg(test)]
+         SessionStorageResponse::Resumed { state } => (
+             mem::take(&mut state.conversation.messages),
+             &["state", "conversation", "messages"],
+             "serialized storage resume state omitted its messages array",
+         ),
++        #[cfg(test)]
+         SessionStorageResponse::CommittedTurn { state } => (
+             mem::take(&mut state.messages),
+             &["state", "messages"],
+diff --git a/components/session-storage-module/src/main.rs b/components/session-storage-module/src/main.rs
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -143,6 +143,13 @@
+             );
+         }
+         let service = &self.backend.0;
++        if matches!(
++            &request,
++            SessionStorageRequest::Resume { .. } | SessionStorageRequest::ReadCommittedTurn { .. }
++        ) {
++            return service
++                .with_writer_history_reply(&request, display_reply::writer_history_into_value);
++        }
+         let entry_digest = if let Some(prefix) = prefix {
+             let Some(digest) =
+                 commit_reply::expand(service, &mut request, serde_json::from_value(prefix)?)
+diff --git a/storage/session-storage/src/fold.rs b/storage/session-storage/src/fold.rs
+--- a/storage/session-storage/src/fold.rs
++++ b/storage/session-storage/src/fold.rs
+@@ -198,15 +198,24 @@
+         }
+     }
+     pub fn conversation(&self) -> StorageConversation {
++        self.conversation_with_messages(self.validation.history().to_vec())
++    }
++
++    fn conversation_with_messages(&self, messages: Vec<CanonicalMessage>) -> StorageConversation {
+         StorageConversation {
+-            messages: self.validation.history().to_vec(),
++            messages,
+             revision: self.revision(),
+             model_context: self.model_context.snapshot(),
+         }
+     }
+-    pub fn resume(&self, id: SessionId) -> StorageResumeState {
++
++    pub fn resume_with_messages(
++        &self,
++        id: SessionId,
++        messages: Vec<CanonicalMessage>,
++    ) -> StorageResumeState {
+         StorageResumeState {
+-            conversation: self.conversation(),
++            conversation: self.conversation_with_messages(messages),
+             usage: self.usage.snapshot(id),
+             last_history_turn: self.validation.last_history_turn(),
+             interrupted_turns: self.validation.interrupted_turns(),
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -18,6 +18,8 @@
+     storage_value_etag,
+ };
+ use proteus_contracts::domain::SessionId;
++use proteus_contracts::model_standard::CanonicalMessage;
++use proteus_session_semantics::JournalValidationState;
+ use proteus_contracts::storage::journal::{
+     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalReadRecord, JournalRecord,
+ };
+@@ -196,6 +198,55 @@
+         self.execute_with_cancellation(request, &|| false)
+     }
+ 
++    /// Present a coherent writer history after releasing the storage lock.
++    /// The response carries all non-message fields; its messages array is
++    /// empty because the accepted messages are borrowed for this callback.
++    pub fn with_writer_history_reply<T>(
++        &self,
++        request: &SessionStorageRequest,
++        encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
++    ) -> Result<T> {
++        let (response, snapshot) = self.capture_writer_history_reply(request)?;
++        encode(response, snapshot.as_slice())
++    }
++
++    fn capture_writer_history_reply(
++        &self,
++        request: &SessionStorageRequest,
++    ) -> Result<(SessionStorageResponse, Arc<Vec<CanonicalMessage>>)> {
++        request.validate()?;
++        self.read_writer_history(request, |state| (Vec::new(), state.history_snapshot()))
++    }
++
++    fn read_writer_history<T>(
++        &self,
++        request: &SessionStorageRequest,
++        messages: impl FnOnce(&JournalValidationState) -> (Vec<CanonicalMessage>, T),
++    ) -> Result<(SessionStorageResponse, T)> {
++        use SessionStorageRequest::*;
++        let lease = match request {
++            Resume { lease } | ReadCommittedTurn { lease, .. } => lease,
++            _ => bail!("not a writer history read"),
++        };
++        let mut state = self.lock_state()?;
++        let fold = state.writer_fold(lease)?;
++        let (messages, extra) = messages(&fold.validation);
++        let response = match request {
++            Resume { .. } => SessionStorageResponse::Resumed {
++                state: fold.resume_with_messages(lease.session.session_id, messages),
++            },
++            ReadCommittedTurn { thread_id, turn_id, .. } => SessionStorageResponse::CommittedTurn {
++                state: StorageCommittedTurn {
++                    messages,
++                    changed_compactions: fold.validation.committed_compactions(*thread_id, *turn_id),
++                    revision: fold.revision(),
++                },
++            },
++            _ => unreachable!("validated writer history read"),
++        };
++        Ok((response, extra))
++    }
++
+     /// Cancel read-only work without interrupting durable operations.
+     pub fn execute_with_cancellation(
+         &self,
+@@ -397,13 +448,9 @@
+             ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
+                 conversation: self.lock_state()?.read_conversation(snapshot, point)?,
+             }),
+-            Resume { lease } => {
+-                let state = self
+-                    .lock_state()?
+-                    .writer_fold(&lease)?
+-                    .resume(lease.session.session_id);
+-                Ok(SessionStorageResponse::Resumed { state })
+-            }
++            read @ (Resume { .. } | ReadCommittedTurn { .. }) => self
++                .read_writer_history(&read, |state| (state.history().to_vec(), ()))
++                .map(|(response, ())| response),
+             ReadExecutionState { lease } => {
+                 let mut state = self.lock_state()?;
+                 let fold = state.writer_fold(&lease)?;
+@@ -415,23 +462,6 @@
+                         .then(|| fold.validation.explicit_history_prefix_len()),
+                 })
+             }
+-            ReadCommittedTurn {
+-                lease,
+-                thread_id,
+-                turn_id,
+-            } => {
+-                let mut state = self.lock_state()?;
+-                let fold = state.writer_fold(&lease)?;
+-                let (messages, changed_compactions) =
+-                    fold.validation.committed_history(thread_id, turn_id);
+-                Ok(SessionStorageResponse::CommittedTurn {
+-                    state: StorageCommittedTurn {
+-                        messages,
+-                        changed_compactions,
+-                        revision: fold.revision(),
+-                    },
+-                })
+-            }
+             ReadModelContextBeforeTurn { snapshot, turn_id } => {
+                 Ok(SessionStorageResponse::ModelContext {
+                     observations: self
