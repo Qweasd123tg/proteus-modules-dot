@@ -1,0 +1,168 @@
+--- a/crates/proteus-tui/src/api.rs
++++ b/crates/proteus-tui/src/api.rs
+@@ -75,12 +75,19 @@
+     )
+ }
+ 
+-fn stream(app: &Bridge) -> Res {
++fn stream(app: Arc<Bridge>) -> Res {
+     let mut rx = app.events.subscribe();
+     let stream_id = app.stream_id.clone();
+     let frames = async_stream::stream! {
+         let start=event("server.connected",json!({"stream":stream_id}),None);
+         yield Ok::<_,Infallible>(Frame::data(start));
++        // Subscribe first: a confirmation during this snapshot can be seen
++        // twice, under the same event identity, but cannot fall between them.
++        let hints = app.archive_hints().await;
++        drop(app);
++        for hint in hints {
++            yield Ok(Frame::data(hint));
++        }
+         loop {
+             let buf=match timeout(Duration::from_secs(10),rx.recv()).await {
+                 Ok(Ok(buf))=>buf,
+@@ -124,7 +131,7 @@
+     };
+     let method = head.method.as_str();
+     if method == "GET" && path == "event" {
+-        return Ok(stream(&app));
++        return Ok(stream(app));
+     }
+     let raw = timeout(
+         Duration::from_secs(20),
+--- a/crates/proteus-tui/src/bridge.rs
++++ b/crates/proteus-tui/src/bridge.rs
+@@ -427,6 +427,25 @@
+         Ok(session_page(list, qs))
+     }
+ 
++    pub(crate) async fn archive_hints(&self) -> Vec<Bytes> {
++        let watching: Vec<_> = self
++            .registry
++            .lock()
++            .await
++            .chats
++            .values()
++            .filter(|chat| chat.watching())
++            .cloned()
++            .collect();
++        let mut hints = Vec::new();
++        for chat in watching {
++            if let Some(hint) = chat.archive_hint().await {
++                hints.push(hint);
++            }
++        }
++        hints
++    }
++
+     async fn all(&self) -> Vec<Arc<Chat>> {
+         self.registry.lock().await.chats.values().cloned().collect()
+     }
+--- a/crates/proteus-tui/src/conversation.rs
++++ b/crates/proteus-tui/src/conversation.rs
+@@ -19,7 +19,7 @@
+     app_protocol::{
+         AppRunStatus, AppServerEvent, AppSessionSummary, StdioRequest, config::ConfigSummary,
+     },
+-    domain::{Event, MessageId},
++    domain::{Event, MessageId, SessionId},
+ };
+ use serde_json::{Value, json};
+ use std::{
+@@ -34,6 +34,7 @@
+ struct State {
+     config: Arc<ConfigSummary>,
+     transcript: Transcript,
++    archive_ready: Option<(SessionId, bytes::Bytes)>,
+     pending: Pending,
+     live: Live,
+     title: Option<String>,
+@@ -74,6 +75,7 @@
+                     answer: None,
+                     advance: false,
+                     transcript: Transcript::default(),
++                    archive_ready: None,
+                     pending: Pending::default(),
+                     live: Live::default(),
+                     submitted: VecDeque::new(),
+@@ -174,7 +176,18 @@
+                 {
+                     self.name(out, &first.text);
+                 }
+-                self.transcript.replace(*snapshot);
++                let session = snapshot.session_id;
++                if self.transcript.replace(*snapshot) {
++                    // Private to the embedded pair. A normal V2 client ignores
++                    // the unknown hint, and the page endpoint still owns reads.
++                    let frame = out.frame("proteus.history.archive_ready", json!({}));
++                    self.archive_ready = Some((session, frame.clone()));
++                    let _ = out.tx.send(frame);
++                } else if self.transcript.cursor.as_ref().is_none_or(|c| c.before == 0)
++                    || self.archive_ready.as_ref().is_some_and(|(owner, _)| *owner != session)
++                {
++                    self.archive_ready = None;
++                }
+             }
+             UserMessageSubmitted { text, images } => {
+                 self.user(out, &text, None);
+@@ -428,6 +441,19 @@
+         }
+     }
+ 
++    pub(crate) fn watching(&self) -> bool {
++        self.watching.get().is_some()
++    }
++
++    /// Close the gap between the first HEAD read and /event subscription.
++    /// Retain only the hint, never a history page or an archive grant.
++    pub(crate) async fn archive_hint(&self) -> Option<bytes::Bytes> {
++        match &*self.state.0.lock().await {
++            StateSlot::Seed { .. } => None,
++            StateSlot::Live(state) => state.archive_ready.as_ref().map(|(_, hint)| hint.clone()),
++        }
++    }
++
+     pub async fn running(&self) -> bool {
+         matches!(&*self.state.0.lock().await, StateSlot::Live(state) if state.active.is_some())
+     }
+--- a/crates/proteus-tui/src/events.rs
++++ b/crates/proteus-tui/src/events.rs
+@@ -72,9 +72,13 @@
+ }
+ 
+ impl Output {
+-    pub fn emit(&self, kind: &str, mut data: Value) {
++    pub fn frame(&self, kind: &str, mut data: Value) -> Bytes {
+         data["sessionID"] = json!(self.id);
+-        let _ = self.tx.send(event(kind, data, Some(self)));
++        event(kind, data, Some(self))
++    }
++
++    pub fn emit(&self, kind: &str, data: Value) {
++        let _ = self.tx.send(self.frame(kind, data));
+     }
+ }
+ pub fn error(message: &str) -> Value {
+--- a/crates/proteus-tui/src/transcript.rs
++++ b/crates/proteus-tui/src/transcript.rs
+@@ -42,7 +42,11 @@
+ }
+ 
+ impl Transcript {
+-    pub fn replace(&mut self, snapshot: AppSessionSnapshot) {
++    /// Return whether an already-open transcript just gained access to an older archive.
++    pub fn replace(&mut self, snapshot: AppSessionSnapshot) -> bool {
++        let gained_older = self.session == Some(snapshot.session_id)
++            && self.cursor.as_ref().is_none_or(|cursor| cursor.before == 0)
++            && snapshot.history.as_ref().is_some_and(|cursor| cursor.before > 0);
+         if self.session == Some(snapshot.session_id)
+             && let (Some(cursor), Some(next)) = (&self.cursor, &snapshot.history)
+             && cursor.revision == next.revision
+@@ -57,6 +61,7 @@
+         self.session = Some(snapshot.session_id);
+         self.root = snapshot.root_thread_id;
+         self.activity = None;
++        gained_older
+     }
+ 
+     pub fn has_answer(&self) -> bool {
