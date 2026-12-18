@@ -1,0 +1,530 @@
+diff --git a/crates/proteus-core/src/app_server/commands.rs b/crates/proteus-core/src/app_server/commands.rs
+index 6fc5de0..695a301 100644
+--- a/crates/proteus-core/src/app_server/commands.rs
++++ b/crates/proteus-core/src/app_server/commands.rs
+@@ -29,6 +29,17 @@ const BUILTINS: &[(&str, &str, &str)] = &[
+     ),
+ ];
+ 
++pub(super) enum CommandReply {
++    Legacy(CommandOutput),
++    Config(Box<proteus_contracts::app_protocol::config::ConfigSummary>),
++}
++
++impl From<CommandOutput> for CommandReply {
++    fn from(output: CommandOutput) -> Self {
++        Self::Legacy(output)
++    }
++}
++
+ impl AppServerHandle {
+     // Only commands with identical session effects and replies belong here. Each
+     // transport still decides which requests to admit, schedule or notify about.
+@@ -191,6 +202,18 @@ impl AppServerHandle {
+     }
+ 
+     pub async fn execute_command(&self, id: Option<String>, text: &str) -> Result<CommandOutput> {
++        match self.execute_command_reply(id, text, false).await? {
++            CommandReply::Legacy(output) => Ok(output),
++            CommandReply::Config(_) => unreachable!("legacy command reply"),
++        }
++    }
++
++    pub(super) async fn execute_command_reply(
++        &self,
++        id: Option<String>,
++        text: &str,
++        typed_config: bool,
++    ) -> Result<CommandReply> {
+         let (name, args) = parse_command(text)?;
+         let (catalog, has_remember_tool) = self.validated_command_catalog().await?;
+         let kind = command_position(&catalog, name)
+@@ -202,7 +225,7 @@ impl AppServerHandle {
+                 let commands = advertised_commands(catalog, has_remember_tool);
+                 return Ok(CommandOutput::Display {
+                     text: render_command_help(&commands),
+-                });
++                }.into());
+             }
+         }
+         // Only /help needs descriptions; unrelated actions may await a service.
+@@ -220,7 +243,7 @@ impl AppServerHandle {
+                     !text.trim().is_empty(),
+                     "prompt command /{name} produced an empty message"
+                 );
+-                return Ok(CommandOutput::Prompt { text });
++                return Ok(CommandOutput::Prompt { text }.into());
+             }
+             CommandKind::Tool => {
+                 let result = self
+@@ -233,12 +256,12 @@ impl AppServerHandle {
+                 );
+                 return Ok(CommandOutput::Display {
+                     text: result.output,
+-                });
++                }.into());
+             }
+             CommandKind::Service => {}
+         }
+         let text = match name {
+-            "status" => self.config_status_text().await?,
++            "status" => return self.config_command_reply(typed_config).await,
+             "history" => format!("messages: {}", self.history_summary().await.messages),
+             "clear" => {
+                 self.clear_history().await?;
+@@ -257,7 +280,7 @@ impl AppServerHandle {
+                 if !args.is_empty() {
+                     self.set_model_name(args.to_owned()).await?;
+                 }
+-                self.config_status_text().await?
++                return self.config_command_reply(typed_config).await;
+             }
+             "mode" => {
+                 if !args.is_empty() {
+@@ -270,7 +293,7 @@ impl AppServerHandle {
+                     };
+                     self.set_permission_mode(mode).await?;
+                 }
+-                self.config_status_text().await?
++                return self.config_command_reply(typed_config).await;
+             }
+             REMEMBER_COMMAND => {
+                 ensure!(!args.is_empty(), "usage: /remember [fact|preference] TEXT");
+@@ -286,7 +309,16 @@ impl AppServerHandle {
+             }
+             _ => unreachable!(),
+         };
+-        Ok(CommandOutput::Display { text })
++        Ok(CommandOutput::Display { text }.into())
++    }
++
++    async fn config_command_reply(&self, typed: bool) -> Result<CommandReply> {
++        let config = self.config_status_summary().await;
++        if typed {
++            return Ok(CommandReply::Config(Box::new(config)));
++        }
++        let text = serde_json::to_string_pretty(&config)?;
++        Ok(CommandOutput::Display { text }.into())
+     }
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/config_summary.rs b/crates/proteus-core/src/app_server/config_summary.rs
+index 7889d1e..d2ecc3c 100644
+--- a/crates/proteus-core/src/app_server/config_summary.rs
++++ b/crates/proteus-core/src/app_server/config_summary.rs
+@@ -109,9 +109,10 @@ impl super::AppServerHandle {
+         .await
+     }
+ 
+-    pub(super) async fn config_status_text(&self) -> serde_json::Result<String> {
+-        let summary = self.with_full_config_summary(std::convert::identity).await;
+-        serde_json::to_string_pretty(&summary)
++    pub(super) async fn config_status_summary(
++        &self,
++    ) -> proteus_contracts::app_protocol::config::ConfigSummary {
++        self.with_full_config_summary(std::convert::identity).await
+     }
+ 
+     async fn with_full_config_summary<T>(&self, prepare: impl FnOnce(ConfigSummary) -> T) -> T {
+diff --git a/crates/proteus-core/src/app_server/http/commands.rs b/crates/proteus-core/src/app_server/http/commands.rs
+index 4d83d06..a336efb 100644
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -12,6 +12,60 @@ use crate::{
+ use super::super::{command_response, to_payload};
+ use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
+ 
++pub(super) async fn app_request_response(
++    state: &HttpAppState,
++    request: StdioRequest,
++    query: Option<&str>,
++) -> super::HttpResponse {
++    use hyper::StatusCode;
++    use super::responses::json_response;
++    use crate::app_server::commands::CommandReply;
++
++    // A generic authenticated /request caller keeps exactly the old response.
++    // Only the managed child and an explicit client opt-in may use this form.
++    if state.managed_tui
++        && query.is_some_and(|query| query.split('&').any(|part| part == "tui_config=1"))
++        && let StdioRequest::ExecuteCommand { id, text } = request
++    {
++        let result = async {
++            super::sessions::server_for_query(state, query)
++                .await?
++                .execute_command_reply(id.clone(), &text, true)
++                .await
++        }
++        .await;
++        let result = match result {
++            Ok(CommandReply::Config(config)) => {
++                #[derive(serde::Serialize)]
++                struct ConfigOutput {
++                    kind: &'static str,
++                    config: Box<proteus_contracts::app_protocol::config::ConfigSummary>,
++                }
++                #[derive(serde::Serialize)]
++                struct ConfigResponse {
++                    #[serde(rename = "type")]
++                    kind: &'static str,
++                    id: Option<String>,
++                    ok: bool,
++                    output: ConfigOutput,
++                    error: Option<String>,
++                }
++                return json_response(StatusCode::OK, &ConfigResponse {
++                    kind: "response",
++                    id,
++                    ok: true,
++                    output: ConfigOutput { kind: "config", config },
++                    error: None,
++                });
++            }
++            Ok(CommandReply::Legacy(output)) => to_payload(output),
++            Err(error) => Err(error),
++        };
++        return json_response(StatusCode::OK, &command_response(id, result));
++    }
++    json_response(StatusCode::OK, &execute_app_request(state, request, query).await)
++}
++
+ pub(super) async fn execute_app_request(
+     state: &HttpAppState,
+     request: StdioRequest,
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index 2e3fe6d..c54f9f9 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -31,6 +31,7 @@ pub(super) struct HttpAppState {
+     pub(super) storage: Option<crate::core::StorageService>,
+     pub(super) operations: Operations,
+     pub(super) operations_only: bool,
++    pub(super) managed_tui: bool,
+     // Only operations on the same session must wait for terminal settlement.
+     // Owners/waiters keep gates alive; the registry keeps only weak references.
+     session_lifecycle: Arc<StdMutex<PathGates>>,
+@@ -119,6 +120,7 @@ impl HttpAppState {
+             storage: server.as_ref().and_then(|server| server.storage.clone()),
+             operations,
+             operations_only: server.is_none(),
++            managed_tui: false,
+             session_lifecycle: Arc::default(),
+             session_servers: Arc::new(Mutex::new(session_servers)),
+             activity_events,
+diff --git a/crates/proteus-core/src/app_server/http.rs b/crates/proteus-core/src/app_server/http.rs
+index 5c81479..e1f9a60 100644
+--- a/crates/proteus-core/src/app_server/http.rs
++++ b/crates/proteus-core/src/app_server/http.rs
+@@ -80,13 +80,38 @@ pub async fn run_http_app_server(
+     resume_session_dir: Option<PathBuf>,
+     fresh_session: bool,
+     http_config: HttpServerConfig,
++) -> Result<()> {
++    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, false).await
++}
++
++// Only the CLI's managed child launches this private extension of /request.
++#[doc(hidden)]
++pub async fn run_managed_tui_http_app_server(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: Option<PathBuf>,
++    resume_session_dir: Option<PathBuf>,
++    fresh_session: bool,
++    http_config: HttpServerConfig,
++) -> Result<()> {
++    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, true).await
++}
++
++async fn run_http_with_protocol(
++    config: AppConfig,
++    cwd: PathBuf,
++    config_path: Option<PathBuf>,
++    resume_session_dir: Option<PathBuf>,
++    fresh_session: bool,
++    http_config: HttpServerConfig,
++    managed_tui: bool,
+ ) -> Result<()> {
+     http_config.validate()?;
+     let (shutdown, mut shutdown_rx) = broadcast::channel(1);
+     let security = HttpSecurity::from_config(&http_config);
+     #[cfg(feature = "memory-diagnostics")]
+     crate::memory_diagnostics::point("startup.http.launch.begin", &[]);
+-    let state = if config.modules.session_storage.is_none()
++    let mut state = if config.modules.session_storage.is_none()
+         && config.app_server.standalone_operations.is_some()
+     {
+         anyhow::ensure!(
+@@ -123,6 +148,7 @@ pub async fn run_http_app_server(
+         );
+         HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?
+     };
++    state.managed_tui = managed_tui;
+     let listener = TcpListener::bind(http_config.bind).await?;
+     #[cfg(feature = "memory-diagnostics")]
+     crate::memory_diagnostics::point("startup.http.launch.ready", &[]);
+@@ -279,10 +305,10 @@ where
+                 Err(_) => error_response(StatusCode::BAD_REQUEST, "invalid terminal operation"),
+             }
+         }
+-        (Method::POST, "/request") => json_command!(
+-            command,
+-            execute_app_request(&state, command, query.as_deref()).await
+-        ),
++        (Method::POST, "/request") => match read_json(request).await {
++            Ok(command) => commands::app_request_response(&state, command, query.as_deref()).await,
++            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
++        },
+         (Method::POST, "/send" | "/send-async") => json_command!(
+             SendRequest {
+                 id,
+diff --git a/crates/proteus-core/src/cli_tui.rs b/crates/proteus-core/src/cli_tui.rs
+index 108e327..6e29eff 100644
+--- a/crates/proteus-core/src/cli_tui.rs
++++ b/crates/proteus-core/src/cli_tui.rs
+@@ -9,7 +9,7 @@ use std::{
+ use anyhow::{Context, Result, ensure};
+ use proteus_contracts::domain::PermissionMode;
+ use proteus_core::{
+-    app_server::http::{HttpServerConfig, run_http_app_server},
++    app_server::http::{HttpServerConfig, run_managed_tui_http_app_server},
+     core::AppConfig,
+ };
+ 
+@@ -114,7 +114,7 @@ pub(crate) async fn serve(
+             let _ = closed.send(());
+         })?;
+     tokio::select! {
+-        result = run_http_app_server(config, cwd, config_path, resume, fresh, http) => result,
++        result = run_managed_tui_http_app_server(config, cwd, config_path, resume, fresh, http) => result,
+         _ = disconnected => Ok(()),
+     }
+ }
+diff --git a/crates/proteus-tui/src/transport.rs b/crates/proteus-tui/src/transport.rs
+--- a/crates/proteus-tui/src/transport.rs
++++ b/crates/proteus-tui/src/transport.rs
+@@ -109,6 +109,13 @@
+         self.post(&route("/request", dir)?, request).await
+     }
+ 
++    /// Ask for structured config receipts on this bridge's owned connection.
++    /// Older Core versions ignore the query flag and reply on the same POST.
++    pub async fn config_command(&self, dir: &Path, request: &StdioRequest) -> Result<Value> {
++        let path = format!("{}&tui_config=1", route("/request", dir)?);
++        self.post(&path, request).await
++    }
++
+     pub async fn shutdown(&self) -> Result<()> {
+         self.post("/shutdown", &()).await?;
+         Ok(())
+diff --git a/crates/proteus-tui/src/conversation/inbox.rs b/crates/proteus-tui/src/conversation/inbox.rs
+--- a/crates/proteus-tui/src/conversation/inbox.rs
++++ b/crates/proteus-tui/src/conversation/inbox.rs
+@@ -312,26 +312,30 @@
+                 id: Some(run.clone()),
+                 text: text.clone(),
+             };
+-            let reply = self.api.command(&self.dir, &request).await?;
+-            match serde_json::from_value(reply)? {
+-                CommandOutput::Prompt { text: prompt } => {
++            let config = matches!(name, "status" | "mode" | "model");
++            let reply = if config {
++                self.api.config_command(&self.dir, &request).await?
++            } else {
++                self.api.command(&self.dir, &request).await?
++            };
++            match command_reply(reply, config)? {
++                CommandReply::Prompt(prompt) => {
+                     text = prompt;
+                     if !existing {
+                         item.inbox["payload"]["text"] = json!(text);
+                     }
+                     item.command = None;
+                 }
+-                CommandOutput::Display { text: reply } => {
+-                    if matches!(name, "status" | "mode" | "model")
+-                        && let Ok(cfg) = serde_json::from_str::<ConfigSummary>(&reply)
+-                    {
+-                        display = Some(summary(&cfg, name));
+-                        selection = Some(cfg);
+-                    } else if name == "usage" {
+-                        display = Some(usage_summary(&reply));
++                CommandReply::Config(cfg) => {
++                    display = Some(summary(&cfg, name));
++                    selection = Some(cfg);
++                }
++                CommandReply::Display(reply) => {
++                    display = Some(if name == "usage" {
++                        usage_summary(&reply)
+                     } else {
+-                        display = Some(reply);
+-                    }
++                        reply
++                    });
+                 }
+             }
+         }
+@@ -399,7 +403,7 @@
+         if let Some(config) = selection {
+             let previous = catalog::selection(&state.config);
+             let model = catalog::selection(&config);
+-            state.config = Arc::new(config);
++            state.config = config;
+             if previous != model {
+                 out.emit(
+                     "session.model.selected",
+@@ -514,6 +518,37 @@
+     )
+ }
+ 
++enum CommandReply {
++    Prompt(String),
++    Display(String),
++    Config(Arc<ConfigSummary>),
++}
++
++fn command_reply(reply: Value, wants_config: bool) -> Result<CommandReply> {
++    #[derive(serde::Deserialize)]
++    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++    enum TypedReply {
++        Config { config: ConfigSummary },
++    }
++
++    // This is a reply after a potentially committed command. An invalid
++    // structured receipt is an error, never a reason to send the command again.
++    if wants_config && reply.get("kind").and_then(Value::as_str) == Some("config") {
++        let TypedReply::Config { config } = serde_json::from_value(reply)?;
++        return Ok(CommandReply::Config(Arc::new(config)));
++    }
++    Ok(match serde_json::from_value(reply)? {
++        CommandOutput::Prompt { text } => CommandReply::Prompt(text),
++        CommandOutput::Display { text } => {
++            if wants_config && let Ok(config) = serde_json::from_str(&text) {
++                CommandReply::Config(Arc::new(config))
++            } else {
++                CommandReply::Display(text)
++            }
++        }
++    })
++}
++
+ fn summary(cfg: &ConfigSummary, name: &str) -> String {
+     let model = cfg
+         .model
+@@ -740,6 +775,116 @@
+         assert_eq!(chat.info().await["tokens"], json!({"input":99}));
+     }
+ 
++    #[tokio::test]
++    async fn config_command_receipts_are_opt_in_and_never_retry_after_a_reply() {
++        use proteus_contracts::app_protocol::{StdioOutput, config::ConfigModel};
++        use tokio::{
++            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
++            net::TcpListener,
++        };
++
++        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
++        let addr = socket.local_addr().unwrap();
++        let mut chat = chat();
++        chat.api = Client::new(addr, "fixture".into());
++        let mut events = chat.output.tx.subscribe();
++        let config = |name: &str| ConfigSummary {
++            model: Some(ConfigModel {
++                provider: "test".into(),
++                name: name.into(),
++                label: name.into(),
++            }),
++            ..ConfigSummary::default()
++        };
++        let server = tokio::spawn(async move {
++            for (name, args, output, error) in [
++                ("model", "typed", json!({"kind":"config","config":config("typed")}), None),
++                ("model", "legacy", json!({"kind":"display","text":serde_json::to_string_pretty(&config("legacy")).unwrap()}), None),
++                ("model", "raw", json!({"kind":"display","text":"raw display"}), None),
++                ("model", "bad", json!({"kind":"config","config":{}}), None),
++                ("model", "refused", Value::Null, Some("duplicate command: /other")),
++                ("custom", "", json!({"kind":"display","text":"custom display"}), None),
++            ] {
++                let (tcp, _) = socket.accept().await.unwrap();
++                let mut stream = BufReader::new(tcp);
++                let mut line = String::new();
++                stream.read_line(&mut line).await.unwrap();
++                let expected = if name == "model" { "&tui_config=1" } else { "" };
++                assert_eq!(line, format!("POST /request?session_dir=synthetic{expected} HTTP/1.1\r\n"));
++                let mut len = None;
++                let mut authorized = false;
++                loop {
++                    line.clear();
++                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
++                        break;
++                    }
++                    let (key, value) = line.split_once(':').unwrap();
++                    if key.eq_ignore_ascii_case("content-length") {
++                        len = Some(value.trim().parse::<usize>().unwrap());
++                    }
++                    if key.eq_ignore_ascii_case("authorization") {
++                        authorized = value.trim() == "Bearer fixture";
++                    }
++                }
++                assert!(authorized);
++                let mut body = vec![0; len.unwrap()];
++                stream.read_exact(&mut body).await.unwrap();
++                let StdioRequest::ExecuteCommand { id, text } = serde_json::from_slice(&body).unwrap() else {
++                    panic!("expected one ExecuteCommand");
++                };
++                assert_eq!(text, format!("/{name} {args}").trim_end());
++                let body = serde_json::to_string(&StdioOutput::Response {
++                    id, ok: error.is_none(), output: Some(output), error: error.map(str::to_owned),
++                }).unwrap();
++                let response = format!(
++                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
++            }
++        });
++
++        timeout(Duration::from_secs(4), async {
++            for name in ["typed", "legacy", "raw", "bad", "refused", "custom"] {
++                let input = if name == "custom" {
++                    json!({"name":"custom", "id":"msg_custom"})
++                } else {
++                    json!({"name":"model", "id":format!("msg_{name}"), "text":name})
++                };
++                let actual = chat.submit(&input, true).await;
++                let mut emitted = Vec::new();
++                while let Ok(frame) = events.try_recv() {
++                    let data: Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
++                    emitted.push(data["type"].as_str().unwrap().to_owned());
++                }
++                if matches!(name, "bad" | "refused") {
++                    let error = actual.unwrap_err().to_string();
++                    if name == "refused" {
++                        assert_eq!(error, "duplicate command: /other");
++                    }
++                    assert!(emitted.is_empty());
++                } else {
++                    assert!(actual.is_ok());
++                    assert_eq!(emitted.first().map(String::as_str), Some("session.inbox.enqueued"));
++                    if matches!(name, "typed" | "legacy") {
++                        assert_eq!(&emitted[1..3], ["session.model.selected", "session.execution.started"]);
++                    } else {
++                        assert!(!emitted.iter().any(|e| e == "session.model.selected"));
++                    }
++                }
++                let expected_model = if name == "typed" { "typed" } else { "legacy" };
++                assert_eq!(chat.info().await["model"]["id"], expected_model);
++            }
++            server.await.unwrap();
++        })
++        .await
++        .unwrap();
++        assert!(matches!(
++            command_reply(json!({"kind":"prompt","text":"expanded"}), true).unwrap(),
++            CommandReply::Prompt(text) if text == "expanded"
++        ));
++    }
++
+     fn test_item(id: &str) -> Item {
+         Item::prepare(
+             &json!({"id":id,"text":"повтор","delivery":"queue"}),
