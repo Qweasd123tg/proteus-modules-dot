@@ -1,0 +1,327 @@
+--- a/packages/cli-rs/crates/tui/src/routes/session/find_view.rs
++++ b/packages/cli-rs/crates/tui/src/routes/session/find_view.rs
+@@ -61,7 +61,52 @@
+     sized: bool,
+     conceal: bool,
+     hyperlinks: bool,
+-    blocks: Vec<CachedBlock>,
++    blocks: FindBlocks,
++}
++
++enum FindBlocks {
++    Thin(Vec<CachedBlock>),
++    Mounted(Weak<ParsedMarkdown>),
++}
++
++/// Cold projections offered only to their synchronous Find pin pass.
++#[derive(Default)]
++struct PinParses {
++    bytes: usize,
++    queued: HashMap<FindPartKey, PinParse>,
++}
++
++impl PinParses {
++    const BUDGET: usize = 32 * 1024;
++    // Charge each allocation's payload and the map entry with conservative fixed overhead.
++    fn charge(&self, key: &FindPartKey, source_capacity: usize, parsed: &ParsedMarkdown, pattern: &FindPattern) -> Option<usize> {
++        let allocation = source_capacity
++            .saturating_add(std::mem::size_of::<(FindPartKey, PinParse)>() + 128)
++            .saturating_add(key.message_id.len())
++            .saturating_add(pattern.key.len())
++            .saturating_add(parsed.blocks.capacity().saturating_mul(std::mem::size_of::<ShownBlock>()));
++        let bytes = parsed.blocks.iter().fold(allocation, |bytes, block| {
++            let extra = match block {
++                ShownBlock::Code { language, text, .. } => {
++                    text.capacity().saturating_add(language.as_ref().map_or(0, String::capacity))
++                }
++                ShownBlock::Prose { text, .. } | ShownBlock::TableCell { text, .. } => text.capacity(),
++            };
++            bytes.saturating_add(extra)
++        });
++        (self.bytes.saturating_add(bytes) <= Self::BUDGET).then_some(bytes)
++    }
++}
++
++struct PinParse {
++    source: String,
++    parsed: Rc<ParsedMarkdown>,
++    epoch: u64,
++    width: u16,
++    conceal: bool,
++    links: bool,
++    syntax: Arc<SyntaxTheme>,
++    pattern_key: String,
+ }
+ 
+ fn digest(text: &str) -> u64 {
+@@ -101,6 +146,23 @@
+         }
+     }
+ 
++    fn take_pin_parse(
++        &self, cx: &Context<'_>, key: &FindPartKey, source: &str, links: bool,
++    ) -> Option<Rc<ParsedMarkdown>> {
++        let inner = self.handle.upgrade()?;
++        let mut slot = inner.pin_parse.borrow_mut();
++        let p = slot.queued.get(key)?;
++        if !inner.open.get() || p.pattern_key != self.pattern.key
++            || !inner.pattern.borrow().as_ref().is_some_and(|pattern| pattern.key == p.pattern_key)
++            || p.source != source || p.epoch != self.parse_epoch || p.epoch != inner.parse_epoch.get()
++            || p.width != cx.app.size().0 || p.conceal != cx.conceal || p.links != links
++            || !Arc::ptr_eq(&p.syntax, cx.syntax) || !std::ptr::eq(inner.transcript.renderers(), cx.renderers)
++        {
++            return None;
++        }
++        slot.queued.remove(key).map(|p| p.parsed)
++    }
++
+     /// Reports how many matches a rendered part shows for the current pattern.
+     pub fn counted(&self, key: FindPartKey, text: &str, conceal: bool, links: bool, has_claimed: bool, count: usize) {
+         if let Some(inner) = self.handle.upgrade() {
+@@ -158,6 +220,7 @@
+     spot: RefCell<Option<FindSpot>>,
+     reconcile_due: Cell<bool>,
+     pinning: Cell<bool>,
++    pin_parse: RefCell<PinParses>,
+     parse_epoch: Cell<u64>,
+     layers: RefCell<Vec<Disposer>>,
+     resize: Cell<Option<HandlerId>>,
+@@ -306,6 +369,7 @@
+             spot: RefCell::new(None),
+             reconcile_due: Cell::new(false),
+             pinning: Cell::new(false),
++            pin_parse: RefCell::default(),
+             parse_epoch: Cell::new(0),
+             layers: RefCell::default(),
+             resize: Cell::new(None),
+@@ -494,19 +558,31 @@
+     }
+ 
+     fn parse_markdown(&self, tui: &Tui, source: &str, conceal: bool) -> ParsedMarkdown {
++        self.parse_projection(tui, source, conceal, false).0
++    }
++
++    fn parse_projection(&self, tui: &Tui, source: &str, conceal: bool, admit: bool) -> (ParsedMarkdown, bool) {
+         let mut slot = self.parser.borrow_mut();
+         let parser = match slot.as_mut() {
+             Some(parser) => parser,
+             None => match MarkdownParser::new(&tui.app) {
+                 Ok(parser) => slot.insert(parser),
+-                Err(_) => return ParsedMarkdown::default(),
++                Err(_) => return (ParsedMarkdown::default(), false),
+             },
+         };
+         let renderers = self.transcript.renderers();
+         let syntax = self.transcript.syntax();
+-        parser.parse(&tui.app, source, renderers, conceal, &syntax, |spans, icx| {
++        let mut reusable = admit;
++        let parsed = parser.parse(&tui.app, source, renderers, conceal, &syntax, |spans, icx| {
++            // The math transform preserves its original math marker, including on rendered pieces.
++            if reusable && spans.iter().any(|span| {
++                (conceal && span.math.is_some()) || (!icx.table_cell && span.span.content.contains("ses_"))
++            }) {
++                reusable = false;
++            }
+             session_links::transform_readonly(tui, spans, icx)
+-        })
++        });
++        (parsed, reusable)
+     }
+ 
+     fn cached_count(
+@@ -521,7 +597,10 @@
+             .borrow()
+             .get(key)
+             .filter(|entry| (entry.text, entry.conceal, entry.hyperlinks) == (text, conceal, links))
+-            .map(|entry| scan_cached_blocks(&entry.blocks, pattern))
++            .and_then(|entry| match &entry.blocks {
++                FindBlocks::Thin(blocks) => Some(scan_cached_blocks(blocks, pattern)),
++                FindBlocks::Mounted(parsed) => parsed.upgrade().map(|doc| scan_parsed_blocks(&doc, pattern)),
++            })
+     }
+ 
+     /// Parse after the store read, before mounting any dynamic code blocks.
+@@ -530,7 +609,8 @@
+         &self,
+         tui: &Tui,
+         key: &FindPartKey,
+-        source: &str,
++        source: String,
++        pin_parse: &mut PinParses,
+         text: u64,
+         pattern: &FindPattern,
+         conceal: bool,
+@@ -540,7 +620,11 @@
+         if let Some(result) = self.cached_count(key, text, pattern, conceal, links) {
+             return result;
+         }
+-        let parsed = self.parse_markdown(tui, source, conceal);
++        let admit = matches!(key.part, FindPartId::Text(_))
++            && !self.pinning.get() && !pin_parse.queued.contains_key(key)
++            && source.capacity().saturating_add(pin_parse.bytes) <= PinParses::BUDGET;
++        let context = admit.then(|| (self.parse_epoch.get(), tui.app.size().0, self.transcript.syntax()));
++        let (parsed, reusable) = self.parse_projection(tui, &source, conceal, admit);
+         let renderers = self.transcript.renderers();
+         let sized = parsed.blocks.iter().any(|block| match block {
+             ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => true,
+@@ -549,25 +633,49 @@
+             }
+             _ => false,
+         });
+-        let blocks: Vec<CachedBlock> = parsed
+-            .blocks
+-            .into_iter()
+-            .filter_map(|block| match block {
+-                ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => None,
+-                ShownBlock::Code { kind: CodeBlockKind::Dynamic, text, .. } => {
+-                    Some(CachedBlock { claimed: true, text })
+-                }
+-                ShownBlock::Code { text, .. } | ShownBlock::Prose { text, .. } | ShownBlock::TableCell { text, .. } => {
+-                    Some(CachedBlock { claimed: false, text })
+-                }
+-            })
+-            .collect();
++        let linked = linked(&source);
++        if let Some((epoch, width, syntax)) = context
++            && reusable && parsed.blocks.iter().any(ShownBlock::is_dynamic_claimed)
++            && let Some(bytes) = pin_parse.charge(key, source.capacity(), &parsed, pattern)
++        {
++            let result = scan_parsed_blocks(&parsed, pattern);
++            if result.0 {
++                let parsed = Rc::new(parsed);
++                let entry = CachedBlocks {
++                    text, linked, sized, conceal, hyperlinks: links,
++                    blocks: FindBlocks::Mounted(Rc::downgrade(&parsed)),
++                };
++                self.parsed_cache.borrow_mut().insert(key.clone(), entry);
++                pin_parse.bytes += bytes;
++                pin_parse.queued.insert(key.clone(), PinParse {
++                    source, parsed, epoch, width, conceal, links, syntax, pattern_key: pattern.key.clone(),
++                });
++                return result;
++            }
++        }
++        let blocks = thin_blocks(parsed);
+         let result = scan_cached_blocks(&blocks, pattern);
+-        let entry = CachedBlocks { text, linked: linked(source), sized, conceal, hyperlinks: links, blocks };
++        let entry = CachedBlocks { text, linked, sized, conceal, hyperlinks: links, blocks: FindBlocks::Thin(blocks) };
+         self.parsed_cache.borrow_mut().insert(key.clone(), entry);
+         result
+     }
+ 
++    fn settle_pin_parses(&self, unused: PinParses) {
++        if unused.queued.is_empty() {
++            return;
++        }
++        let mut cache = self.parsed_cache.borrow_mut();
++        for (key, offer) in unused.queued {
++            let Some(entry) = cache.get_mut(&key) else { continue };
++            let FindBlocks::Mounted(owner) = &entry.blocks else { continue };
++            if owner.as_ptr() == Rc::as_ptr(&offer.parsed)
++                && let Ok(parsed) = Rc::try_unwrap(offer.parsed)
++            {
++                entry.blocks = FindBlocks::Thin(thin_blocks(parsed));
++            }
++        }
++    }
++
+     fn on_input(&self, tui: &Tui, value: &str) {
+         if !self.open.get() {
+             return;
+@@ -642,19 +750,24 @@
+                 });
+ 
+                 let mut pinned = Vec::new();
++                let mut pin_parse = PinParses::default();
+                 for (key, count) in &mut plan {
+                     let PartCount::Pending { text, source } = count else { continue };
+                     if let Some(source) = source.take()
+-                        && let (false, n) = self.inspect_unmounted(tui, key, &source, *text, pattern, conceal, links)
++                        && let (false, n) = self.inspect_unmounted(tui, key, source, &mut pin_parse, *text, pattern, conceal, links)
+                     {
+                         *count = PartCount::Known(n);
+                         continue;
+                     }
+                     pinned.push(key.clone());
+                 }
+-                self.pinning.set(true);
++                let nested = self.pinning.replace(true);
++                // A reentrant pin pass cannot consume its parent's staged projection.
++                let parent = self.pin_parse.replace(pin_parse);
+                 self.transcript.pin_find_rows(tui, &pinned);
+-                self.pinning.set(false);
++                let unused = self.pin_parse.replace(parent);
++                self.pinning.set(nested);
++                self.settle_pin_parses(unused);
+                 let shown = self.shown.borrow();
+                 FindList::from_counts(plan.into_iter().map(|(key, count)| {
+                     let n = match count {
+@@ -947,7 +1060,8 @@
+         let my_current = active.current_occurrence(&part_key);
+         let fresh_empty = markdown.with_markdown(str::is_empty);
+         let pre_parsed = if !self.active.get() && !fresh_empty {
+-            let parsed = Rc::new(active.parse_markdown(cx.tui, source, cx.conceal));
++            let parsed = active.take_pin_parse(cx, &part_key, source, has_links)
++                .unwrap_or_else(|| Rc::new(active.parse_markdown(cx.tui, source, cx.conceal)));
+             let any_match = parsed.blocks.iter().any(|block| {
+                 !matches!(block, ShownBlock::Code { kind: CodeBlockKind::Drawn, .. })
+                     && !find_ranges(block.text(), Some(&active.pattern)).is_empty()
+@@ -1020,7 +1134,8 @@
+         let parsed: Rc<ParsedMarkdown> = if reuse_parsed {
+             state.borrow().last_parsed.clone().unwrap()
+         } else {
+-            let parsed = pre_parsed.unwrap_or_else(|| Rc::new(active.parse_markdown(cx.tui, source, cx.conceal)));
++            let parsed = pre_parsed.or_else(|| active.take_pin_parse(cx, &part_key, source, has_links))
++                .unwrap_or_else(|| Rc::new(active.parse_markdown(cx.tui, source, cx.conceal)));
+             state.borrow_mut().last_parsed = Some(parsed.clone());
+             parsed
+         };
+@@ -1358,17 +1473,38 @@
+     }
+ }
+ 
++fn thin_blocks(parsed: ParsedMarkdown) -> Vec<CachedBlock> {
++    parsed
++            .blocks
++            .into_iter()
++            .filter_map(|block| match block {
++                ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => None,
++                ShownBlock::Code { kind: CodeBlockKind::Dynamic, text, .. } => {
++                    Some(CachedBlock { claimed: true, text })
++                }
++                ShownBlock::Code { text, .. } | ShownBlock::Prose { text, .. } | ShownBlock::TableCell { text, .. } => {
++                    Some(CachedBlock { claimed: false, text })
++                }
++            })
++        .collect()
++}
++
++fn scan_parsed_blocks(doc: &ParsedMarkdown, pattern: &FindPattern) -> (bool, usize) {
++    scan_blocks(doc.blocks.iter().filter_map(|block| {
++        (!matches!(block, ShownBlock::Code { kind: CodeBlockKind::Drawn, .. }))
++            .then(|| (block.text(), block.is_dynamic_claimed()))
++    }), pattern)
++}
++
+ fn scan_cached_blocks(blocks: &[CachedBlock], pattern: &FindPattern) -> (bool, usize) {
+-    let mut has_claimed_match = false;
+-    let mut total = 0usize;
+-    for block in blocks {
+-        let count = pattern.count(&block.text);
+-        if block.claimed && count > 0 {
+-            has_claimed_match = true;
+-        }
+-        total += count;
+-    }
+-    (has_claimed_match, total)
++    scan_blocks(blocks.iter().map(|block| (block.text.as_str(), block.claimed)), pattern)
++}
++
++fn scan_blocks<'a>(blocks: impl Iterator<Item = (&'a str, bool)>, pattern: &FindPattern) -> (bool, usize) {
++    blocks.fold((false, 0), |(claimed, total), (text, dynamic)| {
++        let count = pattern.count(text);
++        (claimed || (dynamic && count > 0), total + count)
++    })
+ }
+ 
+ fn highlight_code_spans(code: &str, language: Option<&str>, syntax: &SyntaxTheme, fg: Color) -> Vec<Span<'static>> {
