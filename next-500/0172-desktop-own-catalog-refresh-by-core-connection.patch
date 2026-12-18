@@ -1,0 +1,271 @@
+diff --git a/src/ui/chats.rs b/src/ui/chats.rs
+index f564499..31cb0cc 100644
+--- a/src/ui/chats.rs
++++ b/src/ui/chats.rs
+@@ -74,6 +74,76 @@ impl ParkedReplies {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct SessionCatalogReceipt {
++    serial: u64,
++    connection: u64,
++    epoch: u64,
++}
++
++#[derive(Default)]
++pub(super) struct SessionCatalogRead {
++    serial: u64,
++    pending: Option<(SessionCatalogReceipt, bool)>,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum CatalogReceipt {
++    Ignore,
++    Retry,
++    Apply { stale: bool },
++}
++
++impl SessionCatalogRead {
++    fn begin(&mut self, connection: u64, epoch: u64) -> Option<SessionCatalogReceipt> {
++        if let Some((receipt, stale)) = &mut self.pending
++            && receipt.connection == connection
++        {
++            *stale = true;
++            return None;
++        }
++        self.serial = self.serial.checked_add(1).expect("session catalog request");
++        let receipt = SessionCatalogReceipt {
++            serial: self.serial,
++            connection,
++            epoch,
++        };
++        self.pending = Some((receipt, false));
++        Some(receipt)
++    }
++
++    fn complete(
++        &mut self,
++        receipt: SessionCatalogReceipt,
++        current: Option<u64>,
++        epoch: u64,
++    ) -> CatalogReceipt {
++        if current.is_some_and(|connection| connection != receipt.connection) {
++            // Preserve demand until the new lease is bound. Its own read
++            // will replace the old receipt; this reply never retargets it.
++            return CatalogReceipt::Ignore;
++        }
++        let Some((_, stale)) = self.pending.take_if(|(active, _)| *active == receipt) else {
++            return CatalogReceipt::Ignore;
++        };
++        match current {
++            None => CatalogReceipt::Ignore,
++            Some(_) if epoch != receipt.epoch => CatalogReceipt::Retry,
++            Some(_) => CatalogReceipt::Apply { stale },
++        }
++    }
++
++    pub(super) fn stop(&mut self, connection: u64) {
++        self.pending
++            .take_if(|(receipt, _)| receipt.connection == connection);
++    }
++
++    fn pending_on_other_connection(&self, connection: u64) -> bool {
++        self.pending
++            .is_some_and(|(receipt, _)| receipt.connection != connection)
++    }
++}
++
+ impl Workspace {
+     pub(in crate::ui) fn trim_parked_chat_replies(
+         &mut self,
+@@ -716,27 +786,56 @@ impl Workspace {
+         cx.emit(HostEvent::ContextChanged);
+     }
+ 
++    pub(super) fn refresh_sessions_after_rebind(&mut self, cx: &mut Context<Self>) {
++        if let Some(api) = self.api()
++            && self.session_catalog.pending_on_other_connection(api.connection_id())
++        {
++            self.refresh_sessions(cx);
++        }
++    }
++
+     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+-        // Metadata refresh must never create a Core for a Codex-only window.
+-        if self.api().is_none() {
++        self.refresh_sessions_for(None, cx);
++    }
++
++    pub(super) fn refresh_sessions_for(&mut self, connection: Option<u64>, cx: &mut Context<Self>) {
++        // A metadata refresh borrows an existing lease, never creates one.
++        let Some(api) = self.current_catalog_api() else {
+             return;
+-        }
+-        if self.sessions_loading {
+-            self.sessions_stale = true;
++        };
++        if connection.is_some_and(|connection| connection != api.connection_id()) {
+             return;
+         }
+-        self.sessions_loading = true;
+-        let epoch = self.session_catalog_epoch;
+-        self.call(
+-            cx,
+-            |api| Ok(api.sessions()),
+-            move |this, sessions, cx| {
+-                this.sessions_loading = false;
+-                if epoch != this.session_catalog_epoch {
+-                    this.sessions_stale = false;
+-                    this.refresh_sessions(cx);
++        let Some(receipt) = self
++            .session_catalog
++            .begin(api.connection_id(), self.session_catalog_epoch)
++        else {
++            return;
++        };
++        let read = cx.background_executor().spawn(async move {
++            let result = api.sessions();
++            (api, result)
++        });
++        cx.spawn(async move |this, cx| {
++            let (api, sessions) = read.await;
++            this.update(cx, |this, cx| {
++                let current = this.current_catalog_api().map(|api| api.connection_id());
++                let stale = match this.session_catalog.complete(
++                    receipt,
++                    current,
++                    this.session_catalog_epoch,
++                ) {
++                    CatalogReceipt::Ignore => return,
++                    CatalogReceipt::Retry => {
++                        this.refresh_sessions_for(Some(receipt.connection), cx);
++                        cx.notify();
++                        return;
++                    }
++                    CatalogReceipt::Apply { stale } => stale,
++                };
++                let Some(sessions) = this.finish_core_job(Ok((api, Ok(sessions))), cx) else {
+                     return;
+-                }
++                };
+                 match sessions {
+                     Ok(sessions) => {
+                         for summary in &sessions {
+@@ -745,8 +844,7 @@ impl Workspace {
+                                     .baseline(&summary.session_dir, activity.status);
+                             }
+                         }
+-                        // This catalog is provisional: omission does not prove deletion.
+-                        // Reconcile the tabs without pruning on that observation.
++                        // Catalog omission does not prove deletion.
+                         this.update_tabs(cx, |_| ());
+                         this.sessions_arrived
+                             .get_or_insert_with(std::time::Instant::now);
+@@ -754,11 +852,14 @@ impl Workspace {
+                     }
+                     Err(error) => this.report(format!("{error:#}"), cx),
+                 }
+-                if std::mem::take(&mut this.sessions_stale) {
+-                    this.refresh_sessions(cx);
++                if stale {
++                    this.refresh_sessions_for(Some(receipt.connection), cx);
+                 }
+-            },
+-        );
++                cx.notify();
++            })
++            .ok();
++        })
++        .detach();
+     }
+ 
+     /// Drops chats whose tabs closed and follows the layout to the active
+diff --git a/src/ui/workspace.rs b/src/ui/workspace.rs
+index 68e8372..23130a9 100644
+--- a/src/ui/workspace.rs
++++ b/src/ui/workspace.rs
+@@ -117,10 +117,7 @@ pub struct Workspace {
+     pub(super) session_projects: HashMap<PathBuf, PathBuf>,
+     /// When the session list first arrived, so its rows can enter in turn.
+     pub(super) sessions_arrived: Option<Instant>,
+-    /// A session list request is running; `sessions_stale` asks for
+-    /// another one when it ends.
+-    pub(super) sessions_loading: bool,
+-    pub(super) sessions_stale: bool,
++    pub(super) session_catalog: super::chats::SessionCatalogRead,
+     /// Activity news of every session, for system notifications.
+     pub(super) window_handle: AnyWindowHandle,
+     /// Archived sessions are listed.
+@@ -354,8 +351,7 @@ impl Workspace {
+             deleting_sessions: HashSet::new(),
+             session_catalog_epoch: 0,
+             session_projects: HashMap::new(),
+-            sessions_loading: false,
+-            sessions_stale: false,
++            session_catalog: Default::default(),
+             window_handle: window.window_handle(),
+             show_archived: false,
+             renaming: None,
+@@ -451,6 +447,11 @@ impl Workspace {
+         self.api.clone()
+     }
+ 
++    pub(super) fn current_catalog_api(&self) -> Option<Api> {
++        self.api.as_ref()?;
++        self.windows.core_slot().current_api()
++    }
++
+     pub(super) fn has_core_connection(&self, connection: u64) -> bool {
+         self.windows.has_core_connection(connection)
+     }
+@@ -489,6 +490,7 @@ impl Workspace {
+                 }
+                 self.windows.watch_backend(api.connection_id(), cx);
+                 self.api = Some(api);
++                self.refresh_sessions_after_rebind(cx);
+                 value
+             }
+             Err(error) => Err(error),
+diff --git a/src/ui/workspace/windows.rs b/src/ui/workspace/windows.rs
+index 6479ce2..c68d4c2 100644
+--- a/src/ui/workspace/windows.rs
++++ b/src/ui/workspace/windows.rs
+@@ -301,6 +301,7 @@ impl WindowGroup {
+                     chat.view
+                         .update(cx, |chat, cx| chat.core_stopped(connection, report, cx));
+                 }
++                this.session_catalog.stop(connection);
+                 if this
+                     .api
+                     .as_ref()
+@@ -309,8 +310,6 @@ impl WindowGroup {
+                     return;
+                 }
+                 this.api = None;
+-                this.sessions_loading = false;
+-                this.sessions_stale = false;
+                 this.fail_openings(crate::conversations::AgentKind::Proteus, cx);
+                 this.space_views.notice = Some("Нет связи с агентом".into());
+                 // A Core failure cannot hide another driver's running turn or Stop.
+@@ -391,6 +390,7 @@ impl WindowGroup {
+                             group.watch_backend(api.connection_id(), cx);
+                             view.api = Some(api.clone());
+                             view.space_views.notice = None;
++                            view.refresh_sessions_after_rebind(cx);
+                             cx.notify();
+                         })
+                         .ok();
+diff --git a/src/ui/workspace/windows/phone.rs b/src/ui/workspace/windows/phone.rs
+index 1de1c85..b5e341c 100644
+--- a/src/ui/workspace/windows/phone.rs
++++ b/src/ui/workspace/windows/phone.rs
+@@ -304,7 +304,7 @@ impl WindowGroup {
+                                 }
+                             }
+                         } else {
+-                            workspace.refresh_sessions(cx);
++                            workspace.refresh_sessions_for(Some(connection), cx);
+                         }
+                     });
+                 }
