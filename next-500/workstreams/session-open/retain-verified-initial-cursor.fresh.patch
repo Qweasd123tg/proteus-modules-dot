@@ -1,0 +1,131 @@
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index ef55e3a..71709e0 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -188,6 +188,11 @@ impl AppEventPublisher {
+             .is_ok_and(|history| history.provisional)
+     }
+ 
++    pub(in crate::app_server) fn has_active_preview(&self) -> bool {
++        let view = self.lock_view();
++        view.run_is_active() && view.history.as_ref().is_ok_and(|history| history.provisional)
++    }
++
+     pub(in crate::app_server) fn completed_history_identity(
+         &self,
+     ) -> Option<Weak<CompletedTranscript>> {
+diff --git a/crates/proteus-core/src/app_server/read_model.rs b/crates/proteus-core/src/app_server/read_model.rs
+index 551e4cd..4863a46 100644
+--- a/crates/proteus-core/src/app_server/read_model.rs
++++ b/crates/proteus-core/src/app_server/read_model.rs
+@@ -368,6 +368,8 @@ pub(super) fn refresh_in_background(
+             else {
+                 return Ok(());
+             };
++            let runtime = server.runtime.clone();
++            let events = server.events.clone();
+             let (transcript, source) = tokio::task::spawn_blocking(move || {
+                 use crate::core::RefreshedDisplay;
+                 let source = match &display {
+@@ -389,6 +391,13 @@ pub(super) fn refresh_in_background(
+                             read,
+                             cfg!(unix),
+                             true,
++                            |revision| {
++                                // A busy writer cannot answer the best-effort capture
++                                // query. This must be the verified initial prefix of
++                                // the live preview, not just any old display source.
++                                runtime.has_initial_display_revision(revision)
++                                    && events.has_active_preview()
++                            },
+                             super::journal_transcript_for_startup,
+                         );
+                         if large {
+diff --git a/crates/proteus-core/src/app_server/runs/tests/preparation.rs b/crates/proteus-core/src/app_server/runs/tests/preparation.rs
+index 6108c63..bf08f1b 100644
+--- a/crates/proteus-core/src/app_server/runs/tests/preparation.rs
++++ b/crates/proteus-core/src/app_server/runs/tests/preparation.rs
+@@ -175,15 +175,19 @@ async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
+             }
+         })
+         .await;
++        let store = server.runtime.session_store().unwrap().clone();
++        // TurnOpened is already durable at TurnStarted. Force the older
++        // startup save to race an active writer that its try_lock cannot see.
++        let blocked_writer = bounded(store.pause_writes_for_test()).await;
+         resume.send(()).unwrap();
+         bounded(server.wait_for_display_refresh()).await.unwrap();
++        drop(blocked_writer);
+         let snapshot = server.events.session_snapshot().unwrap();
+         let cursor = snapshot
+             .history
+             .expect("live snapshot must expose older pages");
+         assert_eq!(snapshot.execution.active.unwrap().run_id, "live");
+         assert_eq!(cursor.before, 75);
+-        let store = server.runtime.session_store().unwrap().clone();
+         let mut rows = tokio::task::spawn_blocking(move || {
+             let page = super::super::super::read_model::transcript_page(
+                 &store,
+diff --git a/crates/proteus-core/src/core/runtime/resume.rs b/crates/proteus-core/src/core/runtime/resume.rs
+index d1b398f..1691456 100644
+--- a/crates/proteus-core/src/core/runtime/resume.rs
++++ b/crates/proteus-core/src/core/runtime/resume.rs
+@@ -42,6 +42,13 @@ impl AgentRuntime {
+             .is_none_or(|source| source.as_deref() == Some(revision))
+     }
+ 
++    pub(crate) fn has_initial_display_revision(&self, revision: &str) -> bool {
++        self.session
++            .initial_display
++            .get()
++            .is_some_and(|source| source.as_deref() == Some(revision))
++    }
++
+     pub(crate) async fn refresh_cached_resume(
+         &self,
+         restore: DisplayRestore,
+diff --git a/crates/proteus-core/src/core/session_store/remote/prepared.rs b/crates/proteus-core/src/core/session_store/remote/prepared.rs
+index 8f26dca..80d7baa 100644
+--- a/crates/proteus-core/src/core/session_store/remote/prepared.rs
++++ b/crates/proteus-core/src/core/session_store/remote/prepared.rs
+@@ -212,7 +212,7 @@ impl PreparedSession {
+     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
+         let (view, cached_source) = match self.history {
+             PreparedHistory::Validated(read) => (
+-                self.store.project_startup_view(read, true, true, render)?,
++                self.store.project_startup_view(read, true, true, |_| false, render)?,
+                 None,
+             ),
+             // The runtime still validates canonical history under its writer
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index f8556b7..94836ab 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -150,7 +150,7 @@ impl RemoteSessionStore {
+         paged: bool,
+         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
+     ) -> Result<SessionReadView> {
+-        self.project_startup_view(read, paged, false, |snapshot, requests, _| {
++        self.project_startup_view(read, paged, false, |_| false, |snapshot, requests, _| {
+             render(snapshot, requests).map(DisplayRows::Full)
+         })
+     }
+@@ -160,6 +160,7 @@ impl RemoteSessionStore {
+         read: RemoteValidatedRead,
+         paged: bool,
+         defer_publication: bool,
++        admits_initial_archive: impl FnOnce(&str) -> bool,
+         render: impl FnOnce(
+             &mut RemoteJournalSnapshot,
+             &[ModelRequestUsage],
+@@ -271,8 +272,9 @@ impl RemoteSessionStore {
+         if saved.is_none()
+             && paged
+             && defer_publication
+-            && self.has_live_display_writer()
+             && transcript.len() > proteus_contracts::app_protocol::HISTORY_PAGE_ROWS
++            && (self.has_live_display_writer()
++                || source.revision().as_deref().is_some_and(admits_initial_archive))
+             && let Some((permit, key)) = publishing::reserve(&source)
+         {
+             let pending = std::sync::Arc::new(PublishingTranscript::new(
