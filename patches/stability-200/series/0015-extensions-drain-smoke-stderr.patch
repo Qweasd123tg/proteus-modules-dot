@@ -1,0 +1,217 @@
+diff --git a/tests/test_wire_activity.py b/tests/test_wire_activity.py
+index 987a347..c79b264 100644
+--- a/tests/test_wire_activity.py
++++ b/tests/test_wire_activity.py
+@@ -106,6 +106,42 @@ for line in sys.stdin:
+             process.close()
+         self.assertFalse(isolated.exists())
+ 
++    @unittest.skipUnless(os.name == "posix", "the bounded reader owns POSIX pipes")
++    def test_verbose_stderr_does_not_block_peer_shutdown(self):
++        package = self.package(failure=True)
++        manifest_file = package / "extension.json"
++        manifest = json.loads(manifest_file.read_text())
++        manifest["command"][2] += "sys.stderr.write('x' * (1 << 20))\n"
++        manifest_file.write_text(json.dumps(manifest))
++        process = wire.Process(package, "", preview=True)
++        wait = process.process.wait
++        try:
++            process.wait(lambda message: message["type"] == "fixture")
++        finally:
++            def bounded_wait(timeout):
++                return wait(2 if timeout == 10 else timeout)
++            with patch.object(process.process, "wait", side_effect=bounded_wait):
++                with self.assertRaisesRegex(AssertionError, "synthetic failure") as caught:
++                    process.close()
++        self.assertIn("[stderr truncated]", str(caught.exception))
++        self.assertLess(len(str(caught.exception)), 8300)
++        self.assertEqual(process.process.returncode, 0)
++        self.assertFalse(process.config_home.exists())
++
++    @unittest.skipUnless(os.name == "posix", "the bounded reader owns POSIX pipes")
++    def test_stderr_reader_releases_pipe_without_writer_eof(self):
++        read_end, write_end = os.pipe()
++        self.addCleanup(os.close, write_end)
++        with os.fdopen(read_end, "r", encoding="utf-8") as stream:
++            preview = wire._StderrPreview(stream)
++            try:
++                os.write(write_end, b"pending diagnostic")
++            finally:
++                preview.finish()
++            self.assertEqual(preview.excerpt(), "pending diagnostic")
++            self.assertFalse(preview.thread.is_alive())
++            self.assertTrue(stream.closed)
++
+     def test_close_rejects_malformed_wire_after_the_expected_prefix(self):
+         for tail, cause in [(b"\n", json.JSONDecodeError),
+                             (b"not-json\n", json.JSONDecodeError),
+diff --git a/tests/wire.py b/tests/wire.py
+index 8a313c9..ffd06c1 100644
+--- a/tests/wire.py
++++ b/tests/wire.py
+@@ -11,6 +11,7 @@ import os
+ import shutil
+ from pathlib import Path
+ import queue
++import selectors
+ import subprocess
+ import sys
+ import tempfile
+@@ -301,6 +302,61 @@ def hello_contract(manifest, supplied):
+     return {"protocol": version, "features": features}
+ 
+ 
++class _StderrPreview:
++    """Drain normal child diagnostics without retaining the whole stream."""
++
++    LIMIT = 8 * 1024
++
++    def __init__(self, stream):
++        self.prefix = bytearray()
++        self.stopping = threading.Event()
++        self.failure = None
++        self.encoding = stream.encoding or "utf-8"
++        os.set_blocking(stream.fileno(), False)
++        self.thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
++        self.thread.start()
++
++    def _drain(self, stream):
++        try:
++            with stream, selectors.DefaultSelector() as ready:
++                fd = stream.fileno()
++                ready.register(fd, selectors.EVENT_READ)
++                while True:
++                    room = self.LIMIT + 1 - len(self.prefix)
++                    stopping = self.stopping.is_set()
++                    if stopping and not room:
++                        return
++                    try:
++                        data = os.read(fd, room if stopping else self.LIMIT)
++                    except BlockingIOError:
++                        if stopping:
++                            return
++                        ready.select(timeout=0.05)
++                        continue
++                    if not data:
++                        return
++                    self.prefix.extend(data[:room])
++        except OSError as error:
++            self.failure = str(error)
++
++    def finish(self):
++        # The direct child has exited. Capture only available prefix bytes:
++        # a descendant may hold the write end without ever sending EOF.
++        self.stopping.set()
++        self.thread.join(timeout=5)
++        if self.thread.is_alive():
++            raise AssertionError("stderr reader did not stop")
++
++    def excerpt(self):
++        prefix = bytes(self.prefix)
++        diagnostic = prefix[:self.LIMIT].decode(self.encoding, errors="replace")
++        if len(prefix) > self.LIMIT:
++            diagnostic += "\n[stderr truncated]"
++        if self.failure:
++            diagnostic += f"\n[stderr read failed: {self.failure}]"
++        return diagnostic
++
++
+ class Process:
+     def __init__(self,package,origin,preview=False,*,manifest=None):
+         self.manifest = (json.loads((package/"extension.json").read_text())
+@@ -317,6 +373,22 @@ class Process:
+         except BaseException:
+             self.temporary.cleanup()
+             raise
++        self.stderr_preview = None
++        self.reader = None
++        try:
++            self._start(contract, origin, preview)
++        except BaseException as error:
++            try:
++                self._release()
++            except Exception as cleanup_error:
++                if hasattr(error, "add_note"):
++                    error.add_note(f"extension cleanup failed: {cleanup_error}")
++            raise
++
++    def _start(self, contract, origin, preview):
++        # The bounded pipe implementation uses POSIX selector semantics.
++        if os.name == "posix":
++            self.stderr_preview = _StderrPreview(self.process.stderr)
+         self.messages=queue.Queue()
+         self.wire=[]
+         self.visual_revision=0
+@@ -325,7 +397,9 @@ class Process:
+         self.reported_reader_failure = False
+         def read():
+             self.reader_failure = read_frames(self.process.stdout, self.messages, self.wire)
+-        self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
++        reader = threading.Thread(target=read, daemon=True)
++        reader.start()
++        self.reader = reader
+         self.send({"type":"hello",**contract,"workspace":"" if preview else "/workspace",
+                    "server":{"origin":origin,"token":"" if preview else "fixture"}})
+         if "preferences.visual.v1" in self.features:
+@@ -361,7 +435,14 @@ class Process:
+                 raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
+             if isinstance(message, ValueError):
+                 self._fail_reader(message)
+-            if message is None: raise AssertionError("Extension exited: "+self.process.stderr.read())
++            if message is None:
++                if self.stderr_preview is None:
++                    error = self.process.stderr.read()
++                else:
++                    if self.process.poll() is not None:
++                        self.stderr_preview.finish()
++                    error = self.stderr_preview.excerpt()
++                raise AssertionError("Extension exited: " + error)
+             if message.get("type")=="view" and message["root"].get("tone")=="danger":
+                 raise AssertionError(f"{self.manifest['id']}: {message['root']}")
+             if predicate(message): return message
+@@ -406,18 +487,37 @@ class Process:
+         self.reported_reader_failure = True
+         raise AssertionError(f"{self.manifest['id']}: extension emitted an invalid NDJSON frame") from error
+ 
+-    def close(self):
++    def _release(self):
+         try:
+-            self.process.stdin.close()
+-            self.process.wait(timeout=10);self.reader.join(timeout=5)
+-            error=self.process.stderr.read()
+-        finally:
+             if self.process.poll() is None:
+                 self.process.kill()
+                 self.process.wait(timeout=5)
+-            self.reader.join(timeout=5)
+-            self.process.stdout.close();self.process.stderr.close()
+-            self.temporary.cleanup()
++        finally:
++            try:
++                if self.stderr_preview is None:
++                    self.process.stderr.close()
++                else:
++                    self.stderr_preview.finish()
++            finally:
++                try:
++                    if self.reader is not None:
++                        self.reader.join(timeout=5)
++                    with contextlib.suppress(BrokenPipeError):
++                        self.process.stdin.close()
++                    self.process.stdout.close()
++                finally:
++                    self.temporary.cleanup()
++
++    def close(self):
++        try:
++            self.process.stdin.close()
++            self.process.wait(timeout=10)
++            if self.stderr_preview is None:
++                error = self.process.stderr.read()
++        finally:
++            self._release()
++        if self.stderr_preview is not None:
++            error = self.stderr_preview.excerpt()
+         if self.process.returncode or error: raise AssertionError(f"{self.manifest['id']}: {error}")
+         if self.reader_failure is not None and not self.reported_reader_failure:
+             self._fail_reader(self.reader_failure)

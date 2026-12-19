@@ -1,0 +1,19 @@
+# Proteus Stability-200
+
+**58 из 200 проверенных патчей.** Здесь файлы для ручного применения, не автоматические изменения исходных репозиториев.
+
+1. Выберите исходный репозиторий из таблицы и сверьте базу.
+2. Применяйте файлы из series/ по возрастанию номера в соответствующем checkout. Перед каждым применением запускайте `git apply --check`.
+3. Для Android 0.2.3 используйте rebase/rebase-0013-android-ebf79c7.patch **вместо** оригинального #0013, не поверх него. Остальные Android-патчи не меняются.
+
+| Имя в файле патча | Репозиторий-база | Коммит |
+|---|---|---|
+| core | Proteus-harness/Proteus-core | e3fe3ca4e91f1ab5b2805f1fb9e7707331b9465c |
+| modules | Proteus-harness/Proteus-modules | 8485bf461f5a489d8b9291f62b01546534b86bf3 |
+| desktop | Proteus-harness/Proteus-desktop | 58846fe930c6adc951ed21f48569986e8fc11f64 |
+| extensions | Proteus-harness/Proteus-desktop-extensions | 40e883f88201b93fad5fd343e14f8eb701b1af00 |
+| tui | Proteus-harness/Proteus-tui | a824ee81908783c5e9238e078c8f185341790253 |
+| android | Proteus-harness/Proteus-android 0.2.3 | ebf79c7747e9f49359fb3deb1b954e3b4e898be1 |
+| android, исторический #0013 | Proteus-harness/Proteus-android 0.2.2 | c1fea0fab181fd801a151e226ea8ffd70b88e804 |
+
+Весь стек проверен на копиях затронутых файлов: применение вперёд, откат в обратном порядке, совпадение с исходными файлами. Не заменяет системную сборку или продуктовые замеры. [Рубеж 50](checkpoints/0050.md), [#0051–0054](checkpoints/0051-0054.md), [#0055–0058](checkpoints/0055-0058.md).
