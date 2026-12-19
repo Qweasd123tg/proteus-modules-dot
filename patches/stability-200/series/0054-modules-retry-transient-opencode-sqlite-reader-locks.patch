@@ -1,0 +1,134 @@
+diff --git a/model/opencode-provider/credentials.mjs b/model/opencode-provider/credentials.mjs
+index 6e0e4043c44059ae1870ce077eb3ccdf2f2cb6d3..254300e0e7d7c69dab43caf1e4bb0bd0a96e1d31 100644
+--- a/model/opencode-provider/credentials.mjs
++++ b/model/opencode-provider/credentials.mjs
+@@ -5,6 +5,7 @@
+ import { access } from "node:fs/promises";
+ import { homedir } from "node:os";
+ import { isAbsolute, join } from "node:path";
++import { setTimeout as sleep } from "node:timers/promises";
+ import { Schema } from "../../workflow/opencode-runtime/node_modules/effect/dist/index.js";
+ import { Value } from "../../workflow/opencode-runtime/node_modules/@opencode/core/dist/credential.js";
+ 
+@@ -31,6 +32,29 @@
+     return credential;
+ }
+ 
++// A native client can briefly lock the schema while opening/migrating the
++// store. Release our read-only handle before yielding to the writer.
++const LOCK_RETRY_MS = [10, 20, 40];
++async function readStoredCredential(path, providerID, signal) {
++    for (let attempt = 0; ; attempt++) {
++        signal?.throwIfAborted();
++        try {
++            const db = new DatabaseSync(path, { readOnly: true });
++            try {
++                return db.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1").get(providerID);
++            } finally { db.close(); }
++        } catch (error) {
++            // SQLITE_BUSY and SQLITE_LOCKED may be returned as extended results.
++            const code = error?.code === "ERR_SQLITE_ERROR" ? error.errcode & 0xff : 0;
++            const delay = LOCK_RETRY_MS[attempt];
++            if ((code !== 5 && code !== 6) || delay === undefined)
++                throw new Error("OpenCode credential database could not be read");
++            try { await sleep(delay, undefined, { signal }); }
++            catch (error) { signal?.throwIfAborted(); throw error; }
++        }
++    }
++}
++
+ /** Native precedence: saved active/latest credential first, provider environment second. */
+ export function createCredentialReader({
+     providerID, databasePath, apiKey, envNames: staticEnvNames = [], resolveEnvNames, environment = process.env,
+@@ -52,13 +76,7 @@
+         }
+         signal?.throwIfAborted();
+         if (present) {
+-            let db;
+-            let row;
+-            try {
+-                db = new DatabaseSync(path, { readOnly: true });
+-                row = db.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1").get(providerID);
+-            } catch { throw new Error("OpenCode credential database could not be read"); }
+-            finally { db?.close(); }
++            const row = await readStoredCredential(path, providerID, signal);
+             signal?.throwIfAborted();
+             if (row) return decodeCredential(row.value);
+         }
+diff --git a/model/opencode-provider/tests/credentials.test.mjs b/model/opencode-provider/tests/credentials.test.mjs
+index a7ef0cbfb3a2e917b60b762f201c16f9044e2218..6e01d2f3de489df3caa36f36ab6885d10cda2d5f 100644
+--- a/model/opencode-provider/tests/credentials.test.mjs
++++ b/model/opencode-provider/tests/credentials.test.mjs
+@@ -1,7 +1,8 @@
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import { createCredentialFixture } from "../../../tests/fixtures/opencode-credential-db.mjs";
+-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
++import fs, { mkdtemp, readFile, rm, stat } from "node:fs/promises";
++import { syncBuiltinESMExports } from "node:module";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { credentialDatabasePath, createCredentialReader } from "../credentials.mjs";
+@@ -100,3 +101,62 @@
+     const controller = new AbortController(); controller.abort(new Error("cancel override"));
+     await assert.rejects(override(controller.signal), /cancel override/);
+ }));
++
++async function withExclusiveLock(path, db, fn) {
++    const entered = Promise.withResolvers();
++    const original = fs.access;
++    let locked = false;
++    const release = () => {
++        if (locked) { db.exec("COMMIT"); locked = false; }
++    };
++    try {
++        db.exec("BEGIN EXCLUSIVE");
++        locked = true;
++        fs.access = async (file, ...args) => {
++            const result = await original(file, ...args);
++            if (file === path) entered.resolve();
++            return result;
++        };
++        syncBuiltinESMExports();
++        return await fn(entered.promise, release);
++    } finally {
++        fs.access = original;
++        syncBuiltinESMExports();
++        release();
++    }
++}
++
++test("a briefly locked native credential store is read after the writer releases it", () => fixture(async ({ db, path, insert }) => {
++    insert("go", "opencode-go", { type: "key", key: "synthetic-only" }, 1, 1);
++    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, environment: {} });
++    await withExclusiveLock(path, db, async (entered, release) => {
++        const settled = read(signal()).then(value => ({ value }), failure => ({ failure }));
++        await entered;
++        await new Promise(setImmediate);
++        release();
++        const outcome = await settled;
++        assert.ifError(outcome.failure);
++        assert.ok(outcome.value?.key === "synthetic-only", "expected saved fixture credential");
++    });
++}));
++
++test("aborting a locked credential read preserves the exact cancellation reason", () => fixture(async ({ db, path }) => {
++    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, environment: {} });
++    const owner = new AbortController(), reason = new Error("synthetic cancel during storage wait");
++    await withExclusiveLock(path, db, async (entered) => {
++        const rejected = assert.rejects(read(owner.signal), error => error === reason);
++        const settled = rejected.then(() => null, error => error);
++        await entered;
++        await new Promise(setImmediate);
++        owner.abort(reason);
++        assert.ifError(await settled);
++    });
++}));
++
++test("a lock that outlives the retry budget does not fall back to an environment key", () => fixture(async ({ db, path }) => {
++    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, envNames: ["KEY"],
++        environment: { get KEY() { assert.fail("must not fall back"); } } });
++    await withExclusiveLock(path, db, async () => {
++        await assert.rejects(read(AbortSignal.timeout(1500)), /database could not be read/);
++    });
++}));
