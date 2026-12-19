@@ -1,0 +1,152 @@
+diff --git a/package.py b/package.py
+index b3c2df3f21f7cb24c6e274f21beb88f29248a7bc..a79ce6a413781306719622b3fa4e075d1533f2f3 100644
+--- a/package.py
++++ b/package.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ """Build and deliver independent backend processes, without Core or Desktop."""
+ import argparse
++from contextlib import contextmanager
+ import importlib.util
+ import json
+ import os
+@@ -38,6 +39,27 @@ def index_path(profile, root=ROOT):
+     return root / "dist/.artifacts" / f"{profile}.json"
+ 
+ 
++@contextmanager
++def _artifact_index_lock(destination):
++    """Serialize receipt writers; closing the sidecar releases the OS lock."""
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    # Keep the lock inode stable across atomic replacements and between builds.
++    with destination.with_suffix(".lock").open("a+b") as stream:
++        if os.name == "nt":
++            import msvcrt
++            stream.seek(0)
++            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
++            try:
++                yield
++            finally:
++                stream.seek(0)
++                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
++            return
++        import fcntl
++        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
++        yield
++
++
+ def artifact_record(package, executable):
+     return {"manifest": str(package.manifest), "executable": str(executable),
+             "binary": package.binary, "exports": package.exports, "version": package.version,
+@@ -114,13 +136,14 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
+         if len(paths) != 1 or not paths[0].is_file():
+             raise SystemExit(f"{identity}: expected one existing Cargo executable, received {paths}")
+     destination = index_path(profile, root)
+-    index = json.loads(destination.read_text()) if destination.exists() else {"packages": {}}
+-    index["last_build"] = {"selected": [package.identity for package in selected],
+-                           "artifact_targets": sorted(targets)}
+     records = {package.identity: artifact_record(package, outputs[package.identity][0])
+                for package in selected}
+-    index["packages"].update(records)
+-    atomic_json(index, destination)
++    with _artifact_index_lock(destination):
++        index = json.loads(destination.read_text()) if destination.exists() else {"packages": {}}
++        index["last_build"] = {"selected": [package.identity for package in selected],
++                               "artifact_targets": sorted(targets)}
++        index["packages"].update(records)
++        atomic_json(index, destination)
+     return {identity: VerifiedArtifact(outputs[identity][0], record["sha256"])
+             for identity, record in records.items()}
+ 
+diff --git a/tests/test_package.py b/tests/test_package.py
+index 8463748af796215b8b08e66bedbdd866c7d21104..0ca0e8c70709d93e74d9ef12006e7412c803e089 100644
+--- a/tests/test_package.py
++++ b/tests/test_package.py
+@@ -196,6 +196,87 @@ class PackageTests(unittest.TestCase):
+         self.assertEqual(json.loads(result.stdout), {"one": str(self.outputs["one"])})
+         self.assertIn(notice.encode(), result.stderr)
+ 
++    @unittest.skipUnless(os.name == "posix", "fixture uses POSIX flock and a Cargo script")
++    def test_parallel_builds_preserve_disjoint_receipts(self):
++        import fcntl
++        from concurrent.futures import ThreadPoolExecutor
++        from threading import Event, local
++
++        # Both real subprocesses compile into different target directories.
++        # Substitute only Cargo's emitted records; use the actual package IO.
++        targets = {identity: self.root / f"{identity}-target" for identity in self.packages}
++        outputs = {}
++        records = {}
++        for identity, item in self.packages.items():
++            target = targets[identity]
++            binary = target / "release" / item.binary
++            binary.parent.mkdir(parents=True)
++            binary.write_bytes(identity.encode())
++            outputs[identity] = binary
++            records[item.binary] = (str(target), [
++                cargo_artifact(item, binary), {"reason": "build-finished", "success": True},
++            ])
++        cargo = self.root / "cargo"
++        cargo.write_text(
++            f"#!{sys.executable}\n"
++            "import json, sys\n"
++            f"records = {records!r}\n"
++            "target, events = records[sys.argv[sys.argv.index('-p') + 1]]\n"
++            "assert target == sys.argv[sys.argv.index('--target-dir') + 1]\n"
++            "for event in events: print(json.dumps(event))\n"
++        )
++        cargo.chmod(0o755)
++        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
++
++        at_first_publish = Event()
++        second_attempted = Event()
++        release_first = Event()
++        caller = local()
++        original_publish = package.atomic_json
++        original_flock = fcntl.flock
++
++        def observe_lock(fd, operation):
++            if caller.identity == "two":
++                second_attempted.set()
++            return original_flock(fd, operation)
++
++        def pause_first_publish(value, destination):
++            if caller.identity == "one":
++                at_first_publish.set()
++                if not release_first.wait(10):
++                    raise TimeoutError("first receipt was not released")
++            original_publish(value, destination)
++            if caller.identity == "two":
++                # Without the lock the second receipt actually publishes here,
++                # before the first replaces it with its stale snapshot.
++                second_attempted.set()
++
++        def build(identity):
++            caller.identity = identity
++            return package._build_artifacts(
++                [self.packages[identity]], "release", targets[identity], env=env, root=self.root,
++            )
++
++        with (patch.object(package, "atomic_json", side_effect=pause_first_publish),
++              patch.object(fcntl, "flock", side_effect=observe_lock),
++              ThreadPoolExecutor(max_workers=2) as pool):
++            first = pool.submit(build, "one")
++            try:
++                self.assertTrue(at_first_publish.wait(10), "first build never reached publication")
++                second = pool.submit(build, "two")
++                self.assertTrue(second_attempted.wait(10), "second build never reached publication")
++            finally:
++                release_first.set()
++            self.assertEqual(first.result(timeout=10)["one"].path, outputs["one"])
++            self.assertEqual(second.result(timeout=10)["two"].path, outputs["two"])
++
++        def reuse():
++            return package._reuse_artifacts(list(self.packages.values()), "release", self.root)
++        self.assertEqual({identity: artifact.path for identity, artifact in reuse().items()}, outputs)
++        outputs["two"].write_bytes(b"changed artifact")
++        with self.assertRaisesRegex(SystemExit, "recorded artifact bytes have changed"):
++            reuse()
++
+     def test_failed_build_never_replaces_recorded_outputs(self):
+         self.build(["one"])
+         path = package.index_path("release", self.root)
