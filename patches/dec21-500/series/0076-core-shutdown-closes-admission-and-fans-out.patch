@@ -1,0 +1,376 @@
+diff --git a/crates/proteus-core/src/app_server/http/commands.rs b/crates/proteus-core/src/app_server/http/commands.rs
+index a336efb..293b397 100644
+--- a/crates/proteus-core/src/app_server/http/commands.rs
++++ b/crates/proteus-core/src/app_server/http/commands.rs
+@@ -72,9 +72,16 @@ pub(super) async fn execute_app_request(
+     query: Option<&str>,
+ ) -> StdioOutput {
+     if matches!(request, StdioRequest::Shutdown { .. }) {
+-        shutdown_all_servers(state).await;
+-        let _ = state.shutdown.send(());
+-        return command_response(request.id(), Ok(None));
++        let owner = state.clone();
++        // Once admitted, the service owns the shutdown, not its HTTP waiter.
++        let result = tokio::spawn(async move {
++            shutdown_all_servers(&owner).await;
++            let _ = owner.shutdown.send(());
++        })
++        .await
++        .map(|()| None)
++        .map_err(|error| anyhow!("HTTP shutdown task failed: {error}"));
++        return command_response(request.id(), result);
+     }
+     match super::sessions::server_for_query(state, query).await {
+         Ok(server) => execute_session_request(state, &server, request).await,
+@@ -256,8 +263,12 @@ pub(super) async fn execute_set_session_setting(
+ }
+ 
+ pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
+-    for server in state.all_servers().await {
++    // Each session closes its own admission and drains its own settlement.
++    // A slow session must not postpone cancellation in another session.
++    let servers = state.close_session_admission().await;
++    futures_util::future::join_all(servers.into_iter().map(|server| async move {
+         server.shutdown().await;
+         state.emit_session_activity_for_server(&server).await;
+-    }
++    }))
++    .await;
+ }
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index 6882fe3..ba2e689 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -106,6 +106,7 @@ pub(super) async fn execute_new_session(
+     workspace: Option<PathBuf>,
+ ) -> StdioOutput {
+     let result = async {
++        state.ensure_session_admission().await?;
+         let workspace = workspace
+             .map(|path| {
+                 let path = std::fs::canonicalize(&path)
+@@ -146,7 +147,7 @@ pub(super) async fn execute_new_session(
+             permission_mode,
+         )
+         .await?;
+-        state.remember_server(next.clone()).await;
++        state.remember_server(next.clone()).await?;
+         session_opened(&next).await
+     }
+     .await;
+@@ -213,6 +214,7 @@ async fn resume_session(
+     session_dir: PathBuf,
+     preview: Option<ResumePreview>,
+ ) -> Result<Value> {
++    state.ensure_session_admission().await?;
+     let requested_key = canonicalize_session_dir_path(session_dir)?;
+     let requested_gate = state.lock_session_lifecycle(&requested_key).await;
+     let (session_dir, opened) = state.resolve_session_read(requested_key.clone()).await?;
+@@ -249,7 +251,7 @@ async fn resume_session(
+         source,
+     )
+     .await?;
+-    state.remember_server(next.clone()).await;
++    state.remember_server(next.clone()).await?;
+     session_opened(&next).await
+ }
+ 
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index d067e04..20e50ca 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -55,7 +55,7 @@ pub(super) async fn session_summaries(
+     .await??;
+     // Merge against one roster, without holding the directory mutex while
+     // reading activity or history from a session.
+-    let live = state.session_servers.lock().await.clone();
++    let live = state.session_servers.lock().await.by_dir.clone();
+     let mut matched_live = HashSet::new();
+     let mut summaries = stored_summaries;
+ 
+diff --git a/crates/proteus-core/src/app_server/http/state.rs b/crates/proteus-core/src/app_server/http/state.rs
+index c54f9f9..d78eab9 100644
+--- a/crates/proteus-core/src/app_server/http/state.rs
++++ b/crates/proteus-core/src/app_server/http/state.rs
+@@ -35,13 +35,21 @@ pub(super) struct HttpAppState {
+     // Only operations on the same session must wait for terminal settlement.
+     // Owners/waiters keep gates alive; the registry keeps only weak references.
+     session_lifecycle: Arc<StdMutex<PathGates>>,
+-    pub(super) session_servers: Arc<Mutex<HashMap<Arc<Path>, AppServerHandle>>>,
++    pub(super) session_servers: Arc<Mutex<SessionServers>>,
+     activity_events: broadcast::Sender<Arc<PublishedActivity>>,
+     watched_sessions: Arc<StdMutex<HashSet<Arc<Path>>>>,
+     pub(super) shutdown: broadcast::Sender<()>,
+     pub(super) security: HttpSecurity,
+ }
+ 
++/// Closing and registration share a lock; no new handle can appear after the
++/// shutdown owner takes its snapshot.
++#[derive(Default)]
++pub(super) struct SessionServers {
++    pub(super) by_dir: HashMap<Arc<Path>, AppServerHandle>,
++    closing: bool,
++}
++
+ impl HttpAppState {
+     pub(super) fn storage_service(&self) -> anyhow::Result<crate::core::StorageService> {
+         self.storage
+@@ -122,7 +130,10 @@ impl HttpAppState {
+             operations_only: server.is_none(),
+             managed_tui: false,
+             session_lifecycle: Arc::default(),
+-            session_servers: Arc::new(Mutex::new(session_servers)),
++            session_servers: Arc::new(Mutex::new(SessionServers {
++                by_dir: session_servers,
++                closing: false,
++            })),
+             activity_events,
+             watched_sessions: Arc::new(StdMutex::new(HashSet::new())),
+             shutdown,
+@@ -150,16 +161,34 @@ impl HttpAppState {
+         gate.lock_owned().await
+     }
+ 
+-    pub(super) async fn remember_server(&self, server: AppServerHandle) {
++    pub(super) async fn ensure_session_admission(&self) -> anyhow::Result<()> {
++        anyhow::ensure!(
++            !self.session_servers.lock().await.closing,
++            "HTTP service is shutting down"
++        );
++        Ok(())
++    }
++
++    pub(super) async fn remember_server(
++        &self,
++        server: AppServerHandle,
++    ) -> anyhow::Result<()> {
+         if let Some(session_dir) = server.session_dir_path() {
+             let key = Arc::<Path>::from(session_key(session_dir));
+-            self.session_servers
+-                .lock()
+-                .await
+-                .insert(key.clone(), server.clone());
++            let mut sessions = self.session_servers.lock().await;
++            if sessions.closing {
++                drop(sessions);
++                // A preparation that started earlier can lose the registration
++                // race. Close that private handle; it never entered the service.
++                server.shutdown().await;
++                anyhow::bail!("HTTP service is shutting down");
++            }
++            sessions.by_dir.insert(key.clone(), server.clone());
+             self.watch_server(&server, key.clone());
++            drop(sessions);
+             self.emit_session_activity_for_dir(&key).await;
+         }
++        Ok(())
+     }
+ 
+     /// Resolve caller spelling through live descriptors first. This also works
+@@ -177,11 +206,11 @@ impl HttpAppState {
+         let key = session_key(path.clone());
+         {
+             let servers = self.session_servers.lock().await;
+-            if servers.contains_key(key.as_path()) {
++            if servers.by_dir.contains_key(key.as_path()) {
+                 return Ok((key, None));
+             }
+             // The journal locator is a compatibility alias, not a registry key.
+-            for (dir, server) in servers.iter() {
++            for (dir, server) in &servers.by_dir {
+                 if server
+                     .runtime
+                     .session_store()
+@@ -214,7 +243,7 @@ impl HttpAppState {
+             .lock()
+             .expect("session watcher lock")
+             .remove(key.as_path());
+-        self.session_servers.lock().await.remove(key.as_path())
++        self.session_servers.lock().await.by_dir.remove(key.as_path())
+     }
+ 
+     pub(super) async fn server_for_session_dir(
+@@ -225,13 +254,21 @@ impl HttpAppState {
+     }
+ 
+     async fn server_for_key(&self, key: &Path) -> Option<AppServerHandle> {
+-        self.session_servers.lock().await.get(key).cloned()
++        self.session_servers.lock().await.by_dir.get(key).cloned()
+     }
+ 
++    pub(super) async fn close_session_admission(&self) -> Vec<AppServerHandle> {
++        let mut sessions = self.session_servers.lock().await;
++        sessions.closing = true;
++        sessions.by_dir.values().cloned().collect()
++    }
++
++    #[cfg(test)]
+     pub(super) async fn all_servers(&self) -> Vec<AppServerHandle> {
+         self.session_servers
+             .lock()
+             .await
++            .by_dir
+             .values()
+             .cloned()
+             .collect()
+@@ -274,6 +311,7 @@ impl HttpAppState {
+                 let registry = registry.upgrade()?;
+                 let servers = registry.lock().await;
+                 servers
++                    .by_dir
+                     .get(session_dir.as_ref())
+                     .filter(|server| Arc::as_ptr(&server.inner) == watched.as_ptr())
+                     .cloned()
+diff --git a/crates/proteus-core/src/app_server/http/tests/live.rs b/crates/proteus-core/src/app_server/http/tests/live.rs
+index 3e610b3..00df499 100644
+--- a/crates/proteus-core/src/app_server/http/tests/live.rs
++++ b/crates/proteus-core/src/app_server/http/tests/live.rs
+@@ -2,6 +2,133 @@ use super::*;
+ use proteus_contracts::app_protocol::AppRunStatus;
+ use std::{future::Future, task::Poll};
+ 
++#[tokio::test]
++async fn http_shutdown_cancels_all_live_chats_before_waiting_for_any() {
++    let (state, first, _config_dir) = test_state().await;
++    first.start_session().await.unwrap();
++    let opened = execute_new_session(&state, None, None, None).await;
++    let StdioOutput::Response {
++        ok: true,
++        output: Some(opened),
++        ..
++    } = opened
++    else {
++        panic!("new chat failed: {opened:?}");
++    };
++    let opened: proteus_contracts::app_protocol::http::SessionOpened =
++        serde_json::from_value(opened).unwrap();
++    let second = state
++        .server_for_session_dir(&opened.session_dir)
++        .await
++        .unwrap();
++    assert_ne!(first.session_id(), second.session_id());
++
++    let first_cancel = CancellationToken::new();
++    let second_cancel = CancellationToken::new();
++    let (first_done, first_settlement) = tokio::sync::watch::channel(false);
++    let (second_done, second_settlement) = tokio::sync::watch::channel(false);
++    first
++        .register_test_run_until("first", first_cancel.clone(), first_settlement)
++        .await;
++    second
++        .register_test_run_until("second", second_cancel.clone(), second_settlement)
++        .await;
++    let mut first_events = first.subscribe();
++    let mut stop = state.shutdown.subscribe();
++
++    let route_state = state.clone();
++    let shutdown = tokio::spawn(async move {
++        route_request(route_state, authed_json_request("/shutdown", json!({})))
++            .await
++            .unwrap()
++    });
++    tokio::time::timeout(Duration::from_secs(1), async {
++        tokio::join!(first_cancel.cancelled(), second_cancel.cancelled());
++    })
++    .await
++    .expect("a held session settlement must not delay canceling the other chat");
++
++    for server in [&first, &second] {
++        let rejected = server
++            .dispatch_user_message(
++                None,
++                "must not start during shutdown".to_owned(),
++                Default::default(),
++                CancellationToken::new(),
++            )
++            .await;
++        assert!(matches!(rejected, Err(error) if error.to_string().contains("shutting down")));
++    }
++    assert!(!shutdown.is_finished());
++
++    first_done.send_replace(true);
++    tokio::time::timeout(Duration::from_secs(1), async {
++        loop {
++            if matches!(first_events.recv().await.unwrap(), AppServerEvent::Shutdown) {
++                break;
++            }
++        }
++    })
++    .await
++    .expect("the first chat can finish independently");
++    assert!(!shutdown.is_finished(), "the HTTP response must await both chats");
++    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
++
++    second_done.send_replace(true);
++    let response = tokio::time::timeout(Duration::from_secs(1), shutdown)
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    assert!(matches!(
++        response_output(response).await,
++        StdioOutput::Response { ok: true, .. }
++    ));
++    stop.try_recv().expect("service shutdown is published after both chats");
++}
++
++#[tokio::test]
++async fn http_shutdown_rejects_new_chat_while_a_registered_chat_settles() {
++    let (state, server, _config_dir) = test_state().await;
++    server.start_session().await.unwrap();
++    let cancel = CancellationToken::new();
++    let (done, settlement) = tokio::sync::watch::channel(false);
++    server
++        .register_test_run_until("held", cancel.clone(), settlement)
++        .await;
++    let mut stop = state.shutdown.subscribe();
++    let route_state = state.clone();
++    let shutdown = tokio::spawn(async move {
++        route_request(route_state, authed_json_request("/shutdown", json!({})))
++            .await
++            .unwrap()
++    });
++    tokio::time::timeout(Duration::from_secs(1), cancel.cancelled())
++        .await
++        .unwrap();
++    let response = route_request(state.clone(), authed_json_request("/new-session", json!({})))
++        .await
++        .unwrap();
++    let born = response_output(response).await;
++    let refused = matches!(&born, StdioOutput::Response {ok: false, error: Some(error), ..}
++                           if error.contains("shutting down"));
++    let registered = state.all_servers().await.len();
++    assert!(!shutdown.is_finished());
++    shutdown.abort();
++    assert!(matches!(shutdown.await, Err(error) if error.is_cancelled()));
++    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
++    done.send_replace(true);
++    let completed = matches!(
++        tokio::time::timeout(Duration::from_secs(1), stop.recv()).await,
++        Ok(Ok(()))
++    );
++    assert_eq!(
++        (refused, registered, completed),
++        (true, 1, true),
++        "no new chat may register after shutdown starts, and the admitted shutdown must outlive its HTTP waiter: {born:?}"
++    );
++}
++
+ #[tokio::test]
+ async fn deleting_session_survives_waiter_cancel_without_blocking_other_sessions() {
+     let (state, server, _config_dir) = test_state().await;
+diff --git a/crates/proteus-core/src/app_server/http/tests/sessions.rs b/crates/proteus-core/src/app_server/http/tests/sessions.rs
+index a7e46e6..622cd1d 100644
+--- a/crates/proteus-core/src/app_server/http/tests/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/tests/sessions.rs
+@@ -208,8 +208,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
+     )
+     .await
+     .unwrap();
+-    state.remember_server(draft.clone()).await;
+-    state.remember_server(foreign.clone()).await;
++    state.remember_server(draft.clone()).await.unwrap();
++    state.remember_server(foreign.clone()).await.unwrap();
+     assert!(!draft.session_dir_path().unwrap().exists());
+     let _ = draft.events.send(AppServerEvent::UserMessageSubmitted {
+         text: input,
