@@ -1,0 +1,235 @@
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index ef646b7..56a5772 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -68,6 +68,7 @@ pub struct StorageService {
+     catalog_scan: Mutex<()>,
+     display_scan: Mutex<()>,
+     retention_scan: Mutex<()>,
++    metadata_scan: Mutex<()>,
+ }
+ // Lookup and FIFO eviction must release the same resident snapshot.
+ type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::RandomState>;
+@@ -150,6 +151,7 @@ impl StorageService {
+             catalog_scan: Mutex::new(()),
+             display_scan: Mutex::new(()),
+             retention_scan: Mutex::new(()),
++            metadata_scan: Mutex::new(()),
+             state: Mutex::new(State {
+                 kind,
+                 conversation_only,
+@@ -534,10 +536,16 @@ impl StorageService {
+                 value,
+             } => self.lock_state()?.write_cache(session, key, source, value),
+             ReadMetadata { session, key } => {
+-                let _state = self.lock_state()?;
+-                let dir = checked_path(&session)?;
++                // One decoder per service, without serializing unrelated journal
++                // work. The atomically published ledger points to immutable objects.
++                let _scan = lock_for_read(&self.metadata_scan, cancelled)?;
++                let input = locator::decode(session)?;
++                let document = crate::metadata::read(&input.checked()?.path, &key);
++                ensure!(!cancelled(), "storage read canceled");
++                // Check the incarnation before exposing either data or a file error.
++                input.checked()?;
+                 Ok(SessionStorageResponse::Metadata {
+-                    document: crate::metadata::read(&dir, &key)?,
++                    document: document?,
+                 })
+             }
+             CompareExchangeMetadata {
+@@ -909,6 +917,194 @@ mod tests {
+     use super::*;
+     use std::{sync::mpsc, time::Duration};
+ 
++    #[test]
++    fn model_selection_metadata_does_not_wait_for_an_unrelated_journal_fold() {
++        use crate::tests::{Fixture, backends};
++        use SessionStorageRequest::*;
++
++        for kind in backends() {
++            let f = Fixture::new(kind);
++            let service = &f.service;
++            let key = "model-selection.json";
++            let document = service
++                .execute(CompareExchangeMetadata {
++                    lease: f.lease.clone(),
++                    operation_id: Uuid::new_v4(),
++                    key: key.into(),
++                    expected_etag: None,
++                    value: Some(
++                        serde_json::json!({"model":{"provider":"test","model":"configured"}}),
++                    ),
++                })
++                .unwrap();
++            let request = ReadMetadata {
++                session: f.descriptor.session.clone(),
++                key: key.into(),
++            };
++            let result = thread::scope(|scope| {
++                // A resume or cold replay in the same process holds State.
++                let held = service.state.lock().unwrap();
++                let (started, wait) = mpsc::channel();
++                let (send, observe) = mpsc::channel();
++                scope.spawn(move || {
++                    started.send(()).unwrap();
++                    let _ = send.send(service.execute(request));
++                });
++                wait.recv_timeout(Duration::from_secs(2)).unwrap();
++                let response = observe.recv_timeout(Duration::from_millis(750));
++                drop(held);
++                response
++            });
++            assert_eq!(
++                result
++                    .expect("metadata read waited behind the journal fold")
++                    .unwrap(),
++                document,
++            );
++        }
++    }
++
++    #[test]
++    fn metadata_read_keeps_its_published_document_across_a_concurrent_compare_exchange() {
++        use SessionStorageRequest::*;
++        use SessionStorageResponse::Metadata;
++        for kind in crate::tests::backends() {
++            let f = crate::tests::Fixture::new(kind);
++            let key = "settings";
++            let write = |expected_etag, model| CompareExchangeMetadata {
++                lease: f.lease.clone(),
++                operation_id: Uuid::new_v4(),
++                key: key.into(),
++                expected_etag,
++                value: Some(serde_json::json!({"model":model})),
++            };
++            let old = f.service.execute(write(None, "first")).unwrap();
++            let Metadata {
++                document: Some(doc),
++            } = &old
++            else {
++                panic!("missing written metadata");
++            };
++            let read = ReadMetadata {
++                session: f.descriptor.session.clone(),
++                key: key.into(),
++            };
++            let checks = std::cell::Cell::new(0);
++            let committed = std::cell::RefCell::new(None);
++            let answer = f
++                .service
++                .execute_with_cancellation(read.clone(), &|| {
++                    let seen = checks.get();
++                    checks.set(seen + 1);
++                    if seen == 1 {
++                        let reply = f
++                            .service
++                            .execute(write(Some(doc.etag.clone()), "second"))
++                            .unwrap();
++                        *committed.borrow_mut() = Some(reply);
++                    }
++                    false
++                })
++                .unwrap();
++            assert_eq!(answer, old, "the response must own one complete version");
++            assert_eq!(
++                Some(f.service.execute(read).unwrap()),
++                committed.into_inner()
++            );
++        }
++    }
++
++    #[test]
++    fn a_published_metadata_document_is_not_returned_after_retirement() {
++        use SessionStorageRequest::*;
++        for kind in crate::tests::backends() {
++            let f = crate::tests::Fixture::new(kind);
++            let key = "model-selection.json";
++            f.service
++                .execute(CompareExchangeMetadata {
++                    lease: f.lease.clone(),
++                    operation_id: Uuid::new_v4(),
++                    key: key.into(),
++                    expected_etag: None,
++                    value: Some(serde_json::json!({"model":"old chat"})),
++                })
++                .unwrap();
++            let checks = std::cell::Cell::new(0);
++            let replacement = std::cell::RefCell::new(None);
++            let result = f.service.execute_with_cancellation(
++                ReadMetadata {
++                    session: f.descriptor.session.clone(),
++                    key: key.into(),
++                },
++                &|| {
++                    let seen = checks.get();
++                    checks.set(seen + 1);
++                    // The second check is after the file read. Interleave real
++                    // maintenance commands using the same session ID and path.
++                    if seen == 1 {
++                        f.service
++                            .execute(Delete {
++                                lease: f.lease.clone(),
++                                operation_id: Uuid::new_v4(),
++                            })
++                            .unwrap();
++                        let SessionStorageResponse::Session { descriptor } = f
++                            .service
++                            .execute(Create {
++                                config_root: f.root.path().to_owned(),
++                                workspace_path: f.descriptor.workspace_path.clone(),
++                                session_id: f.descriptor.session.session_id,
++                                parent_session_id: None,
++                            })
++                            .unwrap()
++                        else {
++                            panic!("missing new reservation");
++                        };
++                        assert_eq!(descriptor.local_path, f.descriptor.local_path);
++                        let SessionStorageResponse::Writer { lease, .. } = f
++                            .service
++                            .execute(AcquireWriter {
++                                session: descriptor.session.clone(),
++                            })
++                            .unwrap()
++                        else {
++                            panic!("missing new writer")
++                        };
++                        let new = f
++                            .service
++                            .execute(CompareExchangeMetadata {
++                                lease,
++                                operation_id: Uuid::new_v4(),
++                                key: key.into(),
++                                expected_etag: None,
++                                value: Some(serde_json::json!({"model":"recreated chat"})),
++                            })
++                            .unwrap();
++                        *replacement.borrow_mut() = Some((descriptor.session, new));
++                    }
++                    false
++                },
++            );
++            assert_eq!(checks.get(), 2);
++            assert!(
++                result
++                    .unwrap_err()
++                    .to_string()
++                    .contains("incarnation is retired")
++            );
++            let (session, value) = replacement.into_inner().unwrap();
++            assert_eq!(
++                f.service
++                    .execute(ReadMetadata {
++                        session,
++                        key: key.into()
++                    })
++                    .unwrap(),
++                value
++            );
++        }
++    }
++
+     #[test]
+     fn cold_writer_joins_an_already_running_display_replay() {
+         use SessionStorageRequest::*;
