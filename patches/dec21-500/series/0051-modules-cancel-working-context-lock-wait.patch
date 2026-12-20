@@ -1,0 +1,346 @@
+diff --git a/hook/codex-context-preparation/src/working.rs b/hook/codex-context-preparation/src/working.rs
+index 7ff73cc..eb5339b 100644
+--- a/hook/codex-context-preparation/src/working.rs
++++ b/hook/codex-context-preparation/src/working.rs
+@@ -7,7 +7,10 @@ mod index;
+ mod steps;
+ mod store;
+ 
+-use crate::{compaction, config, error, remote_history::estimate_messages_with_estimates};
++use crate::{
++    compaction, config, error, host_call::ensure_not_cancelled,
++    remote_history::estimate_messages_with_estimates,
++};
+ use blocks::Block;
+ use proteus_contracts::{
+     contracts::{
+@@ -152,12 +155,15 @@ fn invoke(
+             request,
+         } if request.operation == ModelOperation::Complete => {
+             let Some(mut store) =
+-                Store::open_for(path, session, index::has_refs(&request.messages))
+-                    .map_err(error)?
++                Store::open_for(path, session, index::has_refs(&request.messages), || {
++                    ensure_not_cancelled(host)
++                })?
+             else {
+                 return Ok(HookResponse::RequireHistory);
+             };
+-            project(request, &mut store, target, cache)
++            project(request, &mut store, target, cache, || {
++                ensure_not_cancelled(host)
++            })
+         }
+         HookEvent::BeforeContext {
+             input,
+@@ -172,7 +178,9 @@ fn invoke(
+             let mut input = crate::preparation_controls(input);
+             let mut projection = Some(output.messages.as_slice());
+             let unbound = input.request.as_mut().map(take_unbound).unwrap_or_default();
+-            let Some(mut store) = Store::open_for(path, session, indexed).map_err(error)? else {
++            let Some(mut store) =
++                Store::open_for(path, session, indexed, || ensure_not_cancelled(host))?
++            else {
+                 return Ok(HookResponse::RequireHistory);
+             };
+             // The pre-turn view omits the new user message. Use the complete
+@@ -232,6 +240,7 @@ fn invoke(
+                 return Ok(HookResponse::RequireHistory);
+             }
+             if let Some((scan, edit)) = pending {
++                ensure_not_cancelled(host)?;
+                 scan.commit(&mut store, edit, &output.messages)
+                     .map_err(error)?;
+                 cache.remember(&store, &output.messages, &scan);
+@@ -296,6 +305,7 @@ fn project(
+     store: &mut Store,
+     target: u32,
+     cache: &index::Cache,
++    check: impl FnOnce() -> Result<(), ProcessModuleError>,
+ ) -> Result<HookResponse, ProcessModuleError> {
+     // Only instructions and messages leave this branch, never request metadata.
+     let unbound =
+@@ -306,6 +316,9 @@ fn project(
+     let Some(edit) = scan.plan(store, true).map_err(error)? else {
+         return Ok(HookResponse::RequireHistory);
+     };
++    // A canceled plan must not consume the draft. Once publication starts,
++    // finish it under the lock instead of interrupting individual writes.
++    check()?;
+     scan.commit(store, edit, &request.messages).map_err(error)?;
+     cache.remember(store, &request.messages, &scan);
+     let repeat = scan.repetition(&request.messages);
+diff --git a/hook/codex-context-preparation/src/working/store.rs b/hook/codex-context-preparation/src/working/store.rs
+index 4525515..1834069 100644
+--- a/hook/codex-context-preparation/src/working/store.rs
++++ b/hook/codex-context-preparation/src/working/store.rs
+@@ -1,7 +1,8 @@
+ //! Only the model's draft lives in work/. The last accepted state and
+ //! content-addressed archive sit outside that writable directory.
+ use super::blocks::{self, Block};
+-use proteus_contracts::model_standard::CanonicalMessage;
++use crate::error;
++use proteus_contracts::{model_standard::CanonicalMessage, process_module::ProcessModuleError};
+ use serde::{Deserialize, Serialize};
+ use std::{
+     collections::HashSet,
+@@ -174,13 +175,39 @@ impl Store {
+     }
+ 
+     #[cfg(test)]
+-    pub fn open(path: PathBuf, session: &str) -> io::Result<Self> {
+-        Self::open_for(path, session, false)?.ok_or_else(|| io::Error::other("missing context"))
++    pub fn open(path: PathBuf, session: &str) -> Result<Self, ProcessModuleError> {
++        Self::open_for(path, session, false, || Ok(()))?.ok_or_else(|| error("missing context"))
+     }
+ 
+-    pub fn open_for(path: PathBuf, session: &str, indexed: bool) -> io::Result<Option<Self>> {
+-        let lock = regular(&path.join("context.lock"), true)?;
+-        lock.lock()?;
++    pub fn open_for(
++        path: PathBuf,
++        session: &str,
++        indexed: bool,
++        mut check: impl FnMut() -> Result<(), ProcessModuleError>,
++    ) -> Result<Option<Self>, ProcessModuleError> {
++        check()?;
++        let lock = regular(&path.join("context.lock"), true).map_err(error)?;
++        loop {
++            match lock.try_lock() {
++                Ok(()) => break,
++                Err(std::fs::TryLockError::WouldBlock) => {
++                    // Host cancellation cannot interrupt a blocking file lock.
++                    check()?;
++                    std::thread::sleep(std::time::Duration::from_millis(10));
++                }
++                Err(err) => return Err(error(err)),
++            }
++        }
++        check()?;
++        Self::read_locked(path, session, indexed, lock).map_err(error)
++    }
++
++    fn read_locked(
++        path: PathBuf,
++        session: &str,
++        indexed: bool,
++        lock: File,
++    ) -> io::Result<Option<Self>> {
+         let memory = match read_memory(&path.join(GOOD))? {
+             Some(m) if m.valid(session) => m,
+             _ if indexed => return Ok(None),
+diff --git a/hook/codex-context-preparation/src/working/tests.rs b/hook/codex-context-preparation/src/working/tests.rs
+index 677ac9b..0140741 100644
+--- a/hook/codex-context-preparation/src/working/tests.rs
++++ b/hook/codex-context-preparation/src/working/tests.rs
+@@ -290,7 +290,8 @@ fn an_archive_failure_cannot_commit_an_exclusion() {
+             &request(&history),
+             &mut store,
+             DEFAULT_TARGET,
+-            &index::Cache::default()
++            &index::Cache::default(),
++            || Ok(()),
+         )
+         .is_err()
+     );
+@@ -319,6 +320,7 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
+         &mut store,
+         DEFAULT_TARGET,
+         &index::Cache::default(),
++        || Ok(()),
+     )
+     .unwrap() else {
+         panic!()
+@@ -568,9 +570,14 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
+         let mut req = request(&rows);
+         req.limits.max_input_tokens = None;
+         let mut store = Store::open(session.path(""), "abc").unwrap();
+-        let HookResponse::ModelContext { messages, .. } =
+-            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
+-        else {
++        let HookResponse::ModelContext { messages, .. } = project(
++            &req,
++            &mut store,
++            DEFAULT_TARGET,
++            &index::Cache::default(),
++            || Ok(()),
++        )
++        .unwrap() else {
+             panic!()
+         };
+         messages
+@@ -719,9 +726,14 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
+     req.metadata = json!({"proteus/unbound_terminals_v1":[terminal]});
+     let send = || {
+         let mut store = Store::open(session.path(""), "abc").unwrap();
+-        let HookResponse::ModelContext { messages, .. } =
+-            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
+-        else {
++        let HookResponse::ModelContext { messages, .. } = project(
++            &req,
++            &mut store,
++            DEFAULT_TARGET,
++            &index::Cache::default(),
++            || Ok(()),
++        )
++        .unwrap() else {
+             panic!()
+         };
+         messages
+@@ -789,7 +801,7 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
+     let mut req = request(&conversation());
+     req.limits.max_input_tokens = None;
+     let HookResponse::ModelContext { messages, .. } =
+-        project(&req, &mut store, 4_000, &index::Cache::default()).unwrap()
++        project(&req, &mut store, 4_000, &index::Cache::default(), || Ok(())).unwrap()
+     else {
+         panic!()
+     };
+@@ -811,9 +823,14 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
+ 
+ fn measured(s: &Session, req: &CanonicalModelRequest) -> Vec<CanonicalMessage> {
+     let mut store = Store::open(s.path(""), "abc").unwrap();
+-    let HookResponse::ModelContext { messages, .. } =
+-        project(req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
+-    else {
++    let HookResponse::ModelContext { messages, .. } = project(
++        req,
++        &mut store,
++        DEFAULT_TARGET,
++        &index::Cache::default(),
++        || Ok(()),
++    )
++    .unwrap() else {
+         panic!()
+     };
+     messages
+@@ -1003,3 +1020,107 @@ fn soft_goal_never_asks_to_remove_more_than_the_estimated_visible_blocks() {
+     assert!(warn(20_000).unwrap().contains("~130000"));
+     assert!(warn(90_000).unwrap().contains("~80000"));
+ }
++
++#[test]
++fn canceled_projection_stops_at_the_working_store_lock_without_consuming_the_draft() {
++    use proteus_contracts::model_standard::ModelFailureKind;
++    use std::{
++        sync::{atomic::AtomicBool, mpsc},
++        thread,
++        time::Duration,
++    };
++
++    struct CancelHost<'a> {
++        cancel: &'a AtomicBool,
++        checks: AtomicU32,
++        queued: mpsc::Sender<()>,
++    }
++    impl HookModuleHost for CancelHost<'_> {
++        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
++            if self.checks.fetch_add(1, Ordering::Relaxed) == 1 {
++                let _ = self.queued.send(());
++            }
++            Ok(self.cancel.load(Ordering::Relaxed))
++        }
++        fn complete_model_json(&self, _: String) -> Result<String, ProcessModuleError> {
++            panic!("a direct context projection never requests another model call");
++        }
++    }
++
++    let session = Session::new();
++    let rows = conversation();
++    session.send(&rows);
++    let id = session.first()["id"].as_str().unwrap().to_owned();
++    session.edit(|draft| {
++        draft["notes"] = json!("keep exact pending local edit");
++        draft["exclude"] = json!([id]);
++    });
++    let accepted = fs::read(session.path("last-good.json")).unwrap();
++    let draft = fs::read(session.path("work/memory.json")).unwrap();
++    let meter = fs::read(session.path("meter.json")).unwrap();
++    let event = HookEvent::BeforeModel {
++        origin: ModelCallOrigin::Direct,
++        request: request(&rows),
++    };
++    let cancel = AtomicBool::new(false);
++    thread::scope(|scope| {
++        let lock = fs::File::open(session.path("context.lock")).unwrap();
++        lock.lock().unwrap();
++        let (queued, waiting) = mpsc::channel();
++        let (respond, response) = mpsc::channel();
++        let path = session.path("");
++        let cancel = &cancel;
++        scope.spawn(move || {
++            let mut host = CancelHost {
++                cancel,
++                checks: AtomicU32::new(0),
++                queued,
++            };
++            let result = invoke(
++                &event,
++                path,
++                "abc",
++                &mut host,
++                DEFAULT_TARGET,
++                &index::Cache::default(),
++            );
++            let _ = respond.send(result);
++        });
++        let observed_wait = waiting.recv_timeout(Duration::from_millis(250)).is_ok();
++        cancel.store(true, Ordering::Relaxed);
++        let result = response.recv_timeout(Duration::from_millis(750));
++        drop(lock);
++        let error = result
++            .expect("canceled context projection remained behind the held file lock")
++            .unwrap_err();
++        assert!(observed_wait, "the hook did not observe the contested lock");
++        assert_eq!(
++            error.model_failure.unwrap().kind,
++            ModelFailureKind::Interrupted
++        );
++    });
++    for (name, expected) in [
++        ("last-good.json", accepted),
++        ("work/memory.json", draft),
++        ("meter.json", meter),
++    ] {
++        assert_eq!(fs::read(session.path(name)).unwrap(), expected);
++    }
++    assert_eq!(
++        fs::read_dir(session.path("archive/blocks"))
++            .unwrap()
++            .count(),
++        0
++    );
++    session.send(&rows);
++    assert_eq!(
++        session.json("last-good.json")["notes"],
++        "keep exact pending local edit"
++    );
++    assert_eq!(
++        fs::read_dir(session.path("archive/blocks"))
++            .unwrap()
++            .count(),
++        1
++    );
++}
+diff --git a/hook/codex-context-preparation/src/working/tests/indexed.rs b/hook/codex-context-preparation/src/working/tests/indexed.rs
+index 2efac0b..159698f 100644
+--- a/hook/codex-context-preparation/src/working/tests/indexed.rs
++++ b/hook/codex-context-preparation/src/working/tests/indexed.rs
+@@ -122,7 +122,7 @@ fn send(session: &Session, cache: &index::Cache, rows: &[CanonicalMessage]) -> H
+     req.metadata = json!({"proteus/per_result_projection_v1": true,
+         "previous_model_usage":{"resultId": rows.last().unwrap().id, "inputTokens": 1234}});
+     let mut store = Store::open(session.path(""), "abc").unwrap();
+-    project(&req, &mut store, DEFAULT_TARGET, cache).unwrap()
++    project(&req, &mut store, DEFAULT_TARGET, cache, || Ok(())).unwrap()
+ }
+ 
+ // Request-only annotations have fresh transport IDs. Compare their complete
+@@ -478,7 +478,7 @@ fn cold_pages_keep_the_same_cache_advice_and_count_only_visible_savings() {
+             "resultId": rows.last().unwrap().id, "inputTokens": 150_000, "cachedInputTokens": 148_000
+         }});
+         let mut store = Store::open(session.path(""), "abc").unwrap();
+-        project(&req, &mut store, DEFAULT_TARGET, cache).unwrap()
++        project(&req, &mut store, DEFAULT_TARGET, cache, || Ok(())).unwrap()
+     };
+     same_projection(
+         run(&plain, &rows, &index::Cache::default()),
