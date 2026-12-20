@@ -1,0 +1,182 @@
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 450c97d..1aefe45 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -217,7 +217,7 @@ impl StorageService {
+                 point: StorageHistoryPoint::Current,
+             } => {
+                 let (conversation, pin) = lock_for_read(&self.state, cancelled)?
+-                    .capture_current_conversation(snapshot)?;
++                    .capture_current_conversation(snapshot, cancelled)?;
+                 (SessionStorageResponse::Conversation { conversation }, pin)
+             }
+             SessionStorageRequest::ReadCommittedTurn { .. } => {
+@@ -506,9 +506,12 @@ impl StorageService {
+                     },
+                 })
+             }
+-            ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
+-                conversation: self.lock_state()?.read_conversation(snapshot, point)?,
+-            }),
++            ReadConversation { snapshot, point } => {
++                let conversation = lock_for_read(&self.state, cancelled)?
++                    .read_conversation(snapshot, point, cancelled)?;
++                ensure!(!cancelled(), "storage read canceled");
++                Ok(SessionStorageResponse::Conversation { conversation })
++            }
+             read @ (Resume { .. } | ReadCommittedTurn { .. }) => self
+                 .read_writer_history(&read, cancelled, |fold| {
+                     (fold.validation.history().to_vec(), ())
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index 526a616..f19aef9 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -252,6 +252,7 @@ impl State {
+     pub(super) fn capture_current_conversation(
+         &mut self,
+         snapshot: StorageSnapshot,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(
+         StorageConversation,
+         (
+@@ -271,7 +272,7 @@ impl State {
+         }
+         // A newly admitted turn may have displaced the resident fold. Use
+         // only the pinned snapshot, never the current writer's newer history.
+-        let mut conversation = source.conversation_at(StorageHistoryPoint::Current)?;
++        let mut conversation = source.conversation_at(StorageHistoryPoint::Current, cancelled)?;
+         let rows = std::mem::take(&mut conversation.messages);
+         Ok((conversation, (Arc::new(rows), Arc::default())))
+     }
+@@ -280,6 +281,7 @@ impl State {
+         &mut self,
+         snapshot: StorageSnapshot,
+         point: StorageHistoryPoint,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<StorageConversation> {
+         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+         #[cfg(all(unix, feature = "private-conversation"))]
+@@ -289,7 +291,7 @@ impl State {
+         {
+             return Ok(fold.conversation());
+         }
+-        source.conversation_at(point)
++        source.conversation_at(point, cancelled)
+     }
+ 
+     pub(super) fn read_model_context_before_turn(
+diff --git a/storage/session-storage/src/snapshot.rs b/storage/session-storage/src/snapshot.rs
+index 5da4cf2..d929797 100644
+--- a/storage/session-storage/src/snapshot.rs
++++ b/storage/session-storage/src/snapshot.rs
+@@ -447,10 +447,14 @@ impl SnapshotState {
+         }
+         Ok(page)
+     }
+-    pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
++    pub fn conversation_at(
++        &mut self,
++        point: StorageHistoryPoint,
++        cancelled: &dyn Fn() -> bool,
++    ) -> Result<StorageConversation> {
+         if point == StorageHistoryPoint::Current {
+             // The pinned conversation response needs model context, not usage.
+-            let state = self.fold_rows(false, &|| false, |state, id, record, _| {
++            let state = self.fold_rows(false, cancelled, |state, id, record, _| {
+                 state.apply_context(id, record)
+             })?;
+             return Ok(StorageConversation {
+@@ -476,7 +480,7 @@ impl SnapshotState {
+         // Revision zero already has its empty answer. A reset can discard it
+         // but cannot return to it; validated revisions never decrease.
+         let mut context_finalized = selected.is_some();
+-        let state = self.fold_rows(false, &|| false, |state, id, record, _| {
++        let state = self.fold_rows(false, cancelled, |state, id, record, _| {
+             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
+                 let compacted = mutation
+                     .compaction
+diff --git a/storage/session-storage/src/tests/history_match.rs b/storage/session-storage/src/tests/history_match.rs
+index 375e05f..27a5465 100644
+--- a/storage/session-storage/src/tests/history_match.rs
++++ b/storage/session-storage/src/tests/history_match.rs
+@@ -141,3 +141,80 @@ fn stale_lease_invalid_snapshot_and_cancellation_never_get_a_receipt() {
+         }
+     }
+ }
++
++#[cfg(all(unix, feature = "private-conversation"))]
++fn private_pinned_history() -> (Fixture, StorageSnapshot, Vec<CanonicalMessage>) {
++    let mut fixture = Fixture::with_service(StorageService::conversation());
++    let rows: Vec<_> = (0..64)
++        .map(|index| text(&format!("{index} {}", "conversation text ".repeat(128))))
++        .collect();
++    for row in rows.iter().cloned() {
++        fixture.append_owned(vec![row]);
++    }
++    let pinned = fixture.snapshot();
++    fixture.append_owned(vec![text("a newer view must not leak through the old pin")]);
++    (fixture, pinned, rows)
++}
++
++#[cfg(all(unix, feature = "private-conversation"))]
++#[test]
++fn canceled_conversation_reconstruction_stops_decoding_and_keeps_its_pin() {
++    let (mut f, pinned, rows) = private_pinned_history();
++    for (point, expected) in [
++        (StorageHistoryPoint::Current, rows.as_slice()),
++        (
++            StorageHistoryPoint::Revision {
++                history_revision: pinned.revision.history_revision / 2,
++            },
++            &rows[..32],
++        ),
++    ] {
++        let request = Request::ReadConversation {
++            snapshot: pinned.clone(),
++            point: point.clone(),
++        };
++        crate::diagnostics::reset();
++        let result = f
++            .service
++            .execute_with_cancellation(request.clone(), &|| crate::diagnostics::get().decoded >= 2);
++        let decoded = crate::diagnostics::get().decoded;
++        eprintln!("ordinary point {point:?}: {decoded} decoded records");
++        assert_eq!(decoded, 2, "canceled reconstruction replayed past its cut");
++        assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
++        f.append_owned(vec![text("a writer can make progress after cancellation")]);
++        let Response::Conversation { conversation } = f.service.execute(request).unwrap() else {
++            panic!("a canceled read invalidated its pinned handle");
++        };
++        assert_eq!(conversation.messages, expected);
++        assert_eq!(
++            conversation.revision.history_revision,
++            match point {
++                StorageHistoryPoint::Revision { history_revision } => history_revision,
++                _ => pinned.revision.history_revision,
++            }
++        );
++    }
++}
++
++#[cfg(all(unix, feature = "private-conversation"))]
++#[test]
++fn canceled_hint_reconstruction_stops_before_producing_a_receipt() {
++    let (f, pinned, rows) = private_pinned_history();
++    let request = Request::ReadConversation {
++        snapshot: pinned,
++        point: StorageHistoryPoint::Current,
++    };
++    crate::diagnostics::reset();
++    let result = f.service.with_history_match_reply::<()>(
++        request.clone(),
++        rows.len(),
++        &fingerprint(&rows),
++        &|| crate::diagnostics::get().decoded >= 2,
++        |_, _| panic!("canceled history hint produced a receipt"),
++    );
++    let decoded = crate::diagnostics::get().decoded;
++    eprintln!("negotiated hint: {decoded} decoded records");
++    assert_eq!(decoded, 2, "canceled hint replayed past its cut");
++    assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
++    compare(&f, request, &rows, true);
++}
