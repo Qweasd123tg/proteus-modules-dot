@@ -1,0 +1,212 @@
+diff --git a/components/session-storage-module/src/main.rs b/components/session-storage-module/src/main.rs
+index 9ce7346..7e4ab16 100644
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -215,8 +215,11 @@ impl Export for StorageExport {
+             &request,
+             SessionStorageRequest::Resume { .. } | SessionStorageRequest::ReadCommittedTurn { .. }
+         ) {
+-            return service
+-                .with_writer_history_reply(&request, display_reply::writer_history_into_value);
++            return service.with_cancellable_writer_history_reply(
++                &request,
++                &|| host.is_cancelled(),
++                display_reply::writer_history_into_value,
++            );
+         }
+         let entry_digest = if let Some(prefix) = prefix {
+             let Some(digest) =
+diff --git a/components/session-storage-module/src/paged_resume.rs b/components/session-storage-module/src/paged_resume.rs
+index 0d7da64..664921a 100644
+--- a/components/session-storage-module/src/paged_resume.rs
++++ b/components/session-storage-module/src/paged_resume.rs
+@@ -67,9 +67,11 @@ pub(super) fn read(
+         "invalid resume page cursor"
+     );
+     match cursor.revision {
+-        None => service.with_writer_history_reply(&request, |response, rows| {
+-            cursor.encode(lease, response, rows, cancelled)
+-        }),
++        None => {
++            service.with_cancellable_writer_history_reply(&request, cancelled, |response, rows| {
++                cursor.encode(lease, response, rows, cancelled)
++            })
++        }
+         Some(revision) => service.with_pinned_resume_history(lease, revision, cancelled, |rows| {
+             let response = Response::Conversation {
+                 conversation: StorageConversation {
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index ef646b7..450c97d 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -221,7 +221,7 @@ impl StorageService {
+                 (SessionStorageResponse::Conversation { conversation }, pin)
+             }
+             SessionStorageRequest::ReadCommittedTurn { .. } => {
+-                self.read_writer_history(&request, |fold| {
++                self.read_writer_history(&request, cancelled, |fold| {
+                     (
+                         Vec::new(),
+                         (fold.validation.history_snapshot(), fold.digest.pin()),
+@@ -245,18 +245,29 @@ impl StorageService {
+         &self,
+         request: &SessionStorageRequest,
+         encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
++    ) -> Result<T> {
++        self.with_cancellable_writer_history_reply(request, &|| false, encode)
++    }
++
++    pub fn with_cancellable_writer_history_reply<T>(
++        &self,
++        request: &SessionStorageRequest,
++        cancelled: &dyn Fn() -> bool,
++        encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
+     ) -> Result<T> {
+         let _release = ReleaseEvicted;
+-        let (response, snapshot) = self.capture_writer_history_reply(request)?;
++        let (response, snapshot) = self.capture_writer_history_reply(request, cancelled)?;
++        ensure!(!cancelled(), "storage read canceled");
+         encode(response, snapshot.as_slice())
+     }
+ 
+     fn capture_writer_history_reply(
+         &self,
+         request: &SessionStorageRequest,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(SessionStorageResponse, Arc<Vec<CanonicalMessage>>)> {
+         request.validate()?;
+-        self.read_writer_history(request, |fold| {
++        self.read_writer_history(request, cancelled, |fold| {
+             (Vec::new(), fold.validation.history_snapshot())
+         })
+     }
+@@ -264,6 +275,7 @@ impl StorageService {
+     fn read_writer_history<T>(
+         &self,
+         request: &SessionStorageRequest,
++        cancelled: &dyn Fn() -> bool,
+         messages: impl FnOnce(&Fold) -> (Vec<CanonicalMessage>, T),
+     ) -> Result<(SessionStorageResponse, T)> {
+         use SessionStorageRequest::*;
+@@ -271,8 +283,9 @@ impl StorageService {
+             Resume { lease } | ReadCommittedTurn { lease, .. } => lease,
+             _ => bail!("not a writer history read"),
+         };
+-        let mut state = self.lock_state()?;
++        let mut state = lock_for_read(&self.state, cancelled)?;
+         let fold = state.writer_fold(lease)?;
++        ensure!(!cancelled(), "storage read canceled");
+         let (messages, extra) = messages(fold);
+         let response = match request {
+             Resume { .. } => SessionStorageResponse::Resumed {
+@@ -497,7 +510,9 @@ impl StorageService {
+                 conversation: self.lock_state()?.read_conversation(snapshot, point)?,
+             }),
+             read @ (Resume { .. } | ReadCommittedTurn { .. }) => self
+-                .read_writer_history(&read, |fold| (fold.validation.history().to_vec(), ()))
++                .read_writer_history(&read, cancelled, |fold| {
++                    (fold.validation.history().to_vec(), ())
++                })
+                 .map(|(response, ())| response),
+             ReadExecutionState { lease } => {
+                 let mut state = self.lock_state()?;
+@@ -1077,6 +1092,57 @@ mod writer_history_reply_tests {
+         })
+     }
+ 
++    #[test]
++    fn queued_writer_history_reads_cancel_while_state_stays_locked() {
++        use std::sync::{
++            atomic::{AtomicBool, Ordering},
++            mpsc,
++        };
++        for kind in backends() {
++            let mut f = Fixture::new(kind);
++            f.append(vec![text("saved row")]);
++            let service = &f.service;
++            for request in [
++                SessionStorageRequest::Resume {
++                    lease: f.lease.clone(),
++                },
++                SessionStorageRequest::ReadCommittedTurn {
++                    lease: f.lease.clone(),
++                    thread_id: new_thread_id(),
++                    turn_id: new_turn_id(),
++                },
++            ] {
++                let cancelled = AtomicBool::new(false);
++                thread::scope(|scope| {
++                    let held = service.state.lock().unwrap();
++                    let (ready_tx, ready_rx) = mpsc::channel();
++                    let (tx, rx) = mpsc::channel();
++                    let request = request.clone();
++                    let cancelled = &cancelled;
++                    scope.spawn(move || {
++                        ready_tx.send(()).unwrap();
++                        let result = service.execute_with_cancellation(request, &|| {
++                            cancelled.load(Ordering::Relaxed)
++                        });
++                        let _ = tx.send(result);
++                    });
++                    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
++                    cancelled.store(true, Ordering::Relaxed);
++                    let result = rx.recv_timeout(Duration::from_secs(2));
++                    drop(held);
++                    let error = result
++                        .expect("canceled writer read waited for the storage mutex")
++                        .unwrap_err();
++                    assert!(error.to_string().contains("storage read canceled"));
++                });
++                assert!(
++                    service.execute(request).is_ok(),
++                    "writer lease is still valid"
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn writer_history_projection_pins_the_fold_and_revalidates_every_read() {
+         for kind in backends() {
+@@ -1116,9 +1182,14 @@ mod writer_history_reply_tests {
+                     .unwrap();
+             }
+ 
+-            let (resumed, resume_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+-            let (settled, committed_pin) =
+-                f.service.capture_writer_history_reply(&committed).unwrap();
++            let (resumed, resume_pin) = f
++                .service
++                .capture_writer_history_reply(&resume, &|| false)
++                .unwrap();
++            let (settled, committed_pin) = f
++                .service
++                .capture_writer_history_reply(&committed, &|| false)
++                .unwrap();
+             assert!(Arc::ptr_eq(&resume_pin, &committed_pin));
+             let SessionStorageResponse::Resumed { state } = resumed else {
+                 panic!()
+@@ -1145,7 +1216,10 @@ mod writer_history_reply_tests {
+             assert_eq!(committed_pin.as_slice(), &[seed]);
+             check(&f, &resume);
+             check(&f, &committed);
+-            let (_, append_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
++            let (_, append_pin) = f
++                .service
++                .capture_writer_history_reply(&resume, &|| false)
++                .unwrap();
+             assert_eq!(append_pin.len(), 2);
+             assert_eq!(append_pin[1], appended);
+ 
+@@ -1195,7 +1269,10 @@ mod writer_history_reply_tests {
+             assert_eq!(append_pin.len(), 2);
+             check(&f, &resume);
+             check(&f, &committed);
+-            let (_, replaced_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
++            let (_, replaced_pin) = f
++                .service
++                .capture_writer_history_reply(&resume, &|| false)
++                .unwrap();
+             assert_eq!(replaced_pin.as_slice(), &[newest]);
+ 
+             let SessionStorageResponse::CommittedTurn { state } =
