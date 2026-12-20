@@ -1,0 +1,307 @@
+diff --git a/components/session-storage-module/src/commit_reply.rs b/components/session-storage-module/src/commit_reply.rs
+index aaeb953..9b95bde 100644
+--- a/components/session-storage-module/src/commit_reply.rs
++++ b/components/session-storage-module/src/commit_reply.rs
+@@ -3,7 +3,7 @@ use proteus_module_sdk::contracts::{
+     contracts::{SessionStorageRequest, SessionStorageResponse, StorageRecordAttribution},
+     storage::journal::JournalEntry,
+ };
+-use record_store::object_io::sha256_hex;
++use record_store::object_io::sha256_written_if_at_least;
+ use serde_json::{Value, json};
+ 
+ pub(super) const FEATURE: &str = "compact_commit_ack";
+@@ -21,8 +21,7 @@ pub(super) fn request_digest(request: &SessionStorageRequest) -> Option<String>
+     ) {
+         return None;
+     }
+-    let bytes = serde_json::to_vec(&commit.entry).ok()?;
+-    (bytes.len() >= MIN_COMPACT_ENTRY_BYTES).then(|| sha256_hex(&bytes))
++    entry_digest(&commit.entry, MIN_COMPACT_ENTRY_BYTES)
+ }
+ 
+ pub(super) fn compact(
+@@ -34,7 +33,7 @@ pub(super) fn compact(
+         return None;
+     };
+     let record = &ack.record;
+-    if !unchanged && sha256_hex(&serde_json::to_vec(&record.entry).ok()?) != expected_digest {
++    if !unchanged && entry_digest(&record.entry, 0)? != expected_digest {
+         // Redaction and image-path rebinding must return the actual entry.
+         return None;
+     }
+@@ -56,6 +55,14 @@ pub(super) fn compact(
+     }))
+ }
+ 
++fn entry_digest(entry: &JournalEntry, minimum: usize) -> Option<String> {
++    sha256_written_if_at_least(minimum, |out| {
++        serde_json::to_writer(out, entry).map_err(std::io::Error::other)
++    })
++    .ok()
++    .flatten()
++}
++
+ pub(super) const PREFIX: &str = "commit_prefix_v1";
+ 
+ #[derive(serde::Deserialize)]
+diff --git a/components/session-storage-module/tests/compact_commit_digest.rs b/components/session-storage-module/tests/compact_commit_digest.rs
+new file mode 100644
+index 0000000..2084679
+--- /dev/null
++++ b/components/session-storage-module/tests/compact_commit_digest.rs
+@@ -0,0 +1,166 @@
++#![cfg(feature = "private-conversation")]
++
++#[path = "../src/commit_reply.rs"]
++#[allow(dead_code)]
++mod commit_reply;
++
++use proteus_contracts::{
++    contracts::{
++        SessionLocator, SessionStorageRequest, SessionStorageResponse, StorageCommit,
++        StorageCommitAck, StorageRecordAttribution, StorageRevision, StorageWriterLease,
++    },
++    domain::{new_record_id, new_session_id},
++    model_standard::{CanonicalMessage, MessageRole},
++    storage::journal::{
++        HistoryMutated, HistoryMutationKind, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord,
++    },
++};
++use record_store::object_io::sha256_hex;
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
++    time::Instant,
++};
++
++struct AllocationProbe;
++static MEASURE: AtomicBool = AtomicBool::new(false);
++static MAX_REQUEST: AtomicUsize = AtomicUsize::new(0);
++
++#[global_allocator]
++static ALLOCATOR: AllocationProbe = AllocationProbe;
++
++unsafe impl GlobalAlloc for AllocationProbe {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        if MEASURE.load(Relaxed) {
++            MAX_REQUEST.fetch_max(layout.size(), Relaxed);
++        }
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        if MEASURE.load(Relaxed) {
++            MAX_REQUEST.fetch_max(size, Relaxed);
++        }
++        unsafe { System.realloc(ptr, layout, size) }
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        unsafe { System.dealloc(ptr, layout) }
++    }
++}
++
++fn observe<T>(operation: impl FnOnce() -> T) -> (T, usize, u128) {
++    assert!(!MEASURE.swap(true, Relaxed));
++    MAX_REQUEST.store(0, Relaxed);
++    let start = Instant::now();
++    let value = operation();
++    let elapsed = start.elapsed().as_micros();
++    MEASURE.store(false, Relaxed);
++    (value, MAX_REQUEST.load(Relaxed), elapsed)
++}
++
++fn request(text: String) -> SessionStorageRequest {
++    let mut row = CanonicalMessage::text(MessageRole::User, text);
++    row.metadata = serde_json::json!({"fixture": [null, 3.25, "é🦀", {"escaped": "\n"}]});
++    SessionStorageRequest::Commit {
++        commit: StorageCommit {
++            lease: StorageWriterLease {
++                session: SessionLocator {
++                    session_id: new_session_id(),
++                    key: "fixture".into(),
++                },
++                token: new_record_id(),
++                generation: new_record_id(),
++            },
++            operation_id: new_record_id(),
++            expected: StorageRevision::default(),
++            timestamp_ms: 42,
++            attribution: StorageRecordAttribution {
++                execution_id: None,
++                thread_id: None,
++                turn_id: None,
++            },
++            entry: JournalEntry::HistoryMutated(HistoryMutated {
++                previous_revision: 0,
++                new_revision: 1,
++                mutation: HistoryMutationKind::Append,
++                messages: vec![row],
++                compaction: None,
++                tool_results: vec![],
++            }),
++        },
++    }
++}
++
++fn entry(request: &SessionStorageRequest) -> &JournalEntry {
++    let SessionStorageRequest::Commit { commit } = request else {
++        unreachable!()
++    };
++    &commit.entry
++}
++
++#[test]
++fn compact_digest_keeps_exact_wire_and_avoids_a_full_temporary_buffer() {
++    let fixed = serde_json::to_vec(entry(&request(String::new())))
++        .unwrap()
++        .len();
++    for width in [65_535, 65_536, 65_537] {
++        let r = request("a".repeat(width - fixed));
++        let bytes = serde_json::to_vec(entry(&r)).unwrap();
++        assert_eq!(bytes.len(), width);
++        let expected = (width >= 65_536).then(|| sha256_hex(&bytes));
++        assert_eq!(commit_reply::request_digest(&r), expected);
++    }
++    for width in [256, 4096] {
++        let r = request("x".repeat(width));
++        let (_, legacy_peak, _) = observe(|| serde_json::to_vec(entry(&r)).unwrap());
++        let (digest, peak, _) = observe(|| commit_reply::request_digest(&r));
++        assert!(digest.is_none());
++        assert!(peak <= legacy_peak, "small commit used more scratch space");
++    }
++    for text in [
++        "plain transcript ".repeat(480_000),
++        "escaped \"tool\"\n🦀 ".repeat(385_000),
++    ] {
++        let r = request(text);
++        let (expected, old_peak, old_us) =
++            observe(|| sha256_hex(&serde_json::to_vec(entry(&r)).unwrap()));
++        let (actual, peak, us) = observe(|| commit_reply::request_digest(&r));
++        assert_eq!(actual.as_deref(), Some(expected.as_str()));
++        eprintln!(
++            "request allocation {old_peak} -> {peak} bytes; isolated elapsed {old_us} -> {us} us"
++        );
++        let SessionStorageRequest::Commit { commit } = r else {
++            unreachable!()
++        };
++        let revision = StorageRevision {
++            session_seq: 1,
++            history_revision: 1,
++        };
++        let response = SessionStorageResponse::Committed {
++            ack: StorageCommitAck {
++                operation_id: commit.operation_id,
++                revision,
++                record: JournalRecord {
++                    schema_version: JOURNAL_SCHEMA_VERSION,
++                    record_id: commit.operation_id,
++                    session_seq: 1,
++                    timestamp_ms: commit.timestamp_ms,
++                    session_id: commit.lease.session.session_id,
++                    execution_id: None,
++                    thread_id: None,
++                    turn_id: None,
++                    entry: commit.entry,
++                },
++            },
++        };
++        let (reply, fallback_peak, _) =
++            observe(|| commit_reply::compact(&response, expected.clone(), false));
++        assert_eq!(reply.unwrap()["entry_sha256"], expected);
++        assert!(commit_reply::compact(&response, "different".into(), false).is_none());
++        assert!(
++            peak.max(fallback_peak) <= 64 * 1024,
++            "whole JSON temporary backing allocation"
++        );
++    }
++}
+diff --git a/storage/record-store/src/object_io.rs b/storage/record-store/src/object_io.rs
+index 88878a5..9a54d0d 100644
+--- a/storage/record-store/src/object_io.rs
++++ b/storage/record-store/src/object_io.rs
+@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
+ use ring::digest::{SHA256, digest};
+ use std::{
+     fs::{File, OpenOptions},
+-    io::{Read, Write},
++    io::{self, BufWriter, Read, Write},
+     path::Path,
+ };
+ 
+@@ -15,6 +15,74 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
+     digest_hex(digest(&SHA256, bytes))
+ }
+ 
++/// Digest the written bytes only when they meet the requested size. The
++/// in-memory prefix never exceeds that size; large encodings stream through.
++pub fn sha256_written_if_at_least(
++    minimum: usize,
++    encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
++) -> io::Result<Option<String>> {
++    struct Hash(ring::digest::Context);
++    impl Write for Hash {
++        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++            self.0.update(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++
++    struct Sink {
++        minimum: usize,
++        prefix: Vec<u8>,
++        streaming: Option<BufWriter<Hash>>,
++    }
++    impl Write for Sink {
++        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++            if let Some(hash) = &mut self.streaming {
++                return hash.write(bytes);
++            }
++            if bytes.len() < self.minimum - self.prefix.len() {
++                let needed = self.prefix.len() + bytes.len();
++                if needed > self.prefix.capacity() {
++                    let capacity = self
++                        .prefix
++                        .capacity()
++                        .saturating_mul(2)
++                        .max(needed)
++                        .min(self.minimum);
++                    self.prefix.reserve_exact(capacity - self.prefix.len());
++                }
++                self.prefix.extend_from_slice(bytes);
++                return Ok(bytes.len());
++            }
++            let mut hash = ring::digest::Context::new(&SHA256);
++            hash.update(&std::mem::take(&mut self.prefix));
++            // Coalesce small serializer writes; large slices are passed through.
++            self.streaming
++                .insert(BufWriter::with_capacity(4096, Hash(hash)))
++                .write(bytes)
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            match &mut self.streaming {
++                Some(hash) => hash.flush(),
++                None => Ok(()),
++            }
++        }
++    }
++    let mut output = Sink {
++        minimum,
++        prefix: Vec::with_capacity(minimum.min(128)),
++        streaming: None,
++    };
++    encode(&mut output)?;
++    let Some(hash) = output.streaming else {
++        return Ok((minimum == 0).then(|| sha256_hex(&[])));
++    };
++    let Hash(hash) = hash.into_inner().map_err(io::IntoInnerError::into_error)?;
++    Ok(Some(digest_hex(hash.finish())))
++}
++
+ pub fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+     digest_matches(digest(&SHA256, bytes), expected)
+ }
