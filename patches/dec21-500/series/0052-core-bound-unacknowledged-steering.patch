@@ -1,0 +1,329 @@
+diff --git a/crates/proteus-core/src/core/agent_control/mailbox.rs b/crates/proteus-core/src/core/agent_control/mailbox.rs
+index b9a4a60..764e04d 100644
+--- a/crates/proteus-core/src/core/agent_control/mailbox.rs
++++ b/crates/proteus-core/src/core/agent_control/mailbox.rs
+@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify};
+ 
+ use crate::contracts::AgentControlMessage;
+ 
+-const MAX_MAILBOX_MESSAGES: usize = 32;
++pub(super) const MAX_MAILBOX_MESSAGES: usize = 32;
+ const MAX_MAILBOX_BYTES: usize = 64_000;
+ 
+ #[derive(Default)]
+@@ -54,9 +54,17 @@ impl ChildMailbox {
+         Ok(queued)
+     }
+ 
+-    pub(super) fn drain(&self) -> Result<Vec<AgentControlMessage>> {
++    pub(super) fn drain_up_to(&self, limit: usize) -> Result<Vec<AgentControlMessage>> {
+         let mut state = self.lock()?;
+-        Ok(drain_locked(&mut state))
++        if limit >= state.messages.len() {
++            return Ok(drain_locked(&mut state));
++        }
++        let messages: Vec<_> = state.messages.drain(..limit).collect();
++        state.queued_bytes -= messages
++            .iter()
++            .map(|message| message.content.len())
++            .sum::<usize>();
++        Ok(messages)
+     }
+ 
+     pub(super) async fn notified(&self) {
+@@ -162,6 +170,27 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn partial_delivery_releases_only_drained_bytes() {
++        let mailbox = ChildMailbox::default();
++        let contents = ["a", "b", "c", "d"].map(|letter| letter.repeat(MAX_AGENT_MESSAGE_BYTES));
++        for content in &contents {
++            mailbox.enqueue(message(content.clone())).unwrap();
++        }
++        let first = mailbox.drain_up_to(1).unwrap();
++        assert_eq!(first[0].content, contents[0]);
++        let replacement = "z".repeat(MAX_AGENT_MESSAGE_BYTES);
++        mailbox.enqueue(message(replacement.clone())).unwrap();
++        assert!(mailbox.enqueue(message("still full")).is_err());
++        let rest = mailbox.drain_or_close().unwrap();
++        assert_eq!(
++            rest.into_iter()
++                .map(|message| message.content)
++                .collect::<Vec<_>>(),
++            [&contents[1..], &[replacement]].concat(),
++        );
++    }
++
+     #[tokio::test]
+     async fn cancel_waits_for_an_active_delivery_guard() {
+         let mailbox = std::sync::Arc::new(ChildMailbox::default());
+diff --git a/crates/proteus-core/src/core/agent_control/process/messaging.rs b/crates/proteus-core/src/core/agent_control/process/messaging.rs
+index 75934c4..d5e3032 100644
+--- a/crates/proteus-core/src/core/agent_control/process/messaging.rs
++++ b/crates/proteus-core/src/core/agent_control/process/messaging.rs
+@@ -5,7 +5,7 @@ use std::collections::HashSet;
+ use anyhow::{Context, Result, bail};
+ use serde_json::Value;
+ 
+-use super::child::ChildProcess;
++use super::{super::mailbox::MAX_MAILBOX_MESSAGES, child::ChildProcess};
+ use crate::{
+     contracts::AgentControlMessage,
+     domain::{AgentOutput, new_call_id},
+@@ -26,6 +26,10 @@ impl PeerMessageDelivery {
+         self.pending_receipts.is_empty()
+     }
+ 
++    pub(super) fn available_steering_slots(&self) -> usize {
++        MAX_MAILBOX_MESSAGES.saturating_sub(self.pending_receipts.len())
++    }
++
+     pub(super) async fn queue(
+         &mut self,
+         child: &mut ChildProcess,
+diff --git a/crates/proteus-core/src/core/agent_control/process/steering_backpressure_tests.rs b/crates/proteus-core/src/core/agent_control/process/steering_backpressure_tests.rs
+new file mode 100644
+index 0000000..50db0a5
+--- /dev/null
++++ b/crates/proteus-core/src/core/agent_control/process/steering_backpressure_tests.rs
+@@ -0,0 +1,129 @@
++use super::*;
++use crate::{
++    contracts::{AgentAddress, AgentControlMessage, CancellationToken},
++    core::{HeadlessApprovalTransport, HeadlessUserInputTransport, InMemoryEventStore},
++    domain::{new_session_id, new_thread_id, new_turn_id},
++};
++use std::{os::unix::fs::PermissionsExt, path::Path};
++use tokio::time::{sleep, timeout};
++
++// The two batches are each the same size as a single allowed mailbox. The
++// peer reads stdin continuously, but confirms requests only after the gate.
++#[tokio::test]
++async fn slow_peer_acknowledgements_bound_steering_without_losing_fifo_or_turn_result() {
++    const WINDOW: usize = 32;
++    let root = tempfile::tempdir().unwrap();
++    let script = root.path().join("peer");
++    let fixture =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent_peer_steering.py");
++    std::fs::copy(fixture, &script).unwrap();
++    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
++
++    let session = new_session_id();
++    let thread = new_thread_id();
++    let turn = new_turn_id();
++    let mut child = ChildProcess::spawn(
++        &script,
++        "fixture",
++        &["--steering-count".to_owned(), (2 * WINDOW).to_string()],
++        root.path(),
++        session,
++        0,
++    )
++    .unwrap();
++    child
++        .send_text("primary", "ordinary primary".into())
++        .await
++        .unwrap();
++    let mailbox = ChildMailbox::default();
++    let message = |n| {
++        AgentControlMessage::from_root(
++            AgentAddress::child("worker").unwrap(),
++            format!("next instruction {n}"),
++        )
++        .unwrap()
++    };
++    for n in 0..WINDOW {
++        mailbox.enqueue(message(n)).unwrap();
++    }
++    let ctx = PeerTurnContext {
++        parent: AgentTurnAttribution::new(session, thread, turn),
++        scope: ExecutionScope::fresh(CancellationToken::new()),
++        events: Arc::new(EventEmitter::new(Arc::new(InMemoryEventStore::default()))),
++        approval: Arc::new(HeadlessApprovalTransport),
++        user_input: Arc::new(HeadlessUserInputTransport),
++    };
++    let forwarder = ChildEventForwarder {
++        ctx: &ctx,
++        child_thread_id: new_thread_id(),
++        role: "worker".into(),
++        source_attribution: ExecutionAttribution::for_turn(
++            ctx.scope.execution_id,
++            session,
++            thread,
++            turn,
++        ),
++    };
++    let mut tracker = TurnTracker {
++        active_send_id: Some("primary".into()),
++        ..TurnTracker::default()
++    };
++    let log = root.path().join("received");
++    let wait_for_received = async |count: usize| {
++        while std::fs::read_to_string(&log)
++            .map_or(0, |text| text.bytes().filter(|&byte| byte == b'\n').count())
++            < count
++        {
++            sleep(Duration::from_millis(5)).await;
++        }
++    };
++    let sender = async {
++        timeout(Duration::from_secs(4), wait_for_received(WINDOW))
++            .await
++            .unwrap();
++        for n in WINDOW..2 * WINDOW {
++            mailbox.enqueue(message(n)).unwrap();
++        }
++        let before_ack = timeout(Duration::from_millis(450), wait_for_received(WINDOW + 1))
++            .await
++            .is_ok();
++        std::fs::write(root.path().join("acknowledge_one"), []).unwrap();
++        // A single receipt should allow exactly one more send, not require an
++        // entire batch to settle or reopen the whole pipe to queued messages.
++        let after_one_ack = timeout(Duration::from_secs(2), wait_for_received(WINDOW + 1))
++            .await
++            .is_ok();
++        let before_next_ack = timeout(Duration::from_millis(250), wait_for_received(WINDOW + 2))
++            .await
++            .is_ok();
++        // Always release the real pipe peer, including on the baseline.
++        std::fs::write(root.path().join("acknowledge"), []).unwrap();
++        [before_ack, after_one_ack, before_next_ack]
++    };
++    let (end, visibility) = timeout(Duration::from_secs(8), async {
++        tokio::join!(
++            drive_turn(&mut child, &forwarder, &mut tracker, &mailbox),
++            sender
++        )
++    })
++    .await
++    .unwrap();
++    assert!(matches!(end.unwrap(), TurnEnd::Completed(text) if text == "completed"));
++    assert_eq!(tracker.delivered_messages, (2 * WINDOW) as u64);
++    let received: Vec<String> = std::fs::read_to_string(log)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    assert_eq!(
++        received,
++        (0..2 * WINDOW)
++            .map(|n| message(n).model_text())
++            .collect::<Vec<_>>()
++    );
++    assert_eq!(
++        visibility,
++        [false, true, false],
++        "one held receipt frees one send slot"
++    );
++}
+diff --git a/crates/proteus-core/src/core/agent_control/process/turn.rs b/crates/proteus-core/src/core/agent_control/process/turn.rs
+index 2dbdb84..941e65f 100644
+--- a/crates/proteus-core/src/core/agent_control/process/turn.rs
++++ b/crates/proteus-core/src/core/agent_control/process/turn.rs
+@@ -373,19 +373,25 @@ pub(super) async fn drive_turn(
+             continuation = true;
+             reply = SendReply::Waiting;
+         } else {
+-            let messages = mailbox.drain()?;
+-            if !messages.is_empty() {
+-                tracker.message_delivery.queue(child, messages).await?;
++            // Keep later envelopes in FIFO while the peer still owes
++            // steering receipts. Primary Send is tracked separately.
++            let slots = tracker.message_delivery.available_steering_slots();
++            if slots != 0 {
++                let messages = mailbox.drain_up_to(slots)?;
++                if !messages.is_empty() {
++                    tracker.message_delivery.queue(child, messages).await?;
++                }
+             }
+         }
+         drop(delivery_guard);
+ 
++        let can_send = tracker.message_delivery.available_steering_slots() != 0;
+         let output = tokio::select! {
+             output = child.next_output() => output,
+             _ = forwarder.ctx.scope.cancellation.cancelled() => {
+                 return Ok(TurnEnd::Interrupted(AgentLifecycleStatus::Cancelled));
+             }
+-            _ = mailbox.notified() => continue,
++            _ = mailbox.notified(), if can_send => continue,
+         };
+         let Some(output) = output? else {
+             bail!("subagent child process exited unexpectedly");
+@@ -575,6 +581,10 @@ async fn cancel_child_turn(
+     }
+ }
+ 
++#[cfg(all(test, unix))]
++#[path = "steering_backpressure_tests.rs"]
++mod steering_backpressure_tests;
++
+ #[cfg(test)]
+ mod summary_tests {
+     use super::*;
+diff --git a/crates/proteus-core/tests/fixtures/agent_peer_steering.py b/crates/proteus-core/tests/fixtures/agent_peer_steering.py
+new file mode 100644
+index 0000000..3232911
+--- /dev/null
++++ b/crates/proteus-core/tests/fixtures/agent_peer_steering.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""A local stdio peer which delays otherwise normal steering acknowledgements."""
++import json
++import queue
++import sys
++import threading
++from pathlib import Path
++
++root = Path(sys.argv[sys.argv.index("--cwd") + 1])
++total = int(sys.argv[sys.argv.index("--steering-count") + 1])
++primary = json.loads(sys.stdin.readline())
++assert primary["type"] == "send" and primary["text"] == "ordinary primary"
++incoming = queue.Queue()
++
++
++def read_sends():
++    for _ in range(total):
++        line = sys.stdin.readline()
++        if not line:
++            incoming.put(None)
++            return
++        incoming.put(json.loads(line))
++
++
++def reply(request, output):
++    print(json.dumps({
++        "type": "response", "id": request["id"], "ok": True,
++        "output": output, "error": None,
++    }), flush=True)
++
++
++threading.Thread(target=read_sends, daemon=True).start()
++received = 0
++pending = []
++sent_first = False
++with (root / "received").open("w", buffering=1) as log:
++    while True:
++        try:
++            request = incoming.get(timeout=0.005)
++        except queue.Empty:
++            pass
++        else:
++            if request is None:
++                break
++            assert request["type"] == "send"
++            log.write(json.dumps(request["text"]) + "\n")
++            pending.append(request)
++            received += 1
++        if not sent_first and pending and (root / "acknowledge_one").exists():
++            reply(pending.pop(0), {"queued": True, "accepted": True})
++            sent_first = True
++        if (root / "acknowledge").exists():
++            for request in pending:
++                reply(request, {"queued": True, "accepted": True})
++            pending.clear()
++            if received == total:
++                reply(primary, {"text": "completed", "metadata": None})
++                break
