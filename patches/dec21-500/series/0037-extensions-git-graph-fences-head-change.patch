@@ -1,0 +1,148 @@
+diff --git a/packages/git/src/history.rs b/packages/git/src/history.rs
+index 9209026d1c435c84b71a7f8cede7603d4461bc69..9a70c528193a5ab1971faaaf3f4582666f71100d 100644
+--- a/packages/git/src/history.rs
++++ b/packages/git/src/history.rs
+@@ -173,15 +173,25 @@ pub fn panel_contents(entries: &[LogEntry], changes: &Value, now: f64) -> Vec<Va
+ pub(super) struct Pages<const ALL: bool> {
+     pub(super) loaded: Option<Log>,
+     pub(super) pending: bool,
++    cache_generation: u64,
+ }
+ 
+ impl<const ALL: bool> Pages<ALL> {
+-    fn fetch_log(host: &Host, skip: usize) -> Result<Log> {
++    pub(super) fn invalidate(&mut self) {
++        self.loaded = None;
++        // An offset is scoped to the loaded ordering. Don't revive a cached
++        // page zero (or its tail) during the SDK's short reuse window.
++        self.cache_generation = self.cache_generation.wrapping_add(1);
++    }
++
++    fn fetch_log(host: &Host, skip: usize, cache_generation: u64) -> Result<Log> {
+         let (limit, skip) = (PAGE.to_string(), skip.to_string());
+         let scope = if ALL { "true" } else { "false" };
+-        let page = host.deferred_shared_api(
++        let generation = (cache_generation != 0).then(|| cache_generation.to_string());
++        let page = host.deferred_shared_api_for_revision(
+             "/workspace/log",
+             &[("limit", &limit), ("skip", &skip), ("all", scope)],
++            generation.as_deref(),
+         )?;
+         Ok(Log::decode_page(&page, ALL))
+     }
+@@ -189,20 +199,27 @@ impl<const ALL: bool> Pages<ALL> {
+     pub(super) fn load(&mut self, host: &Host) -> Result<&mut Log> {
+         Ok(match &mut self.loaded {
+             Some(log) => log,
+-            slot => slot.insert(Self::fetch_log(host, 0)?),
++            slot => slot.insert(Self::fetch_log(host, 0, self.cache_generation)?),
+         })
+     }
+ 
+     pub(super) fn more(&mut self, host: &Host) -> Result {
++        let generation = self.cache_generation;
+         let log = self.load(host)?;
+         // A second click may arrive after the last page removed the button.
+         // An exhausted graph has no next offset, just like branch history.
+         if !log.more || (!ALL && !log.can_page_branch()) {
+             return Ok(());
+         }
+-        let page = Self::fetch_log(host, log.entries.len())?;
++        let page = Self::fetch_log(host, log.entries.len(), generation)?;
+         if ALL {
+-            log.append_page(page);
++            // Older servers and unborn HEAD may omit this identity. Keep
++            // their existing behavior, but never join two different known heads.
++            if log.known_head_changed(&page) {
++                self.invalidate();
++            } else {
++                log.append_page(page);
++            }
+         } else {
+             Log::append_branch_page(&mut self.loaded, page);
+         }
+diff --git a/packages/git/src/history_data.rs b/packages/git/src/history_data.rs
+index c9082f63f5c28deb1b870a0c0fd2bb0fe7a71c5c..571d1b25d8f67460cf6a731f5c29d549127b888e 100644
+--- a/packages/git/src/history_data.rs
++++ b/packages/git/src/history_data.rs
+@@ -230,6 +230,13 @@ impl Log {
+         self.more && self.head.is_some() && !self.unverified_branch_tail
+     }
+ 
++    pub(super) fn known_head_changed(&self, page: &Self) -> bool {
++        self.head
++            .as_deref()
++            .zip(page.head.as_deref())
++            .is_some_and(|(current, incoming)| !current.eq_ignore_ascii_case(incoming))
++    }
++
+     pub(super) fn append_page(&mut self, page: Self) {
+         self.entries.extend(page.entries);
+         self.more = page.more;
+diff --git a/packages/git/src/main.rs b/packages/git/src/main.rs
+index f7965ba6b1b8a1ae109e20fe98b67c7ceb1b3a1b..8f12328c8db6fbe587d85e2ec40965ab998c8970 100644
+--- a/packages/git/src/main.rs
++++ b/packages/git/src/main.rs
+@@ -690,7 +690,7 @@ impl Git {
+ 
+     fn observe_graph_refs(&mut self, revision: Option<&str>) {
+         if self.graph_revision.as_deref() != revision {
+-            self.graph.loaded = None;
++            self.graph.invalidate();
+             self.graph_revision = revision.map(str::to_owned);
+         }
+         self.graph_deadline = Some(Instant::now() + POLL);
+@@ -747,7 +747,7 @@ impl Git {
+             // Older full replies cannot use the shared token; retain their
+             // existing branch/HEAD invalidation rule.
+             if current_refs.2.as_str().is_none() {
+-                self.graph.loaded = None;
++                self.graph.invalidate();
+             }
+             self.has_detailed_snapshot = true;
+         }
+diff --git a/packages/git/src/tests.rs b/packages/git/src/tests.rs
+index e5c26f933b9599bec43a8fa0e7af1269c1de076c..f1372ee55fdf7b899024b4a81f3a651c7c5e266b 100644
+--- a/packages/git/src/tests.rs
++++ b/packages/git/src/tests.rs
+@@ -268,6 +268,40 @@ fn completing_one_history_page_preserves_the_other_request() {
+     assert_eq!(log_reads(&fake), reads, "both requests have settled");
+ }
+ 
++#[test]
++fn graph_pages_do_not_mix_different_heads() {
++    let mut fake = Fake::new();
++    let page = |head: &str, row: &str, more: bool| json!({"head":head,"has_more":more,"entries":[{"hash":row,"summary":row}]});
++    let update = |fake: &Fake, page: Value| {
++        fake.responses
++            .lock()
++            .unwrap()
++            .insert("/workspace/log".into(), page);
++    };
++    let old_head = "a".repeat(40);
++    let new_head = "b".repeat(40);
++    update(&fake, page(&old_head, "old-top", true));
++    fake.git.graph.load(&fake.host).unwrap();
++    update(&fake, page(&new_head, "new-older", false));
++    fake.act("graph_more", Value::Null);
++    assert!(
++        fake.git.graph.loaded.is_none(),
++        "a next page from another HEAD cannot be joined to the old offset"
++    );
++    assert!(!fake.git.graph.pending && fake.git.error.is_none());
++    update(&fake, page(&new_head, "new-top", true));
++    fake.git.graph.load(&fake.host).unwrap();
++    update(&fake, page(&new_head, "new-older", false));
++    fake.act("graph_more", Value::Null);
++    let log = fake.git.graph.loaded.as_ref().unwrap();
++    assert_eq!(
++        log.entries.iter().map(|row| row.hash()).collect::<Vec<_>>(),
++        ["new-top", "new-older"]
++    );
++    assert!(!log.more);
++    assert_eq!(log_reads(&fake), 4);
++}
++
+ #[test]
+ fn late_graph_more_does_not_probe_beyond_the_final_page() {
+     let mut fake = Fake::new();
