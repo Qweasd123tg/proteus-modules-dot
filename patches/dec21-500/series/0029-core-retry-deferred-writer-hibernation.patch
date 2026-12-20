@@ -1,0 +1,208 @@
+diff --git a/crates/proteus-core/src/core/runtime/residency.rs b/crates/proteus-core/src/core/runtime/residency.rs
+index f38c9ac..49b6bef 100644
+--- a/crates/proteus-core/src/core/runtime/residency.rs
++++ b/crates/proteus-core/src/core/runtime/residency.rs
+@@ -58,12 +58,19 @@ impl super::SessionState {
+         #[cfg(feature = "memory-diagnostics")]
+         crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
+         self.history_resident.store(false, Ordering::SeqCst);
+-        if defer_writer {
+-            self.writer_retirement_pending.store(true, Ordering::SeqCst);
+-        } else {
+-            store.hibernate_writer().await;
+-            self.writer_retirement_pending
+-                .store(false, Ordering::SeqCst);
++        // Core's decoded history and the storage writer's cached state are
++        // released independently. If the storage request fails or this
++        // waiter is canceled, another admitted idle pass may finish it.
++        self.writer_retirement_pending.store(true, Ordering::SeqCst);
++        if !defer_writer {
++            if store.hibernate_writer().await.is_ok() {
++                self.writer_retirement_pending
++                    .store(false, Ordering::SeqCst);
++            } else {
++                eprintln!(
++                    "warning: storage writer hibernation remains pending for the next idle cleanup"
++                );
++            }
+         }
+         #[cfg(feature = "memory-diagnostics")]
+         crate::memory_diagnostics::point("release.after_writer_hibernate", &[]);
+diff --git a/crates/proteus-core/src/core/runtime/tests/admission_latency.rs b/crates/proteus-core/src/core/runtime/tests/admission_latency.rs
+index 20b91ea..282519e 100644
+--- a/crates/proteus-core/src/core/runtime/tests/admission_latency.rs
++++ b/crates/proteus-core/src/core/runtime/tests/admission_latency.rs
+@@ -38,7 +38,7 @@ async fn synthetic_pre_echo_boundaries() {
+         }
+         drop(suffix);
+         let journal_bytes = std::fs::metadata(store.journal_path()).unwrap().len();
+-        store.hibernate_writer().await;
++        store.hibernate_writer().await.unwrap();
+         let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+             .with_config_path(Some(&root.path().join("config.toml")))
+             .with_module_catalog(test_catalog())
+diff --git a/crates/proteus-core/src/core/runtime/tests/resume_cache.rs b/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
+index 6ec408b..026b99e 100644
+--- a/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
++++ b/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
+@@ -284,3 +284,105 @@ async fn cold_history_count_is_available_while_snapshot_is_pending() {
+         assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+     }
+ }
++
++struct FailsOneHibernate {
++    inner: crate::core::StorageService,
++    attempts: std::sync::atomic::AtomicUsize,
++}
++
++#[async_trait]
++impl crate::contracts::SessionStorage for FailsOneHibernate {
++    async fn execute(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        if matches!(
++            request,
++            crate::contracts::SessionStorageRequest::HibernateWriter { .. }
++        ) && self.attempts.fetch_add(1, Ordering::SeqCst) == 0
++        {
++            anyhow::bail!("temporary storage cleanup refusal");
++        }
++        self.inner.execute(request).await
++    }
++
++    fn execute_blocking(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        self.inner.execute_blocking(request)
++    }
++}
++
++#[tokio::test]
++async fn failed_writer_hibernation_is_retried_only_on_the_next_idle_cleanup() {
++    let root = tempfile::tempdir().unwrap();
++    let workspace = tempfile::tempdir().unwrap();
++    let storage = Arc::new(FailsOneHibernate {
++        inner: crate::test_support::storage(std::path::Path::new(".")),
++        attempts: Default::default(),
++    });
++    let store = SessionStore::new(
++        storage.clone(),
++        root.path(),
++        workspace.path(),
++        new_session_id(),
++    )
++    .unwrap();
++    let thread = new_thread_id();
++    store
++        .append_history(
++            thread,
++            None,
++            &[CanonicalMessage::text(MessageRole::User, "seed")],
++        )
++        .await
++        .unwrap();
++    let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
++        .with_config_path(Some(&root.path().join("config.toml")))
++        .with_module_catalog(test_catalog())
++        .resume_from_session_view(store.clone(), 1, 1, thread)
++        .build()
++        .unwrap();
++    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
++    replace_workflow_for_test(&runtime, Arc::new(CaptureHistory(seen.clone()))).await;
++
++    runtime.run("first".into()).await.unwrap();
++    let journal = std::fs::read(store.journal_path()).unwrap();
++    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
++    assert_eq!(
++        storage.attempts.load(Ordering::SeqCst),
++        1,
++        "no immediate retry"
++    );
++    {
++        let _active = runtime.session.run_lock.lock().await;
++        runtime.release_idle_component_workers().await.unwrap();
++        assert_eq!(storage.attempts.load(Ordering::SeqCst), 1);
++    }
++    runtime.release_idle_component_workers().await.unwrap();
++    assert_eq!(
++        storage.attempts.load(Ordering::SeqCst),
++        2,
++        "the already cold runtime must not forget the failed writer cleanup"
++    );
++    runtime.release_idle_component_workers().await.unwrap();
++    assert_eq!(
++        storage.attempts.load(Ordering::SeqCst),
++        2,
++        "the acknowledgement clears pending cleanup"
++    );
++    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
++
++    runtime.run("continue".into()).await.unwrap();
++    let seen = seen.lock().unwrap();
++    assert_eq!(seen.len(), 2);
++    assert_eq!(
++        seen[1]
++            .iter()
++            .map(message_text_for_test)
++            .collect::<Vec<_>>(),
++        vec!["seed", "first", "finished", "continue"]
++    );
++    assert_eq!(runtime.session.session_id, store.session_id());
++}
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer.rs b/crates/proteus-core/src/core/session_store/remote/writer.rs
+index 3dbdd85..dc84f43 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -847,20 +847,38 @@ impl RemoteSessionStore {
+         .await
+     }
+ 
+-    pub(crate) async fn hibernate_writer(&self) {
+-        let _ = self
+-            .transaction(|writer| {
+-                Box::pin(async move {
+-                    if let Some(lease) = writer.lease.clone() {
+-                        writer
+-                            .service
+-                            .execute(Request::HibernateWriter { lease })
+-                            .await?;
++    pub(crate) async fn hibernate_writer(&self) -> Result<()> {
++        self.transaction(|writer| {
++            Box::pin(async move {
++                let Some(lease) = writer.lease.clone() else {
++                    return Ok(());
++                };
++                match writer
++                    .service
++                    .execute(Request::HibernateWriter { lease })
++                    .await
++                {
++                    Ok(Response::Done) => Ok(()),
++                    Ok(_) => bail!("storage returned an unexpected hibernation response"),
++                    // The request is specific to an existing writer lease.
++                    // Nothing at this lease can be released after a definite
++                    // missing-session or invalid-lease refusal.
++                    Err(error)
++                        if matches!(
++                            error.downcast_ref::<SessionStorageFailure>(),
++                            Some(
++                                SessionStorageFailure::MissingSession
++                                    | SessionStorageFailure::InvalidWriterLease
++                            )
++                        ) =>
++                    {
++                        Ok(())
+                     }
+-                    Ok(())
+-                })
++                    Err(error) => Err(error),
++                }
+             })
+-            .await;
++        })
++        .await
+     }
+     pub(crate) async fn put_blob(&self, bytes: Vec<u8>) -> Result<(String, PathBuf)> {
+         use base64::Engine as _;
