@@ -1,0 +1,292 @@
+diff --git a/crates/proteus-core/src/app_server/config_summary.rs b/crates/proteus-core/src/app_server/config_summary.rs
+index 8923e6b..6013b2d 100644
+--- a/crates/proteus-core/src/app_server/config_summary.rs
++++ b/crates/proteus-core/src/app_server/config_summary.rs
+@@ -103,29 +103,15 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
+ 
+ impl super::AppServerHandle {
+     pub async fn config_summary(&self) -> Value {
+-        self.with_discovered_config_summary(CatalogScope::All, |summary| {
+-            serde_json::to_value(summary).expect("config summary JSON")
+-        })
+-        .await
++        let (summary, _) = self.project_config_summary(CatalogScope::All).await;
++        serde_json::to_value(summary).expect("config summary JSON")
+     }
+ 
+     pub(super) async fn config_status_summary(
+         &self,
+         catalog: CatalogScope,
+     ) -> ConfigSummary {
+-        self.with_discovered_config_summary(catalog, std::convert::identity)
+-            .await
+-    }
+-
+-    async fn with_discovered_config_summary<T>(
+-        &self,
+-        catalog: CatalogScope,
+-        prepare: impl FnOnce(ConfigSummary) -> T,
+-    ) -> T {
+-        let (summary, _) = self.project_config_summary(catalog).await;
+-        let output = prepare(summary);
+-        self.rearm_idle_worker_retirement().await;
+-        output
++        self.project_config_summary(catalog).await.0
+     }
+ 
+     /// Selected configuration is local data; remote discovery must not delay it.
+@@ -187,20 +173,31 @@ impl super::AppServerHandle {
+             })
+         };
+         let last_catalog = |provider: &str| snapshot.registry.last_shared_model_catalog(provider);
+-        let (active, inactive_options, catalog_pending) = match catalog {
++        let (active, inactive_options, catalog_pending, rearm_idle) = match catalog {
+             CatalogScope::All => {
+                 let (active, inactive) = tokio::join!(
+                     snapshot.registry.discover_active_model_catalog(),
+                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
+                 );
+-                (active_catalog(active), inactive, false)
++                (
++                    active_catalog(active.map(|(catalog, _)| catalog)),
++                    inactive,
++                    false,
++                    true,
++                )
+             }
+             scope => {
+                 let groups = configured_inactive_model_groups(config, model_ref.as_ref());
+                 let cached_inactive = || cached_inactive_model_options(groups, last_catalog);
+                 if matches!(scope, CatalogScope::Active) {
+                     let active = snapshot.registry.discover_active_model_catalog().await;
+-                    (active_catalog(active), cached_inactive(), false)
++                    let rearm_idle = !matches!(&active, Ok((_, false)));
++                    (
++                        active_catalog(active.map(|(catalog, _)| catalog)),
++                        cached_inactive(),
++                        false,
++                        rearm_idle,
++                    )
+                 } else {
+                     let inactive = cached_inactive();
+                     let display = model_ref.as_ref().and_then(|model| {
+@@ -209,7 +206,7 @@ impl super::AppServerHandle {
+                     // A cached negative uses the same configured rows as a miss,
+                     // but only a miss is pending discovery.
+                     let pending = model_ref.is_some() && display.is_none();
+-                    (Ok(display.flatten()), inactive, pending)
++                    (Ok(display.flatten()), inactive, pending, false)
+                 }
+             }
+         };
+@@ -294,6 +291,11 @@ impl super::AppServerHandle {
+         // The plain-text view describes the same active session snapshot as JSON.
+         summary.display_text =
+             render_config_summary(&summary, config.agent_control.surface.as_str());
++        // A warm active catalog did not use a worker. Resetting the idle
++        // interval on every cache hit can keep unrelated workers resident.
++        if rearm_idle {
++            self.rearm_idle_worker_retirement().await;
++        }
+         (summary, catalog_pending)
+     }
+ }
+diff --git a/crates/proteus-core/src/app_server/http/lifecycle.rs b/crates/proteus-core/src/app_server/http/lifecycle.rs
+index 6882fe3..a3df311 100644
+--- a/crates/proteus-core/src/app_server/http/lifecycle.rs
++++ b/crates/proteus-core/src/app_server/http/lifecycle.rs
+@@ -269,12 +269,6 @@ pub(super) async fn config_summary_with_activity(
+     catalog: crate::app_server::config_summary::CatalogScope,
+ ) -> ConfigSummary {
+     let (mut summary, _) = server.project_config_summary(catalog).await;
+-    if !matches!(
+-        catalog,
+-        crate::app_server::config_summary::CatalogScope::Local
+-    ) {
+-        server.rearm_idle_worker_retirement().await;
+-    }
+     summary.activity = Some(server.current_session_activity().await);
+     summary
+ }
+diff --git a/crates/proteus-core/src/app_server/http/tests/config_loading.rs b/crates/proteus-core/src/app_server/http/tests/config_loading.rs
+index 5a06625..8ab6084 100644
+--- a/crates/proteus-core/src/app_server/http/tests/config_loading.rs
++++ b/crates/proteus-core/src/app_server/http/tests/config_loading.rs
+@@ -32,6 +32,58 @@ fn catalog_fixture(marker: &std::path::Path, release: &std::path::Path) -> Value
+     })
+ }
+ 
++#[tokio::test]
++async fn warm_active_config_does_not_keep_retirable_workers_alive() {
++    let directory = tempfile::tempdir().unwrap();
++    let marker = directory.path().join("catalog-started");
++    let release = directory.path().join("catalog-release");
++    std::fs::write(&release, "ready").unwrap();
++    let mut fixture = catalog_fixture(&marker, &release);
++    fixture["components"]["independent"]["release_when_idle"] = json!(true);
++    let mut config: AppConfig = serde_json::from_value(fixture).unwrap();
++    crate::test_support::storage_config(&mut config);
++    let server = AgentAppServer::launch(
++        config,
++        directory.path().to_owned(),
++        Some(&directory.path().join("config.toml")),
++    )
++    .await
++    .unwrap();
++    let (shutdown, _) = broadcast::channel(1);
++    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
++    let uri = session_uri("/config?catalog=active", &server);
++    let mut idle = server.watch_worker_idle().await;
++    idle.borrow_and_update();
++
++    let cold = read_local_config(&state, &uri).await;
++    assert!(marker.exists(), "the first active lookup really invoked the worker");
++    assert!(idle.has_changed().unwrap(), "real discovery must rearm retirement");
++    let deadline = idle.borrow_and_update().unwrap();
++    std::fs::remove_file(&marker).unwrap();
++    std::fs::remove_file(&release).unwrap();
++
++    for _ in 0..4 {
++        let warm = tokio::time::timeout(
++            Duration::from_secs(2),
++            read_local_config(&state, &uri),
++        )
++        .await
++        .expect("a cached catalog must not wait for the process");
++        assert_eq!(warm, cold, "HTTP config output does not change on cache hit");
++    }
++    assert!(!marker.exists(), "no second catalog invocation started");
++    assert_eq!(
++        server.release_idle_component_workers_since(Some(deadline)).await.unwrap(),
++        1,
++        "cached requests must leave the real discovery deadline eligible for reclamation"
++    );
++    assert!(!idle.has_changed().unwrap(), "cache hits must not move the idle deadline");
++    let warm_after_retirement = read_local_config(&state, &uri).await;
++    assert_eq!(warm_after_retirement, cold);
++    assert!(!marker.exists(), "the cached result does not restart a reaped worker");
++    shutdown_test_servers(&state).await;
++}
++
+ #[tokio::test]
+ async fn resetting_effort_does_not_start_catalog_discovery() {
+     let workspace = tempfile::tempdir().unwrap();
+diff --git a/crates/proteus-core/src/core/registry.rs b/crates/proteus-core/src/core/registry.rs
+index 277ad2f..76d3fb8 100644
+--- a/crates/proteus-core/src/core/registry.rs
++++ b/crates/proteus-core/src/core/registry.rs
+@@ -115,10 +115,11 @@ impl RuntimeRegistry {
+         self.read_catalog(None, CatalogRead::Interactive)
+     }
+ 
+-    pub(crate) fn discover_active_model_catalog(
++    pub(crate) async fn discover_active_model_catalog(
+         &self,
+-    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
+-        self.read_catalog(None, CatalogRead::Discover)
++    ) -> Result<(Option<Arc<ModelCatalog>>, bool)> {
++        self.read_catalog_with_worker_activity(None, CatalogRead::Discover)
++            .await
+     }
+ 
+     pub(crate) fn refresh_inactive_model_catalog(
+@@ -135,25 +136,38 @@ impl RuntimeRegistry {
+         self.read_catalog(Some(provider), CatalogRead::Interactive)
+     }
+ 
+-    // An explicit provider is export-only. Never substitute the bound model
+-    // for a missing export, even if the requested id matches the active one.
+     async fn read_catalog(
+         &self,
+         explicit: Option<&str>,
+         mode: CatalogRead,
+     ) -> Result<Option<Arc<ModelCatalog>>> {
++        self.read_catalog_with_worker_activity(explicit, mode)
++            .await
++            .map(|(catalog, _)| catalog)
++    }
++
++    // An explicit provider is export-only. Never substitute the bound model
++    // for a missing export, even if the requested id matches the active one.
++    async fn read_catalog_with_worker_activity(
++        &self,
++        explicit: Option<&str>,
++        mode: CatalogRead,
++    ) -> Result<(Option<Arc<ModelCatalog>>, bool)> {
+         let provider = explicit.or_else(|| self.model_config.as_ref().map(|m| m.provider.as_str()));
+         if let Some(id) = provider
+             && let Some(export) = self.model_exports.get(id)
+         {
+-            let catalog = export
++            let (catalog, worker_activity) = export
+                 .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
+                 .await?;
+-            return Ok(catalog.map(|catalog| self.preset_efforts.shared(id, catalog)));
++            return Ok((
++                catalog.map(|catalog| self.preset_efforts.shared(id, catalog)),
++                worker_activity,
++            ));
+         }
+         match (explicit, &self.model_adapter) {
+-            (None, Some(model)) => Ok(model.catalog().await?.map(Arc::new)),
+-            _ => Ok(None),
++            (None, Some(model)) => Ok((model.catalog().await?.map(Arc::new), true)),
++            _ => Ok((None, false)),
+         }
+     }
+ 
+diff --git a/crates/proteus-core/src/process_adapters/model/catalog_cache.rs b/crates/proteus-core/src/process_adapters/model/catalog_cache.rs
+index f252851..544669e 100644
+--- a/crates/proteus-core/src/process_adapters/model/catalog_cache.rs
++++ b/crates/proteus-core/src/process_adapters/model/catalog_cache.rs
+@@ -116,26 +116,28 @@ impl ProcessExportConfig {
+         });
+     }
+ 
++    /// The second result says whether this read may have touched the worker.
+     pub(crate) async fn read_model_catalog(
+         &self,
+         workspace: &Path,
+         timeout_ms: u64,
+         mode: CatalogRead,
+-    ) -> Result<SharedCatalog> {
++    ) -> Result<(SharedCatalog, bool)> {
+         let (budget, refresh) = match mode {
+             CatalogRead::Interactive => (MODEL_METADATA_BUDGET, false),
+             CatalogRead::Discover => (MODEL_DISCOVERY_BUDGET, false),
+             CatalogRead::Refresh => (MODEL_METADATA_BUDGET, true),
+         };
+         let Ok(key) = self.execution_key(workspace) else {
+-            return Ok(self
++            let catalog = self
+                 .fetch_model_catalog(workspace, timeout_ms, budget)
+                 .await?
+-                .map(Arc::new));
++                .map(Arc::new);
++            return Ok((catalog, true));
+         };
+         let entry = connection_entry(key);
+         if !refresh && let Some(catalog) = entry.fresh() {
+-            return Ok(catalog);
++            return Ok((catalog, false));
+         }
+         // A short selection lookup must also stay bounded when a background
+         // request already owns this connection's discovery lock.
+@@ -146,7 +148,7 @@ impl ProcessExportConfig {
+                 anyhow::anyhow!("process module {:?}: catalog timed out", self.module_id())
+             })?;
+         if !refresh && let Some(catalog) = entry.fresh() {
+-            return Ok(catalog);
++            return Ok((catalog, false));
+         }
+ 
+         // The cache and disk write share the exact fetched value. Only the
+@@ -161,7 +163,7 @@ impl ProcessExportConfig {
+             let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
+                 .await;
+         }
+-        Ok(catalog)
++        Ok((catalog, true))
+     }
+ 
+     async fn fetch_model_catalog(
