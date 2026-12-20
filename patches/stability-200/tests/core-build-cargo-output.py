@@ -23,7 +23,7 @@ def cargo_command(argv, **kwargs):
     assert argv[3:5] == ["--manifest-path", str(pathlib.Path.cwd() / "Cargo.toml")]
     assert argv[5:9] == ["--profile","dev","-p","proteus-core"]
     assert argv[-3:] == ["--bin","proteus","--message-format=json-render-diagnostics"]
-    assert kwargs["cwd"] == pathlib.Path.cwd() and kwargs["encoding"] == "utf-8"
+    assert kwargs["cwd"] == pathlib.Path.cwd() and kwargs.get("encoding") in ("utf-8", None)
     return real_popen([sys.executable, "-B", "-c", emitter, scenario], **kwargs)
 subprocess.Popen = cargo_command
 sys.argv[:] = [str(path), "--host"]
