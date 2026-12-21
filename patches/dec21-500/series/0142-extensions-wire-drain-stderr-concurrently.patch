@@ -1,0 +1,175 @@
+diff --git a/tests/test_wire_activity.py b/tests/test_wire_activity.py
+index 987a347..afded68 100644
+--- a/tests/test_wire_activity.py
++++ b/tests/test_wire_activity.py
+@@ -2,9 +2,11 @@
+ import importlib.util
+ import json
+ import os
++import queue
+ from pathlib import Path
+ import sys
+ import tempfile
++import threading
+ import unittest
+ import urllib.request
+ from unittest.mock import patch
+@@ -24,7 +26,7 @@ class ActivityWireFixtureTests(unittest.TestCase):
+         self.enterContext(patch.dict(os.environ, {}))
+         os.environ.pop("PROTEUS_TEST_EXTENSION_HELLO", None)
+ 
+-    def package(self, failure=False, *, tail=None):
++    def package(self, failure=False, *, tail=None, loud=False, eof_wait=False):
+         package = self.root / "fixture"
+         package.mkdir(exist_ok=True)
+         program = """
+@@ -42,6 +44,20 @@ for line in sys.stdin:
+         sys.stdout.buffer.write({tail!r})
+         sys.stdout.buffer.flush()
+         break
++""")
++        if loud:
++            program = program.replace("print(json.dumps", """
++sys.stderr.write('synthetic verbose startup\\n' + 'ordinary diagnostic line\\n' * 12_000)
++sys.stderr.flush()
++print(json.dumps""")
++        if eof_wait:
++            program = program.replace("    pass\n", """
++    if json.loads(line).get("type") == "finish_stdout":
++        os.close(sys.stdout.fileno())
++        sys.stderr.write('synthetic after stdout EOF\\n')
++        sys.stderr.flush()
++        sys.stdin.readline()
++        break
+ """)
+         if failure:
+             program += "sys.stderr.write('synthetic failure')\n"
+@@ -106,6 +122,46 @@ for line in sys.stdin:
+             process.close()
+         self.assertFalse(isolated.exists())
+ 
++    def test_verbose_stderr_does_not_block_the_wire_or_hide_failed_smoke(self):
++        process = wire.Process(self.package(loud=True), "", preview=True)
++        try:
++            frame = process.messages.get(timeout=1.5)
++        except queue.Empty:
++            process.process.kill()
++            raise
++        finally:
++            with self.assertRaisesRegex(AssertionError, "synthetic verbose startup") as caught:
++                process.close()
++        self.assertEqual(frame["type"], "fixture")
++        diagnostic = str(caught.exception)
++        self.assertIn("[stderr truncated]", diagnostic)
++        self.assertLess(len(diagnostic.encode()), 70 * 1024)
++        self.assertFalse(process.config_home.exists())
++
++    def test_stdout_eof_does_not_wait_for_a_running_child_to_close_stderr(self):
++        process = wire.Process(self.package(eof_wait=True), "", preview=True)
++        completed = queue.Queue()
++        def wait_for_reply():
++            try:
++                process.wait(lambda frame: frame["type"] == "unreachable")
++            except Exception as error:
++                completed.put(error)
++
++        try:
++            process.wait(lambda frame: frame["type"] == "fixture")
++            process.send({"type": "finish_stdout"})
++            waiter = threading.Thread(target=wait_for_reply, daemon=True)
++            waiter.start()
++            error = completed.get(timeout=1.5)
++            self.assertIsInstance(error, AssertionError)
++            self.assertIn("Extension exited", str(error))
++            self.assertIsNone(process.process.poll())
++        finally:
++            process.send({"type": "quit"})
++            with self.assertRaisesRegex(AssertionError, "synthetic after stdout EOF"):
++                process.close()
++        self.assertFalse(process.config_home.exists())
++
+     def test_close_rejects_malformed_wire_after_the_expected_prefix(self):
+         for tail, cause in [(b"\n", json.JSONDecodeError),
+                             (b"not-json\n", json.JSONDecodeError),
+diff --git a/tests/wire.py b/tests/wire.py
+index a730711..374d5df 100644
+--- a/tests/wire.py
++++ b/tests/wire.py
+@@ -23,6 +23,7 @@ from _wire_frames import read_frames
+ PACKAGES = Path(__file__).resolve().parents[1] / "packages"
+ TEST_WIRE = PACKAGES.parent / "build" / "test-wire"
+ BADGE_PREVIEW_FIXTURES = {"context", "git", "mode", "model", "quota", "tps"}
++MAX_STDERR_BYTES = 64 * 1024
+ 
+ 
+ def walk(node):
+@@ -325,7 +326,12 @@ class Process:
+         self.reported_reader_failure = False
+         def read():
+             self.reader_failure = read_frames(self.process.stdout, self.messages, self.wire)
++        self.stderr_prefix = bytearray()
++        self.stderr_truncated = False
++        self.stderr_failure = None
+         self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
++        self.stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
++        self.stderr_reader.start()
+         self.send({"type":"hello",**contract,"workspace":"" if preview else "/workspace",
+                    "server":{"origin":origin,"token":"" if preview else "fixture"}})
+         if "preferences.visual.v1" in self.features:
+@@ -334,6 +340,25 @@ class Process:
+         if self.manifest.get("session_events") and not preview:
+             self.send({"type":"session_snapshot","session_dir":"/session","state":state(),"entries":[{"role":"user","tool":None,"subagent":None},entry()]})
+ 
++    def _drain_stderr(self):
++        # A verbose startup must not block before returning its first view.
++        # Retain a bounded diagnostic, but keep draining through EOF.
++        try:
++            while block := self.process.stderr.buffer.read1(4096):
++                remaining = MAX_STDERR_BYTES - len(self.stderr_prefix)
++                self.stderr_prefix.extend(block[:remaining])
++                self.stderr_truncated |= len(block) > remaining
++        except OSError as error:
++            self.stderr_failure = str(error)
++
++    def _stderr_output(self):
++        output = self.stderr_prefix.decode(self.process.stderr.encoding, errors="replace")
++        if self.stderr_truncated:
++            output += "\n[stderr truncated]"
++        if self.stderr_failure is not None:
++            output += f"\n[could not read stderr: {self.stderr_failure}]"
++        return output
++
+     def send(self,message):
+         if message.get("type") in ("context","render","session_snapshot","session_update","event","command_result","visual_preferences_result"):
+             message={"context":"fixture",**message}
+@@ -361,7 +386,10 @@ class Process:
+                 raise AssertionError(f"{self.manifest['id']}: timed out waiting for an extension response") from error
+             if isinstance(message, ValueError):
+                 self._fail_reader(message)
+-            if message is None: raise AssertionError("Extension exited: "+self.process.stderr.read())
++            if message is None:
++                # A child may close stdout before it exits. Never wait on its
++                # stderr here; close() retains the final diagnostic.
++                raise AssertionError("Extension exited: " + self._stderr_output())
+             if message.get("type")=="view" and message["root"].get("tone")=="danger":
+                 raise AssertionError(f"{self.manifest['id']}: {message['root']}")
+             if predicate(message): return message
+@@ -409,15 +437,16 @@ class Process:
+     def close(self):
+         try:
+             self.process.stdin.close()
+-            self.process.wait(timeout=10);self.reader.join(timeout=5)
+-            error=self.process.stderr.read()
++            self.process.wait(timeout=10)
+         finally:
+             if self.process.poll() is None:
+                 self.process.kill()
+                 self.process.wait(timeout=5)
+             self.reader.join(timeout=5)
++            self.stderr_reader.join(timeout=5)
+             self.process.stdout.close();self.process.stderr.close()
+             self.temporary.cleanup()
++        error = self._stderr_output()
+         if self.process.returncode or error: raise AssertionError(f"{self.manifest['id']}: {error}")
+         if self.reader_failure is not None and not self.reported_reader_failure:
+             self._fail_reader(self.reader_failure)
