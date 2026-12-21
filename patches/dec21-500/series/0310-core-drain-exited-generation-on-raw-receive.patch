@@ -1,0 +1,171 @@
+diff --git a/crates/proteus-process-host/src/host.rs b/crates/proteus-process-host/src/host.rs
+index 8d01f741e5bb4c42f130c5592da25a373de4bec9..4ecde6d948441993fc03f4b4d990bbc68e2d1928 100644
+--- a/crates/proteus-process-host/src/host.rs
++++ b/crates/proteus-process-host/src/host.rs
+@@ -83,8 +83,18 @@ impl<F: Framing> ProcessHost<F> {
+     }
+ 
+     pub fn ensure_session(&self) -> Result<ProcessSessionGuard<'_, F>> {
++        self.acquire_session(true)
++    }
++
++    fn session_for_raw_receive(&self) -> Result<ProcessSessionGuard<'_, F>> {
++        self.acquire_session(false)
++    }
++
++    fn acquire_session(&self, replace_stopped: bool) -> Result<ProcessSessionGuard<'_, F>> {
+         let mut guard = self.session.lock().expect("process host mutex poisoned");
+-        self.discard_stopped_session(&mut guard);
++        if replace_stopped {
++            self.discard_stopped_session(&mut guard);
++        }
+         if guard.is_none() {
+             let mut session = ProcessSession::spawn_with_receive_limits(
+                 &self.spec,
+@@ -130,18 +140,21 @@ impl<F: Framing> ProcessHost<F> {
+         self.ensure_session()?.send_frame(message)
+     }
+ 
+-    /// Receives a raw frame. Timeout does not terminate or reset the session;
+-    /// callers can downcast the returned `anyhow::Error` to
+-    /// [`crate::ReceiveFrameError`] when they need typed timeout handling.
++    /// Receives from the current generation, even after exit while frames may
++    /// remain. Starts lazily only if no session exists. Timeout and reader stop
++    /// do not replace the current generation; send or ensure explicitly to restart.
++    /// Callers can downcast failures to [`crate::ReceiveFrameError`].
+     pub fn recv_frame(&self, timeout: Duration) -> Result<Value> {
+-        self.ensure_session()?
++        self.session_for_raw_receive()?
+             .recv_frame(timeout)
+             .map_err(Into::into)
+     }
+ 
+-    /// Non-blocking raw receive with no protocol classification.
++    /// Non-blocking raw receive with the same generation rules as [`Self::recv_frame`].
+     pub fn try_recv_frame(&self) -> Result<Option<Value>> {
+-        self.ensure_session()?.try_recv_frame().map_err(Into::into)
++        self.session_for_raw_receive()?
++            .try_recv_frame()
++            .map_err(Into::into)
+     }
+ 
+     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+diff --git a/crates/proteus-process-host/tests/session.rs b/crates/proteus-process-host/tests/session.rs
+index 007549cab8a7b29ca30e8d6193e2aa4dcdf8a367..6175eeb25e44357242dfad856f49cd5ad0882b2c 100644
+--- a/crates/proteus-process-host/tests/session.rs
++++ b/crates/proteus-process-host/tests/session.rs
+@@ -108,6 +108,14 @@ fn run_tests() -> Result<()> {
+             "host_terminate_interrupts_blocked_request",
+             host_terminate_interrupts_blocked_request,
+         ),
++        (
++            "raw_receive_drains_exited_newline_generation",
++            raw_receive_drains_exited_newline_generation,
++        ),
++        (
++            "raw_receive_drains_exited_content_length_generation",
++            raw_receive_drains_exited_content_length_generation,
++        ),
+         (
+             "notifications_buffered_during_request_and_drained",
+             notifications_buffered_during_request_and_drained,
+@@ -705,6 +713,99 @@ fn host_terminate_interrupts_blocked_request() -> Result<()> {
+     Ok(())
+ }
+ 
++#[derive(Clone)]
++struct ObserveQueuedReplies<F> {
++    framing: F,
++    reads: Arc<AtomicUsize>,
++    decoded_third: std::sync::mpsc::Sender<()>,
++}
++
++impl<F: Framing> Framing for ObserveQueuedReplies<F> {
++    fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
++        self.framing.write_frame(writer, message)
++    }
++
++    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
++        let value = self.framing.read_frame(reader)?;
++        if self.reads.fetch_add(1, Ordering::Relaxed) == 2 {
++            // The stdout worker publishes each decoded frame before reading
++            // another. At this point the first two responses are queued.
++            self.decoded_third.send(())?;
++        }
++        Ok(value)
++    }
++}
++
++fn drain_exited_generation<F: Framing>(mode: &str, framing: F) -> Result<()> {
++    let (decoded_tx, decoded_rx) = std::sync::mpsc::channel();
++    let initializations = Arc::new(AtomicUsize::new(0));
++    let observed_starts = Arc::clone(&initializations);
++    let host = ProcessHost::with_initializer(
++        mock_spec(mode)?,
++        ObserveQueuedReplies {
++            framing,
++            reads: Arc::new(AtomicUsize::new(0)),
++            decoded_third: decoded_tx,
++        },
++        move |_| {
++            observed_starts.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        },
++    );
++    let lifecycle = host.ensure_session()?.lifecycle();
++    for order in 1..=3 {
++        host.send_frame(request(&format!("reply-{order}"), "echo", json!(order)))?;
++    }
++    decoded_rx.recv_timeout(Duration::from_secs(1))?;
++    host.ensure_session()?.frame_writer().queue_frame(json!({
++        "jsonrpc": "2.0", "method": "exit", "params": {}
++    }))?;
++    let ended = lifecycle
++        .wait_for_exit(Duration::from_secs(1))?
++        .ok_or_else(|| anyhow!("producer did not exit"))?;
++    assert!(ended.success());
++
++    let blocking_first = mode == "content-length";
++    let first = if blocking_first {
++        host.recv_frame(Duration::from_millis(50)).ok()
++    } else {
++        host.try_recv_frame()?
++    };
++    anyhow::ensure!(
++        first.as_ref().is_some_and(|frame| frame["id"] == "reply-1"),
++        "raw receive replaced the exited generation before reading its queued response"
++    );
++    assert_eq!(first.unwrap()["result"], 1);
++    let second = if blocking_first {
++        host.try_recv_frame()?.expect("second queued response")
++    } else {
++        host.recv_frame(SHORT_TIMEOUT)?
++    };
++    assert_eq!(second["id"], "reply-2");
++    assert_eq!(second["result"], 2);
++    let stop = match host.recv_frame(SHORT_TIMEOUT) {
++        Ok(last) => {
++            assert_eq!(last["id"], "reply-3");
++            host.recv_frame(SHORT_TIMEOUT).unwrap_err()
++        }
++        Err(stop) => stop,
++    };
++    assert!(matches!(stop.downcast_ref(), Some(ReceiveFrameError::ReaderStopped { .. })));
++    assert_eq!(initializations.load(Ordering::Relaxed), 1);
++    assert_eq!(host.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
++    assert_eq!(initializations.load(Ordering::Relaxed), 2);
++    assert!(!host.ensure_session()?.lifecycle().same_generation(&lifecycle));
++    Ok(())
++}
++
++fn raw_receive_drains_exited_newline_generation() -> Result<()> {
++    drain_exited_generation("newline", NewlineJsonFraming::default())
++}
++
++fn raw_receive_drains_exited_content_length_generation() -> Result<()> {
++    drain_exited_generation("content-length", ContentLengthFraming::default())
++}
++
+ fn notifications_buffered_during_request_and_drained() -> Result<()> {
+     let spec = mock_spec("newline")?;
+     let mut session = ProcessSession::spawn(&spec, NewlineJsonFraming::default())?;
