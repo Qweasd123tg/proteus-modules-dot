@@ -1,0 +1,187 @@
+diff --git a/workflow/opencode-runtime/context-projection.mjs b/workflow/opencode-runtime/context-projection.mjs
+index 7bd9f4f34fa13b58a0bb5e2febc6c295b82998f2..26cb9e2f73afe56404b1198c637852fa7ce31f63 100644
+--- a/workflow/opencode-runtime/context-projection.mjs
++++ b/workflow/opencode-runtime/context-projection.mjs
+@@ -1,3 +1,4 @@
++import { setImmediate as yieldIO } from "node:timers/promises";
+ import { LanguageModel } from "@opencode/ai";
+ import { nativeModelRef } from "./native-identity.mjs";
+ import { nativeSystemPrompt } from "./system-prompt.mjs";
+@@ -19,8 +20,11 @@ export function textParts(message) {
+     return fragments.join("\n");
+ }
+ 
++const projectionBatch = 1024;
++
+ /** Canonical -> native durable message shapes. No private database or HTTP. */
+-export async function nativeContext(input, messages, config = {}, contextRow) {
++export async function nativeContext(input, messages, config = {}, contextRow, signal) {
++    signal?.throwIfAborted();
+     const request = input.request;
+     const ref = nativeModelRef(request.model);
+     const { providerID, id: modelID } = ref;
+@@ -36,11 +40,23 @@ export async function nativeContext(input, messages, config = {}, contextRow) {
+         ...((limits.native_compaction ?? ((providerID === "openai" || providerID === "openai-codex") && /^gpt-/.test(modelID))) ? { compaction: { type: "native" } } : {}),
+     };
+     const results = new Map();
+-    messages.forEach(message => {
++    const indexResults = message => {
+         message.parts.forEach(({ payload }) => {
+             if (payload.ToolResult) results.set(payload.ToolResult.result.call_id, payload.ToolResult.result);
+         });
+-    });
++    };
++    // Only the worker's detached JSON history is eligible to yield while
++    // projecting. Its Stop notification is read from stdin on an I/O turn.
++    if (signal && messages.length > projectionBatch) {
++        const length = messages.length;
++        for (let index = 0; index < length; index++) {
++            if (index !== 0 && index % projectionBatch === 0) {
++                await yieldIO();
++                signal.throwIfAborted();
++            }
++            if (index in messages) indexResults(messages[index]);
++        }
++    } else messages.forEach(indexResults);
+     const native = [];
+     function project(message) {
+         const previous = message.metadata?.opencode_compaction;
+@@ -81,11 +97,16 @@ export async function nativeContext(input, messages, config = {}, contextRow) {
+     // Insert while projecting: no second history vector or new tool-result pass.
+     let index = 0;
+     for (const message of messages) {
++        if (signal && index !== 0 && index % projectionBatch === 0) {
++            await yieldIO();
++            signal.throwIfAborted();
++        }
+         if (contextRow?.anchor === index++) project(contextRow.msg);
+         project(message);
+     }
+     const tools = { definitions: (request.tools ?? []).map(tool => nativeToolDefinition(tool, true)) };
+     const system = await nativeSystemPrompt(request.model, tools.definitions.map(tool => tool.name));
++    signal?.throwIfAborted();
+     const context = { session: { id: "proteus-compaction" }, agent: { id: "build", info: { system } },
+         model: resolved, initial: (request.instructions ?? []).map(part => part.text).join("\n\n"),
+         messages: native, tools };
+diff --git a/workflow/opencode-runtime/tests/cancel-sample-projection.test.mjs b/workflow/opencode-runtime/tests/cancel-sample-projection.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e3a79094d86249aeb90c653a21bea3b7a8463d9
+--- /dev/null
++++ b/workflow/opencode-runtime/tests/cancel-sample-projection.test.mjs
+@@ -0,0 +1,103 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { setImmediate as yieldIO } from "node:timers/promises";
++import { estimateContext } from "@opencode/core/session/compaction";
++import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
++import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
++import { nativeContext } from "../context-projection.mjs";
++import { createBrokerWorkflowExport } from "../workflow.mjs";
++
++const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v1",
++    composition: "select_one", module_config: {} };
++const runtime = { model_ref: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
++    max_input_tokens: 1_000_000, instructions: [], reasoning: { effort: "high" } };
++
++function instrument(rows, controller, stopPass) {
++    let indexed = 0, projected = 0;
++    const history = rows.map((row, index) => {
++        if (index === 0) return row; // Sampling context spreads the first user anchor once.
++        let reads = 0;
++        return { ...row, get parts() {
++            if (++reads === 1 && ++indexed === 1 && stopPass === "index")
++                setImmediate(() => controller.abort(new Error("Stop during index")));
++            if (reads === 2 && ++projected === 1 && stopPass === "project")
++                setImmediate(() => controller.abort(new Error("Stop during project")));
++            return row.parts;
++        } };
++    });
++    return { history, visits: () => ({ indexed, projected }) };
++}
++
++async function run(history, signal) {
++    const methods = [];
++    let prepared, sampled;
++    const result = await createBrokerWorkflowExport(binding).invoke("run", {
++        task: { cwd: "/work", text: "Continue the saved conversation" }, runtime, history,
++    }, {
++        signal, async hostCall(method, params) {
++            methods.push(method);
++            if (method === "host.events.emit") return {};
++            if (method === "host.context.build") return { chunks: [
++                { source: "fixture", content: "Project notes.", render_mode: "verbatim" },
++            ] };
++            if (method === "host.tools.select") return { output: { tools: [] } };
++            if (method === "host.context.prepare") {
++                prepared = params.input;
++                return { output: { messages: params.input.messages, changed: false }, target: null };
++            }
++            if (method === "host.model.stream.start") {
++                sampled = { ...params.request };
++                return { stream_id: "fixture" };
++            }
++            if (method === "host.model.stream.next") return { type: "response", response: reply("done") };
++            if (method === "host.history.checkpoint") return { revision: null };
++            throw new Error("Unexpected host call " + method);
++        },
++    });
++    return { result, methods, prepared, sampled };
++}
++
++for (const pass of ["index", "project"]) {
++    test(`Stop interrupts OpenCode's long sampling projection during ${pass}`, async t => {
++        const controller = new AbortController();
++        const rows = Array.from({ length: 50_001 }, (_, i) => message(i % 2 ? "Assistant" : "User", "saved " + i));
++        const { history, visits } = instrument(rows, controller, pass);
++        const { result, methods } = await run(history, controller.signal);
++        await yieldIO();
++        const counts = visits();
++        t.diagnostic(`${pass} index/projection visits: ${counts.indexed}/${counts.projected}`);
++        if (pass === "index") {
++            assert.ok(counts.indexed > 0 && counts.indexed <= 2_048);
++            assert.equal(counts.projected, 0);
++        } else {
++            assert.equal(counts.indexed, history.length - 1);
++            assert.ok(counts.projected > 0 && counts.projected <= 2_048);
++        }
++        assert.equal(result.status, "error");
++        assert.match(result.failure.message, new RegExp("Stop during " + pass));
++        assert.equal(result.failure.history, null);
++        assert.ok(!methods.some(method => ["host.context.prepare", "host.model.stream.start", "host.history.checkpoint"].includes(method)));
++    });
++}
++
++test("yielded estimate keeps the original tool linkage, context row, ordering and canonical history", async () => {
++    const rows = Array.from({ length: 4097 }, (_, i) => message(i % 2 ? "Assistant" : "User", "saved " + i));
++    const call = { id: "read-1", name: "read", args: { path: "note" } };
++    const result = { call_id: call.id, ok: true, output: "read once", error: null, content: [], metadata: null };
++    rows.splice(10, 0, canonical("Assistant", { ToolCall: { call } }, "model"));
++    rows.splice(-1, 0, canonical("Tool", { ToolResult: { result } }, "tool"));
++    const input = structuredClone(rows);
++    const observed = await run(rows, new AbortController().signal);
++    assert.equal(observed.result.status, "success", JSON.stringify(observed.result.failure));
++    assert.equal(observed.result.result.output.text, "done");
++    assert.deepEqual(rows, input);
++    assert.deepEqual(observed.prepared.messages, input);
++    const { sampled } = observed;
++    assert.equal(sampled.messages.length, input.length + 1);
++    assert.equal(sampled.messages[0].parts[0].payload.Context.chunk.content, "Project notes.");
++    assert.deepEqual(sampled.messages.slice(1), input);
++    const native = await nativeContext({ ...observed.prepared, token_estimate: null, request: sampled }, sampled.messages);
++    assert.deepEqual(native.messages.flatMap(row => (row.content ?? []).filter(part => part.type === "tool"))[0].state.content,
++        [{ type: "text", text: "read once" }]);
++    assert.equal(observed.prepared.token_estimate, estimateContext(native));
++});
+diff --git a/workflow/opencode-runtime/workflow.mjs b/workflow/opencode-runtime/workflow.mjs
+index 0640845783ec681ec49514e87b7ec45f422c298b..b911354b88d7fff7d91bc442e822a2bfaea8e5e1 100644
+--- a/workflow/opencode-runtime/workflow.mjs
++++ b/workflow/opencode-runtime/workflow.mjs
+@@ -147,7 +147,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
+             let contextRow;
+             if (jsonBroker && Array.isArray(context.chunks) && context.chunks.every(c => typeof c?.content === "string"))
+                 contextRow = samplingContext(messages, context.chunks, true);
+-            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow));
++            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow, jsonBroker ? signal : undefined));
+             input.token_estimate = lastUsage == null ? estimate : Math.max(estimate, lastUsage);
+             const changed = await prepare(input);
+             // Never put the sampling-only row in prepare/checkpoint history.
