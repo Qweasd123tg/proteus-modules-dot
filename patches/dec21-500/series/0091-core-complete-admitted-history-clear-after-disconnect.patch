@@ -1,0 +1,143 @@
+diff --git a/crates/proteus-core/src/app_server/runs.rs b/crates/proteus-core/src/app_server/runs.rs
+index 820873c..0f24114 100644
+--- a/crates/proteus-core/src/app_server/runs.rs
++++ b/crates/proteus-core/src/app_server/runs.rs
+@@ -198,8 +198,30 @@ impl AppServerHandle {
+     }
+ 
+     pub async fn clear_history(&self) -> Result<()> {
+-        let _admission = self.message_admission.lock().await;
+-        let runs = self.runs.lock().await;
++        let server = self.clone();
++        let (mut reply, result) = oneshot::channel();
++        // The admitted clear must finish its live projection even if the
++        // caller disappears after the durable mutation has started.
++        tokio::spawn(async move {
++            let admission = async {
++                let admission = server.message_admission.lock().await;
++                let runs = server.runs.lock().await;
++                (admission, runs)
++            };
++            let (_admission, runs) = tokio::select! {
++                biased;
++                _ = reply.closed() => return,
++                admission = admission => admission,
++            };
++            let outcome = server.clear_idle_history(&runs).await;
++            let _ = reply.send(outcome);
++        });
++        result
++            .await
++            .map_err(|_| anyhow!("clear history task dropped before settlement"))?
++    }
++
++    async fn clear_idle_history(&self, runs: &RunRegistry) -> Result<()> {
+         if runs.closed {
+             return Err(anyhow!("session is shutting down"));
+         }
+diff --git a/crates/proteus-core/src/app_server/runs/tests/preparation.rs b/crates/proteus-core/src/app_server/runs/tests/preparation.rs
+index 9184462..78db975 100644
+--- a/crates/proteus-core/src/app_server/runs/tests/preparation.rs
++++ b/crates/proteus-core/src/app_server/runs/tests/preparation.rs
+@@ -58,6 +58,7 @@ enum PauseAt {
+     Snapshot,
+     CacheWrite,
+     Conversation,
++    Clear,
+ }
+ 
+ async fn paused_startup(
+@@ -103,6 +104,20 @@ async fn pause_display(
+         }
+ 
+         async fn execute(&self, request: Request) -> Result<Response> {
++            if let (PauseAt::Clear, Request::Commit { commit }) = (&self.step, &request)
++                && let crate::core::JournalEntry::HistoryMutated(mutation) = &commit.entry
++                && mutation.mutation == crate::core::HistoryMutationKind::Replace
++                && mutation.messages.is_empty()
++            {
++                let gate = self.gate.lock().unwrap().take();
++                if let Some((entered, resume)) = gate {
++                    let _ = entered.send(());
++                    tokio::task::spawn_blocking(move || {
++                        resume.recv_timeout(Duration::from_secs(10))
++                    })
++                    .await??;
++                }
++            }
+             self.inner.execute(request).await
+         }
+ 
+@@ -162,6 +177,72 @@ async fn pause_display(
+     (server, paused, resume)
+ }
+ 
++#[cfg(unix)]
++#[tokio::test]
++async fn admitted_clear_publishes_empty_snapshot_after_requester_disconnects() {
++    let root = tempfile::tempdir().unwrap();
++    let cwd = tempfile::tempdir().unwrap();
++    let messages = [CanonicalMessage::text(MessageRole::User, "saved history")];
++    let (server, paused, resume) =
++        pause_display(root.path(), cwd.path(), PauseAt::Clear, &messages).await;
++    bounded(server.wait_for_display_refresh()).await.unwrap();
++    let before = server.events.session_snapshot().unwrap();
++    assert_eq!(before.transcript.last().unwrap().text, "saved history");
++    let store = server.runtime.session_store().unwrap().clone();
++    let mut events = server.subscribe_session();
++    let request = tokio::spawn({
++        let server = server.clone();
++        async move {
++            server
++                .dispatch_command(crate::app_server::StdioRequest::ClearHistory {
++                    id: Some("clear-request".into()),
++                })
++                .await
++        }
++    });
++    bounded(paused).await.unwrap();
++    request.abort();
++    assert!(bounded(request).await.unwrap_err().is_cancelled());
++    let admission_still_owned = server.message_admission.try_lock().is_err();
++    assert_eq!(store.load_messages().unwrap(), messages);
++    resume.send(()).unwrap();
++
++    // The transport has no response waiter now. The session's ordinary
++    // subscriber must still receive the durable clear before later admission.
++    let empty = tokio::time::timeout(Duration::from_secs(2), async {
++        loop {
++            if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap()
++                && snapshot.seq > before.seq
++                && snapshot.transcript.is_empty()
++            {
++                break snapshot;
++            }
++        }
++    })
++    .await;
++    assert!(
++        store.load_messages().unwrap().is_empty(),
++        "clear did commit"
++    );
++    let empty = empty.expect("an admitted clear must settle the live snapshot without its caller");
++    assert!(admission_still_owned);
++    assert_eq!(server.events.session_snapshot().unwrap().seq, empty.seq);
++
++    let output = bounded(start(&server, "next", "new turn").await).await;
++    output.unwrap().unwrap();
++    let next = server.events.session_snapshot().unwrap();
++    assert!(next.transcript.iter().any(|row| row.text == "new turn"));
++    assert!(
++        next.transcript
++            .iter()
++            .all(|row| row.text != "saved history")
++    );
++    let replacement = store.load_messages().unwrap();
++    assert_eq!(replacement.len(), 2);
++    assert_ne!(replacement[0], messages[0]);
++    server.shutdown().await;
++}
++
+ #[cfg(unix)]
+ #[tokio::test]
+ async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
