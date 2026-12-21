@@ -1,0 +1,246 @@
+diff --git a/crates/proteus-process-host/src/writer.rs b/crates/proteus-process-host/src/writer.rs
+index e78ad90bbc98f927f34180d473c63073c9857afd..dc9cef9f774ce82525b92aa79b21a8767468a617 100644
+--- a/crates/proteus-process-host/src/writer.rs
++++ b/crates/proteus-process-host/src/writer.rs
+@@ -102,12 +102,30 @@ impl Error for SendFrameError {}
+ 
+ #[derive(Clone, Debug, Default)]
+ struct WriterStatus {
+-    failure: Arc<Mutex<Option<SendFrameError>>>,
++    inner: Arc<WriterStatusState>,
++}
++
++#[derive(Debug, Default)]
++struct WriterStatusState {
++    failure: Mutex<Option<SendFrameError>>,
++    finished: AtomicBool,
++}
++
++struct WriterThreadExit<'a> {
++    status: &'a WriterStatus,
++    wake: &'a ProcessWake,
++}
++
++impl Drop for WriterThreadExit<'_> {
++    fn drop(&mut self) {
++        self.status.inner.finished.store(true, Ordering::Release);
++        self.wake.notify();
++    }
+ }
+ 
+ impl WriterStatus {
+     fn fail(&self, reason: impl Into<String>) -> SendFrameError {
+-        let mut failure = self.failure.lock().expect("writer status mutex poisoned");
++        let mut failure = self.inner.failure.lock().expect("writer status mutex poisoned");
+         if failure.is_none() {
+             *failure = Some(SendFrameError::WriterStopped {
+                 reason: reason.into(),
+@@ -119,7 +137,7 @@ impl WriterStatus {
+     }
+ 
+     fn failure(&self) -> SendFrameError {
+-        self.failure
++        self.inner.failure
+             .lock()
+             .expect("writer status mutex poisoned")
+             .clone()
+@@ -129,7 +147,7 @@ impl WriterStatus {
+     }
+ 
+     fn failure_if_any(&self) -> Option<SendFrameError> {
+-        self.failure
++        self.inner.failure
+             .lock()
+             .expect("writer status mutex poisoned")
+             .clone()
+@@ -260,20 +278,20 @@ impl FrameDispatch {
+         let started = Instant::now();
+         loop {
+             let observed = self.wake.revision();
+-            if let Some(result) = self
+-                .completion
+-                .result
+-                .lock()
+-                .expect("frame dispatch mutex poisoned")
+-                .clone()
+-            {
++            if let Some(result) = self.completed_result() {
+                 return Some(result);
+             }
+             if let Some(reason) = self.lifecycle.stopped_reason() {
+-                return Some(Err(self.status.fail(reason)));
+-            }
+-            if let Some(failure) = self.status.failure_if_any() {
+-                return Some(Err(failure));
++                if !self.claimed_before_clean_exit() {
++                    return Some(
++                        self.completed_result()
++                            .unwrap_or_else(|| Err(self.status.fail(reason))),
++                    );
++                }
++            } else if let Some(failure) = self.status.failure_if_any()
++                && !self.claimed_before_clean_exit()
++            {
++                return Some(self.completed_result().unwrap_or(Err(failure)));
+             }
+             let remaining = match timeout {
+                 Some(timeout) => Some(timeout.checked_sub(started.elapsed())?),
+@@ -283,6 +301,24 @@ impl FrameDispatch {
+         }
+     }
+ 
++    fn completed_result(&self) -> Option<std::result::Result<(), SendFrameError>> {
++        self.completion
++            .result
++            .lock()
++            .expect("frame dispatch mutex poisoned")
++            .clone()
++    }
++
++    fn claimed_before_clean_exit(&self) -> bool {
++        // Unix cleanup closes the process group's pipe owners. A clean exit
++        // can still precede publication of the claimed write's real result;
++        // in that case only the writer knows whether that write succeeded.
++        cfg!(unix)
++            && self.is_started()
++            && !self.status.inner.finished.load(Ordering::Acquire)
++            && matches!(self.lifecycle.try_exit(), Ok(Some(exit)) if exit.success())
++    }
++
+     fn begin_write(&self) -> bool {
+         self.state
+             .compare_exchange(
+@@ -627,6 +663,10 @@ where
+         control_budget,
+     };
+     let thread = thread::spawn(move || {
++        let _on_exit = WriterThreadExit {
++            status: &status,
++            wake: &wake,
++        };
+         loop {
+             // Snapshot before every wait predicate, including shutdown. A stop
+             // notification between checking the flag and reading the revision
+diff --git a/crates/proteus-process-host/tests/session.rs b/crates/proteus-process-host/tests/session.rs
+index 4c2c7912575108b38a308bc43075930d46672850..007549cab8a7b29ca30e8d6193e2aa4dcdf8a367 100644
+--- a/crates/proteus-process-host/tests/session.rs
++++ b/crates/proteus-process-host/tests/session.rs
+@@ -152,6 +152,21 @@ fn run_tests() -> Result<()> {
+             "process_spec_allowlists_parent_environment",
+             process_spec_allowlists_parent_environment,
+         ),
++        #[cfg(unix)]
++        (
++            "clean_child_exit_keeps_claimed_write_completion",
++            clean_child_exit_keeps_claimed_write_completion,
++        ),
++        #[cfg(unix)]
++        (
++            "abnormal_child_exit_still_interrupts_claimed_write_wait",
++            abnormal_child_exit_still_interrupts_claimed_write_wait,
++        ),
++        #[cfg(unix)]
++        (
++            "abandoned_writer_completion_does_not_wait_for_dead_writer",
++            abandoned_writer_completion_does_not_wait_for_dead_writer,
++        ),
+         (
+             "process_spec_rejects_invalid_environment",
+             process_spec_rejects_invalid_environment,
+@@ -1217,6 +1232,96 @@ fn idle_transport_termination_joins_with_writer_clone_alive() -> Result<()> {
+     Ok(())
+ }
+ 
++#[cfg(unix)]
++#[derive(Clone)]
++struct GatedWriteCompletion {
++    flushed: std::sync::mpsc::Sender<()>,
++    finish: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
++    panic_after_flush: bool,
++}
++
++#[cfg(unix)]
++impl Framing for GatedWriteCompletion {
++    fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
++        NewlineJsonFraming::default().write_frame(writer, message)?;
++        let finish = self.finish.lock().unwrap().take();
++        if let Some(finish) = finish {
++            self.flushed.send(())?;
++            finish.recv_timeout(Duration::from_secs(2))?;
++        }
++        assert!(!self.panic_after_flush, "ordinary test writer unwinding");
++        Ok(())
++    }
++
++    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
++        NewlineJsonFraming::default().read_frame(reader)
++    }
++}
++
++#[cfg(unix)]
++fn outbound_one_shot(exit: &str, panic_after_flush: bool) -> Result<()> {
++    let spec = ProcessSpec::new("python3").args([
++        "-c",
++        "import json, sys\nframe=json.loads(sys.stdin.buffer.readline())\nsys.exit(int(sys.argv[1]) if frame.get('text') == 'normal write' else 3)",
++        exit,
++    ]);
++    let (flush_tx, flush_rx) = std::sync::mpsc::channel();
++    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
++    let mut transport = ProcessTransport::spawn(
++        &spec,
++        GatedWriteCompletion {
++            flushed: flush_tx,
++            finish: Arc::new(std::sync::Mutex::new(Some(finish_rx))),
++            panic_after_flush,
++        },
++    )?;
++    let writer = transport.frame_writer();
++    let dispatched = writer.queue_frame(json!({"text": "normal write"}))?;
++    flush_rx.recv_timeout(Duration::from_secs(1))?;
++    let child_exit = transport
++        .lifecycle()
++        .wait_for_exit(Duration::from_secs(1))?
++        .ok_or_else(|| anyhow!("one-shot child did not exit"))?;
++    // A later write cannot start after exit. It must not replace the already
++    // flushed dispatch's own outcome.
++    let late_queue = writer.queue_frame(json!({"text": "another write"}));
++    let early_wait = dispatched.wait_timeout(Duration::ZERO);
++    finish_tx.send(())?;
++    assert_eq!(child_exit.code(), Some(exit.parse()?));
++    assert!(matches!(late_queue, Err(SendFrameError::WriterStopped { .. })));
++    if panic_after_flush {
++        assert!(matches!(
++            dispatched.wait_timeout(SHORT_TIMEOUT),
++            Some(Err(SendFrameError::WriterStopped { .. }))
++        ));
++        assert!(transport.terminate().unwrap_err().to_string().contains("writer thread panicked"));
++        return Ok(());
++    }
++    if child_exit.success() {
++        assert_eq!(early_wait, None, "clean exit must not override a claimed write");
++        assert_eq!(dispatched.wait_timeout(SHORT_TIMEOUT), Some(Ok(())));
++    } else {
++        assert!(matches!(early_wait, Some(Err(SendFrameError::WriterStopped { .. }))));
++    }
++    transport.terminate()?;
++    Ok(())
++}
++
++#[cfg(unix)]
++fn clean_child_exit_keeps_claimed_write_completion() -> Result<()> {
++    outbound_one_shot("0", false)
++}
++
++#[cfg(unix)]
++fn abnormal_child_exit_still_interrupts_claimed_write_wait() -> Result<()> {
++    outbound_one_shot("2", false)
++}
++
++#[cfg(unix)]
++fn abandoned_writer_completion_does_not_wait_for_dead_writer() -> Result<()> {
++    outbound_one_shot("0", true)
++}
++
+ fn request_deadline_covers_blocked_stdin() -> Result<()> {
+     let spec = ProcessSpec::new("python3").args(["-c", "import time; time.sleep(30)"]);
+     let mut session = ProcessSession::spawn(&spec, NewlineJsonFraming::default())?;
