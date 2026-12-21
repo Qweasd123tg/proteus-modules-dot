@@ -1,0 +1,182 @@
+diff --git a/packages/cli-rs/crates/tui/src/app.rs b/packages/cli-rs/crates/tui/src/app.rs
+index 437cd9a..07c8c8e 100644
+--- a/packages/cli-rs/crates/tui/src/app.rs
++++ b/packages/cli-rs/crates/tui/src/app.rs
+@@ -13,3 +13,3 @@ use opencode_ui::theme::{Effect, ModeSetting, TerminalColors, ThemeMode, ThemeSt
+ use opencode_ui::toast::Toasts;
+-use opentui::app::ProxyError;
++use opentui::app::{ProxyError, TaskHandle};
+ use opentui::widget::Textarea;
+@@ -98,2 +98,4 @@ pub struct Tui {
+     pub(crate) pending_actions: RefCell<std::collections::HashSet<String>>,
++    /// Only the latest transcript-copy intent may publish to this TUI's clipboard.
++    pub(crate) transcript_copy: RefCell<Option<TaskHandle>>,
+     files: Option<Files>,
+@@ -487,2 +489,5 @@ impl Drop for Tui {
+         self.dialogs.release();
++        if let Some(copy) = self.transcript_copy.take() {
++            copy.abort();
++        }
+     }
+@@ -625,2 +630,3 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
+         pending_actions: RefCell::default(),
++        transcript_copy: RefCell::default(),
+         files,
+diff --git a/packages/cli-rs/crates/tui/src/routes/session/actions.rs b/packages/cli-rs/crates/tui/src/routes/session/actions.rs
+index 3926638..4e4aa59 100644
+--- a/packages/cli-rs/crates/tui/src/routes/session/actions.rs
++++ b/packages/cli-rs/crates/tui/src/routes/session/actions.rs
+@@ -272,4 +272,10 @@ impl Inner {
+         }
++        tui.dialogs.clear();
++        // An explicit repeat asks for a fresh snapshot too. Abort the older read/UI completion, even when
++        // the app changed sessions. Formatting already on a blocking thread may still finish, without publishing.
++        if let Some(old) = tui.transcript_copy.take() {
++            old.abort();
++        }
+         let fetch = transcript(tui, &self.session, None);
+-        tui.app.spawn(
++        let copy = tui.app.spawn(
+             async move {
+@@ -280,2 +286,3 @@ impl Inner {
+             bind!(tui, |tui, _, result: Option<String>| {
++                tui.transcript_copy.take();
+                 let copied = result.is_some_and(|text| tui.app.copy_to_clipboard(&text));
+@@ -290,5 +297,5 @@ impl Inner {
+                 );
+-                tui.dialogs.clear();
+             }),
+         );
++        *tui.transcript_copy.borrow_mut() = Some(copy);
+     }
+diff --git a/packages/cli-rs/crates/tui/tests/all/actions.rs b/packages/cli-rs/crates/tui/tests/all/actions.rs
+index ca88abd..00cce07 100644
+--- a/packages/cli-rs/crates/tui/tests/all/actions.rs
++++ b/packages/cli-rs/crates/tui/tests/all/actions.rs
+@@ -4,3 +4,5 @@ use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
+ 
+-use std::sync::Arc;
++use std::cell::RefCell;
++use std::rc::Rc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -8,5 +10,9 @@ use std::time::Duration;
+ use opencode_api::generated::{SessionID, SessionMessageInfo};
++use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+ use opencode_parity::assert_fixture;
+ use opencode_tui::{Deps, Route};
++use opentui::App;
++use opentui::app::{HeadlessOptions, HeadlessWrite};
+ use serde_json::{Value, json};
++use tokio::sync::oneshot;
+ 
+@@ -568,2 +574,109 @@ fn copies_and_the_parent_report_their_outcome() {
+ 
++struct HeldCopies {
++    base: Fake,
++    requests: Mutex<Vec<(&'static str, Option<oneshot::Sender<()>>)>>,
++}
++
++impl Transport for HeldCopies {
++    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
++        let id = match request.url.path() {
++            "/api/experimental/session/ses_a/export" => "ses_a",
++            "/api/experimental/session/ses_b/export" => "ses_b",
++            _ => return self.base.send(request),
++        };
++        let (release, answer) = oneshot::channel();
++        let mut pending = self.requests.lock().unwrap();
++        pending.push((id, Some(release)));
++        let ordinal = pending.len();
++        Box::pin(async move {
++            answer.await.map_err(|err| err.to_string())?;
++            let export = json!({
++                "data": {
++                    "info": session(id, json!({})),
++                    "messages": [user("msg_01", 1_772_539_200_000, &format!("export-clipboard-{ordinal}"))],
++                },
++            });
++            Ok(support::respond(200, &export))
++        })
++    }
++}
++
++fn copy_latest_snapshot(switch_session: bool) {
++    let server =
++        Arc::new(HeldCopies { base: fake(session("ses_a", json!({})), turns(), vec![]), requests: Mutex::default() });
++    let app = App::headless(HeadlessOptions::default()).unwrap();
++    let tui = opencode_tui::mount(
++        &app,
++        Deps {
++            config: support::config(support::still()),
++            route: support::session_route("ses_a"),
++            ..support::deps(server.clone())
++        },
++    );
++    let copied = Rc::new(RefCell::new(Vec::new()));
++    let writes = copied.clone();
++    app.on_headless_write(move |_, output| {
++        if let HeadlessWrite::Clipboard(text) = output {
++            writes.borrow_mut().push(text.clone());
++        }
++    });
++    let mut stopped = 0;
++    let target = if switch_session { "ses_b" } else { "ses_a" };
++    let weak = Rc::downgrade(&tui);
++    let driver = server.clone();
++    let writes = copied.clone();
++    app.set_interval(Duration::from_millis(2), move |cx| {
++        let tui = weak.upgrade().unwrap();
++        match stopped {
++            0 if tui.data.read(|state| state.session("ses_a").is_some()) => {
++                tui.keymap.dispatch("session.copy", None);
++                stopped = 1;
++            }
++            1 if driver.requests.lock().unwrap().len() == 1 => {
++                if switch_session {
++                    tui.navigate(support::session_route(target));
++                }
++                stopped = 2;
++            }
++            2 if tui.data.read(|state| state.session(target).is_some()) => {
++                tui.keymap.dispatch("session.copy", None);
++                stopped = 3;
++            }
++            3 if driver.requests.lock().unwrap().len() == 2 => {
++                let next = driver.requests.lock().unwrap()[1].1.take().unwrap();
++                next.send(()).unwrap();
++                stopped = 4;
++            }
++            4 if !writes.borrow().is_empty() => {
++                let first = driver.requests.lock().unwrap()[0].1.take().unwrap();
++                if first.send(()).is_err() {
++                    cx.quit();
++                }
++                stopped = 5;
++            }
++            5 if writes.borrow().len() > 1 => cx.quit(),
++            _ => {}
++        }
++    });
++    app.set_timeout(WAIT, |cx| cx.quit());
++    app.run().unwrap();
++
++    let requests = server.requests.lock().unwrap();
++    assert_eq!(requests.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["ses_a", target]);
++    assert!(requests.iter().all(|(_, reply)| reply.is_none()), "the delayed responses were not exercised");
++    let copied = copied.borrow();
++    assert!(copied.first().is_some_and(|text| text.contains("export-clipboard-2")), "latest snapshot did not copy");
++    assert_eq!(copied.len(), 1, "obsolete transcript overwrote the latest clipboard copy");
++}
++
++#[test]
++fn a_repeat_transcript_copy_uses_the_new_snapshot() {
++    copy_latest_snapshot(false);
++}
++
++#[test]
++fn a_copy_from_another_tab_replaces_the_pending_transcript_copy() {
++    copy_latest_snapshot(true);
++}
++
+ /// The export written to the working directory for `session`, removed once read.
