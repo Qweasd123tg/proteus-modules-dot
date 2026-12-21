@@ -1,0 +1,401 @@
+diff --git a/packages/plan/src/cache.rs b/packages/plan/src/cache.rs
+index ed46cb5..633686f 100644
+--- a/packages/plan/src/cache.rs
++++ b/packages/plan/src/cache.rs
+@@ -1,5 +1,5 @@
+ //! Session-local popup roots and one authoritative compact lookup.
+-//! No polling, raw tool retention, transcript copy, or history traversal.
++//! No custom polling, raw tool retention, transcript copy, or history traversal.
+ 
+ use std::borrow::Cow;
+ use std::collections::hash_map::DefaultHasher;
+@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
+ use std::io::Write;
+ use std::sync::{Arc, Weak};
+ 
+-use proteus_extension::{ApiError, Host, Result, Value, ValueExt, ViewReaders};
++use proteus_extension::{ApiError, Host, HttpPending, Result, Value, ValueExt, ViewReaders};
+ 
+ use crate::model::{Snapshot, accepted_plan_update, args_key};
+ 
+@@ -15,7 +15,7 @@ pub(super) const NOT_READY: &str = "История чата ещё не гото
+ type Lookup<'a> = std::result::Result<Option<&'a mut CachedPlan>, &'a str>;
+ 
+ // The SDK already selects the owning Plan instance by session.
+-#[derive(Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Key {
+     snapshot_epoch: u64,
+     entries: u64,
+@@ -114,7 +114,8 @@ struct Attempt {
+     key: Key,
+     entries_epoch: u64,
+     event_epoch: u64,
+-    outcome: std::result::Result<Option<CachedPlan>, Cow<'static, str>>,
++    // A pending read already owns its input key, but not a published result.
++    outcome: Option<std::result::Result<Option<CachedPlan>, Cow<'static, str>>>,
+ }
+ 
+ /// Only mounted views keep the tree alive. Within a revision the current turn
+@@ -152,8 +153,15 @@ pub struct Cache {
+ }
+ 
+ impl Cache {
+-    pub fn release(&mut self, view: &str) {
++    pub fn release(&mut self, host: &Host, view: &str) {
+         if self.views.release(view) {
++            if self
++                .attempt
++                .as_ref()
++                .is_some_and(|attempt| attempt.outcome.is_none())
++            {
++                host.invalidate_http_reads();
++            }
+             self.clear();
+         }
+     }
+@@ -164,24 +172,66 @@ impl Cache {
+ 
+     /// A delayed second click must not discard a plan the first retry recovered.
+     pub fn retry(&mut self) {
+-        self.attempt.take_if(|attempt| attempt.outcome.is_err());
++        self.attempt
++            .take_if(|attempt| matches!(attempt.outcome, Some(Err(_))));
+     }
+ 
+     /// Only visible whole-session surfaces keep the shared attempt resident.
+-    pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Lookup<'_> {
++    pub(super) fn read_mounted(&mut self, host: &Host, view: &str) -> Option<Lookup<'_>> {
+         self.views.acquire(host, view);
+         let event_epoch = host.session_event_epoch();
+         // Plan never mutates Host state/entries. The SDK advances the epoch
+         // before every input that can change this projection. Context switches
+         // for the same session only remount its existing state.
+-        if self.attempt.as_ref().is_some_and(|attempt| {
++        let same_event = self.attempt.as_ref().filter(|attempt| {
+             attempt.event_epoch == event_epoch
+                 && attempt.key.snapshot_epoch == host.mounted_snapshot_epoch()
+-        }) {
+-            return self.cached_result();
++        });
++        if same_event.is_some_and(|attempt| attempt.outcome.is_some()) {
++            return Some(self.cached_result());
+         }
+-        self.lookup(input_key(host, self.attempt.as_ref()), event_epoch, || {
+-            host.latest_tool_state("update_plan")
++        let input = same_event.map_or_else(
++            || input_key(host, self.attempt.as_ref()),
++            |attempt| (attempt.key, attempt.entries_epoch),
++        );
++        let response = if self.reusable(&input.0, event_epoch) {
++            None
++        } else {
++            let same_pending = self
++                .attempt
++                .as_ref()
++                .is_some_and(|attempt| attempt.key == input.0 && attempt.outcome.is_none());
++            if !same_pending {
++                // This package has just this read in the session. A changed
++                // input or retry must not adopt a previous in-flight reply.
++                host.invalidate_http_reads();
++            }
++            self.attempt = Some(Attempt {
++                key: input.0,
++                entries_epoch: input.1,
++                event_epoch,
++                outcome: None,
++            });
++            let response = host.deferred_latest_tool_state("update_plan");
++            if response
++                .as_ref()
++                .is_err_and(|error| error.is::<HttpPending>())
++            {
++                return None;
++            }
++            host.invalidate_http_reads();
++            Some(response)
++        };
++        Some(self.lookup(input, event_epoch, || response.expect("new Plan read")))
++    }
++
++    fn reusable(&self, key: &Key, event_epoch: u64) -> bool {
++        self.attempt.as_ref().is_some_and(|attempt| {
++            &attempt.key == key
++                && attempt
++                    .outcome
++                    .as_ref()
++                    .is_some_and(|outcome| outcome.is_ok() || attempt.event_epoch == event_epoch)
+         })
+     }
+ 
+@@ -191,10 +241,7 @@ impl Cache {
+         event_epoch: u64,
+         load: impl FnOnce() -> Result<Option<Value>>,
+     ) -> Lookup<'_> {
+-        let reuse = self.attempt.as_ref().is_some_and(|attempt| {
+-            attempt.key == key && (attempt.outcome.is_ok() || attempt.event_epoch == event_epoch)
+-        });
+-        if !reuse {
++        if !self.reusable(&key, event_epoch) {
+             // Discard the previous projection before making a new read.
+             self.clear();
+             let outcome = match load() {
+@@ -225,7 +272,7 @@ impl Cache {
+                 key,
+                 entries_epoch,
+                 event_epoch,
+-                outcome,
++                outcome: Some(outcome),
+             });
+         } else if let Some(attempt) = self.attempt.as_mut() {
+             // A successful lookup may cross an irrelevant input. Mark the
+@@ -242,6 +289,8 @@ impl Cache {
+             .expect("lookup stored an attempt")
+             .outcome
+             .as_mut()
++            .expect("lookup stored an outcome")
++            .as_mut()
+             .map(Option::as_mut)
+             .map_err(|message| -> &str { message })
+     }
+diff --git a/packages/plan/src/cache/tests.rs b/packages/plan/src/cache/tests.rs
+index f7fe5c3..64b66c1 100644
+--- a/packages/plan/src/cache/tests.rs
++++ b/packages/plan/src/cache/tests.rs
+@@ -229,7 +229,7 @@ fn authoritative_absence_is_cached_but_not_ready_retries_only_on_an_input_event(
+     let error = cache.lookup(key(&host), 1, pending).unwrap_err();
+     assert_eq!(error, NOT_READY);
+     assert!(matches!(
+-        cache.attempt.as_ref().unwrap().outcome,
++        cache.attempt.as_ref().unwrap().outcome.as_ref().unwrap(),
+         Err(Cow::Borrowed(NOT_READY))
+     ));
+     assert!(cache.lookup(key(&host), 1, pending).is_err());
+diff --git a/packages/plan/src/main.rs b/packages/plan/src/main.rs
+index bf58c3f..a9d4e94 100644
+--- a/packages/plan/src/main.rs
++++ b/packages/plan/src/main.rs
+@@ -73,7 +73,7 @@ impl Extension for Plan {
+         // Only mounted badges and popups consume a plan. Rebinding a view
+         // to a demo or settings page must release its old shared lookup.
+         if !matches!(surface, Surface::Badge | Surface::Popup) {
+-            self.always.release(view);
++            self.always.release(host, view);
+             let root = match surface {
+                 Surface::Preview => presentation::details(presentation::DEMO),
+                 Surface::Page => settings::page(settings::visibility(host.preferences())),
+@@ -89,6 +89,12 @@ impl Extension for Plan {
+         let always = settings::visibility(host.preferences()) == Visibility::Always;
+         if always {
+-            match (surface, self.always.read_mounted(host, view)) {
++            let Some(saved) = self.always.read_mounted(host, view) else {
++                if surface == Surface::Popup && !host.is_shown(view) {
++                    host.show(view, ui::loading("Загрузка плана…"));
++                }
++                return Ok(());
++            };
++            match (surface, saved) {
+                 (Surface::Badge, Ok(plan)) => {
+                     let title = plan.map(|plan| plan.summary());
+                     show_badge(host, view, title.as_deref(), Vec::new());
+@@ -101,7 +107,7 @@ impl Extension for Plan {
+                 (_, Err(message)) => host.show(view, unavailable_details(message)),
+             }
+         } else {
+-            self.always.release(view);
++            self.always.release(host, view);
+             let running = host
+                 .state
+                 .as_ref()
+@@ -120,8 +126,8 @@ impl Extension for Plan {
+         Ok(())
+     }
+ 
+-    fn closed(&mut self, _: &mut Host, view: &str) {
+-        self.always.release(view);
++    fn closed(&mut self, host: &mut Host, view: &str) {
++        self.always.release(host, view);
+     }
+ 
+     fn action(&mut self, host: &mut Host, view: &str, action: &str, value: &Value) -> Result {
+diff --git a/packages/plan/tests/slow_read.rs b/packages/plan/tests/slow_read.rs
+new file mode 100644
+index 0000000..5551070
+--- /dev/null
++++ b/packages/plan/tests/slow_read.rs
+@@ -0,0 +1,90 @@
++//! A held real HTTP read must not block the Plan worker's input loop.
++#[allow(dead_code)] // This fixture needs explicit feature negotiation.
++#[path = "../../../tests/support/gated_extension.rs"]
++mod gated_extension;
++
++use std::time::Duration;
++
++use gated_extension::{Fixture, reply};
++use proteus_extension::json;
++
++const ROUTE: &str = "/history/tool-state?name=update_plan&session_dir=%2Fa";
++
++fn tool(label: &str) -> String {
++    json!({"revision":"fixture","tool":{"call_id":"accepted","name":"update_plan","status":"done",
++        "args":{"plan":[{"step":label,"status":"completed"}]},"effective_args":null}})
++    .to_string()
++}
++
++#[test]
++fn slow_saved_plan_does_not_block_other_surfaces_or_publish_a_superseded_reply() {
++    let mut ext = Fixture::with_features(
++        env!("CARGO_BIN_EXE_plan"),
++        &["session.tool_state.v1", "preferences.visual.v1"],
++    );
++    ext.send(
++        json!({"type":"context","context":"window","session_dir":"/a",
++        "window_visual":{"revision":1,"preferences":{"visibility":"always"}}}),
++    );
++    ext.render("plan", "popup", "/a");
++    let old = ext.request(ROUTE);
++
++    ext.render("settings", "page", "/a");
++    let frame = ext.read(|f| f["view"] == "settings");
++    assert!(frame.to_string().contains("Показывать план"));
++    // The same addressed session is visible from another window whose
++    // workspace metadata is different. It still shares the same history.
++    ext.send(json!({"type":"context","context":"peer","session_dir":"/a","workspace":"/other-window",
++        "window_visual":{"revision":1,"preferences":{"visibility":"always"}}}));
++    ext.send(json!({"type":"render","context":"peer","session_dir":"/a","view":"sibling","surface":"popup"}));
++    ext.read(|f| f["view"] == "sibling" && f["root"]["type"] == "loading");
++    ext.no_request(Duration::from_millis(120));
++
++    let run = |id: u32| {
++        json!({"type":"session_update","context":"window","session_dir":"/a",
++        "update":{"type":"state","state":{"execution":{"active":{"run_id":id,"status":"running"}}}}})
++    };
++    ext.send(run(2));
++    let fresh = ext.request(ROUTE);
++    reply(fresh, "200 OK", &tool("confirmed plan"));
++    let (mut plan, mut sibling) = (false, false);
++    ext.read(|f| {
++        if f.to_string().contains("confirmed plan") {
++            plan |= f["view"] == "plan";
++            sibling |= f["view"] == "sibling";
++        }
++        plan && sibling
++    });
++    reply(old, "200 OK", &tool("obsolete plan"));
++    ext.no_request(Duration::from_millis(120));
++    assert!(
++        ext.frames
++            .try_iter()
++            .all(|f| !f.to_string().contains("obsolete plan"))
++    );
++
++    // Retrying a genuine 409 immediately must not reuse the SDK's cached error.
++    ext.send(run(3));
++    reply(ext.request(ROUTE), "409 Conflict", r#"{"error":"waiting"}"#);
++    ext.read(|f| f["view"] == "plan" && f.to_string().contains("История чата ещё не готова."));
++    ext.send(json!({"type":"action","view":"plan","action":"retry_plan"}));
++    reply(ext.request(ROUTE), "200 OK", &tool("retry recovered"));
++    ext.read(|f| f["view"] == "plan" && f.to_string().contains("retry recovered"));
++
++    ext.send(run(4));
++    let abandoned = ext.request(ROUTE);
++    for view in ["plan", "sibling"] {
++        ext.send(json!({"type":"close","view":view}));
++    }
++    ext.render("reopened", "popup", "/a");
++    let fresh = ext.request(ROUTE);
++    reply(fresh, "200 OK", &tool("reopened plan"));
++    ext.read(|f| f["view"] == "reopened" && f.to_string().contains("reopened plan"));
++    reply(abandoned, "200 OK", &tool("closed plan"));
++    ext.no_request(Duration::from_millis(120));
++    assert!(
++        ext.frames
++            .try_iter()
++            .all(|f| !f.to_string().contains("closed plan"))
++    );
++}
+diff --git a/sdk/src/host/api.rs b/sdk/src/host/api.rs
+index 013202d..8f899df 100644
+--- a/sdk/src/host/api.rs
++++ b/sdk/src/host/api.rs
+@@ -89,6 +89,26 @@ impl Host {
+     /// client's resident window. Only a successful `tool:null` means absence;
+     /// HTTP 409 remains an [`ApiError`] while the server cache is not ready.
+     pub fn latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
++        self.check_tool_state_request(name)?;
++        Self::decode_tool_state(name, self.api("/history/tool-state", &[("name", name)])?)
++    }
++
++    /// The same checked read, without blocking the protocol callback.
++    /// HttpPending wakes the attached views when the scoped reply is ready.
++    pub fn deferred_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
++        const PATH: &str = "/history/tool-state";
++        self.check_tool_state_request(name)?;
++        let query = [("name", name)];
++        let reply = if self.deferred_http {
++            let shared = self.http_reads.borrow_mut().read_session_only(self, PATH, &query)?;
++            std::sync::Arc::unwrap_or_clone(shared)
++        } else {
++            self.api(PATH, &query)?
++        };
++        Self::decode_tool_state(name, reply)
++    }
++
++    fn check_tool_state_request(&self, name: &str) -> Result<()> {
+         if !self.has_feature("session.tool_state.v1") {
+             bail!("клиент не поддерживает session.tool_state.v1");
+         }
+@@ -98,7 +118,10 @@ impl Host {
+         if name.is_empty() {
+             bail!("имя инструмента не задано");
+         }
+-        let mut response = self.api("/history/tool-state", &[("name", name)])?;
++        Ok(())
++    }
++
++    fn decode_tool_state(name: &str, mut response: Value) -> Result<Option<Value>> {
+         if response.opt_str("revision").is_none_or(str::is_empty) {
+             bail!("tool-state: отсутствует revision");
+         }
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index 9d4d71e..f98d46a 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -265,13 +265,36 @@ impl Reads {
+         query: &[(&str, &str)],
+         inspector: bool,
+         revision: Option<&str>,
++    ) -> Result<Arc<Value>> {
++        self.read_in_workspace(host, path, query, inspector, revision, host.workspace.as_deref())
++    }
++
++    /// An explicitly addressed history read belongs to its session, not the
++    /// workspace of the window displaying that same history.
++    pub(super) fn read_session_only(
++        &mut self,
++        host: &Host,
++        path: &str,
++        query: &[(&str, &str)],
++    ) -> Result<Arc<Value>> {
++        self.read_in_workspace(host, path, query, false, None, None)
++    }
++
++    fn read_in_workspace(
++        &mut self,
++        host: &Host,
++        path: &str,
++        query: &[(&str, &str)],
++        inspector: bool,
++        revision: Option<&str>,
++        workspace: Option<&str>,
+     ) -> Result<Arc<Value>> {
+         let now = Instant::now();
+         let key = ReadKey {
+             revision: revision.map(Into::into),
+             inspector,
+             session: host.session.clone(),
+-            workspace: host.workspace.clone(),
++            workspace: workspace.map(str::to_owned),
+             path: path.into(),
+             query: query
+                 .iter()
