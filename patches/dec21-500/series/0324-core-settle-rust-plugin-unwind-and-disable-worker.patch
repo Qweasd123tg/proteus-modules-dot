@@ -1,0 +1,147 @@
+diff --git a/crates/proteus-module-sdk/src/runtime.rs b/crates/proteus-module-sdk/src/runtime.rs
+index a285b37ec75f3dc403d28900e9613fa8d8efd530..4f8239705eca5db528e7b38f860e6ca4bfbee414 100644
+--- a/crates/proteus-module-sdk/src/runtime.rs
++++ b/crates/proteus-module-sdk/src/runtime.rs
+@@ -1,6 +1,7 @@
+ use std::{
+     collections::{BTreeMap, BTreeSet, HashMap},
+     marker::PhantomData,
++    panic::{AssertUnwindSafe, catch_unwind},
+     sync::{
+         Arc, Mutex,
+         atomic::{AtomicBool, Ordering},
+@@ -97,6 +98,7 @@ struct ModuleRuntime {
+     transport: Arc<ModuleTransport>,
+     generation: u64,
+     active: Mutex<HashMap<String, ActiveInvocation>>,
++    plugin_panicked: AtomicBool,
+ }
+ 
+ /// Serve newline-delimited JSON-RPC on stdin/stdout. Logs belong on stderr.
+@@ -415,6 +417,7 @@ fn serve_worker(
+         transport,
+         generation: initialize_wire_id.generation,
+         active: Mutex::new(HashMap::new()),
++        plugin_panicked: AtomicBool::new(false),
+     });
+ 
+     // EOF and every `?` failure must release cooperative work and callbacks,
+@@ -588,7 +591,25 @@ impl ModuleRuntime {
+         } else {
+             None
+         };
+-        let result = self.component.dispatch(export, &method, params, &bridge);
++        let result = if self.plugin_panicked.load(Ordering::Acquire) {
++            Err(anyhow!("component unavailable after a panic"))
++        } else {
++            // An export may share mutable state with other exports. Catch the
++            // unwind only to settle the request; never resume plugin dispatch
++            // in this worker after observing it.
++            match catch_unwind(AssertUnwindSafe(|| {
++                self.component.dispatch(export, &method, params, &bridge)
++            })) {
++                Err(_payload) => {
++                    self.plugin_panicked.store(true, Ordering::Release);
++                    Err(anyhow!("module invocation panicked"))
++                }
++                Ok(_) if self.plugin_panicked.load(Ordering::Acquire) => {
++                    Err(anyhow!("component unavailable after a panic"))
++                }
++                Ok(result) => result,
++            }
++        };
+         let response = if cancellation.load(Ordering::SeqCst) {
+             drop(result);
+             rpc_error(
+@@ -1117,6 +1138,7 @@ mod terminal_history_tests {
+                     false,
+                 )),
+                 generation: 1,
++                plugin_panicked: AtomicBool::new(false),
+                 active: Mutex::new(HashMap::from([(
+                     id.into(),
+                     ActiveInvocation {
+diff --git a/crates/proteus-module-sdk/tests/worker.rs b/crates/proteus-module-sdk/tests/worker.rs
+index 9c7158fa363784cf2a3c02cfa5a1869664323485..3cd6a74461b9aea608e715b93f2e441ff85d7408 100644
+--- a/crates/proteus-module-sdk/tests/worker.rs
++++ b/crates/proteus-module-sdk/tests/worker.rs
+@@ -53,6 +53,7 @@ impl ToolModule for Probe {
+         host: &mut dyn ToolModuleHost,
+     ) -> Result<ToolResult> {
+         let output = match input.call.args["mode"].as_str().unwrap() {
++            "panic" => panic!("fixture-only plugin panic detail"),
+             "error" => bail!("synthetic module failure"),
+             "domain_error" => return Ok(ToolResult::error(input.call.id, "ordinary tool failure")),
+             "callback" => host.conversation_snapshot_json()?,
+@@ -445,6 +446,71 @@ fn callback_has_invocation_identity_and_nested_dispatch_is_reentrant() {
+     );
+ }
+ 
++#[cfg(panic = "unwind")]
++#[test]
++fn plugin_panic_produces_a_terminal_error_and_disables_the_worker() {
++    let mut worker = Worker::with_factory(|binding| Ok(Box::new(ToolExport::new(binding, Probe)?)));
++    let mut sibling = binding();
++    sibling.module_id = "sibling".into();
++    worker.send(json!({
++        "jsonrpc": "2.0", "id": "h:7:0", "method": "initialize",
++        "params": ProcessComponentInitialize::new("sdk-test", [binding(), sibling]),
++    }));
++    assert_eq!(
++        worker.read()["result"]["exports"].as_array().unwrap().len(),
++        2
++    );
++
++    worker.invoke("h:7:1", "callback");
++    let callback = worker.read();
++    assert_eq!(callback["params"]["invocation_id"], "h:7:1");
++
++    worker.invoke("h:7:2", "panic");
++    let failed = worker.read();
++    assert_eq!(failed["id"], "h:7:2");
++    assert_eq!(failed["error"]["code"], -32000);
++    let message = failed["error"]["message"].as_str().unwrap();
++    assert!(message.contains("module invocation panicked"));
++    assert!(!message.contains("fixture-only plugin panic detail"));
++
++    worker.send(json!({
++        "jsonrpc": "2.0", "id": callback["id"], "result": {"messages": []},
++    }));
++    let pending = worker.read();
++    assert_eq!(pending["id"], "h:7:1");
++    assert_eq!(pending["error"]["code"], -32000);
++    assert_eq!(
++        pending["error"]["message"],
++        "component unavailable after a panic"
++    );
++
++    // This mode would visibly call the host if the failed worker ran it.
++    worker.invoke("h:7:3", "callback");
++    let next = worker.read();
++    assert_eq!(next["id"], "h:7:3");
++    assert_eq!(next["error"]["code"], -32000);
++    assert!(
++        next["error"]["message"]
++            .as_str()
++            .unwrap()
++            .contains("unavailable after a panic")
++    );
++
++    worker.send(json!({
++        "jsonrpc": "2.0", "id": "h:7:4", "method": "list", "params": {
++            "export": {"slot": "tool", "module_id": "sibling"},
++            "lineage": ProcessInvocationLineage::root("h:7:4"), "params": null,
++        },
++    }));
++    let sibling = worker.read();
++    assert_eq!(sibling["id"], "h:7:4");
++    assert_eq!(sibling["error"]["code"], -32000);
++    assert_eq!(
++        sibling["error"]["message"],
++        "component unavailable after a panic"
++    );
++}
++
+ #[test]
+ fn targeted_cancel_preserves_other_invocation_and_component() {
+     let mut worker = Worker::new();
