@@ -1,0 +1,220 @@
+diff --git a/crates/proteus-process-host/src/lifecycle.rs b/crates/proteus-process-host/src/lifecycle.rs
+index df3e90b..9f5bf4a 100644
+--- a/crates/proteus-process-host/src/lifecycle.rs
++++ b/crates/proteus-process-host/src/lifecycle.rs
+@@ -234,12 +234,24 @@ impl ProcessLifecycle {
+     }
+ 
+     pub(crate) fn stopped_reason(&self) -> Option<String> {
+-        self.inner.exit.current().map(|terminal| match terminal {
++        self.report_stopped(false)
++    }
++
++    pub(crate) fn stopped_reason_before_stdout_drained(&self) -> Option<String> {
++        self.report_stopped(true)
++    }
++
++    fn report_stopped(&self, stdout_draining: bool) -> Option<String> {
++        match self.inner.exit.current()? {
++            // On Unix the monitor cleans up the process group before reporting
++            // exit, so stdout can finish draining. The last response might
++            // still be in a pipe or in the transport's reader thread.
++            LifecycleTerminal::Exited(exit) if cfg!(unix) && stdout_draining && exit.success() => None,
+             LifecycleTerminal::Exited(exit) => {
+-                format!("child process {} exited {exit}", self.pid())
++                Some(format!("child process {} exited {exit}", self.pid()))
+             }
+-            LifecycleTerminal::Failed(reason) => reason,
+-        })
++            LifecycleTerminal::Failed(reason) => Some(reason),
++        }
+     }
+ }
+ 
+diff --git a/crates/proteus-process-host/src/transport.rs b/crates/proteus-process-host/src/transport.rs
+index 3252e51..0596e5a 100644
+--- a/crates/proteus-process-host/src/transport.rs
++++ b/crates/proteus-process-host/src/transport.rs
+@@ -153,13 +153,8 @@ impl ProcessFrameReader {
+         let started = std::time::Instant::now();
+         loop {
+             let observed = self.wake.revision();
+-            match self.frames.try_recv() {
+-                Ok(frame) => return Ok(frame),
+-                Err(TryRecvError::Disconnected) => return Err(self.receive_failure()),
+-                Err(TryRecvError::Empty) => {}
+-            }
+-            if let Some(error) = self.stopped_error() {
+-                return Err(error);
++            if let Some(frame) = self.try_recv_buffered_frame()? {
++                return Ok(frame);
+             }
+             let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                 return Err(ReceiveFrameError::Timeout { timeout });
+@@ -171,8 +166,8 @@ impl ProcessFrameReader {
+         }
+     }
+ 
+-    /// Returns one queued frame immediately, or `None` while the generation
+-    /// and stdout reader remain live.
++    /// Returns one queued frame immediately, or `None` while stdout can still
++    /// deliver a frame, including after a clean process exit on Unix.
+     pub fn try_recv_frame(&mut self) -> std::result::Result<Option<Value>, ReceiveFrameError> {
+         self.try_recv_buffered_frame()
+             .map(|frame| frame.map(BufferedFrame::into_value))
+@@ -183,12 +178,13 @@ impl ProcessFrameReader {
+     ) -> std::result::Result<Option<BufferedFrame>, ReceiveFrameError> {
+         match self.frames.try_recv() {
+             Ok(frame) => Ok(Some(frame)),
+-            Err(TryRecvError::Empty) => match self.status.failure_if_any() {
+-                Some(error) => Err(error),
+-                None => match self.lifecycle.stopped_reason() {
+-                    Some(reason) => Err(ReceiveFrameError::ReaderStopped { reason }),
+-                    None => Ok(None),
+-                },
++            Err(TryRecvError::Empty) => match self.stopped_error() {
++                None => Ok(None),
++                Some(error) => {
++                    // The reader can publish its last frame, then EOF, between
++                    // our first poll and the terminal status check.
++                    self.frames.try_recv().map(Some).map_err(|_| error)
++                }
+             },
+             Err(TryRecvError::Disconnected) => Err(self.receive_failure()),
+         }
+@@ -197,7 +193,7 @@ impl ProcessFrameReader {
+     fn stopped_error(&self) -> Option<ReceiveFrameError> {
+         self.status.failure_if_any().or_else(|| {
+             self.lifecycle
+-                .stopped_reason()
++                .stopped_reason_before_stdout_drained()
+                 .map(|reason| ReceiveFrameError::ReaderStopped { reason })
+         })
+     }
+@@ -487,6 +483,9 @@ where
+             }
+             wake.notify();
+         }
++        // A transport stop can exit the loop without a framing diagnostic.
++        // Publish queue disconnection before waking waiters in either case.
++        drop(frames);
+         wake.notify();
+     })
+ }
+diff --git a/crates/proteus-process-host/tests/session.rs b/crates/proteus-process-host/tests/session.rs
+index 315b719..096f546 100644
+--- a/crates/proteus-process-host/tests/session.rs
++++ b/crates/proteus-process-host/tests/session.rs
+@@ -116,6 +116,15 @@ fn run_tests() -> Result<()> {
+             "wait_notification_receives_requested_method",
+             wait_notification_receives_requested_method,
+         ),
++        #[cfg(unix)]
++        (
++            "clean_exit_leaves_the_last_stdout_frame_readable",
++            clean_exit_leaves_the_last_stdout_frame_readable,
++        ),
++        (
++            "abnormal_exit_still_stops_a_pending_read",
++            abnormal_exit_still_stops_a_pending_read,
++        ),
+         (
+             "timeout_kills_child_and_returns_error",
+             timeout_kills_child_and_returns_error,
+@@ -732,6 +741,85 @@ fn wait_notification_receives_requested_method() -> Result<()> {
+     Ok(())
+ }
+ 
++#[derive(Clone)]
++struct GatedStdoutFrame {
++    decoded: std::sync::mpsc::Sender<()>,
++    publish: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
++}
++
++impl Framing for GatedStdoutFrame {
++    fn write_frame<W: Write>(&self, writer: &mut W, value: &Value) -> Result<()> {
++        NewlineJsonFraming::default().write_frame(writer, value)
++    }
++
++    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
++        let value = NewlineJsonFraming::default().read_frame(reader)?;
++        let publish = self.publish.lock().unwrap().take();
++        if let Some(publish) = publish {
++            self.decoded.send(())?;
++            publish.recv_timeout(Duration::from_secs(2))?;
++        }
++        Ok(value)
++    }
++}
++
++fn one_shot_final_frame(expect_success: bool) -> Result<()> {
++    let spec = mock_spec("newline")?;
++    let (decoded_tx, decoded_rx) = std::sync::mpsc::channel();
++    let (publish_tx, publish_rx) = std::sync::mpsc::channel();
++    let mut transport = ProcessTransport::spawn(
++        &spec,
++        GatedStdoutFrame {
++            decoded: decoded_tx,
++            publish: Arc::new(std::sync::Mutex::new(Some(publish_rx))),
++        },
++    )?;
++    let output = json!({"success": expect_success, "body": "final response"});
++    transport.send_frame(request("final", "echo_then_exit", output.clone()))?;
++    decoded_rx.recv_timeout(Duration::from_secs(1))?;
++    let exit = transport
++        .lifecycle()
++        .wait_for_exit(Duration::from_secs(1))?
++        .ok_or_else(|| anyhow!("one-shot child did not exit"))?;
++    // The child really exited and the complete frame has been decoded, but the
++    // stdout thread has not handed it to the bounded queue yet.
++    let try_early = transport.try_recv_frame();
++    let read_early = transport.recv_frame(Duration::ZERO);
++    publish_tx.send(())?;
++    assert_eq!(exit.success(), expect_success);
++    if expect_success {
++        assert_eq!(try_early, Ok(None));
++        assert_eq!(
++            read_early,
++            Err(ReceiveFrameError::Timeout { timeout: Duration::ZERO })
++        );
++        let frame = transport.recv_frame(SHORT_TIMEOUT)?;
++        assert_eq!(frame["id"], "final");
++        assert_eq!(frame["result"], output);
++        assert!(matches!(
++            transport.recv_frame(SHORT_TIMEOUT),
++            Err(ReceiveFrameError::ReaderStopped { .. })
++        ));
++    } else {
++        let reason = format!("child process {} exited with code 2", transport.pid());
++        assert_eq!(
++            try_early,
++            Err(ReceiveFrameError::ReaderStopped { reason: reason.clone() })
++        );
++        assert_eq!(read_early, Err(ReceiveFrameError::ReaderStopped { reason }));
++    }
++    Ok(())
++}
++
++#[cfg(unix)]
++fn clean_exit_leaves_the_last_stdout_frame_readable() -> Result<()> {
++    one_shot_final_frame(true)
++}
++
++fn abnormal_exit_still_stops_a_pending_read() -> Result<()> {
++    one_shot_final_frame(false)
++}
++
+ fn timeout_kills_child_and_returns_error() -> Result<()> {
+     let spec = mock_spec("newline")?;
+     let mut session = ProcessSession::spawn(&spec, NewlineJsonFraming::default())?;
+@@ -1053,6 +1141,10 @@ fn handle_request<F: Framing, W: Write>(
+             )?;
+             write_response(framing, writer, id, message["params"].clone())
+         }
++        "echo_then_exit" => {
++            write_response(framing, writer, id, message["params"].clone())?;
++            std::process::exit(if message["params"]["success"] == true { 0 } else { 2 });
++        }
+         "three_notifications_then_echo" => {
+             for order in 1..=3 {
+                 framing.write_frame(
