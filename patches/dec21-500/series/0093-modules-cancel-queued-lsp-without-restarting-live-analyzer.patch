@@ -1,0 +1,252 @@
+diff --git a/tool/rust-lsp/src/lib.rs b/tool/rust-lsp/src/lib.rs
+index d2785b3..90fdbc2 100644
+--- a/tool/rust-lsp/src/lib.rs
++++ b/tool/rust-lsp/src/lib.rs
+@@ -5,7 +5,7 @@ mod diagnostics;
+ mod path;
+ 
+ use std::{
+-    sync::{Mutex, MutexGuard},
++    sync::{Mutex, MutexGuard, TryLockError},
+     time::Duration,
+ };
+ 
+@@ -25,6 +25,7 @@ const TOOL_NAME: &str = "lsp_diagnostics";
+ const TOOL_TIMEOUT_MS: u64 = 60_000;
+ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
+ const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(30);
++const WORKSPACE_WAIT_POLL: Duration = Duration::from_millis(20);
+ 
+ pub struct RustLspDiagnosticsTool {
+     config: RustAnalyzerConfig,
+@@ -72,7 +73,7 @@ impl RustLspDiagnosticsTool {
+         let args: DiagnosticsArgs = serde_json::from_value(call.args.clone())
+             .map_err(|error| anyhow!("invalid lsp_diagnostics arguments: {error}"))?;
+         let document = path::load_rust_document(&context.cwd, &args.path)?;
+-        let mut workspace = lock_workspace(&self.workspace);
++        let mut workspace = lock_workspace(&self.workspace, host)?;
+         let needs_workspace = match workspace.as_ref() {
+             Some(client) => client.root() != document.workspace_root,
+             None => true,
+@@ -189,12 +190,26 @@ fn invocation_is_cancelled(host: &mut ToolModuleHostMut<'_>) -> Result<bool> {
+     }
+ }
+ 
+-fn lock_workspace(
+-    workspace: &Mutex<Option<RustAnalyzerWorkspace>>,
+-) -> MutexGuard<'_, Option<RustAnalyzerWorkspace>> {
+-    workspace
+-        .lock()
+-        .unwrap_or_else(|poisoned| poisoned.into_inner())
++fn lock_workspace<'a>(
++    workspace: &'a Mutex<Option<RustAnalyzerWorkspace>>,
++    host: &mut ToolModuleHostMut<'_>,
++) -> Result<MutexGuard<'a, Option<RustAnalyzerWorkspace>>> {
++    loop {
++        let guard = match workspace.try_lock() {
++            Ok(guard) => Some(guard),
++            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
++            Err(TryLockError::WouldBlock) => None,
++        };
++        // Check while owning the slot too: a canceled peer must not replace
++        // another workspace's healthy analyzer when the lock is released.
++        if invocation_is_cancelled(host)? {
++            bail!("lsp_diagnostics invocation was canceled");
++        }
++        if let Some(guard) = guard {
++            return Ok(guard);
++        }
++        std::thread::sleep(WORKSPACE_WAIT_POLL);
++    }
+ }
+ 
+ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
+diff --git a/tool/rust-lsp/tests/protocol.rs b/tool/rust-lsp/tests/protocol.rs
+index d28ef8b..eed0a33 100644
+--- a/tool/rust-lsp/tests/protocol.rs
++++ b/tool/rust-lsp/tests/protocol.rs
+@@ -42,6 +42,10 @@ fn run_tests() -> Result<()> {
+             "idle_server_exit_reopens_documents_in_new_generation",
+             idle_server_exit_reopens_documents_in_new_generation,
+         ),
++        (
++            "queued_cancel_does_not_replace_a_warm_analyzer",
++            queued_cancel_does_not_replace_a_warm_analyzer,
++        ),
+         (
+             "missing_rust_analyzer_is_a_failed_tool_result",
+             missing_rust_analyzer_is_a_failed_tool_result,
+@@ -107,6 +111,113 @@ fn persistent_did_open_and_did_change_diagnostics() -> Result<()> {
+     Ok(())
+ }
+ 
++fn queued_cancel_does_not_replace_a_warm_analyzer() -> Result<()> {
++    let workspace = tempfile::tempdir()?;
++    let other = tempfile::tempdir()?;
++    let controls = tempfile::tempdir()?;
++    let entered = controls.path().join("entered");
++    let release = controls.path().join("release");
++    fs::write(
++        workspace.path().join("lib.rs"),
++        "fn value() -> u32 { broken }\n",
++    )?;
++    fs::write(other.path().join("lib.rs"), "fn value() -> u32 { 42 }\n")?;
++    let tool = RustLspDiagnosticsTool::with_process(
++        env::current_exe()?.to_string_lossy(),
++        [
++            "__mock_lsp".to_owned(),
++            "--hold-first".to_owned(),
++            entered.display().to_string(),
++            release.display().to_string(),
++        ],
++        TEST_TIMEOUT,
++        TEST_TIMEOUT,
++    );
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    let (ready, done) = std::sync::mpsc::channel();
++    let (cancelled, polls) = (AtomicBool::new(false), AtomicUsize::new(0));
++    let completed_while_analyzer_busy = std::thread::scope(|scope| -> Result<bool> {
++        let active = scope.spawn(|| invoke(&tool, workspace.path(), "lib.rs"));
++        let deadline = Instant::now() + TEST_TIMEOUT;
++        while !entered.exists() {
++            if Instant::now() >= deadline {
++                bail!("fake analyzer did not enter first diagnostics request");
++            }
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        struct WaitingHost<'a> {
++            cancelled: &'a AtomicBool,
++            polls: &'a AtomicUsize,
++        }
++
++        impl ToolModuleHost for WaitingHost<'_> {
++            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
++                self.polls.fetch_add(1, Ordering::Relaxed);
++                Ok(self.cancelled.load(Ordering::Acquire))
++            }
++        }
++
++        let mut host = WaitingHost {
++            cancelled: &cancelled,
++            polls: &polls,
++        };
++        let tool = &tool;
++        let other = &other;
++        let queued = scope.spawn(move || {
++            ready
++                .send(invoke_with_host(tool, other.path(), "lib.rs", &mut host))
++                .unwrap();
++        });
++        // Give the queued peer time to enter the lock wait while it is live.
++        // Stock never asks its host about cancellation while blocked there.
++        let probe_until = Instant::now() + Duration::from_millis(150);
++        while polls.load(Ordering::Relaxed) == 0 && Instant::now() < probe_until {
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        let polls_while_live = polls.load(Ordering::Relaxed);
++        cancelled.store(true, Ordering::Release);
++        println!(" cancellation status polls before release: {polls_while_live}");
++        let before_release = done.recv_timeout(Duration::from_millis(400));
++        let completed_early = before_release.is_ok();
++        fs::write(&release, "release")?;
++        let current = active.join().unwrap()?;
++        queued.join().unwrap();
++        let cancelled = match before_release {
++            Ok(result) => result?,
++            Err(_) => done.recv_timeout(TEST_TIMEOUT)??,
++        };
++        if !current.ok || current.metadata["document_version"] != 1 {
++            bail!("first diagnostics did not complete: {current:?}");
++        }
++        if cancelled.ok
++            || !cancelled
++                .error
++                .as_deref()
++                .is_some_and(|error| error.contains("invocation was canceled"))
++        {
++            bail!("expected ordinary pending diagnostic to be canceled: {cancelled:?}");
++        }
++        Ok(completed_early)
++    })?;
++    fs::write(
++        workspace.path().join("lib.rs"),
++        "fn value() -> u32 { 42 }\n",
++    )?;
++    let resumed = invoke(&tool, workspace.path(), "lib.rs")?;
++    println!(
++        " queued cancellation before release={completed_while_analyzer_busy}; next original workspace version={}",
++        resumed.metadata["document_version"]
++    );
++    if !completed_while_analyzer_busy
++        || !resumed.ok
++        || resumed.metadata["document_version"] != 2
++        || resumed.output != "No Rust diagnostics for lib.rs."
++    {
++        bail!("cancelled request displaced or blocked on the active analyzer: {resumed:?}");
++    }
++    Ok(())
++}
++
+ fn missing_rust_analyzer_is_a_failed_tool_result() -> Result<()> {
+     let workspace = tempfile::tempdir()?;
+     fs::write(workspace.path().join("lib.rs"), "fn main() {}\n")?;
+@@ -186,6 +297,15 @@ impl ToolModuleHost for TestToolHost {
+ }
+ 
+ fn invoke(tool: &RustLspDiagnosticsTool, cwd: &Path, path: &str) -> Result<ToolResult> {
++    invoke_with_host(tool, cwd, path, &mut TestToolHost)
++}
++
++fn invoke_with_host(
++    tool: &RustLspDiagnosticsTool,
++    cwd: &Path,
++    path: &str,
++    host: &mut dyn ToolModuleHost,
++) -> Result<ToolResult> {
+     let call = json!({
+         "id": format!("call-{path}"),
+         "name": "lsp_diagnostics",
+@@ -197,19 +317,17 @@ fn invoke(tool: &RustLspDiagnosticsTool, cwd: &Path, path: &str) -> Result<ToolR
+         attribution: ExecutionAttribution::detached(new_execution_id()),
+         config: json!({}),
+     };
+-    let mut host = TestToolHost;
+-    match tool.invoke_json(
+-        call.to_string(),
+-        serde_json::to_string(&context)?,
+-        &mut host,
+-    ) {
++    match tool.invoke_json(call.to_string(), serde_json::to_string(&context)?, host) {
+         Ok(result) => Ok(serde_json::from_str(result.as_str())?),
+         Err(error) => Err(anyhow!("module error: {}", error.message)),
+     }
+ }
+ 
+ fn run_mock_lsp() -> Result<()> {
+-    if let (Some(trigger), Some(pid_file)) = (env::args().nth(2), env::args().nth(3)) {
++    let hold_first = env::args().nth(2).as_deref() == Some("--hold-first");
++    if let (false, Some(trigger), Some(pid_file)) =
++        (hold_first, env::args().nth(2), env::args().nth(3))
++    {
+         fs::write(pid_file, std::process::id().to_string())?;
+         std::thread::spawn(move || {
+             while !Path::new(&trigger).exists() {
+@@ -256,6 +374,18 @@ fn run_mock_lsp() -> Result<()> {
+                 let version = integer_at(&message, "/params/textDocument/version")?;
+                 let text = string_at(&message, "/params/textDocument/text")?;
+                 opened_uri = Some(uri.clone());
++                if hold_first && text.contains("broken") {
++                    let entered = env::args()
++                        .nth(3)
++                        .ok_or_else(|| anyhow!("missing entry marker"))?;
++                    let release = env::args()
++                        .nth(4)
++                        .ok_or_else(|| anyhow!("missing release marker"))?;
++                    fs::write(entered, "waiting")?;
++                    while !Path::new(&release).exists() {
++                        std::thread::sleep(Duration::from_millis(5));
++                    }
++                }
+                 publish_after_configuration(
+                     &framing,
+                     &mut reader,
