@@ -1,0 +1,168 @@
+diff --git a/tool/rust-lsp/src/client.rs b/tool/rust-lsp/src/client.rs
+index f4800409d59eeaf003db6d42ab5c567cbbb6526d..02fef6e4485695f154b192309c2c8a8a6bfab2ff 100644
+--- a/tool/rust-lsp/src/client.rs
++++ b/tool/rust-lsp/src/client.rs
+@@ -20,2 +20,4 @@ use crate::{
+ const POLL_INTERVAL: Duration = Duration::from_millis(100);
++// These are short-lived reads of on-disk files, not unsaved editor overlays.
++const MAX_OPEN_DOCUMENTS: usize = 16;
+ 
+@@ -36,2 +38,3 @@ pub(crate) struct RustAnalyzerWorkspace {
+     documents: HashMap<String, i64>,
++    document_version: i64,
+     documents_generation: Option<ProcessLifecycle>,
+@@ -99,2 +102,3 @@ impl RustAnalyzerWorkspace {
+             documents: HashMap::new(),
++            document_version: 0,
+             documents_generation: None,
+@@ -129,8 +133,26 @@ impl RustAnalyzerWorkspace {
+                 self.documents.clear();
++                self.document_version = 0;
+                 self.documents_generation = Some(generation);
+             }
+-            let previous_version = self.documents.get(&document.uri).copied();
+-            let document_version = previous_version.unwrap_or(0) + 1;
++            let already_open = self.documents.contains_key(&document.uri);
++            // Do not reuse a previous version when a URI is closed and reopened:
++            // an asynchronous report from the earlier open can still be in flight.
++            self.document_version += 1;
++            let document_version = self.document_version;
+             session.drain_notifications();
+-            if previous_version.is_some() {
++            if !already_open
++                && self.documents.len() == MAX_OPEN_DOCUMENTS
++                && let Some(oldest) = self
++                    .documents
++                    .iter()
++                    .min_by_key(|(_, version)| *version)
++                    .map(|(uri, _)| uri.clone())
++            {
++                session.notify(
++                    "textDocument/didClose",
++                    json!({ "textDocument": { "uri": oldest } }),
++                )?;
++                self.documents.remove(&oldest);
++            }
++            if already_open {
+                 session.notify(
+@@ -177,2 +199,3 @@ impl RustAnalyzerWorkspace {
+                 self.documents.clear();
++                self.document_version = 0;
+                 self.documents_generation = None;
+diff --git a/tool/rust-lsp/tests/protocol.rs b/tool/rust-lsp/tests/protocol.rs
+index eed0a332aaa9fb85115fa5e34af1e15815a226e3..821558acfc14c506ac5338abedd5a77548871dde 100644
+--- a/tool/rust-lsp/tests/protocol.rs
++++ b/tool/rust-lsp/tests/protocol.rs
+@@ -20,6 +20,6 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+ fn main() {
+-    let result = if env::args().nth(1).as_deref() == Some("__mock_lsp") {
+-        run_mock_lsp()
+-    } else {
+-        run_tests()
++    let result = match env::args().nth(1).as_deref() {
++        Some("__mock_lsp") => run_mock_lsp(),
++        Some("__mock_working_set") => run_mock_working_set(),
++        _ => run_tests(),
+     };
+@@ -31,2 +31,97 @@ fn main() {
+ 
++fn bounded_document_working_set() -> Result<()> {
++    let workspace = tempfile::tempdir()?;
++    let log_path = workspace.path().join("lsp-open-documents.log");
++    let tool = RustLspDiagnosticsTool::with_process(
++        env::current_exe()?.to_string_lossy(),
++        ["__mock_working_set"],
++        TEST_TIMEOUT,
++        TEST_TIMEOUT,
++    );
++    // A routine sweep of neighboring Rust files in a single workspace.
++    for number in 0..17 {
++        let name = format!("file_{number}.rs");
++        fs::write(
++            workspace.path().join(&name),
++            format!("fn value() -> u32 {{ {number} }}"),
++        )?;
++        let result = invoke(&tool, workspace.path(), &name)?;
++        anyhow::ensure!(result.ok, "diagnostics for {name} failed: {result:?}");
++        // Poke file 0 once; file 1, not file 0, is now the least recent.
++        if number == 15 {
++            let newest = invoke(&tool, workspace.path(), "file_0.rs")?;
++            anyhow::ensure!(newest.ok, "existing document failed: {newest:?}");
++        }
++    }
++    let reopened = invoke(&tool, workspace.path(), "file_1.rs")?;
++    anyhow::ensure!(reopened.ok, "evicted document did not reopen: {reopened:?}");
++    anyhow::ensure!(
++        reopened.output == "No Rust diagnostics for file_1.rs.",
++        "late diagnostics from an earlier open replaced the current report: {reopened:?}",
++    );
++    let log = fs::read_to_string(log_path)?;
++    let peak = log
++        .lines()
++        .map(|line| line.split_ascii_whitespace().count())
++        .max()
++        .unwrap_or(0);
++    println!(" peak simultaneously open documents: {peak}");
++    anyhow::ensure!(
++        peak == 16,
++        "expected 16 open analyzer documents, got {peak}"
++    );
++    let rows = log.lines().collect::<Vec<_>>();
++    anyhow::ensure!(
++        rows.len() == 19
++            && rows[17]
++                .split_ascii_whitespace()
++                .all(|uri| !uri.ends_with("/file_1.rs"))
++            && rows[18]
++                .split_ascii_whitespace()
++                .any(|uri| uri.ends_with("/file_1.rs")),
++        "expected LRU eviction followed by a new didOpen for file_1.rs",
++    );
++    Ok(())
++}
++
++fn run_mock_working_set() -> Result<()> {
++    use std::collections::BTreeMap;
++    let framing = ContentLengthFraming::default();
++    let mut reader = BufReader::new(io::stdin().lock());
++    let mut writer = io::stdout().lock();
++    let mut documents = BTreeMap::new();
++    let mut closed = BTreeMap::new();
++    let mut trace = fs::File::create("lsp-open-documents.log")?;
++    loop {
++        let frame = framing.read_frame(&mut reader)?;
++        match frame.get("method").and_then(Value::as_str) {
++            Some("initialize") => framing.write_frame(&mut writer, &json!({
++                "jsonrpc": "2.0", "id": frame["id"],
++                "result": {"capabilities": {"textDocumentSync": {"openClose": true, "change": 1}}},
++            }))?,
++            Some("initialized") => {}
++            Some("textDocument/didClose") => {
++                let uri = string_at(&frame, "/params/textDocument/uri")?;
++                let version = documents.remove(&uri).ok_or_else(|| anyhow!("closing unopened document"))?;
++                closed.insert(uri, version);
++            }
++            Some("textDocument/didOpen" | "textDocument/didChange") => {
++                let uri = string_at(&frame, "/params/textDocument/uri")?;
++                let version = integer_at(&frame, "/params/textDocument/version")?;
++                let is_open = frame["method"] == "textDocument/didOpen";
++                let old = documents.insert(uri.clone(), version);
++                anyhow::ensure!(old.is_none() == is_open, "incorrect open/change lifecycle: {frame}");
++                writeln!(trace, "{}", documents.keys().cloned().collect::<Vec<_>>().join(" "))?;
++                let text = string_at(&frame, if is_open { "/params/textDocument/text" } else { "/params/contentChanges/0/text" })?;
++                publish_after_configuration(&framing, &mut reader, &mut writer, &uri, version, &text)?;
++                if is_open && let Some(stale) = closed.remove(&uri) {
++                    // A delayed analyzer notification from the document's previous open.
++                    publish_after_configuration(&framing, &mut reader, &mut writer, &uri, stale, "broken")?;
++                }
++            }
++            method => bail!("unexpected mock working-set notification: {method:?}"),
++        }
++    }
++}
++
+ type NamedTest = (&'static str, fn() -> Result<()>);
+@@ -35,2 +130,3 @@ fn run_tests() -> Result<()> {
+     let tests: &[NamedTest] = &[
++        ("bounded_document_working_set", bounded_document_working_set),
+         (
