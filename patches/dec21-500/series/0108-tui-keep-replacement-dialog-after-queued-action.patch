@@ -1,0 +1,230 @@
+diff --git a/packages/cli-rs/crates/tui/src/dialogs/queued.rs b/packages/cli-rs/crates/tui/src/dialogs/queued.rs
+index 743803a..c945db5 100644
+--- a/packages/cli-rs/crates/tui/src/dialogs/queued.rs
++++ b/packages/cli-rs/crates/tui/src/dialogs/queued.rs
+@@ -16,7 +16,7 @@ pub(crate) fn show(tui: &Tui, view: &Rc<queued::Inner>) {
+             props.title_placeholder = Some("Search queued prompts".to_owned());
+             props.on_select =
+                 Some(Rc::new(bind!(this, |list, option: &SelectOption<String>| list.steer(&option.value))));
+-            let action = |command: &str, title: &str, run: fn(&List, &str)| {
++            let action = |command: &str, title: &str, run: fn(&Rc<List>, &str)| {
+                 SelectAction::new(
+                     command,
+                     title,
+@@ -78,32 +78,45 @@ impl List {
+     }
+ 
+     /// Enter: steers the prompt and closes the dialog once the server took it.
+-    fn steer(&self, inbox: &str) {
++    fn steer(self: &Rc<Self>, inbox: &str) {
+         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
+-        queued::mutate(&tui, &view.session, Action::Steer, inbox, None, |tui, steered| {
++        let owner = Rc::downgrade(self);
++        queued::mutate(&tui, &view.session, Action::Steer, inbox, None, move |tui, steered| {
+             if steered {
+-                tui.dialogs.clear();
++                Self::close_owned(&owner, tui);
+             }
+         });
+     }
+ 
+     /// Cancel the prompt and close the dialog if the queue is empty.
+-    fn delete(&self, inbox: &str) {
++    fn delete(self: &Rc<Self>, inbox: &str) {
+         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
+         let last = tui.data.read(|state| {
+             let mut ids = queued::ids(state, &view.session);
+             ids.next().is_some() && ids.next().is_none()
+         });
++        let owner = Rc::downgrade(self);
+         queued::mutate(&tui, &view.session, Action::Cancel, inbox, None, move |tui, cancelled| {
+             if cancelled && last {
+-                tui.dialogs.clear();
++                Self::close_owned(&owner, tui);
+             }
+         });
+     }
+ 
+-    fn undo(&self, inbox: &str) {
++    fn undo(self: &Rc<Self>, inbox: &str) {
+         if let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) {
+-            view.undo(&tui, inbox);
++            let owner = Rc::downgrade(self);
++            view.undo(&tui, inbox, move |tui| Self::close_owned(&owner, tui));
+         }
+     }
++
++    // A theme rebuild installs a new select for this list; dismissal retires the list itself. Neither an
++    // unrelated dialog nor a newly opened instance of the same picker belongs to this completion.
++    fn close_owned(owner: &Weak<Self>, tui: &Tui) -> bool {
++        let open = owner.upgrade().is_some_and(|list| list.select.borrow().is_some());
++        if open {
++            tui.dialogs.clear();
++        }
++        open
++    }
+ }
+diff --git a/packages/cli-rs/crates/tui/src/routes/session/queued.rs b/packages/cli-rs/crates/tui/src/routes/session/queued.rs
+index c39586f..46e21ab 100644
+--- a/packages/cli-rs/crates/tui/src/routes/session/queued.rs
++++ b/packages/cli-rs/crates/tui/src/routes/session/queued.rs
+@@ -252,8 +252,8 @@ impl Inner {
+     }
+ 
+     /// `queued_prompt.undo`: takes a queued prompt back into the composer, unless the composer is in shell mode
+-    /// with text. The cancel goes first, then the text, then the dialog closes and the composer takes focus.
+-    pub(crate) fn undo(&self, tui: &Tui, inbox: &str) {
++    /// with text. The cancel goes first, then the text. Only the originating dialog may return focus to the composer.
++    pub(crate) fn undo(&self, tui: &Tui, inbox: &str, close_owned: impl FnOnce(&Tui) -> bool + 'static) {
+         let Some(prompt) = self.prompt.upgrade() else { return };
+         let Some(restored) = tui.data.read(|state| {
+             users(state, &self.session).find(|user| user.id.as_str() == inbox).map(|user| {
+@@ -272,14 +272,16 @@ impl Inner {
+             tui.toasts.show(ToastOptions::new(Variant::Error, "Leave shell mode before undoing a queued prompt"));
+             return;
+         }
+-        let session = self.session.clone();
++        let (session, prompt) = (self.session.clone(), Rc::downgrade(&prompt));
+         mutate(tui, &self.session, Action::Cancel, inbox, Some("undo"), move |tui, undone| {
+             if !undone {
+                 return;
+             }
+             super::actions::append_prompt(tui, &session, restored, false);
+-            tui.dialogs.clear();
+-            if *tui.route() == (crate::routes::Route::Session { id: session }) {
++            if close_owned(tui)
++                && *tui.route() == (crate::routes::Route::Session { id: session })
++                && let Some(prompt) = prompt.upgrade()
++            {
+                 tui.app.focus(&prompt.textarea);
+             }
+         });
+diff --git a/packages/cli-rs/crates/tui/tests/all/queue.rs b/packages/cli-rs/crates/tui/tests/all/queue.rs
+index 0c20305..a225d55 100644
+--- a/packages/cli-rs/crates/tui/tests/all/queue.rs
++++ b/packages/cli-rs/crates/tui/tests/all/queue.rs
+@@ -5,9 +5,11 @@ use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
++use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+ use opencode_tui::Deps;
+ use opencode_tui::features::links::testing;
+ use serde_json::{Value, json};
++use tokio::sync::Semaphore;
+ 
+ const LOCATION: &str = "/project";
+ 
+@@ -42,6 +44,25 @@ fn fake(messages: Vec<Value>, inbox: Vec<Value>, fail: bool) -> Fake {
+     })
+ }
+ 
++/// Delays acknowledgments independently of the dialog, like a busy Core bridge.
++struct HeldInbox {
++    fake: Fake,
++    replies: Semaphore,
++}
++
++impl Transport for HeldInbox {
++    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
++        let held = matches!(request.method, "PATCH" | "DELETE") && request.url.path().contains("/inbox/");
++        let response = self.fake.send(request);
++        Box::pin(async move {
++            if held {
++                self.replies.acquire().await.unwrap().forget();
++            }
++            response.await
++        })
++    }
++}
++
+ fn session(id: &str) -> Value {
+     json!({
+         "id": id, "title": "Fix the parser", "projectID": "project", "cost": 0, "agent": "build",
+@@ -91,7 +112,11 @@ impl Kit {
+         let queued = inbox.iter().filter(|item| item["delivery"] == "queue").count();
+         let fake = fake(turns(), inbox, fail);
+         let seen = fake.log();
+-        let deps = Deps { config: support::config(support::still()), ..support::deps(Arc::new(fake)) };
++        Self::mount(Arc::new(fake), seen, queued)
++    }
++
++    fn mount(transport: Arc<dyn Transport>, seen: Log, queued: usize) -> Self {
++        let deps = Deps { config: support::config(support::still()), ..support::deps(transport) };
+         let kit = Self { harness: support::mount(100, 30, deps), seen };
+         kit.wait_for("Fixed it.");
+         kit.wait_for("Model M");
+@@ -190,6 +215,73 @@ fn undo_takes_a_queued_prompt_back_into_the_composer() {
+     assert_eq!(kit.prompt_text(), "draft\n\nFirst queued\nquestion");
+ }
+ 
++fn open_queue(kit: &Kit) {
++    kit.app.press("ctrl+x");
++    kit.app.press("q");
++    kit.wait_for("Search queued prompts");
++}
++
++fn held_queue() -> (Kit, Arc<HeldInbox>) {
++    let fake = fake(turns(), vec![pending("msg_05", "Only queued prompt", "queue")], false);
++    let seen = fake.log();
++    let server = Arc::new(HeldInbox { fake, replies: Semaphore::new(0) });
++    (Kit::mount(server.clone(), seen, 1), server)
++}
++
++fn action_does_not_close_reopened_queue(key: &str, method: &str) {
++    let (kit, server) = held_queue();
++    open_queue(&kit);
++    kit.app.press(key);
++    assert!(kit.wait_writes(1)[0].starts_with(method));
++    kit.app.press("escape");
++    kit.wait_gone("Search queued prompts");
++    open_queue(&kit);
++
++    server.replies.add_permits(1);
++    // The reopened dialog receives a second request only once the first response has released the item's
++    // single-flight lock. Hold that second response so only the first one could have dismissed this dialog.
++    let completed = kit.app.wait_until(WAIT, || {
++        if kit.writes().len() > 1 || !kit.tui.dialogs.is_open() {
++            return true;
++        }
++        kit.app.press(key);
++        false
++    });
++    assert!(completed, "the first request never completed");
++    assert!(kit.tui.dialogs.is_open(), "{method} from an obsolete queue picker dismissed its replacement");
++    let writes = kit.writes();
++    assert_eq!(writes.len(), 2);
++    assert_eq!(writes[0], writes[1]);
++}
++
++#[test]
++fn a_late_steer_does_not_close_a_new_queue_picker() {
++    action_does_not_close_reopened_queue("enter", "PATCH");
++}
++
++#[test]
++fn a_late_delete_does_not_close_a_new_queue_picker() {
++    action_does_not_close_reopened_queue("ctrl+d", "DELETE");
++}
++
++#[test]
++fn a_late_undo_restores_the_draft_without_closing_a_new_dialog() {
++    let (kit, server) = held_queue();
++    kit.app.type_text("draft");
++    open_queue(&kit);
++    kit.app.press("ctrl+u");
++    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
++    kit.app.press("escape");
++    kit.wait_gone("Search queued prompts");
++    kit.app.press("ctrl+p");
++    kit.wait_for("Search commands");
++
++    server.replies.add_permits(1);
++    assert!(kit.app.wait_until(WAIT, || kit.prompt_text() == "draft\n\nOnly queued prompt"));
++    assert!(kit.app.text().contains("Search commands"), "undo dismissed a different dialog");
++    assert_eq!(kit.writes().len(), 1);
++}
++
+ #[test]
+ fn undo_waits_for_a_restored_shell_draft_to_return_to_normal_mode() {
+     let kit = Kit::new(queued());
