@@ -1,0 +1,166 @@
+diff --git a/hook/codex-context-preparation/src/lib.rs b/hook/codex-context-preparation/src/lib.rs
+index e4d7fb7222249a158ac17aa0fd55b383da8a5d2a..6a06c36f6caeaa901f3a29bc23dcd4aec3cdc383 100644
+--- a/hook/codex-context-preparation/src/lib.rs
++++ b/hook/codex-context-preparation/src/lib.rs
+@@ -20,7 +20,10 @@ use proteus_contracts::{
+     contracts::{
+         ContextPreparationInput, ContextPreparationOutput, HookEvent, HookInput, HookResponse,
+     },
+-    model_standard::input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
++    model_standard::{
++        CanonicalModelRequest,
++        input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
++    },
+     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
+ };
+ 
+@@ -97,7 +100,24 @@ impl HookModule for CodexPreparationHook {
+ }
+ 
+ fn preparation_controls(input: &ContextPreparationInput) -> ContextPreparationInput {
+-    let mut controls = ContextPreparationInput::new(Vec::new(), input.request.clone())
++    // The candidate has its own authoritative messages. Some workflows also
++    // provide the same history inside the model template, which is never used
++    // by the summary or native compaction request builder.
++    let request = input.request.as_ref().map(|template| {
++        CanonicalModelRequest::new(template.model.clone(), Vec::new())
++            .with_operation(template.operation)
++            .with_instructions(template.instructions.clone())
++            .with_tools(template.tools.clone())
++            .with_tool_choice(template.tool_choice.clone())
++            .with_response_format(template.response_format.clone())
++            .with_sampling(template.sampling.clone())
++            .with_reasoning(template.reasoning.clone())
++            .with_limits(template.limits.clone())
++            .with_cache(template.cache.clone())
++            .with_client_metadata(template.client_metadata.clone())
++            .with_metadata(template.metadata.clone())
++    });
++    let mut controls = ContextPreparationInput::new(Vec::new(), request)
+         .with_token_estimate(input.token_estimate)
+         .with_window_tokens(input.window_tokens);
+     controls.reason = input.reason.clone();
+diff --git a/hook/codex-context-preparation/src/tests/remote.rs b/hook/codex-context-preparation/src/tests/remote.rs
+index 175fe30f391df3188d5cf8e80635f2726915f3b4..f115c0d27194645fc814d85640074d04b251f193 100644
+--- a/hook/codex-context-preparation/src/tests/remote.rs
++++ b/hook/codex-context-preparation/src/tests/remote.rs
+@@ -81,6 +81,89 @@ fn remote_keeps_request_controls_and_tools_without_the_local_summary_prompt() {
+     validate_context_preparation_output(&original, &output).unwrap();
+ }
+ 
++// The counter is confined to the invoking test thread. Parts share their
++// payloads; count allocations for the redundant array of owned row records.
++mod template_row_copies {
++    use std::{
++        alloc::{GlobalAlloc, Layout, System},
++        cell::Cell,
++    };
++
++    pub(super) const ROWS: usize = 8192;
++    pub(super) const ROW_ARRAY_BYTES: usize = ROWS * std::mem::size_of::<super::CanonicalMessage>();
++    thread_local! { static COPIES: Cell<Option<usize>> = const { Cell::new(None) }; }
++
++    struct TestAllocator;
++    #[global_allocator]
++    static ALLOCATOR: TestAllocator = TestAllocator;
++
++    unsafe impl GlobalAlloc for TestAllocator {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            if layout.size() == ROW_ARRAY_BYTES {
++                let _ = COPIES.try_with(|copies| {
++                    if let Some(n) = copies.get() {
++                        copies.set(Some(n + 1));
++                    }
++                });
++            }
++            unsafe { System.alloc(layout) }
++        }
++
++        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++            unsafe { System.dealloc(ptr, layout) };
++        }
++    }
++
++    pub(super) fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize) {
++        COPIES.with(|copies| copies.set(Some(0)));
++        let value = operation();
++        let count = COPIES.with(|copies| copies.replace(None).unwrap());
++        (value, count)
++    }
++}
++
++#[test]
++fn typed_preparation_does_not_copy_duplicate_template_history_below_threshold() {
++    let messages = (0..template_row_copies::ROWS)
++        .map(|number| CanonicalMessage::text(MessageRole::User, format!("Source note {number}")))
++        .collect::<Vec<_>>();
++    let mut material = input(messages.clone(), 65_536).preparation();
++    material.request.as_mut().unwrap().messages = messages.clone();
++    let hook = HookInput {
++        event: HookEvent::BeforeContext {
++            input: material,
++            output: ContextPreparationOutput::unchanged(messages),
++            target: None,
++            model_capabilities: None,
++        },
++        attribution: ExecutionAttribution::detached(proteus_contracts::domain::new_execution_id()),
++        cwd: "/repo".into(),
++        conversation: None,
++    };
++    let module = crate::CodexPreparationHook(
++        crate::config::CompactorConfig::parse(&json!({"trigger_tokens":500_000})).unwrap(),
++    );
++    let mut host = TestHost::unavailable();
++    let (response, copies) = template_row_copies::measure(|| module.invoke(&hook, &mut host));
++    let HookResponse::ContextPreparationDiagnostics { diagnostics } = response.unwrap() else {
++        panic!("below threshold should return diagnostics only");
++    };
++    assert_eq!(
++        diagnostics.skipped_reason.as_deref(),
++        Some("below_trigger_threshold")
++    );
++    assert_eq!(diagnostics.token_estimate, Some(65_536));
++    assert!(host.requests.lock().unwrap().is_empty());
++    println!(
++        "duplicated request-history row allocations: {copies} × {} bytes",
++        template_row_copies::ROW_ARRAY_BYTES
++    );
++    assert_eq!(
++        copies, 0,
++        "never duplicate row records from the redundant model request template"
++    );
++}
++
+ #[test]
+ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() {
+     let user = CanonicalMessage::text(MessageRole::User, "work");
+@@ -96,7 +179,11 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary()
+         };
+         let mut typed_host = TestHost::with_model_response(model_response.clone());
+         let mut host = TestHost::with_model_response(model_response);
+-        let input = input(vec![user.clone()], 500).preparation();
++        let mut input = input(vec![user.clone()], 500).preparation();
++        input.request.as_mut().unwrap().messages = vec![CanonicalMessage::text(
++            MessageRole::User,
++            "non-authoritative model preview",
++        )];
+         let hook = HookInput {
+             event: HookEvent::BeforeContext {
+                 output: ContextPreparationOutput::unchanged(input.messages.clone()),
+@@ -138,6 +225,16 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary()
+         assert!(output.changed);
+         let requests = host.requests.lock().unwrap();
+         assert_eq!(requests[0].operation == ModelOperation::Compact, supported);
++        // The local prompt gets a fresh request-only message ID in each run.
++        let mut typed_request = typed_requests[0].clone();
++        let mut wire_request = requests[0].clone();
++        if !supported {
++            assert_eq!(
++                typed_request.messages.pop().unwrap().display_text(),
++                wire_request.messages.pop().unwrap().display_text()
++            );
++        }
++        assert_eq!(typed_request, wire_request);
+         assert_eq!(output.summary.is_none(), supported);
+     }
+ }
