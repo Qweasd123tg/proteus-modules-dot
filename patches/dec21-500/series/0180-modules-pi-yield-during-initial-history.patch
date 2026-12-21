@@ -1,0 +1,122 @@
+diff --git a/workflow/pi-runtime/loop.mjs b/workflow/pi-runtime/loop.mjs
+index 431a69a4438f2b69a3058677c43b66da055d07f3..b9034911a3cdeb0ba49f1bcddb4cc6572cba6ed1 100644
+--- a/workflow/pi-runtime/loop.mjs
++++ b/workflow/pi-runtime/loop.mjs
+@@ -1,3 +1,4 @@
++import { setImmediate as yieldIO } from "node:timers/promises";
+ import { initialProgress, checkpointInput, failedRun } from "../../components/module-runtime-js/workflow-history.mjs";
+ import { runAgentLoop } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
+ import { buildSystemPrompt } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js";
+@@ -11,7 +12,7 @@ import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs"
+ import { executionCall } from "./tool-arguments.mjs";
+ import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
+ import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
+-import { assistant, finishedStream, piMessages } from "../../components/pi-runtime-js/messages.mjs";
++import { assistant, finishedStream, piHistoryProjector, piMessages } from "../../components/pi-runtime-js/messages.mjs";
+ import { piResultFields } from "../../components/pi-runtime-js/tool-result.mjs";
+ import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
+ 
+@@ -37,8 +38,19 @@ function piRetryDelay(failure, attempt) {
+     return Math.min(policy.maxAgentDelayMs, Math.max(retryDelayMs(policy, attempt), advice));
+ }
+ 
+-function initialLoopHistory(history, model, prompt) {
+-    let first = piMessages(history, model);
++async function initialLoopHistory(history, model, prompt, signal) {
++    signal.throwIfAborted();
++    const project = piHistoryProjector(model);
++    let first = [];
++    for (let index = 0; index < history.length; index++) {
++        // An abort might be sitting on the component's stdin. Let it arrive
++        // before the initial projection consumes the rest of a long session.
++        if (index !== 0 && index % 1024 === 0) {
++            await yieldIO();
++            signal.throwIfAborted();
++        }
++        first.push(project(history[index]));
++    }
+     const initial = first.slice(0, -1);
+     initial.unshift({ role: "system", content: prompt, timestamp: 0 });
+     const tail = first.slice(-1);
+@@ -134,7 +146,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
+                       tokens: previousUsage.last_tokens,
+                   }
+                 : null;
+-        const { initial: piHistory, tail, estimateHistoryTokens } = initialLoopHistory(messages, model, prompt);
++        const { initial: piHistory, tail, estimateHistoryTokens } = await initialLoopHistory(messages, model, prompt, signal);
+         const streamFn = async () => {
+             signal.throwIfAborted();
+             const input = samplingInput(runtime, messages, specs, {
+diff --git a/workflow/pi-runtime/tests/initial-projection.test.mjs b/workflow/pi-runtime/tests/initial-projection.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a38fb80d3814c3b9bc1cd5ae380f604713bf2305
+--- /dev/null
++++ b/workflow/pi-runtime/tests/initial-projection.test.mjs
+@@ -0,0 +1,67 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { setImmediate as yieldIO } from "node:timers/promises";
++import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
++import { workflow } from "../loop.mjs";
++
++async function runLongHistory(count, stop) {
++    const controller = new AbortController(), trace = [];
++    let visits = 0;
++    const history = Array.from({ length: count }, (_, index) => {
++        const row = message(index % 2 ? "Assistant" : "User", "stored " + index);
++        return { ...row, get parts() {
++            if (++visits === 1 && stop)
++                setImmediate(() => controller.abort(new Error("Stopped during saved history projection")));
++            return row.parts;
++        } };
++    });
++    const originalIDs = history.map(row => row.id);
++    const result = await workflow({
++        task: { cwd: "/work", text: "continue" }, history,
++        runtime: { instructions: [], model_ref: { provider: "openai_codex", model: "gpt-6.1-sol" }, reasoning: {} },
++    }, {
++        signal: controller.signal,
++        async hostCall(method, params) {
++            trace.push(method);
++            if (method === "host.context.build") return { chunks: [] };
++            if (method === "host.tools.select") return { output: { tools: [] } };
++            if (method === "host.context.prepare") {
++                assert.deepEqual(params.input.messages.map(row => row.id), originalIDs);
++                return { output: { messages: params.input.messages, changed: false }, target: null };
++            }
++            if (method === "host.model.stream.start") {
++                assert.equal(params.request.messages.length, count);
++                assert.equal(params.request.messages[0], history[0]);
++                assert.equal(params.request.messages.at(-1), history.at(-1));
++                return { stream_id: "fixture" };
++            }
++            if (method === "host.model.stream.next") return { type: "response", response: reply("done") };
++            if (method === "host.history.checkpoint") return { revision: null };
++            if (method === "host.events.emit") return {};
++            throw new Error(method);
++        },
++    });
++    await yieldIO();
++    return { result, trace, visits };
++}
++
++test("Stop interrupts the first long Pi history projection before the next model call", async t => {
++    const count = 50_001;
++    const { result, trace, visits } = await runLongHistory(count, true);
++    t.diagnostic(`projected ${visits} of ${count} saved rows`);
++    assert.ok(visits > 0 && visits <= count / 4, `Stop processed only after ${visits} of ${count} saved rows`);
++    assert.equal(result.status, "error");
++    assert.match(result.failure.message, /Stopped during saved history projection/);
++    assert.equal(result.failure.history, null);
++    assert.deepEqual(trace, ["host.events.emit", "host.context.build", "host.events.emit", "host.tools.select"]);
++});
++
++test("Pi keeps the same canonical input, model request and reply on both sides of the yield boundary", async () => {
++    for (const count of [33, 4097]) {
++        const { result, trace, visits } = await runLongHistory(count, false);
++        assert.equal(result.status, "success", JSON.stringify(result.failure));
++        assert.equal(result.result.output.text, "done");
++        assert.equal(visits, count);
++        assert.equal(trace.filter(method => method === "host.model.stream.start").length, 1);
++    }
++});
