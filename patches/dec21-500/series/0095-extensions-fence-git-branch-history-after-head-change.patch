@@ -1,0 +1,266 @@
+diff --git a/packages/git/src/history.rs b/packages/git/src/history.rs
+index 9a70c52..938946b 100644
+--- a/packages/git/src/history.rs
++++ b/packages/git/src/history.rs
+@@ -212,16 +212,10 @@ impl<const ALL: bool> Pages<ALL> {
+             return Ok(());
+         }
+         let page = Self::fetch_log(host, log.entries.len(), generation)?;
+-        if ALL {
+-            // Older servers and unborn HEAD may omit this identity. Keep
+-            // their existing behavior, but never join two different known heads.
+-            if log.known_head_changed(&page) {
+-                self.invalidate();
+-            } else {
+-                log.append_page(page);
+-            }
+-        } else {
+-            Log::append_branch_page(&mut self.loaded, page);
++        if !log.append_compatible_page::<ALL>(page) {
++            // A different HEAD owns a different offset space. Fence both
++            // the loaded rows and the SDK's cached page zero.
++            self.invalidate();
+         }
+         Ok(())
+     }
+diff --git a/packages/git/src/history_data.rs b/packages/git/src/history_data.rs
+index 571d1b2..0886bfb 100644
+--- a/packages/git/src/history_data.rs
++++ b/packages/git/src/history_data.rs
+@@ -230,27 +230,24 @@ impl Log {
+         self.more && self.head.is_some() && !self.unverified_branch_tail
+     }
+ 
+-    pub(super) fn known_head_changed(&self, page: &Self) -> bool {
+-        self.head
+-            .as_deref()
+-            .zip(page.head.as_deref())
+-            .is_some_and(|(current, incoming)| !current.eq_ignore_ascii_case(incoming))
+-    }
+-
+-    pub(super) fn append_page(&mut self, page: Self) {
++    /// False means this offset belongs to another HEAD and the caller must
++    /// start a new generation. Only the all-refs view accepts older replies
++    /// without a confirmation; branch history keeps its confirmed prefix.
++    pub(super) fn append_compatible_page<const ALL: bool>(&mut self, page: Self) -> bool {
++        match (self.head.as_deref(), page.head.as_deref()) {
++            (Some(current), Some(incoming)) if !current.eq_ignore_ascii_case(incoming) => {
++                return false;
++            }
++            (Some(_), Some(_)) => {}
++            _ if !ALL => {
++                self.unverified_branch_tail = true;
++                return true;
++            }
++            _ => {}
++        }
+         self.entries.extend(page.entries);
+         self.more = page.more;
+-    }
+-
+-    /// A page with a changed full HEAD belongs to a different offset space.
+-    /// Clear the ordinary log so its next render starts from page zero.
+-    pub(super) fn append_branch_page(slot: &mut Option<Self>, page: Self) {
+-        let log = slot.as_mut().expect("branch history was loaded");
+-        match (log.head.as_deref(), page.head.as_deref()) {
+-            (Some(current), Some(incoming)) if current == incoming => log.append_page(page),
+-            (Some(_), Some(_)) => *slot = None,
+-            _ => log.unverified_branch_tail = true,
+-        }
++        true
+     }
+ }
+ 
+@@ -336,19 +333,19 @@ mod tests {
+     fn branch_pages_share_only_the_same_full_head() {
+         let a = json!(format!("1234567{}", "a".repeat(57)));
+         let b = json!(format!("1234567{}", "b".repeat(57)));
+-        let mut slot = Some(page(a.clone(), "first", true));
+-        let first = slot.as_ref().unwrap().entries[0].summary().as_ptr();
+-        assert!(slot.as_ref().unwrap().can_page_branch());
+-        Log::append_branch_page(&mut slot, page(a, "second", true));
+-        let log = slot.as_ref().unwrap();
++        let mut log = page(a.clone(), "first", true);
++        let first = log.entries[0].summary().as_ptr();
++        assert!(log.can_page_branch());
++        let same = json!(a.as_str().unwrap().to_ascii_uppercase());
++        assert!(log.append_compatible_page::<false>(page(same, "second", true)));
+         assert_eq!(log.entries.len(), 2);
+         assert_eq!(log.entries[0].summary().as_ptr(), first);
+         assert!(log.can_page_branch());
+-        Log::append_branch_page(&mut slot, page(b, "other-branch", false));
+         assert!(
+-            slot.is_none(),
++            !log.append_compatible_page::<false>(page(b, "other-branch", false)),
+             "same short prefix does not make offsets compatible"
+         );
++        assert_eq!(log.entries.len(), 2);
+     }
+ 
+     #[test]
+@@ -359,9 +356,8 @@ mod tests {
+         assert!(!old.can_page_branch());
+         let a = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+         for bad in [Value::Null, json!("1234567"), json!(123)] {
+-            let mut slot = Some(page(a.clone(), "first", true));
+-            Log::append_branch_page(&mut slot, page(bad, "unconfirmed", false));
+-            let log = slot.as_ref().unwrap();
++            let mut log = page(a.clone(), "first", true);
++            assert!(log.append_compatible_page::<false>(page(bad, "unconfirmed", false)));
+             assert_eq!(log.head.as_deref(), a.as_str());
+             assert_eq!(log.entries.len(), 1);
+             assert!(log.more, "retained prefix is visibly incomplete");
+diff --git a/packages/git/src/main.rs b/packages/git/src/main.rs
+index 8f12328..0304afa 100644
+--- a/packages/git/src/main.rs
++++ b/packages/git/src/main.rs
+@@ -742,7 +742,7 @@ impl Git {
+             } else {
+                 None
+             };
+-            self.log.loaded = None;
++            self.log.invalidate();
+             self.branches = picker;
+             // Older full replies cannot use the shared token; retain their
+             // existing branch/HEAD invalidation rule.
+diff --git a/packages/git/tests/branch_history.rs b/packages/git/tests/branch_history.rs
+new file mode 100644
+index 0000000..9f62ae7
+--- /dev/null
++++ b/packages/git/tests/branch_history.rs
+@@ -0,0 +1,135 @@
++//! A real Git process and a gated local app-server response.
++#[path = "../../../tests/support/gated_extension.rs"]
++mod gated_extension;
++
++use std::{net::TcpStream, time::Duration};
++
++use gated_extension::{Fixture, reply};
++use proteus_extension::{Value, json};
++
++const STATUS: &str = "/workspace/changes?session_dir=%2Fa";
++const BRANCHES: &str = "/workspace/branches?session_dir=%2Fa";
++const PARENT: &str = "/workspace/log?limit=1&skip=0&all=false&session_dir=%2Fa";
++const FIRST: &str = "/workspace/log?limit=100&skip=0&all=false&session_dir=%2Fa";
++const OLDER: &str = "/workspace/log?limit=100&skip=1&all=false&session_dir=%2Fa";
++
++fn status(head: char, branch: &str) -> String {
++    let full = head.to_string().repeat(40);
++    json!({"repository":true,"branch":branch,"head":{"hash":full,"short":&full[..7]},
++           "entries":[]})
++    .to_string()
++}
++
++fn page(head: char, row: &str, more: bool) -> String {
++    let full = head.to_string().repeat(40);
++    json!({"head":full,"entries":[{"hash":full,"short":&full[..7],"summary":row}],
++        "has_more":more})
++    .to_string()
++}
++
++fn mount() -> Fixture {
++    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_git"));
++    ext.render("panel", "panel", "/a");
++    reply(ext.request(STATUS), "200 OK", &status('a', "initial"));
++    assert!(status_followups(&ext, 'a', "initial", false).is_none());
++    ext.read(|frame| {
++        frame["view"] == "panel" && frame.to_string().contains("Открыть граф коммитов")
++    });
++    ext.send(json!({"type":"action","view":"panel","action":"tab","value":1}));
++    ext
++}
++
++// The panel starts independent HTTP tasks; socket arrival order varies.
++fn status_followups(
++    ext: &Fixture,
++    head: char,
++    branch: &str,
++    expect_first: bool,
++) -> Option<TcpStream> {
++    let mut branches = false;
++    let mut parent = false;
++    let mut first = None;
++    for _ in 0..(2 + usize::from(expect_first)) {
++        let (path, stream) = ext
++            .requests
++            .recv_timeout(Duration::from_secs(3))
++            .expect("fresh branch page and independent status headers");
++        match path.as_str() {
++            BRANCHES if !branches => {
++                branches = true;
++                let body = json!({"branches":[{"name":branch}],"current":branch}).to_string();
++                reply(stream, "200 OK", &body);
++            }
++            PARENT if !parent => {
++                parent = true;
++                reply(stream, "200 OK", &page(head, "root commit fixture", false));
++            }
++            FIRST if expect_first && first.is_none() => first = Some(stream),
++            _ => panic!("unexpected GET {path}"),
++        }
++    }
++    assert!(branches && parent);
++    first
++}
++
++fn rows(root: &Value) -> Option<Vec<&str>> {
++    if root["type"] == "list" && root["id"] == "log" {
++        return Some(
++            root["rows"]
++                .as_array()?
++                .iter()
++                .filter_map(|row| row["label"].as_str())
++                .collect(),
++        );
++    }
++    root.as_object()?.values().find_map(|child| match child {
++        Value::Array(children) => children.iter().find_map(rows),
++        Value::Object(_) => rows(child),
++        _ => None,
++    })
++}
++
++fn history(ext: &Fixture, expected: &[&str]) {
++    ext.read(|frame| frame["view"] == "panel" && rows(&frame["root"]).as_deref() == Some(expected));
++}
++
++#[test]
++fn branch_history_restarts_page_zero_after_a_new_head_arrives_at_the_old_offset() {
++    let mut ext = mount();
++    reply(ext.request(FIRST), "200 OK", &page('a', "old top", true));
++    history(&ext, &["old top"]);
++
++    ext.send(json!({"type":"action","view":"panel","action":"more"}));
++    reply(ext.request(OLDER), "200 OK", &page('b', "new older", false));
++    reply(ext.request(FIRST), "200 OK", &page('b', "new top", true));
++    history(&ext, &["new top"]);
++
++    ext.send(json!({"type":"action","view":"panel","action":"more"}));
++    reply(ext.request(OLDER), "200 OK", &page('b', "new older", false));
++    history(&ext, &["new top", "new older"]);
++    ext.no_request(Duration::from_millis(100));
++}
++
++#[test]
++fn refreshed_git_status_fences_the_held_initial_branch_history_page() {
++    let mut ext = mount();
++    let held = ext.request(FIRST);
++    // Expire the SDK's detailed status response, not the in-flight history.
++    ext.no_request(Duration::from_millis(1100));
++    ext.send(json!({"type":"event","context":"window","session_dir":"/a","event":"run_settled"}));
++    reply(ext.request(STATUS), "200 OK", &status('b', "switched"));
++    let fresh = status_followups(&ext, 'b', "switched", true).unwrap();
++    reply(fresh, "200 OK", &page('b', "fresh after checkout", false));
++    history(&ext, &["fresh after checkout"]);
++    reply(
++        held,
++        "200 OK",
++        &page('a', "obsolete delayed history", false),
++    );
++    ext.no_request(Duration::from_millis(100));
++    assert!(
++        ext.frames
++            .try_iter()
++            .all(|f| !f.to_string().contains("obsolete delayed history"))
++    );
++}
