@@ -1,0 +1,214 @@
+diff --git a/context_provider/memory-adapter/src/lib.rs b/context_provider/memory-adapter/src/lib.rs
+index 5ac7649..6525041 100644
+--- a/context_provider/memory-adapter/src/lib.rs
++++ b/context_provider/memory-adapter/src/lib.rs
+@@ -13,6 +13,16 @@ use serde_json::Value;
+ pub trait MemoryStore: Send + Sync + 'static {
+     fn remember(&self, item: &MemoryItem) -> ProcessModuleResult<()>;
+     fn recall(&self, query: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>>;
++
++    /// Backends with a cooperative read loop can check the active tool call.
++    /// Automatic context recall and other backends keep the original contract.
++    fn recall_cancellable(
++        &self,
++        query: &MemoryQuery,
++        _cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
++    ) -> ProcessModuleResult<Vec<MemoryItem>> {
++        self.recall(query)
++    }
+ }
+ 
+ /// Register the same two tools and recall provider against one owned store.
+diff --git a/context_provider/memory-adapter/src/tools.rs b/context_provider/memory-adapter/src/tools.rs
+index 40131ae..cc8f54e 100644
+--- a/context_provider/memory-adapter/src/tools.rs
++++ b/context_provider/memory-adapter/src/tools.rs
+@@ -65,7 +65,9 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
+             self.store.remember(&item)?;
+             ToolResult::ok(id, format!("Remembered ({}): {}", item.kind, item.content))
+         } else {
+-            let items = self.store.recall(&memory_query(args)?)?;
++            let items = self
++                .store
++                .recall_cancellable(&memory_query(args)?, &|| host.is_cancelled())?;
+             let (output, metadata) = project_recalled_items(items);
+             ToolResult::ok(id, output).with_metadata(metadata)
+         };
+@@ -237,4 +239,55 @@ mod tests {
+             ("(no memory entries returned)".into(), json!({"items": []}))
+         );
+     }
++    #[test]
++    fn recall_tool_supplies_the_live_host_check_to_its_storage_backend() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
++        struct ProbeStore;
++        impl crate::MemoryStore for ProbeStore {
++            fn remember(&self, _: &MemoryItem) -> ProcessModuleResult<()> {
++                unreachable!()
++            }
++            fn recall(&self, _: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>> {
++                panic!("tool recall must pass the invocation cancellation check")
++            }
++            fn recall_cancellable(
++                &self,
++                _: &MemoryQuery,
++                cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
++            ) -> ProcessModuleResult<Vec<MemoryItem>> {
++                assert!(cancelled()?);
++                Err(ProcessModuleError::new("backend saw cancellation"))
++            }
++        }
++        #[derive(Default)]
++        struct Host(AtomicUsize);
++        impl ToolModuleHost for Host {
++            fn is_cancelled(&self) -> ProcessModuleResult<bool> {
++                Ok(self.0.fetch_add(1, Ordering::Relaxed) != 0)
++            }
++        }
++
++        let tool = MemoryTool {
++            store: Arc::new(ProbeStore),
++            remember: false,
++        };
++        let call = json!({"id":"call","name":"recall_memory","surface":"function","raw_arguments":null,"args":{"query":"note"}});
++        let context = ToolModuleInvocationContext {
++            cwd: ".".into(),
++            config: json!({}),
++            skills: Default::default(),
++            attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
++                proteus_contracts::domain::new_execution_id(),
++            ),
++        };
++        let error = tool
++            .invoke_json(
++                call.to_string(),
++                serde_json::to_string(&context).unwrap(),
++                &mut Host::default(),
++            )
++            .unwrap_err();
++        assert_eq!(error.message, "backend saw cancellation");
++    }
+ }
+diff --git a/context_provider/memory-pack/src/lib.rs b/context_provider/memory-pack/src/lib.rs
+index 5e3fb20..6ca41ea 100644
+--- a/context_provider/memory-pack/src/lib.rs
++++ b/context_provider/memory-pack/src/lib.rs
+@@ -16,3 +16,3 @@ use proteus_contracts::{
+     domain::{MemoryItem, MemoryQuery},
+-    process_module::{ModuleRegistry, ProcessModuleError},
++    process_module::{ModuleRegistry, ProcessModuleError, ProcessModuleResult},
+ };
+@@ -87,3 +87,16 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
+     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
+-        recall_impl(&self.path, query)
++        recall_impl(&self.path, query, None)
++            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
++    }
++
++    fn recall_cancellable(
++        &self,
++        query: &MemoryQuery,
++        cancelled: &RecallProbe<'_>,
++    ) -> ProcessModuleResult<Vec<MemoryItem>> {
++        recall_impl(&self.path, query, Some(cancelled))
++            .and_then(|items| {
++                check_recall(cancelled)?;
++                Ok(items)
++            })
+             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
+@@ -130,3 +143,30 @@ impl JsonlMemoryStoreModule {
+ 
+-fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
++type RecallProbe<'a> = dyn Fn() -> ProcessModuleResult<bool> + 'a;
++
++fn check_recall(cancelled: &RecallProbe<'_>) -> std::io::Result<()> {
++    if cancelled().map_err(std::io::Error::other)? {
++        // BufRead retries Interrupted. Cancellation must end the read instead.
++        Err(std::io::Error::other("memory recall was canceled"))
++    } else {
++        Ok(())
++    }
++}
++
++struct RecallReader<'a, R> {
++    source: R,
++    cancelled: &'a RecallProbe<'a>,
++}
++
++impl<R: Read> Read for RecallReader<'_, R> {
++    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
++        check_recall(self.cancelled)?;
++        self.source.read(buffer)
++    }
++}
++
++fn recall_impl(
++    path: &Path,
++    query: &MemoryQuery,
++    cancelled: Option<&RecallProbe<'_>>,
++) -> Result<Vec<MemoryItem>> {
+     if query.limit == 0 {
+@@ -139,3 +179,16 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
+     };
+-    recall_lines(BufReader::new(file), path, query)
++    match cancelled {
++        Some(cancelled) => recall_lines(
++            BufReader::with_capacity(
++                8 * 1024,
++                RecallReader {
++                    source: file,
++                    cancelled,
++                },
++            ),
++            path,
++            query,
++        ),
++        None => recall_lines(BufReader::new(file), path, query),
++    }
+ }
+@@ -266,2 +319,44 @@ mod tests {
+ 
++    #[test]
++    fn canceled_recall_does_not_finish_a_large_buffered_row_or_return_partial_results() {
++        use std::cell::Cell;
++
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("memory.jsonl");
++        let first = MemoryItem::new("fact", "target first", Value::Null);
++        let unrelated = MemoryItem::new("fact", "ordinary long note ".repeat(128_000), Value::Null);
++        let last = MemoryItem::new("fact", "target last 🙂", Value::Null);
++        let store = JsonlMemoryStoreModule::new(path.clone());
++        for item in [&first, &unrelated, &last] {
++            store.remember(item).unwrap();
++        }
++        let expected = std::fs::read(&path).unwrap();
++        assert!(expected.len() > 2 * 1024 * 1024);
++
++        let polls = Cell::new(0);
++        let query = MemoryQuery::new("target", 4);
++        let interrupted = store.recall_cancellable(&query, &|| {
++            let observed = polls.get() + 1;
++            polls.set(observed);
++            Ok(observed >= 4)
++        });
++        println!(
++            "memory scan cancellation: poll_count={}, result_is_error={}",
++            polls.get(),
++            interrupted.is_err()
++        );
++        assert!(
++            interrupted
++                .unwrap_err()
++                .message
++                .contains("memory recall was canceled")
++        );
++        assert_eq!(polls.get(), 4);
++        assert_eq!(std::fs::read(&path).unwrap(), expected);
++        assert_eq!(
++            store.recall_cancellable(&query, &|| Ok(false)).unwrap(),
++            [first, last]
++        );
++    }
++
+     #[test]
