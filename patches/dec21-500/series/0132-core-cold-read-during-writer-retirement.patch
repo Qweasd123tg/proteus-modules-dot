@@ -1,0 +1,147 @@
+diff --git a/crates/proteus-core/src/core/runtime/residency.rs b/crates/proteus-core/src/core/runtime/residency.rs
+index 49b6bef..8cda0db 100644
+--- a/crates/proteus-core/src/core/runtime/residency.rs
++++ b/crates/proteus-core/src/core/runtime/residency.rs
+@@ -58,6 +58,9 @@ impl super::SessionState {
+         #[cfg(feature = "memory-diagnostics")]
+         crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
+         self.history_resident.store(false, Ordering::SeqCst);
++        // The cold snapshot reader does not use the writer lease. Release
++        // the local history lock before waiting for storage housekeeping.
++        drop(history);
+         // Core's decoded history and the storage writer's cached state are
+         // released independently. If the storage request fails or this
+         // waiter is canceled, another admitted idle pass may finish it.
+@@ -74,7 +77,6 @@ impl super::SessionState {
+         }
+         #[cfg(feature = "memory-diagnostics")]
+         crate::memory_diagnostics::point("release.after_writer_hibernate", &[]);
+-        drop(history);
+         #[cfg(feature = "memory-diagnostics")]
+         crate::memory_diagnostics::point("release.before_trim", &[]);
+         crate::release_unused_allocator_pages();
+diff --git a/crates/proteus-core/src/core/runtime/tests/resume_cache.rs b/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
+index 026b99e..838de6e 100644
+--- a/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
++++ b/crates/proteus-core/src/core/runtime/tests/resume_cache.rs
+@@ -86,6 +86,120 @@ async fn display_resume_and_settled_turns_do_not_retain_decoded_history() {
+     }
+ }
+ 
++type HibernateAck = (
++    tokio::sync::oneshot::Sender<()>,
++    tokio::sync::oneshot::Receiver<()>,
++);
++
++struct PausedHibernateAck {
++    inner: crate::core::StorageService,
++    pause: std::sync::Mutex<Option<HibernateAck>>,
++}
++
++#[async_trait]
++impl crate::contracts::SessionStorage for PausedHibernateAck {
++    async fn execute(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        let hibernate = matches!(
++            request,
++            crate::contracts::SessionStorageRequest::HibernateWriter { .. }
++        );
++        let response = self.inner.execute(request).await?;
++        if hibernate {
++            let pause = self.pause.lock().unwrap().take();
++            if let Some((entered, resume)) = pause {
++                entered.send(()).unwrap();
++                resume.await?;
++            }
++        }
++        Ok(response)
++    }
++
++    fn execute_blocking(
++        &self,
++        request: crate::contracts::SessionStorageRequest,
++    ) -> Result<crate::contracts::SessionStorageResponse> {
++        self.inner.execute_blocking(request)
++    }
++}
++
++#[tokio::test]
++async fn cold_reads_do_not_wait_for_idle_writer_hibernation_ack() {
++    let root = tempfile::tempdir().unwrap();
++    let workspace = tempfile::tempdir().unwrap();
++    let (entered, wait) = tokio::sync::oneshot::channel();
++    let (release, resume) = tokio::sync::oneshot::channel();
++    let storage = Arc::new(PausedHibernateAck {
++        inner: crate::test_support::storage(std::path::Path::new(".")),
++        pause: std::sync::Mutex::new(Some((entered, resume))),
++    });
++    let store =
++        SessionStore::new(storage, root.path(), workspace.path(), new_session_id()).unwrap();
++    let thread = new_thread_id();
++    store
++        .append_history(
++            thread,
++            None,
++            &[CanonicalMessage::text(MessageRole::User, "previous input")],
++        )
++        .await
++        .unwrap();
++    let expected = store.conversation_snapshot().unwrap();
++    let journal = std::fs::read(store.journal_path()).unwrap();
++    let runtime = Arc::new(
++        AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
++            .with_config_path(Some(&root.path().join("config.toml")))
++            .with_module_catalog(test_catalog())
++            .resume_from_session_view(store.clone(), expected.revision, 1, thread)
++            .build()
++            .unwrap(),
++    );
++    runtime.validate_cached_resume().await.unwrap();
++    assert!(runtime.session.history_resident.load(Ordering::SeqCst));
++    let cleanup = tokio::spawn({
++        let runtime = runtime.clone();
++        async move { runtime.release_idle_component_workers().await }
++    });
++    tokio::time::timeout(Duration::from_secs(5), wait)
++        .await
++        .expect("writer hibernates before its acknowledgement is paused")
++        .unwrap();
++    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
++    let reads = tokio::time::timeout(Duration::from_secs(1), async {
++        tokio::try_join!(runtime.history(), runtime.conversation_snapshot())
++    })
++    .await;
++    let cleanup_still_pending = !cleanup.is_finished();
++    let write_admission_still_held = runtime.session.run_lock.try_lock().is_err();
++    release.send(()).unwrap();
++    cleanup.await.unwrap().unwrap();
++
++    let (history, snapshot) = reads
++        .expect("read-only history must not wait for a writer hibernation acknowledgement")
++        .unwrap();
++    assert!(cleanup_still_pending && write_admission_still_held);
++    assert_eq!(history, expected.messages);
++    assert_eq!(snapshot, expected);
++    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
++
++    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
++    replace_workflow_for_test(&runtime, Arc::new(CaptureHistory(seen.clone()))).await;
++    runtime.run("continue".into()).await.unwrap();
++    assert_eq!(
++        seen.lock().unwrap()[0]
++            .iter()
++            .map(message_text_for_test)
++            .collect::<Vec<_>>(),
++        ["previous input", "continue"]
++    );
++    assert_eq!(
++        runtime.history().await.unwrap(),
++        store.load_messages().unwrap()
++    );
++}
++
+ async fn cold_store(root: &std::path::Path, workspace: &std::path::Path) -> SessionStore {
+     let fixture = tempfile::tempdir().unwrap();
+     let source = SessionStore::new(
