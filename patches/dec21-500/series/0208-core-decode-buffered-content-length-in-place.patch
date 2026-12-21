@@ -1,0 +1,198 @@
+diff --git a/crates/proteus-process-host/src/framing.rs b/crates/proteus-process-host/src/framing.rs
+index fb8709f..726e018 100644
+--- a/crates/proteus-process-host/src/framing.rs
++++ b/crates/proteus-process-host/src/framing.rs
+@@ -140,14 +140,27 @@ impl Framing for ContentLengthFraming {
+     }
+ 
+     fn read_frame<R: BufRead>(&self, reader: &mut R) -> Result<Value> {
+-        let content_length = read_content_length(reader, self.max_frame_bytes)?;
+-        let mut body = vec![0; content_length];
+-        reader.read_exact(&mut body)?;
+-        serde_json::from_slice(&body).map_err(Into::into)
++        read_content_length_frame(reader, self.max_frame_bytes)
+     }
+ }
+ 
+-fn read_content_length<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Result<usize> {
++fn validate_content_length(length: Option<usize>, max_frame_bytes: usize) -> Result<usize> {
++    let Some(length) = length else {
++        bail!("content-length frame missing Content-Length header");
++    };
++    if length > max_frame_bytes {
++        bail!("content-length frame exceeded {max_frame_bytes} bytes");
++    }
++    Ok(length)
++}
++
++fn read_content_length_body<R: BufRead>(reader: &mut R, length: usize) -> Result<Value> {
++    let mut body = vec![0; length];
++    reader.read_exact(&mut body)?;
++    serde_json::from_slice(&body).map_err(Into::into)
++}
++
++fn read_content_length_frame<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Result<Value> {
+     let mut content_length = None;
+     let mut header_bytes = 0usize;
+     let mut line = Vec::new();
+@@ -170,6 +183,22 @@ fn read_content_length<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Re
+                 bail!("content-length headers exceeded 65536 bytes");
+             }
+             line.extend_from_slice(&buffer[..bytes_to_take]);
++            if line == b"\n" || line == b"\r\n" {
++                // The delimiter and the complete body may share one buffer.
++                // Parse only this frame, consume even an invalid body, and
++                // leave the following header unread.
++                let length = validate_content_length(content_length, max_frame_bytes);
++                if let Ok(length) = length
++                    && length <= buffer.len() - bytes_to_take
++                {
++                    let end = bytes_to_take + length;
++                    let value = serde_json::from_slice(&buffer[bytes_to_take..end]);
++                    reader.consume(end);
++                    return value.map_err(Into::into);
++                }
++                reader.consume(bytes_to_take);
++                return read_content_length_body(reader, length?);
++            }
+             reader.consume(bytes_to_take);
+             header_bytes += bytes_to_take;
+             if line.last() == Some(&b'\n') {
+@@ -185,13 +214,9 @@ fn read_content_length<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Re
+         }
+ 
+         if line.is_empty() {
+-            let Some(length) = content_length else {
+-                bail!("content-length frame missing Content-Length header");
+-            };
+-            if length > max_frame_bytes {
+-                bail!("content-length frame exceeded {max_frame_bytes} bytes");
+-            }
+-            return Ok(length);
++            // An EOF-terminated blank CR is accepted as before.
++            let length = validate_content_length(content_length, max_frame_bytes)?;
++            return read_content_length_body(reader, length);
+         }
+ 
+         let line = std::str::from_utf8(&line)?;
+@@ -313,3 +338,120 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod content_length_body_tests {
++    use super::*;
++    use std::io::{self, BufReader, Cursor, Read};
++
++    struct Measured<R> {
++        input: R,
++        body_copied: usize,
++        fill_calls: usize,
++    }
++
++    impl<R: Read> Read for Measured<R> {
++        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
++            let n = self.input.read(out)?;
++            self.body_copied += n;
++            Ok(n)
++        }
++    }
++
++    impl<R: BufRead> BufRead for Measured<R> {
++        fn fill_buf(&mut self) -> io::Result<&[u8]> {
++            self.fill_calls += 1;
++            self.input.fill_buf()
++        }
++
++        fn consume(&mut self, amount: usize) {
++            self.input.consume(amount);
++        }
++    }
++
++    fn packet(body: &[u8]) -> Vec<u8> {
++        let mut wire = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
++        wire.extend_from_slice(body);
++        wire
++    }
++
++    #[test]
++    fn complete_lsp_body_is_decoded_without_reading_it_into_a_second_buffer() {
++        let frame = serde_json::json!({
++            "jsonrpc": "2.0", "id": 91,
++            "result": {"contents": {"kind": "markdown", "value": "Описание 🦀\n".repeat(256)}}
++        });
++        let body = serde_json::to_vec(&frame).unwrap();
++        let mut wire = packet(&body);
++        wire.extend(packet(b"42"));
++        let framing = ContentLengthFraming::new(body.len());
++        let mut copied = Vec::new();
++
++        for capacity in [7, 8192] {
++            let mut input = Measured {
++                input: BufReader::with_capacity(capacity, Cursor::new(wire.as_slice())),
++                body_copied: 0,
++                fill_calls: 0,
++            };
++            assert_eq!(framing.read_frame(&mut input).unwrap(), frame);
++            if capacity == 8192 {
++                assert_eq!(input.fill_calls, 2, "one fill per header line");
++            }
++            copied.push(input.body_copied);
++            assert_eq!(
++                framing.read_frame(&mut input).unwrap(),
++                serde_json::json!(42)
++            );
++        }
++        eprintln!("fragmented/buffered copied body bytes: {copied:?}");
++        assert_eq!(copied, [body.len(), 0]);
++    }
++
++    #[test]
++    fn malformed_and_empty_bodies_preserve_the_next_frame_and_error() {
++        for body in [b"".as_slice(), b"[true", b"\"unfinished"] {
++            let mut wire = packet(body);
++            wire.extend(packet(b"42"));
++            let first_end = wire.len() - packet(b"42").len();
++            let framing = ContentLengthFraming::default();
++            for capacity in [1, 8, 8192] {
++                let mut input = BufReader::with_capacity(capacity, Cursor::new(wire.as_slice()));
++                let old_error = serde_json::from_slice::<Value>(body)
++                    .unwrap_err()
++                    .to_string();
++                assert_eq!(
++                    framing.read_frame(&mut input).unwrap_err().to_string(),
++                    old_error
++                );
++                assert_eq!(
++                    input.get_ref().position() as usize - input.buffer().len(),
++                    first_end
++                );
++                assert_eq!(
++                    framing.read_frame(&mut input).unwrap(),
++                    serde_json::json!(42)
++                );
++            }
++        }
++
++        let mut wire = packet(b"{}");
++        let mut oversized = Cursor::new(wire.as_slice());
++        assert_eq!(
++            ContentLengthFraming::new(1)
++                .read_frame(&mut oversized)
++                .unwrap_err()
++                .to_string(),
++            "content-length frame exceeded 1 bytes"
++        );
++        assert_eq!(oversized.position() as usize, wire.len() - 2);
++
++        wire.pop();
++        let error = ContentLengthFraming::default()
++            .read_frame(&mut Cursor::new(wire))
++            .unwrap_err();
++        assert_eq!(
++            error.downcast_ref::<io::Error>().unwrap().kind(),
++            io::ErrorKind::UnexpectedEof
++        );
++    }
++}
