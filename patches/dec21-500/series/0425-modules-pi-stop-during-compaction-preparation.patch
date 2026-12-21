@@ -1,0 +1,164 @@
+diff --git a/workflow/pi-runtime/compaction.mjs b/workflow/pi-runtime/compaction.mjs
+index 420400b814f5dc0fea74ecb1e187fd4e34d4de6e..113e6c86224f27d6f9b6a9464f3f1f7f2d984ab7 100644
+--- a/workflow/pi-runtime/compaction.mjs
++++ b/workflow/pi-runtime/compaction.mjs
+@@ -1,3 +1,4 @@
++import { setImmediate as yieldIO } from "node:timers/promises";
+ import { canonical, NATIVE_SYSTEM_PRIORITY } from "../../components/module-runtime-js/canonical.mjs";
+ import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
+ import { piHistoryProjector, piMessages, assistant, finishedStream } from "../../components/pi-runtime-js/messages.mjs";
+@@ -10,6 +11,21 @@ import {
+ } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
+ import { resolveModel } from "./model-catalog.mjs";
+ 
++const projectionBatch = 1024;
++
++// The broker owns dense JSON rows. Yield only between bounded CPU batches;
++// the direct callback API and small histories keep their existing timing.
++async function visitBrokerHistory(messages, signal, visit) {
++    for (let from = 0; from < messages.length; from += projectionBatch) {
++        if (from !== 0) {
++            await yieldIO();
++            signal.throwIfAborted();
++        }
++        const to = Math.min(from + projectionBatch, messages.length);
++        for (let i = from; i < to; i++) visit(messages[i], i);
++    }
++}
++
+ export function preparation(params, invocation) {
+     return prepare(params, invocation, false);
+ }
+@@ -25,6 +41,9 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
+     const request = event.input.request;
+     const model = resolveModel(request.model, catalogProvider);
+     const messages = event.output.messages;
++    if (jsonLineInputs) signal?.throwIfAborted();
++    const interruptProjection = jsonLineInputs && signal && Array.isArray(messages)
++        && messages.length > projectionBatch;
+     // The estimate is owned by the message set it measures. An earlier hook may
+     // have replaced that set without supplying a new estimate.
+     const estimate = event.output.changed ? event.output.token_estimate : event.input.token_estimate;
+@@ -40,20 +59,27 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
+         // A single user text part takes the first branch of piMessage and
+         // cannot affect later tool names. No projected row is read here.
+         let project;
+-        messages.forEach(message => {
++        const validate = message => {
+             const parts = message?.parts;
+             if (message?.role === "User" && Array.isArray(parts) && parts.length === 1
+                 && typeof parts[0]?.payload?.Text?.text === "string") return;
+             (project ??= piHistoryProjector(model))(message);
+-        });
++        };
++        if (interruptProjection) await visitBrokerHistory(messages, signal, validate);
++        else messages.forEach(validate);
+         return unchanged;
+     }
+-    const pi = piMessages(messages, model);
++    let pi;
++    if (interruptProjection) {
++        const project = piHistoryProjector(model);
++        pi = new Array(messages.length);
++        await visitBrokerHistory(messages, signal, (message, i) => { pi[i] = project(message); });
++    } else pi = piMessages(messages, model);
+     const tokens = estimate ?? estimateContextTokens(pi).tokens;
+     if (!(decision ?? shouldCompact(tokens, model.contextWindow, DEFAULT_COMPACTION_SETTINGS))) return unchanged;
+     // Reuse the private projection now that no estimator reads it.
+     const entries = pi;
+-    messages.forEach((m, i) => {
++    const storeEntry = (m, i) => {
+         const common = {
+             id: m.id,
+             parentId: i ? messages[i - 1].id : null,
+@@ -63,7 +89,9 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
+         entries[i] = prior
+             ? { ...common, ...prior, type: "compaction" }
+             : { ...common, type: "message", message: pi[i] };
+-    });
++    };
++    if (interruptProjection) await visitBrokerHistory(messages, signal, storeEntry);
++    else messages.forEach(storeEntry);
+     const plan = prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS);
+     if (!plan) return unchanged;
+     const streamFn = async (_, ctx, options) => {
+diff --git a/workflow/pi-runtime/tests/cancel-compaction-work.test.mjs b/workflow/pi-runtime/tests/cancel-compaction-work.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..32e4114f9d083b5439723d404bb7334d5fc26662
+--- /dev/null
++++ b/workflow/pi-runtime/tests/cancel-compaction-work.test.mjs
+@@ -0,0 +1,74 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { setImmediate as turn } from "node:timers/promises";
++import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
++import { preparationFromJsonLine } from "../compaction.mjs";
++
++const count = 4097;
++const request = {
++    model: { provider: "openai_codex", model: "gpt-6.1-sol" },
++    reasoning: { effort: "high", summary: true },
++};
++
++function input(messages, estimate) {
++    return { event: { event: "before_context",
++        input: { request, token_estimate: estimate, reason: "pi_before_sampling" },
++        output: { messages, changed: false, user_message_replacements: [] },
++    } };
++}
++
++for (const phase of ["no-op validation", "projection", "entry assembly"]) {
++    test(`Pi compaction observes Stop during ${phase}`, async t => {
++        const controller = new AbortController();
++        const stop = new Error(`Stop during ${phase}`);
++        let projected = 0, assembled = 0, samples = 0;
++        const messages = Array.from({ length: count }, (_, i) => {
++            // A normal user/assistant transcript with an ordinary user tail.
++            const row = message(i % 2 ? "Assistant" : "User", "Saved discussion " + i);
++            const parts = row.parts;
++            let assembledRow = false;
++            return { ...row, parts: Object.defineProperty(parts, "entries", { value() {
++                if (++projected === 1 && phase !== "entry assembly") setImmediate(() => controller.abort(stop));
++                return Array.prototype.entries.call(this);
++            } }), get id() {
++                if (!assembledRow) {
++                    assembledRow = true;
++                    if (++assembled === 1 && phase === "entry assembly") setImmediate(() => controller.abort(stop));
++                }
++                return row.id;
++            } };
++        });
++        const outcome = await preparationFromJsonLine(input(messages, phase === "no-op validation" ? 20_000 : 510_000), {
++            signal: controller.signal,
++            hostCall(method) {
++                assert.equal(method, "host.model.complete");
++                samples++;
++                return reply("Earlier discussion.");
++            },
++        }).then(value => ({ value }), error => ({ error }));
++        await turn();
++        t.diagnostic(`projected=${projected}; assembled=${assembled}; summary-calls=${samples}`);
++        if (phase === "entry assembly") {
++            assert.equal(projected, count);
++            assert.equal(assembled, 1024);
++        } else {
++            // The no-op path already skips entirely plain user rows.
++            assert.equal(projected, phase === "projection" ? 1024 : 512);
++            assert.equal(assembled, 0);
++        }
++        assert.equal(outcome.error, stop);
++        assert.equal(samples, 0);
++    });
++}
++
++test("Pi compaction keeps long valid no-op input unchanged with no host calls", async () => {
++    const messages = Array.from({ length: count }, (_, i) =>
++        message(i % 2 ? "Assistant" : "User", "Saved discussion " + i));
++    const snapshot = structuredClone(messages);
++    const result = await preparationFromJsonLine(input(messages, 20_000), {
++        signal: new AbortController().signal,
++        hostCall: () => assert.fail("no summary needed"),
++    });
++    assert.deepEqual(result, { result: { action: "continue" } });
++    assert.deepEqual(messages, snapshot);
++});
