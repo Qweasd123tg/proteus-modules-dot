@@ -1,0 +1,183 @@
+diff --git a/workflow/opencode-runtime/repair.mjs b/workflow/opencode-runtime/repair.mjs
+index 3bf748990e742bd7bd351b990470cafa7ab1da69..50e41a2c3c034d43276d30488ba2bfdea829a8fd 100644
+--- a/workflow/opencode-runtime/repair.mjs
++++ b/workflow/opencode-runtime/repair.mjs
+@@ -22,3 +22,27 @@ export async function repairNativeCall(call, specs, signal) {
+     })), { signal });
+     return { ...call, args: event.input, raw_arguments: JSON.stringify(event.input) };
+ }
++
++// Broker requests contain only detached JSON. Register once for a large
++// batch. The workflow keeps smaller batches on its per-call path.
++export function repairBrokerCalls(calls, specs, signal) {
++    const hooks = [];
++    let event;
++    const ctx = { tool: {
++        hook: beforeExecute(hooks),
++        list: () => {
++            const spec = specs.find(spec => spec.name === event.tool);
++            return Effect.succeed(spec ? [{ id: spec.name, name: spec.name, description: spec.description, input: spec.input_schema }] : []);
++        },
++    } };
++    return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
++        yield* InputRepair.effect(ctx);
++        const repaired = [];
++        for (const call of calls) {
++            event = { tool: call.name, input: call.raw_arguments == null ? call.args : JSON.parse(call.raw_arguments) };
++            for (const hook of hooks) yield* hook(event);
++            repaired.push({ ...call, args: event.input, raw_arguments: JSON.stringify(event.input) });
++        }
++        return repaired;
++    })), { signal });
++}
+diff --git a/workflow/opencode-runtime/tests/workflow-batch-repair.test.mjs b/workflow/opencode-runtime/tests/workflow-batch-repair.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a860084ba5025d63dce1d28393a068e2daa5e3d
+--- /dev/null
++++ b/workflow/opencode-runtime/tests/workflow-batch-repair.test.mjs
+@@ -0,0 +1,105 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { Plugin as InputRepair } from "@opencode/core/plugin/tool-input-repair";
++import { createBrokerWorkflowExport, workflow } from "../workflow.mjs";
++import { readSelection } from "./read-selection-fixture.mjs";
++import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
++
++const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v1", composition: "select_one", module_config: {} };
++const toolCall = (id, name, args, raw_arguments = null) => ({ id, name, args, raw_arguments, surface: "function" });
++const examples = [
++    toolCall("first", "read", { path: "notes.txt", offset: "2", limit: null }),
++    toolCall("second", "inspect", { verbose: "true" }),
++    toolCall("third", "read", { path: "ignored.txt" }, '{"path":"other.txt","offset":"3"}'),
++];
++const expectedExamples = [
++    { path: "notes.txt", offset: 2 },
++    { verbose: true },
++    { path: "other.txt", offset: 3 },
++];
++const toolCalls = Array.from({ length: 8 }, (_, i) => ({ ...examples[i % examples.length], id: "call-" + i }));
++const expected = toolCalls.map((_, i) => expectedExamples[i % expectedExamples.length]);
++
++async function run(calls, direct = false) {
++    const select = readSelection("read file", { supports_parallel_tool_calls: false });
++    const trace = [];
++    let steps = 0;
++    let pending;
++    const params = {
++        task: { cwd: "/work", text: "read and inspect" },
++        history: [message("User", "Read the notes and inspect their summary.")],
++        runtime: {
++            instructions: [], max_input_tokens: 128_000,
++            model_ref: { provider: "openai_codex", model: "gpt-6.1-sol" },
++            reasoning: { effort: "high", summary: true },
++        },
++    };
++    const invocation = {
++        signal: new AbortController().signal,
++        async hostCall(method, params) {
++            switch (method) {
++                case "host.events.emit": return {};
++                case "host.context.build": return { chunks: [], token_estimate: null };
++                case "host.tools.select": {
++                    const selected = select();
++                    selected.output.tools.push({
++                        name: "inspect", description: "Inspect summary",
++                        input_schema: { type: "object", properties: { verbose: { type: "boolean" } } },
++                        supports_parallel_tool_calls: false,
++                    });
++                    return selected;
++                }
++                case "host.context.prepare": return { output: { messages: params.input.messages, changed: false }, target: null };
++                case "host.model.stream.start":
++                    pending = ++steps === 1 ? {
++                        ...reply(""), finish_reason: "ToolCalls", tool_calls: calls,
++                        messages: [{ ...message("Assistant", ""), parts: calls.map(call => ({
++                            part_id: call.id, provenance: "model", scope: "conversation", payload: { ToolCall: { call } },
++                        })) }],
++                    } : reply("done");
++                    return { stream_id: "repair-batch" };
++                case "host.model.stream.next": return { type: "response", response: pending };
++                case "host.history.checkpoint":
++                    if (params.tool_results.length) trace.push(["checkpoint", params.tool_results.map(binding => binding.execution_call)]);
++                    return { revision: null };
++                case "host.tools.execute":
++                    trace.push(["execute", params.call]);
++                    return { call_id: params.call.id, ok: true, output: params.call.id, error: null, content: [], metadata: null };
++                default: throw new Error(method);
++            }
++        },
++    };
++    const result = direct ? await workflow(params, invocation) : await createBrokerWorkflowExport(binding).invoke("run", params, invocation);
++    return { result, trace };
++}
++
++test("broker registers native repair once for mixed tool calls and preserves the direct workflow's repair contract", async t => {
++    const { effect } = InputRepair;
++    const registration = t.mock.method(InputRepair, "effect", function (...args) { return effect.apply(this, args); });
++    const direct = await run(toolCalls, true);
++    assert.equal(registration.mock.callCount(), toolCalls.length);
++    registration.mock.resetCalls();
++    const broker = await run(toolCalls);
++    assert.equal(broker.result.status, "success", JSON.stringify(broker.result.failure));
++    assert.equal(broker.result.result.output.text, "done");
++    assert.deepEqual(broker.trace, direct.trace);
++    const [[phase, checked], ...executed] = broker.trace;
++    assert.equal(phase, "checkpoint");
++    assert.deepEqual(checked.map(call => call.args), expected);
++    assert.deepEqual(checked.map(call => JSON.parse(call.raw_arguments)), expected);
++    assert.deepEqual(executed, checked.map(call => ["execute", call]));
++    assert.equal(registration.mock.callCount(), 1, "one native repair registration per large tool batch");
++    registration.mock.resetCalls();
++    const smallBatch = await run(toolCalls.slice(0,3));
++    assert.equal(smallBatch.result.status, "success");
++    assert.equal(registration.mock.callCount(), 3, "small batches retain the per-call path");
++});
++
++test("a malformed raw argument preserves the direct failure and never checkpoints or executes a tool", async () => {
++    const calls = toolCalls.map((call, i) => i === 1 ? { ...call, raw_arguments: "{" } : call);
++    const direct = await run(calls, true);
++    const broker = await run(calls);
++    assert.equal(direct.result.status, "error");
++    assert.deepEqual(broker, direct);
++    assert.deepEqual(broker.trace, []);
++});
+diff --git a/workflow/opencode-runtime/workflow.mjs b/workflow/opencode-runtime/workflow.mjs
+index b911354b88d7fff7d91bc442e822a2bfaea8e5e1..7a4ce683141ba2e8f8af3404784f427e5106c5dc 100644
+--- a/workflow/opencode-runtime/workflow.mjs
++++ b/workflow/opencode-runtime/workflow.mjs
+@@ -13,7 +13,7 @@ import { estimateContext } from "@opencode/core/session/compaction";
+ import { fixedManifest } from "./manifest.mjs";
+ import { toolBarrier } from "./dispatch.mjs";
+ import { selectNativeTools } from "./selection.mjs";
+-import { repairNativeCall } from "./repair.mjs";
++import { repairBrokerCalls, repairNativeCall } from "./repair.mjs";
+ import { nativeContext } from "./context-projection.mjs";
+ import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
+ import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
+@@ -88,6 +88,7 @@ function replyText(reply) {
+ }
+ 
+ const JSON_BROKER = Symbol();
++const BATCH_REPAIR_MIN_CALLS = 8;
+ 
+ export async function workflow({ task, history, runtime }, { hostCall, signal }, ownership = undefined) {
+     const jsonBroker = ownership === JSON_BROKER;
+@@ -180,12 +181,14 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
+             // later checkpoint ACK. Collect its text while projecting the events.
+             const fragments = jsonBroker ? [] : undefined;
+             const events = nativeEvents(reply, fragments);
+-            const bindings = new Map(
+-                await Promise.all(reply.tool_calls.map(async (call) => [
++            const bindings = new Map(jsonBroker && reply.tool_calls.length >= BATCH_REPAIR_MIN_CALLS
++                ? (await repairBrokerCalls(reply.tool_calls, selection.tools, signal)).map(call => [
++                    call.id, reserveToolResult(call.id, call),
++                ])
++                : await Promise.all(reply.tool_calls.map(async (call) => [
+                     call.id,
+                     reserveToolResult(call.id, await repairNativeCall(call, selection.tools, signal)),
+-                ])),
+-            );
++                ])));
+             // Keep the borrowed broker input until the checkpoint either replaces
+             // it or leaves us responsible for appending the local reply.
+             messages = appendModelReply(messages, progress, reply, borrowed);
