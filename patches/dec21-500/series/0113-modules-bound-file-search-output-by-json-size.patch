@@ -1,0 +1,352 @@
+diff --git a/context_provider/rg-capture/src/lib.rs b/context_provider/rg-capture/src/lib.rs
+index 3766a10..e4ff501 100644
+--- a/context_provider/rg-capture/src/lib.rs
++++ b/context_provider/rg-capture/src/lib.rs
+@@ -2,6 +2,7 @@
+ 
+ use std::{
+     io::{self, BufRead, BufReader, Read},
++    ops::ControlFlow,
+     process::{ChildStdout, Command, ExitStatus, Stdio},
+     sync::mpsc::{self, TryRecvError},
+     time::{Duration, Instant},
+@@ -9,11 +10,24 @@ use std::{
+ 
+ /// Visit decoded lines until `max_results` have been accepted or EOF is reached.
+ pub fn visit_bounded_lines(
+-    mut reader: impl BufRead,
++    reader: impl BufRead,
+     max_results: usize,
+     retained_line_capacity: usize,
+     mut accept: impl FnMut(&str) -> bool,
+ ) -> io::Result<usize> {
++    visit_bounded_lines_until(reader, max_results, retained_line_capacity, |line| {
++        ControlFlow::Continue(accept(line))
++    })
++    .map(|(count, _)| count)
++}
++
++/// Like visit_bounded_lines, with an early stop that does not count the current line.
++pub fn visit_bounded_lines_until(
++    mut reader: impl BufRead,
++    max_results: usize,
++    retained_line_capacity: usize,
++    mut accept: impl FnMut(&str) -> ControlFlow<(), bool>,
++) -> io::Result<(usize, bool)> {
+     let mut line = String::new();
+     let mut accepted = 0;
+     while accepted < max_results {
+@@ -30,9 +44,12 @@ pub fn visit_bounded_lines(
+             Some(text) => text.strip_suffix('\r').unwrap_or(text),
+             None => line.as_str(),
+         };
+-        accepted += usize::from(accept(text));
++        match accept(text) {
++            ControlFlow::Continue(include) => accepted += usize::from(include),
++            ControlFlow::Break(()) => return Ok((accepted, true)),
++        }
+     }
+-    Ok(accepted)
++    Ok((accepted, false))
+ }
+ 
+ /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).
+diff --git a/tool/file-tools/src/find.rs b/tool/file-tools/src/find.rs
+index 6198da9..a41d0cf 100644
+--- a/tool/file-tools/src/find.rs
++++ b/tool/file-tools/src/find.rs
+@@ -20,7 +20,7 @@ impl ToolModule for FindFilesTool {
+     fn spec_json(&self) -> String {
+         let spec = json!({
+             "name": "find_files",
+-            "description": "Find workspace files by glob pattern using ripgrep --files. Prefer this over shell find/ls for read-only file discovery.",
++            "description": "Find workspace files by glob pattern using ripgrep --files. Prefer this over shell find/ls for read-only file discovery. Output is bounded to 1 MiB of JSON-encoded text.",
+             "input_schema": {
+                 "type": "object",
+                 "properties": {
+@@ -115,7 +115,7 @@ impl ToolModule for FindFilesTool {
+             .arg(&root_relative)
+             .stdin(std::process::Stdio::null());
+ 
+-        let (output, match_count) = match run_lines_limited(
++        let (output, match_count, byte_limited) = match run_lines_limited(
+             command,
+             max_results,
+             FIND_TIMEOUT,
+@@ -131,19 +131,18 @@ impl ToolModule for FindFilesTool {
+                 );
+             }
+         };
+-        ok_result(
+-            &call.id,
+-            &call.name,
+-            output,
+-            json!({
+-                "pattern": pattern,
+-                "path": root.display().to_string(),
+-                "exclude": exclude,
+-                "match_count": match_count,
+-                "max_results": max_results,
+-                "truncated": match_count >= max_results,
+-            }),
+-        )
++        let mut metadata = json!({
++            "pattern": pattern,
++            "path": root.display().to_string(),
++            "exclude": exclude,
++            "match_count": match_count,
++            "max_results": max_results,
++            "truncated": byte_limited || match_count >= max_results,
++        });
++        if byte_limited {
++            metadata["truncation_reason"] = json!("output_budget");
++        }
++        ok_result(&call.id, &call.name, output, metadata)
+     }
+ }
+ 
+diff --git a/tool/file-tools/src/search.rs b/tool/file-tools/src/search.rs
+index 398370b..712873f 100644
+--- a/tool/file-tools/src/search.rs
++++ b/tool/file-tools/src/search.rs
+@@ -22,7 +22,7 @@ impl ToolModule for GrepTool {
+     fn spec_json(&self) -> String {
+         let spec = json!({
+             "name": "grep",
+-            "description": "Search for a regex pattern in workspace files using ripgrep. Returns lines that match.",
++            "description": "Search for a regex pattern in workspace files using ripgrep. Returns matching lines, up to 1 MiB of JSON-encoded text.",
+             "input_schema": {
+                 "type": "object",
+                 "properties": {
+@@ -93,7 +93,7 @@ impl ToolModule for GrepTool {
+             .arg(&search_path)
+             .stdin(std::process::Stdio::null());
+ 
+-        let (output_text, match_count) = match run_lines_limited(
++        let (output_text, match_count, byte_limited) = match run_lines_limited(
+             command,
+             max_results,
+             RG_TIMEOUT,
+@@ -110,15 +110,18 @@ impl ToolModule for GrepTool {
+             }
+         };
+ 
+-        let truncated = match_count >= max_results;
++        let truncated = byte_limited || match_count >= max_results;
+ 
+-        let metadata = json!({
++        let mut metadata = json!({
+             "pattern": pattern,
+             "path": search_path.display().to_string(),
+             "match_count": match_count,
+             "max_results": max_results,
+             "truncated": truncated,
+         });
++        if byte_limited {
++            metadata["truncation_reason"] = json!("output_budget");
++        }
+         ok_result(&call.id, &call.name, output_text, metadata)
+     }
+ }
+diff --git a/tool/file-tools/src/tests.rs b/tool/file-tools/src/tests.rs
+index 25ee98b..1ee16d8 100644
+--- a/tool/file-tools/src/tests.rs
++++ b/tool/file-tools/src/tests.rs
+@@ -46,6 +46,34 @@ fn invoke<T: ToolModule>(tool: &T, cwd: &std::path::Path, args: Value) -> Value
+     }
+ }
+ 
++#[test]
++fn grep_budgets_real_json_output_from_generated_logs() {
++    let workspace = tempfile::tempdir().unwrap();
++    let source_line = format!("needle {}\n", "🦀\"\\\t".repeat(210));
++    std::fs::write(
++        workspace.path().join("generated.log"),
++        source_line.repeat(580),
++    )
++    .unwrap();
++
++    let result = invoke(
++        &GrepTool,
++        workspace.path(),
++        json!({"pattern":"needle","max_results":1000}),
++    );
++    assert_eq!(result["ok"], true, "{result}");
++    let output = result["output"].as_str().unwrap();
++    let wire_bytes = serde_json::to_vec(output).unwrap().len();
++    let count = result["metadata"]["match_count"].as_u64().unwrap();
++    println!("generated grep output: {wire_bytes} serialized bytes, {count} matches returned");
++    assert!(wire_bytes <= 1024 * 1024);
++    assert!(count > 0 && count < 580);
++    assert_eq!(result["metadata"]["truncated"], true);
++    assert_eq!(result["metadata"]["truncation_reason"], "output_budget");
++    assert!(output.lines().last().unwrap().contains("Narrow"));
++    assert_eq!(output.lines().count(), count as usize + 1);
++}
++
+ #[test]
+ fn read_file_supports_line_ranges_and_line_numbers() {
+     let dir = tempfile::tempdir().expect("workspace");
+diff --git a/tool/file-tools/src/util.rs b/tool/file-tools/src/util.rs
+index 99e20bb..f826acd 100644
+--- a/tool/file-tools/src/util.rs
++++ b/tool/file-tools/src/util.rs
+@@ -1,7 +1,7 @@
+ //! Общие утилиты для всех file-tools: workspace containment, парсинг аргументов,
+ //! сериализация результатов.
+ 
+-use std::{io::BufRead, process::Command, time::Duration};
++use std::{io::BufRead, ops::ControlFlow, process::Command, time::Duration};
+ 
+ use proteus_contracts::{
+     process_module::{ProcessModuleError, ProcessModuleResult, ToolModuleInvocationContext},
+@@ -23,46 +23,79 @@ pub(crate) fn parse_invocation(
+     Ok((call, context))
+ }
+ 
++const MAX_JSON_OUTPUT_BYTES: usize = 1024 * 1024;
++const OUTPUT_TRUNCATED: &str = "[Output truncated at 1 MiB. Narrow the query or search scope.]";
++
+ pub(crate) fn run_lines_limited(
+     command: Command,
+     max_results: usize,
+     timeout: Duration,
+     render_line: fn(&str) -> &str,
+     cancelled: impl Fn() -> std::io::Result<bool>,
+-) -> std::io::Result<(String, usize)> {
+-    let (mut output, count) = if max_results == 0 {
+-        (String::new(), 0)
++) -> std::io::Result<(String, usize, bool)> {
++    let (mut output, count, byte_limited) = if max_results == 0 {
++        (String::new(), 0, false)
+     } else {
+         rg_capture::capture_cancellable(command, timeout, "command", cancelled, move |reader| {
+-            let (output, count) = collect_lines(reader, max_results, render_line)?;
+-            Ok(((output, count), count >= max_results))
++            let result = collect_lines(reader, max_results, render_line)?;
++            let stop = result.1 >= max_results || result.2;
++            Ok((result, stop))
+         })?
+     };
+-    if count == 0 {
++    if count == 0 && !byte_limited {
+         output.push_str("(no matches)");
+     } else {
+         // Discard spare capture capacity before serializing the tool reply.
+         output.shrink_to_fit();
+     }
+-    Ok((output, count))
++    Ok((output, count, byte_limited))
+ }
+ 
+ fn collect_lines(
+     reader: impl BufRead,
+     max_results: usize,
+     render_line: fn(&str) -> &str,
+-) -> std::io::Result<(String, usize)> {
++) -> std::io::Result<(String, usize, bool)> {
++    use proteus_json_byte_count::serialized_json_len;
++
++    let footer = serialized_json_len(&OUTPUT_TRUNCATED).expect("counting JSON bytes") - 2;
+     let mut output = String::new();
+-    let mut first = true;
+-    let count = rg_capture::visit_bounded_lines(reader, max_results, usize::MAX, |line| {
+-        if !first {
+-            output.push('\n');
+-        }
+-        first = false;
+-        output.push_str(render_line(line));
+-        true
+-    })?;
+-    Ok((output, count))
++    let mut encoded = 2; // output string quotes
++    let mut rows = 0;
++    let mut with_footer = (0, 0);
++    let (count, byte_limited) = rg_capture::visit_bounded_lines_until(
++        reader,
++        max_results,
++        MAX_JSON_OUTPUT_BYTES,
++        |line| {
++            let line = render_line(line);
++            let body = serialized_json_len(&line).expect("counting JSON bytes") - 2;
++            let next = encoded + body + 2 * usize::from(rows != 0);
++            if next > MAX_JSON_OUTPUT_BYTES {
++                return ControlFlow::Break(());
++            }
++            if rows != 0 {
++                output.push('\n');
++            }
++            output.push_str(line);
++            rows += 1;
++            encoded = next;
++            if encoded + 2 + footer <= MAX_JSON_OUTPUT_BYTES {
++                with_footer = (rows, output.len());
++            }
++            ControlFlow::Continue(true)
++        },
++    )?;
++    if !byte_limited {
++        return Ok((output, count, false));
++    }
++    // Retain a whole-line prefix with space for the explanatory footer.
++    output.truncate(with_footer.1);
++    if with_footer.0 != 0 {
++        output.push('\n');
++    }
++    output.push_str(OUTPUT_TRUNCATED);
++    Ok((output, with_footer.0, true))
+ }
+ #[cfg(test)]
+ mod tests {
+@@ -73,10 +106,25 @@ mod tests {
+     fn capture_keeps_blank_lines_and_matches_lines_endings() {
+         let input = "./one\r\n./Строка\n\r\r\n\n./tail\r";
+         let reader = BufReader::with_capacity(3, Cursor::new(input));
+-        let (output, count) =
++        let (output, count, byte_limited) =
+             collect_lines(reader, 8, |line| line.strip_prefix("./").unwrap_or(line)).unwrap();
+         assert_eq!(output, "one\nСтрока\n\r\n\ntail\r");
+         assert_eq!(count, 5);
++        assert!(!byte_limited);
++    }
++
++    #[test]
++    fn exact_wire_cap_preserves_the_whole_last_row_when_no_overflow() {
++        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
++
++        let full = "x".repeat(MAX_JSON_OUTPUT_BYTES - 2);
++        let (output, rows, capped) =
++            collect_lines(Cursor::new(format!("{full}\n")), 9, |line| line).unwrap();
++        assert_eq!((output, rows, capped), (full.clone(), 1, false));
++
++        let (output, rows, capped) =
++            collect_lines(Cursor::new(format!("{full}\nx\n")), 9, |line| line).unwrap();
++        assert_eq!((output.as_str(), rows, capped), (OUTPUT_TRUNCATED, 0, true));
+     }
+ 
+     #[test]
+@@ -84,7 +132,7 @@ mod tests {
+         let input = &b"a\n\n\xff\n"[..];
+         assert_eq!(
+             collect_lines(Cursor::new(input), 2, |line| line).unwrap(),
+-            ("a\n".to_owned(), 2)
++            ("a\n".to_owned(), 2, false)
+         );
+         assert_eq!(
+             collect_lines(Cursor::new(input), 3, |line| line)
+diff --git a/Cargo.lock b/Cargo.lock
+index 33cd3a7..19e28d1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -895,2 +895,3 @@ dependencies = [
+  "proteus-contracts",
++ "proteus-json-byte-count",
+  "rg-capture",
+diff --git a/tool/file-tools/Cargo.toml b/tool/file-tools/Cargo.toml
+index 352d4ec..5b02a0d 100644
+--- a/tool/file-tools/Cargo.toml
++++ b/tool/file-tools/Cargo.toml
+@@ -9,2 +9,3 @@ rg-capture = { path = "../../context_provider/rg-capture" }
+ proteus-contracts = { workspace = true }
++proteus-json-byte-count = { workspace = true }
+ serde = { version = "1", features = ["derive"] }
