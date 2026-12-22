@@ -1,0 +1,143 @@
+diff --git a/research/dcp/src/module.mjs b/research/dcp/src/module.mjs
+index 01444225a42fdd7c9715aab934a46c82416065c2..dd3ad096c6f632bda4b70ad187b011840dae66bc 100644
+--- a/research/dcp/src/module.mjs
++++ b/research/dcp/src/module.mjs
+@@ -12,6 +12,7 @@ import { reconcileHistory } from "./platform/history.mjs";
+ import { PromptStore } from "./platform/prompts.mjs";
+ import { Logger } from "./platform/logger.mjs";
+ import { transaction, saveSessionState } from "./platform/persistence.mjs";
++import { sessionQueue } from "./platform/session-queue.mjs";
+ import { command, commandSpec, executeDcpCommand } from "./commands.mjs";
+ 
+ export function createDcp(settings = {}) {
+@@ -19,7 +20,7 @@ export function createDcp(settings = {}) {
+   const prompts = new PromptStore();
+   const logger = new Logger(config.debug);
+   const sessions = new Map();
+-  const queues = new Map();
++  const enqueue = sessionQueue();
+   const define = (state, client) => (config.compress.mode === "message" ? createCompressMessageTool : createCompressRangeTool)({ config, prompts, logger, state, client });
+   const definition = define(createSessionState("compact"), {});
+   const schema = tool.schema.object(definition.args);
+@@ -27,18 +28,13 @@ export function createDcp(settings = {}) {
+     surface: { kind: "function", strict: false, output_schema: null }, safety: "ReadOnly", supports_parallel_tool_calls: false,
+     timeout_ms: 30000, metadata: { permission: "compress", upstream: "opencode-dcp@3.2.0" } };
+ 
+-  async function serial(session, signal, operation) {
+-    const previous = queues.get(session) ?? Promise.resolve();
+-    const running = previous.catch(() => {}).then(async () => {
+-      signal.throwIfAborted();
++  function serial(session, signal, operation) {
++    return enqueue(session, signal, async () => {
+       const state = structuredClone(sessions.get(session) ?? createSessionState("compact"));
+       const result = await transaction(directory, signal, () => operation(state));
+       sessions.set(session, state);
+       return result;
+     });
+-    queues.set(session, running);
+-    try { return await running; }
+-    finally { if (queues.get(session) === running) queues.delete(session); }
+   }
+ 
+   async function load(state, conversation, session, model) {
+diff --git a/research/dcp/src/platform/session-queue.mjs b/research/dcp/src/platform/session-queue.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..33897b1dc0e366a0dfaa00a542e99246b2d69c55
+--- /dev/null
++++ b/research/dcp/src/platform/session-queue.mjs
+@@ -0,0 +1,36 @@
++// One running DCP transaction per session. Stop removes queued jobs without
++// holding their conversation snapshots until the current transaction finishes.
++export function sessionQueue() {
++  const sessions = new Map();
++
++  async function drain(session, jobs) {
++    for (const job of jobs) {
++      jobs.delete(job);
++      job.signal.removeEventListener("abort", job.cancel);
++      try {
++        job.signal.throwIfAborted();
++        job.resolve(await job.operation());
++      } catch (error) {
++        job.reject(error);
++      }
++    }
++    sessions.delete(session);
++  }
++
++  return (session, signal, operation) => new Promise((resolve, reject) => {
++    signal.throwIfAborted();
++    let jobs = sessions.get(session);
++    if (!jobs) {
++      jobs = new Set();
++      sessions.set(session, jobs);
++      const live = jobs;
++      queueMicrotask(() => { void drain(session, live); });
++    }
++    const job = { signal, operation, resolve, reject, cancel: () => {
++      jobs.delete(job);
++      reject(signal.reason);
++    } };
++    jobs.add(job);
++    signal.addEventListener("abort", job.cancel, { once: true });
++  });
++}
+diff --git a/research/dcp/tests/session-queue.test.mjs b/research/dcp/tests/session-queue.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b81bebbd6ab377b4adae09cede77e9bf63175bc8
+--- /dev/null
++++ b/research/dcp/tests/session-queue.test.mjs
+@@ -0,0 +1,53 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { setImmediate } from "node:timers/promises";
++import { sessionQueue } from "../src/platform/session-queue.mjs";
++
++test("Stop settles a queued DCP operation before the running transaction releases", async () => {
++  const enqueue = sessionQueue();
++  const active = new AbortController();
++  let unblock, entered;
++  const started = new Promise(resolve => { entered = resolve; });
++  const order = [];
++  const first = enqueue("same", active.signal, async () => {
++    order.push("first");
++    entered();
++    await new Promise(resolve => { unblock = resolve; });
++  });
++  await started;
++  const stopped = new AbortController();
++  const reason = new Error("user stopped waiting for the DCP hook");
++  const canceled = enqueue("same", stopped.signal, () => { order.push("canceled"); });
++  let rejection;
++  const reported = canceled.catch(error => { rejection = error; });
++  const last = enqueue("same", active.signal, () => { order.push("last"); });
++  const otherSession = enqueue("other", active.signal, () => { order.push("other"); });
++  stopped.abort(reason);
++  try {
++    await setImmediate();
++    assert.equal(rejection, reason, "cancellation cannot wait for a blocked predecessor");
++    assert.deepEqual(order, ["first", "other"]);
++    assert.equal(active.signal.aborted, false);
++  } finally {
++    unblock();
++    await Promise.all([first, reported, last, otherSession]);
++  }
++  assert.deepEqual(order, ["first", "other", "last"]);
++});
++
++test("failed and already-stopped transactions do not poison later queued work", async () => {
++  const enqueue = sessionQueue();
++  const signal = new AbortController().signal;
++  const failure = new Error("failed to save state");
++  const canceled = new AbortController();
++  canceled.abort(new Error("already stopped"));
++  const work = enqueue("s", signal, () => { throw failure; });
++  const discarded = enqueue("s", canceled.signal, () => assert.fail("canceled operation ran"));
++  const next = enqueue("s", signal, () => 42);
++  await Promise.all([
++    assert.rejects(work, error => error === failure),
++    assert.rejects(discarded, error => error === canceled.signal.reason),
++    next.then(value => assert.equal(value, 42)),
++  ]);
++  assert.equal(await enqueue("s", signal, () => 43), 43);
++});
