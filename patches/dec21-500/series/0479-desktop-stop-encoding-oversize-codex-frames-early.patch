@@ -1,0 +1,169 @@
+diff --git a/crates/codex-client/src/process.rs b/crates/codex-client/src/process.rs
+index 41d32c3a2f1de3838263e531128a795f4c7a4d03..815985689b5da4205247d3b32bb59e67d4c06af4 100644
+--- a/crates/codex-client/src/process.rs
++++ b/crates/codex-client/src/process.rs
+@@ -25,6 +25,47 @@ struct Frame {
+     flushed: Option<mpsc::SyncSender<Result<(), Error>>>,
+ }
+ 
++/// A locally composed frame can exceed the line limit long before encoding
++/// finishes. Stop there instead of retaining a second full-size copy.
++fn encode_frame(value: &Outgoing<'_>, limit: usize) -> Result<Vec<u8>, Error> {
++    struct BoundedFrame {
++        bytes: Vec<u8>,
++        limit: usize,
++    }
++
++    impl Write for BoundedFrame {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            if bytes.len() > self.limit - self.bytes.len() {
++                return Err(std::io::Error::other("outgoing frame exceeds byte limit"));
++            }
++            self.bytes.extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
++
++    let mut frame = BoundedFrame {
++        bytes: Vec::with_capacity(128.min(limit)),
++        limit,
++    };
++    serde_json::to_writer(&mut frame, value).map_err(|error| {
++        Error::Protocol(
++            if error.is_io() {
++                "outgoing frame exceeds byte limit"
++            } else {
++                "cannot encode JSON"
++            }
++            .into(),
++        )
++    })?;
++    // Line budgets exclude the terminator; queue accounting includes it.
++    frame.bytes.push(b'\n');
++    Ok(frame.bytes)
++}
++
+ pub(crate) struct State {
+     pub limits: Limits,
+     pub closed: AtomicBool,
+@@ -197,12 +238,7 @@ impl State {
+         if self.closed.load(Ordering::Acquire) {
+             return Err(disconnected());
+         }
+-        let mut bytes =
+-            serde_json::to_vec(&value).map_err(|_| Error::Protocol("cannot encode JSON".into()))?;
+-        if bytes.len() > self.limits.max_line_bytes {
+-            return Err(Error::Protocol("outgoing frame exceeds byte limit".into()));
+-        }
+-        bytes.push(b'\n');
++        let bytes = encode_frame(&value, self.limits.max_line_bytes)?;
+         let permit = self
+             .outgoing
+             .reserve(bytes.len(), self.limits.max_queued_bytes)?;
+@@ -453,6 +489,22 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn outgoing_exact_limit_excludes_the_line_terminator() {
++        let value = Outgoing::Notification {
++            method: "test",
++            params: &serde_json::json!("é \n message"),
++        };
++        let encoded = serde_json::to_vec(&value).unwrap();
++        let frame = encode_frame(&value, encoded.len()).unwrap();
++        assert_eq!(&frame[..encoded.len()], encoded);
++        assert_eq!(frame[encoded.len()], b'\n');
++        assert_eq!(
++            encode_frame(&value, encoded.len() - 1),
++            Err(Error::Protocol("outgoing frame exceeds byte limit".into())),
++        );
++    }
++
+     #[test]
+     fn receiver_error_stops_dispatch() {
+         for capacity in [1, 16] {
+diff --git a/crates/codex-client/tests/outgoing_size.rs b/crates/codex-client/tests/outgoing_size.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b304a3f0e895baf0458ef306baffefe01d947cc9
+--- /dev/null
++++ b/crates/codex-client/tests/outgoing_size.rs
+@@ -0,0 +1,74 @@
++use proteus_codex_client::{Client, Error, Launch, Limits};
++use serde_json::{Value, json};
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++    path::PathBuf,
++};
++
++thread_local! {
++    static MAX_REQUEST: Cell<Option<usize>> = const { Cell::new(None) };
++}
++
++struct SizeProbe;
++
++fn observe(size: usize) {
++    let _ = MAX_REQUEST.try_with(|slot| {
++        if let Some(previous) = slot.get() {
++            slot.set(Some(previous.max(size)));
++        }
++    });
++}
++
++unsafe impl GlobalAlloc for SizeProbe {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        observe(layout.size());
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        observe(size);
++        unsafe { System.realloc(ptr, layout, size) }
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        unsafe { System.dealloc(ptr, layout) }
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: SizeProbe = SizeProbe;
++
++#[test]
++fn rejected_large_text_does_not_allocate_a_second_copy_and_next_request_works() {
++    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++    let client = Client::spawn(Launch {
++        program: "python3".into(),
++        args: vec![
++            "-u".into(),
++            root.join("tests/peer.py").to_str().unwrap().to_owned(),
++        ],
++        cwd: root,
++        limits: Limits {
++            max_line_bytes: 4096,
++            ..Limits::default()
++        },
++    })
++    .unwrap();
++    let text = Value::String("a".repeat(2 * 1024 * 1024));
++    MAX_REQUEST.with(|slot| slot.set(Some(0)));
++    let result = client.request("echo", text);
++    let largest = MAX_REQUEST.with(|slot| slot.replace(None)).unwrap();
++    assert_eq!(
++        result,
++        Err(Error::Protocol("outgoing frame exceeds byte limit".into()))
++    );
++    assert!(
++        largest < 64 * 1024,
++        "outbound encoder requested {largest} bytes"
++    );
++    assert_eq!(
++        client.request("echo", json!("next message")).unwrap(),
++        json!("next message")
++    );
++}
