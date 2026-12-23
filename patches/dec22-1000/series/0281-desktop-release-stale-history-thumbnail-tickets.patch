@@ -1,0 +1,179 @@
+diff --git a/src/ui/chat/images.rs b/src/ui/chat/images.rs
+index af11fcadb32fa89f8adb5030982ca49eb8747495..94663c68d84288616598784e9b837cb207b3265c 100644
+--- a/src/ui/chat/images.rs
++++ b/src/ui/chat/images.rs
+@@ -102,7 +102,9 @@ impl SentImages {
+         }
+     }
+ 
+-    pub(super) fn retain(&mut self, entries: &[crate::transcript::Entry]) {
++    /// Returns whether a visible view may now retry a previously full queue.
++    pub(super) fn retain(&mut self, entries: &[crate::transcript::Entry]) -> bool {
++        let mut dropped_owners = false;
+         // A cold chat has no local thumbnail slots until its first layout.
+         // Shared cache pruning must still run for other, already opened chats.
+         if !self.by_id.is_empty() {
+@@ -118,9 +120,21 @@ impl SentImages {
+             }
+             if live.len() != self.by_id.len() {
+                 self.by_id.retain(|id, _| live.contains(id.as_str()));
++                dropped_owners = true;
+             }
+         }
+-        SHARED.with(|shared| shared.borrow_mut().cache.prune());
++        SHARED.with(|shared| {
++            let mut shared = shared.borrow_mut();
++            shared.cache.prune();
++            if dropped_owners {
++                // A history splice can retire rows without closing the chat.
++                // Leave running reservations alone, but release waiting work.
++                shared.queue.release_closed();
++                shared.queue.take_capacity_wakeup()
++            } else {
++                false
++            }
++        })
+     }
+ 
+     pub(super) fn missing(
+diff --git a/src/ui/chat/images/schedule.rs b/src/ui/chat/images/schedule.rs
+index 21c286a2a6a690918e3aa1bc205569f4dc2bc5cc..470e8a3e59451bfbb202a8cbab24f656236e8d2d 100644
+--- a/src/ui/chat/images/schedule.rs
++++ b/src/ui/chat/images/schedule.rs
+@@ -39,16 +39,20 @@ impl Queue {
+     }
+ 
+     pub fn push(&mut self, request: Request) -> bool {
+-        self.prune_pending();
+         if self.pending.len() >= MAX_PENDING {
+-            self.capacity_wakeup_needed = true;
+-            return false;
++            // A render can queue many image rows at once. Scan for weak
++            // owners only if that work could free a needed slot.
++            self.prune_pending();
++            if self.pending.len() >= MAX_PENDING {
++                self.capacity_wakeup_needed = true;
++                return false;
++            }
+         }
+         self.pending.push_back(request);
+         true
+     }
+ 
+-    fn take_capacity_wakeup(&mut self) -> bool {
++    pub(super) fn take_capacity_wakeup(&mut self) -> bool {
+         if self.capacity_wakeup_needed && self.pending.len() < MAX_PENDING {
+             self.capacity_wakeup_needed = false;
+             true
+@@ -330,6 +334,80 @@ mod tests {
+         });
+     }
+ 
++    #[::core::prelude::v1::test]
++    fn history_replacement_discards_waiting_previews_without_releasing_active_jobs() {
++        use super::super::{SentImages, Slot, Stored};
++        use std::{rc::Rc, sync::Arc};
++
++        let running = Arc::new(());
++        let retained = Arc::new(());
++        let mut images = SentImages::default();
++        let previous = SHARED.with_borrow_mut(|shared| {
++            let queue = &mut shared.queue;
++            let previous = std::mem::take(queue);
++            start_two(queue, &running);
++            assert!(queue.push(queued(&retained, "keep", 3)));
++            let owner = Arc::new(());
++            let request = queued(&owner, "evicted", 4);
++            images.by_id.insert(
++                request.key.id.clone(),
++                Slot {
++                    key: Rc::new(request.key.clone()),
++                    ticket: request.ticket,
++                    owner,
++                    rearm_on_failure: false,
++                    state: Stored::Loading,
++                },
++            );
++            assert!(queue.push(request));
++            for ticket in 5..MAX_PENDING as u64 + 3 {
++                assert!(queue.push(queued(&retained, "keep", ticket)));
++            }
++            assert_eq!(queue.pending.len(), MAX_PENDING);
++            assert!(!queue.push(queued(&retained, "retry later", u64::MAX)));
++            previous
++        });
++        let wake_waiter = images.retain(&[]);
++        let (pending, active, double_wake) = SHARED.with_borrow_mut(|shared| {
++            let mut queue = std::mem::replace(&mut shared.queue, previous);
++            let double_wake = queue.take_capacity_wakeup();
++            (
++                queue
++                    .pending
++                    .iter()
++                    .map(|req| req.ticket)
++                    .collect::<Vec<_>>(),
++                queue.active.iter().flatten().count(),
++                double_wake,
++            )
++        });
++        assert!(
++            pending
++                .into_iter()
++                .eq(std::iter::once(3).chain(5..MAX_PENDING as u64 + 3))
++        );
++        assert!(wake_waiter);
++        assert!(!double_wake);
++        assert_eq!(active, MAX_RUNNING);
++    }
++
++    #[::core::prelude::v1::test]
++    fn admission_prunes_abandoned_rows_only_when_a_slot_is_needed() {
++        let orphan = std::sync::Arc::new(());
++        let live = std::sync::Arc::new(());
++        let mut queue = Queue::default();
++        assert!(queue.push(queued(&orphan, "abandoned", 1)));
++        drop(orphan);
++        for i in 1..MAX_PENDING {
++            assert!(queue.push(queued(&live, "live", 1 + i as u64)));
++        }
++        // A whole render batch can enqueue without scanning the backlog.
++        assert_eq!(queue.pending.len(), MAX_PENDING);
++        assert!(queue.push(queued(&live, "incoming", u64::MAX)));
++        assert_eq!(queue.pending.len(), MAX_PENDING);
++        assert_eq!(queue.next().unwrap().ticket, 2);
++    }
++
+     #[::core::prelude::v1::test]
+     fn full_queue_waits_then_wakes_once_and_accepts_retry_without_busy_loop() {
+         let owner = std::sync::Arc::new(());
+diff --git a/src/ui/chat/images/tests.rs b/src/ui/chat/images/tests.rs
+index 000393c34c29cffa57bcb0934c4188e2185ff471..51ae547da1393b3ea1ca836d3c049df833da9933 100644
+--- a/src/ui/chat/images/tests.rs
++++ b/src/ui/chat/images/tests.rs
+@@ -208,7 +208,9 @@ fn real_owner_changes_release_thumbnails_without_a_text_row_sweep() {
+         );
+         assert!(bitmap.upgrade().is_some());
+         match mode {
+-            0 => images.retain(&[]),
++            0 => {
++                images.retain(&[]);
++            }
+             1 => drop(images),
+             _ => {
+                 assert_eq!(
+diff --git a/src/ui/chat/pump.rs b/src/ui/chat/pump.rs
+index 032dcbc3e25cfc6001f57619e93756b066b882bb..1a54656026f01604f93b1ec75b5629fb0b86d893 100644
+--- a/src/ui/chat/pump.rs
++++ b/src/ui/chat/pump.rs
+@@ -499,7 +499,10 @@ impl Chat {
+                     }
+                 }
+             }
+-            self.sent_images.retain(entries);
++            if self.sent_images.retain(entries) {
++                // Another visible row may be waiting for the released slot.
++                cx.defer(|cx| cx.refresh_windows());
++            }
+         }
+         if let Some(layout) = row_layout(entries, change) {
+             if let Change::Updated(row) = change
