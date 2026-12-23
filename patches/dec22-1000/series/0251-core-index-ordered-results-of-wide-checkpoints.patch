@@ -1,0 +1,205 @@
+diff --git a/crates/proteus-session-semantics/src/journal/history_capture.rs b/crates/proteus-session-semantics/src/journal/history_capture.rs
+index 3da5c904e3467cd9a9e4899c96dc3341244c58b9..a5374a46c875aa78fec28355b28dbfc5ed5db371 100644
+--- a/crates/proteus-session-semantics/src/journal/history_capture.rs
++++ b/crates/proteus-session-semantics/src/journal/history_capture.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     collections::{HashMap, HashSet},
+-    sync::Arc,
++    sync::{Arc, OnceLock},
+ };
+ 
+ use anyhow::{Result, ensure};
+@@ -18,10 +18,73 @@ use crate::{
+ pub struct HistoryCapture {
+     base: usize,
+     calls: Vec<(WorkflowToolResultBinding, bool)>,
++    #[serde(skip)]
++    lookup: OnceLock<Option<BindingLookup>>,
++}
++
++#[derive(Debug, Clone)]
++struct BindingLookup {
++    by_call: HashMap<String, usize>,
++    // Fenwick tree over the settled flags; calls remains the order authority.
++    settled: Vec<usize>,
++}
++
++impl BindingLookup {
++    fn build(calls: &[(WorkflowToolResultBinding, bool)]) -> Option<Self> {
++        let mut index = Self {
++            by_call: HashMap::with_capacity(calls.len()),
++            settled: vec![0; calls.len() + 1],
++        };
++        for (at, (binding, recorded)) in calls.iter().enumerate() {
++            // An older decoded state is still handled by the former search if
++            // the execution and history IDs disagree. Do not merge their roles.
++            if binding.call_id != binding.execution_call.id {
++                return None;
++            }
++            index.by_call.entry(binding.call_id.clone()).or_insert(at);
++            let node = at + 1;
++            index.settled[node] += usize::from(*recorded);
++            let parent = node + (node & node.wrapping_neg());
++            if parent < index.settled.len() {
++                index.settled[parent] += index.settled[node];
++            }
++        }
++        Some(index)
++    }
++
++    fn before(&self, mut end: usize) -> usize {
++        let mut total = 0;
++        while end != 0 {
++            total += self.settled[end];
++            end &= end - 1;
++        }
++        total
++    }
++
++    fn note_settled(&mut self, at: usize) {
++        let mut node = at + 1;
++        while node < self.settled.len() {
++            self.settled[node] += 1;
++            node += node & node.wrapping_neg();
++        }
++    }
+ }
+ 
+ impl HistoryCapture {
++    fn lookup(&self) -> Option<&BindingLookup> {
++        const WIDE: usize = 128;
++        if self.calls.len() < WIDE {
++            return None;
++        }
++        self.lookup
++            .get_or_init(|| BindingLookup::build(&self.calls))
++            .as_ref()
++    }
++
+     pub fn contains_call(&self, call_id: &str) -> bool {
++        if let Some(index) = self.lookup() {
++            return index.by_call.contains_key(call_id);
++        }
+         self.calls
+             .iter()
+             .any(|(binding, _)| binding.call_id == call_id)
+@@ -177,6 +240,7 @@ impl HistoryCapture {
+             return Ok(Self {
+                 base,
+                 calls: Vec::new(),
++                lookup: OnceLock::new(),
+             });
+         }
+         // Only reserved identities and calls from this checkpoint can affect its
+@@ -221,15 +285,25 @@ impl HistoryCapture {
+             ensure!(!recorded, "checkpoint binding already has a history result");
+             calls.push((binding.clone(), false));
+         }
+-        Ok(Self { base, calls })
++        Ok(Self {
++            base,
++            calls,
++            lookup: OnceLock::new(),
++        })
+     }
+ 
+     pub fn validate_call(&self, call: &ToolCall) -> Result<()> {
+-        if let Some((binding, _)) = self
+-            .calls
+-            .iter()
+-            .find(|(binding, _)| binding.execution_call.id == call.id)
+-        {
++        let binding = match self.lookup() {
++            Some(index) => index
++                .by_call
++                .get(call.id.as_str())
++                .map(|at| &self.calls[*at]),
++            None => self
++                .calls
++                .iter()
++                .find(|(binding, _)| binding.execution_call.id == call.id),
++        };
++        if let Some((binding, _)) = binding {
+             ensure!(
+                 call == &binding.execution_call,
+                 "executed tool call disagrees with checkpoint execution binding"
+@@ -288,6 +362,10 @@ impl HistoryCapture {
+     }
+ 
+     fn result_slot(&self, call_id: &str) -> Option<(usize, usize)> {
++        if let Some(index) = self.lookup() {
++            let at = *index.by_call.get(call_id)?;
++            return Some((at, index.before(at)));
++        }
+         let mut offset = 0;
+         for (index, (binding, recorded)) in self.calls.iter().enumerate() {
+             if binding.call_id == call_id {
+@@ -327,6 +405,9 @@ impl HistoryCapture {
+         }
+         history.insert(position, message(binding));
+         self.calls[index].1 = true;
++        if let Some(Some(lookup)) = self.lookup.get_mut() {
++            lookup.note_settled(index);
++        }
+         Ok(position)
+     }
+ }
+diff --git a/crates/proteus-session-semantics/src/journal/history_capture/tests.rs b/crates/proteus-session-semantics/src/journal/history_capture/tests.rs
+index cd14d27a7e827e0fadf07c3e1a675703b0f10924..9524e19c9948faff4e57564e23d5d57564438785 100644
+--- a/crates/proteus-session-semantics/src/journal/history_capture/tests.rs
++++ b/crates/proteus-session-semantics/src/journal/history_capture/tests.rs
+@@ -384,3 +384,53 @@ fn rebase_keeps_the_existing_lookup_for_a_different_raw_result_id() {
+     let (_, rebased) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+     assert_eq!(rebased.last().unwrap(), &expected);
+ }
++
++#[test]
++fn wide_history_capture_rebuilds_order_index_after_wire_roundtrip() {
++    const COUNT: usize = 256;
++    let calls: Vec<_> = (0..COUNT)
++        .map(|i| ToolCall::new(format!("call-{i}"), "read", json!({"row": i})))
++        .collect();
++    let bindings: Vec<_> = calls
++        .iter()
++        .cloned()
++        .map(WorkflowToolResultBinding::new)
++        .collect();
++    let mut history = call_history(&calls);
++    let mut capture = HistoryCapture::new(&history, &bindings).unwrap();
++    for i in (0..COUNT).step_by(2).rev() {
++        capture.validate_call(&calls[i]).unwrap();
++        capture
++            .record(&mut history, &ToolResult::ok(calls[i].id.clone(), "result"))
++            .unwrap();
++    }
++    let wire = serde_json::to_value(&capture).unwrap();
++    assert!(wire.get("lookup").is_none());
++    assert_eq!(wire.as_object().unwrap().len(), 2);
++    let mut capture: HistoryCapture = serde_json::from_value(wire).unwrap();
++    for i in (1..COUNT).step_by(2).rev() {
++        assert!(capture.contains_call(&calls[i].id));
++        assert_eq!(
++            capture
++                .record_at(&mut history, &ToolResult::ok(calls[i].id.clone(), "result"))
++                .unwrap(),
++            Some(1 + (i + 1) / 2)
++        );
++    }
++    assert_eq!(
++        history[1..].iter().map(|row| row.id).collect::<Vec<_>>(),
++        bindings
++            .iter()
++            .map(|binding| binding.message_id)
++            .collect::<Vec<_>>()
++    );
++    assert!(
++        capture
++            .record(
++                &mut history,
++                &ToolResult::ok(calls[0].id.clone(), "duplicate")
++            )
++            .is_err()
++    );
++    assert_eq!(history.len(), COUNT + 1);
++}
