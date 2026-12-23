@@ -1,0 +1,181 @@
+diff --git a/crates/proteus-session-semantics/src/journal/projection/active_ids.rs b/crates/proteus-session-semantics/src/journal/projection/active_ids.rs
+index ad01aeb2ae70f0b80ac72bbe75eb450da6c945f7..7dbabd2a41666e13a7f6d3cb4c477b3049598e56 100644
+--- a/crates/proteus-session-semantics/src/journal/projection/active_ids.rs
++++ b/crates/proteus-session-semantics/src/journal/projection/active_ids.rs
+@@ -4,24 +4,107 @@ mod tests;
+ 
+ use super::*;
+ use proteus_contracts::domain::MessageId;
+-use std::collections::HashSet;
++use std::{
++    collections::{HashSet, hash_map::RandomState},
++    hash::{BuildHasher, Hash},
++};
+ 
+ #[derive(Clone, Debug, Default)]
+ pub(super) struct ActiveIds {
+-    messages: HashSet<MessageId>,
+-    parts: HashSet<PartId>,
++    messages: ActiveSet<MessageId>,
++    parts: ActiveSet<PartId>,
++}
++
++// The writer forks a candidate for each append. Flat sets are cheap for a
++// short history but otherwise force a full reallocation on every fork.
++#[derive(Clone, Debug)]
++enum ActiveSet<T: Clone + Eq + Hash> {
++    Small(HashSet<T>),
++    Wide(ShardedSet<T>),
++}
++
++// Keep the ordinary HashSet representation: persistent trie nodes cost
++// significantly more per UUID. A fork copies only the touched shard.
++#[derive(Clone, Debug)]
++struct ShardedSet<T: Clone + Eq + Hash> {
++    routing: RandomState,
++    shards: Box<[Arc<HashSet<T>>]>,
++}
++
++impl<T: Clone + Eq + Hash> ShardedSet<T> {
++    fn new(ids: HashSet<T>) -> Self {
++        const SHARDS: usize = 64;
++        let routing = RandomState::new();
++        let mut shards: [HashSet<T>; SHARDS] = std::array::from_fn(|_| HashSet::new());
++        for id in ids {
++            let slot = routing.hash_one(&id) as usize % SHARDS;
++            shards[slot].insert(id);
++        }
++        Self {
++            routing,
++            shards: shards.into_iter().map(Arc::new).collect(),
++        }
++    }
++
++    fn shard(&mut self, id: &T) -> &mut HashSet<T> {
++        let slot = self.routing.hash_one(id) as usize % self.shards.len();
++        Arc::make_mut(&mut self.shards[slot])
++    }
++}
++
++impl<T: Clone + Eq + Hash> Default for ActiveSet<T> {
++    fn default() -> Self {
++        Self::Small(HashSet::new())
++    }
++}
++
++impl<T: Clone + Eq + Hash> ActiveSet<T> {
++    fn insert(&mut self, id: T) -> bool {
++        const WIDE: usize = 1_024;
++        match self {
++            Self::Small(ids) => {
++                let inserted = ids.insert(id);
++                if inserted && ids.len() == WIDE {
++                    *self = Self::Wide(ShardedSet::new(std::mem::take(ids)));
++                }
++                inserted
++            }
++            Self::Wide(ids) => ids.shard(&id).insert(id),
++        }
++    }
++
++    #[cfg(test)]
++    fn len(&self) -> usize {
++        match self {
++            Self::Small(ids) => ids.len(),
++            Self::Wide(ids) => ids.shards.iter().map(|set| set.len()).sum(),
++        }
++    }
++
++    fn remove(&mut self, id: &T) {
++        match self {
++            Self::Small(ids) => {
++                ids.remove(id);
++            }
++            Self::Wide(ids) => {
++                ids.shard(id).remove(id);
++            }
++        }
++    }
+ }
+ 
+ impl JournalValidationState {
+     pub(super) fn check_captured_active_ids(&mut self, index: usize) -> Result<()> {
+-        // An aliased index must not be mutated or copied for this fast path.
++        // A fork may share the accepted index. Copy only the paths changed
++        // by this insertion, and leave the previously accepted owner intact.
+         if let Some(message) = self.history.get(index)
+             && let [part] = message.parts.as_slice()
+-            && let Some(ids) = self.active_ids.as_mut().and_then(Arc::get_mut)
+-            && ids.messages.insert(message.id)
+-            && ids.parts.insert(part.part_id)
++            && let Some(ids) = self.active_ids.as_mut()
+         {
+-            return Ok(());
++            let ids = Arc::make_mut(ids);
++            if ids.messages.insert(message.id) && ids.parts.insert(part.part_id) {
++                return Ok(());
++            }
+         }
+         // Rebuild without using the old index, including a partial insertion
+         // above. This reports the first collision in history order.
+diff --git a/crates/proteus-session-semantics/src/journal/projection/active_ids/tests.rs b/crates/proteus-session-semantics/src/journal/projection/active_ids/tests.rs
+index 6c6702aa561cce7166ec746133a558efd6187d07..47e1f79b49e45e4e94d1b2b51afe1e57d725ecdd 100644
+--- a/crates/proteus-session-semantics/src/journal/projection/active_ids/tests.rs
++++ b/crates/proteus-session-semantics/src/journal/projection/active_ids/tests.rs
+@@ -53,7 +53,7 @@ fn captured_id_collision_discards_partial_index_and_preserves_order() {
+     for candidate in [row("fresh"), same_part, both] {
+         for aliased in [false, true] {
+             let mut state = initial.clone();
+-            // Force the private-index path unless testing the aliased fallback.
++            // Force the private-index path unless testing a shared accepted index.
+             if !aliased {
+                 Arc::make_mut(state.active_ids.as_mut().unwrap());
+             }
+@@ -233,3 +233,47 @@ fn branches_and_replacement_follow_active_membership_not_all_known_parts() {
+         expected
+     );
+ }
++
++#[test]
++fn wide_candidate_keeps_accepted_index_unchanged_and_rejects_collisions() {
++    let mut accepted = JournalValidationState::default();
++    let rows: Vec<_> = (0..2048).map(|i| row(&format!("message {i}"))).collect();
++    apply(&mut accepted, HistoryMutationKind::Append, rows).unwrap();
++    let before = accepted.active_ids.as_ref().unwrap();
++    assert!(matches!(&before.messages, super::ActiveSet::Wide(_)));
++    assert!(matches!(&before.parts, super::ActiveSet::Wide(_)));
++    let mut candidate = accepted.clone();
++    let index = candidate.history.len();
++    Arc::make_mut(&mut candidate.history).push(row("fresh capture"));
++    candidate.check_captured_active_ids(index).unwrap();
++    assert_eq!(before.messages.len(), index);
++    assert_eq!(before.parts.len(), index);
++    let updated = candidate.active_ids.as_ref().unwrap();
++    assert_eq!(updated.messages.len(), index + 1);
++    assert_eq!(updated.parts.len(), index + 1);
++    let (super::ActiveSet::Wide(before_messages), super::ActiveSet::Wide(updated_messages)) =
++        (&before.messages, &updated.messages)
++    else {
++        unreachable!("wide accepted and candidate index");
++    };
++    assert_eq!(
++        before_messages
++            .shards
++            .iter()
++            .zip(&updated_messages.shards)
++            .filter(|(left, right)| !Arc::ptr_eq(left, right))
++            .count(),
++        1
++    );
++
++    let mut collision = row("reused part");
++    collision.parts[0].part_id = accepted.history[5].parts[0].part_id;
++    Arc::make_mut(&mut candidate.history).push(collision);
++    let err = candidate.check_captured_active_ids(index + 1).unwrap_err();
++    assert_eq!(
++        err.to_string(),
++        full_check(candidate.history()).unwrap_err().to_string()
++    );
++    assert!(candidate.active_ids.is_none());
++    assert_eq!(before.parts.len(), index);
++}
