@@ -1,0 +1,208 @@
+diff --git a/src/ui/chat/codex/history.rs b/src/ui/chat/codex/history.rs
+index 777a4526754f2becefeab370d7e565fc11cd0368..5daa866f863c896dfb77b83d8554b3fca8115e47 100644
+--- a/src/ui/chat/codex/history.rs
++++ b/src/ui/chat/codex/history.rs
+@@ -1,7 +1,12 @@
+ //! Codex history keeps only a bounded window. Cursor metadata contains no text.
+ use super::super::row_layout::Direction;
+ use super::*;
+-use crate::transcript::Entry;
++use crate::{
++    agents::codex::{Error, Page},
++    transcript::Entry,
++};
++use std::collections::HashSet;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ const ROWS: usize = 200;
+ const BYTES: usize = 8 * 1024 * 1024;
+@@ -99,6 +104,54 @@ fn trim_archive_pages(
+     }
+ }
+ 
++// Resolve the frozen reader's oldest item without retaining skipped bodies.
++// Opaque provider cursors can cycle through several values, not just repeat
++// the current one. Refuse to request any page twice within this gesture.
++fn read_history_window<T>(
++    fresh: bool,
++    index: usize,
++    mut cursor: Option<String>,
++    anchored: bool,
++    cancel: &AtomicBool,
++    mut fetch: impl FnMut(Option<&str>, bool) -> Result<(bool, Page<T>), Error>,
++) -> Result<(Option<Page<T>>, Option<String>), Error> {
++    let mut resolving = fresh;
++    let mut seen = HashSet::new();
++    if fresh {
++        cursor = None;
++    }
++    loop {
++        if !resolving && index > 0 && cursor.is_none() {
++            return Ok((None, cursor));
++        }
++        if cancel.load(Ordering::Acquire) {
++            return Err(Error::Protocol("History request canceled".into()));
++        }
++        if fresh
++            && let Some(requested) = &cursor
++            && !seen.insert(requested.clone())
++        {
++            return Err(Error::Protocol("Codex history repeated a cursor".into()));
++        }
++        let (matched, page) = fetch(cursor.as_deref(), resolving)?;
++        if !resolving || (matched && !page.data.is_empty()) {
++            return Ok((Some(page), cursor));
++        }
++        if !matched && page.next_cursor.is_none() {
++            return if anchored {
++                Err(Error::Protocol(
++                    "Reading anchor is no longer in Codex history; use the latest-message button"
++                        .into(),
++                ))
++            } else {
++                Ok((None, None))
++            };
++        }
++        resolving = !matched;
++        cursor = page.next_cursor;
++    }
++}
++
+ impl Chat {
+     pub(in crate::ui::chat) fn pause_codex_before_eviction(
+         &mut self,
+@@ -223,33 +276,23 @@ impl Chat {
+                 .background_executor()
+                 .spawn(async move {
+                     super::super::history_probe::run(probe, || {
+-                        // Resolve the frozen reader's actual oldest opaque item.
+-                        // The live tail may have moved several pages meanwhile.
+-                        // Each page is discarded before reading the next one.
+-                        let mut cursor = cursor;
+-                        if fresh {
+-                            cursor = None;
+-                            let marker = anchor.as_ref().map(|(turn, id)| (turn.as_str(), id.as_str()));
+-                            loop {
+-                                if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err(crate::agents::codex::Error::Protocol("History request canceled".into())); }
+-                                let (matched, page) = handle.history_before_anchor(cursor.as_deref(), marker)?;
+-                                if matched {
+-                                    if !page.data.is_empty() { return Ok((Some(page), cursor)); }
+-                                    cursor = page.next_cursor;
+-                                    break;
+-                                }
+-                                if page.next_cursor.is_none() {
+-                                    if anchor.is_some() { return Err(crate::agents::codex::Error::Protocol("Reading anchor is no longer in Codex history; use the latest-message button".into())); }
+-                                    return Ok((None, None));
++                        let marker = anchor
++                            .as_ref()
++                            .map(|(turn, id)| (turn.as_str(), id.as_str()));
++                        read_history_window(
++                            fresh,
++                            index,
++                            cursor,
++                            marker.is_some(),
++                            &cancel,
++                            |cursor, resolving| {
++                                if resolving {
++                                    handle.history_before_anchor(cursor, marker)
++                                } else {
++                                    handle.history(cursor).map(|page| (false, page))
+                                 }
+-                                cursor = page.next_cursor;
+-                            }
+-                        }
+-                        if index > 0 && cursor.is_none() { return Ok((None, cursor)); }
+-                        if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err(crate::agents::codex::Error::Protocol("History request canceled".into())); }
+-                        handle
+-                            .history(cursor.as_deref())
+-                            .map(|page| (Some(page), cursor))
++                            },
++                        )
+                     })
+                 })
+                 .await;
+@@ -368,6 +411,84 @@ mod tests {
+     use super::*;
+     use crate::agents::codex::{Item, ItemKind};
+ 
++    #[test]
++    fn codex_older_history_does_not_request_a_cyclic_cursor_twice() {
++        for match_at_end in [false, true] {
++            let mut requests = Vec::new();
++            let result = read_history_window(
++                true,
++                1,
++                None,
++                true,
++                &AtomicBool::new(false),
++                |cursor, resolving| {
++                    requests.push((cursor.map(str::to_owned), resolving));
++                    assert!(requests.len() <= 3, "cursor A must not be requested twice");
++                    let (matched, next) = match cursor {
++                        None => (false, "A"),
++                        Some("A") => (false, "B"),
++                        Some("B") => (match_at_end, "A"),
++                        _ => panic!("unexpected cursor"),
++                    };
++                    Ok((
++                        matched,
++                        Page::<u8> {
++                            data: vec![],
++                            next_cursor: Some(next.into()),
++                        },
++                    ))
++                },
++            );
++            assert_eq!(
++                requests,
++                [
++                    (None, true),
++                    (Some("A".into()), true),
++                    (Some("B".into()), true)
++                ]
++            );
++            assert!(
++                matches!(result, Err(Error::Protocol(message)) if message.contains("repeated a cursor"))
++            );
++        }
++    }
++
++    #[test]
++    fn codex_older_history_continues_after_anchor_without_older_rows_in_its_page() {
++        let mut requests = Vec::new();
++        let (page, requested) = read_history_window(
++            true,
++            1,
++            None,
++            true,
++            &AtomicBool::new(false),
++            |cursor, resolving| {
++                requests.push((cursor.map(str::to_owned), resolving));
++                Ok(if resolving {
++                    (
++                        true,
++                        Page {
++                            data: vec![],
++                            next_cursor: Some("older".into()),
++                        },
++                    )
++                } else {
++                    (
++                        false,
++                        Page {
++                            data: vec![42],
++                            next_cursor: None,
++                        },
++                    )
++                })
++            },
++        )
++        .unwrap();
++        assert_eq!(requests, [(None, true), (Some("older".into()), false)]);
++        assert_eq!(requested.as_deref(), Some("older"));
++        assert_eq!(page.unwrap().data, [42]);
++    }
++
+     fn make_archive(count: usize, text_size: Option<usize>) -> Transcript {
+         let mut archive = Transcript::default();
+         for i in 0..count {
