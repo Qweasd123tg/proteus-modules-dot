@@ -1,0 +1,121 @@
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index bbab5678050c76a3faee32e48215c4799b943656..3a34b118c6ca52a4046f0ae85ebf6325805d77a9 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -39,11 +39,22 @@ struct Transfer<T> {
+ 
+ impl<T: Send + 'static> Transfer<T> {
+     fn start(request: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Option<Self>> {
+-        let Some(slot) = Slot::claim(&IN_FLIGHT, MAX_IN_FLIGHT) else {
++        Self::start_with_discard(&IN_FLIGHT, move |_| request)
++    }
++
++    fn start_with_discard<F>(
++        in_flight: &'static AtomicUsize,
++        prepare: impl FnOnce(&Arc<AtomicBool>) -> F,
++    ) -> Result<Option<Self>>
++    where
++        F: FnOnce() -> Result<T> + Send + 'static,
++    {
++        let Some(slot) = Slot::claim(in_flight, MAX_IN_FLIGHT) else {
+             return Ok(None);
+         };
+         let discarded = Arc::new(AtomicBool::new(false));
+-        let response = slot.spawn("extension-http", Some(discarded.clone()), request)?;
++        let request = prepare(&discarded);
++        let response = slot.spawn("extension-http", Some(Arc::clone(&discarded)), request)?;
+         Ok(Some(Self {
+             response,
+             discarded,
+@@ -113,12 +124,33 @@ impl ReadTransfer {
+     fn start_read(
+         request: impl FnOnce() -> Result<Value> + Send + 'static,
+     ) -> Result<Option<Self>> {
+-        Self::start(move || {
+-            let value = request()?;
+-            // Only Reads::tick knows the remaining shared cache budget.
+-            let mut count = EncodedByteBudget::new(0, usize::MAX, "HTTP snapshot size overflow");
+-            serde_json::to_writer(&mut count, &value)?;
+-            Ok((value, count.bytes()))
++        Self::start_read_accounted(&IN_FLIGHT, request, Self::response_bytes)
++    }
++
++    fn response_bytes(value: &Value) -> Result<usize> {
++        // Only Reads::tick knows the remaining shared cache budget.
++        let mut count = EncodedByteBudget::new(0, usize::MAX, "HTTP snapshot size overflow");
++        serde_json::to_writer(&mut count, value)?;
++        Ok(count.bytes())
++    }
++
++    fn start_read_accounted(
++        in_flight: &'static AtomicUsize,
++        request: impl FnOnce() -> Result<Value> + Send + 'static,
++        account: impl FnOnce(&Value) -> Result<usize> + Send + 'static,
++    ) -> Result<Option<Self>> {
++        Self::start_with_discard(in_flight, move |discarded| {
++            let owner = Arc::clone(discarded);
++            move || {
++                let value = request()?;
++                // A close/invalidation may retire this GET while HTTP is in
++                // flight. There is no next cache to charge in that case.
++                if owner.load(Ordering::Acquire) {
++                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
++                }
++                let bytes = account(&value)?;
++                Ok((value, bytes))
++            }
+         })
+     }
+ }
+@@ -599,6 +631,51 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_abandoned_http_body_does_not_begin_cache_accounting() {
++        // Drive the same worker without borrowing another test's HTTP slots.
++        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let mut host = Host::default();
++        host.server = Some(super::super::Server {
++            origin: format!("http://{}", listener.local_addr().unwrap()),
++            token: "fixture".into(),
++        });
++
++        for abandoned in [false, true] {
++            let (measured, measurement) = mpsc::channel();
++            let request = host.prepare_http("/fixture", &[], None, None, false).unwrap();
++            let lease = ReadTransfer::start_read_accounted(&TEST_IN_FLIGHT, request, move |value| {
++                let bytes = ReadTransfer::response_bytes(value)?;
++                measured.send((value.as_array().unwrap().len(), bytes)).unwrap();
++                Ok(bytes)
++            })
++            .unwrap()
++            .expect("read worker slot");
++            let (mut stream, _) = listener.accept().unwrap();
++            assert!(read_request(&mut stream).starts_with("GET /fixture "));
++            let mut live = Some(lease);
++            if abandoned {
++                drop(live.take());
++            }
++            let body = format!("[{}0]", "17,".repeat(50_000));
++            reply(&mut stream, &body);
++            drop(stream);
++            let observed = measurement.recv_timeout(Duration::from_secs(4));
++            if abandoned {
++                assert_eq!(observed, Err(mpsc::RecvTimeoutError::Disconnected),
++                    "an abandoned response must not count 50,001 decoded entries");
++            } else {
++                assert_eq!(observed, Ok((50_001, body.len())));
++                let live = live.unwrap();
++                let (value, bytes) =
++                    live.response.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
++                assert_eq!(value.as_array().unwrap().len(), 50_001);
++                assert_eq!(bytes, body.len());
++            }
++        }
++    }
++
+     #[test]
+     fn closing_last_window_retires_its_cached_http_snapshot_immediately() {
+         let mut host = Host::default();
