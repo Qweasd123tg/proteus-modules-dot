@@ -1,0 +1,313 @@
+diff --git a/storage/session-storage/src/display.rs b/storage/session-storage/src/display.rs
+index 50f47648b2cd0337529a2cbfc9f5461dc88d398d..100f74dbfb23e4fd960dc8b6a097f8c8d47ea683 100644
+--- a/storage/session-storage/src/display.rs
++++ b/storage/session-storage/src/display.rs
+@@ -783,6 +783,7 @@ impl DisplayRecords {
+         final_seq: u64,
+         after: u64,
+         limit: u32,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
+         ensure!(
+             after <= final_seq,
+@@ -808,6 +809,7 @@ impl DisplayRecords {
+         let mut bytes = 0;
+         let mut finished = false;
+         while records.len() < limit as usize {
++            ensure!(!cancelled(), "storage read canceled");
+             // A measured large row cannot fit. Leave it on the stage instead
+             // of keeping it alive while the caller is idle. Length includes LF.
+             if !records.is_empty()
+@@ -835,6 +837,7 @@ impl DisplayRecords {
+             bytes += record_bytes;
+             records.push(record);
+         }
++        ensure!(!cancelled(), "storage read canceled");
+         let last = records.last().map_or(after, |record| record.session_seq);
+         self.after = Some(last);
+         // Trailing canonical records need not be visible. A full final
+@@ -901,7 +904,7 @@ fn stage_with_hidden_rows(rows: u64, text_bytes: usize) -> DisplayRecords {
+ fn large_display_boundary_waits_on_the_stage_instead_of_pinning_a_decoded_row() {
+     let mut stage = stage_with_hidden_rows(3, SESSION_STORAGE_PAGE_BYTE_BUDGET / 2);
+     for (after, expected) in [(0, 2), (2, 4), (4, 6), (0, 2)] {
+-        let (page, _) = stage.page(7, after, 3).unwrap();
++        let (page, _) = stage.page(7, after, 3, &|| false).unwrap();
+         assert_eq!(page.len(), 1);
+         assert_eq!(page[0].session_seq, expected);
+         assert!(stage.pending.is_none());
+@@ -916,7 +919,7 @@ fn sparse_display_seeks_respect_hidden_rows_and_page_boundaries() {
+     assert!(stage.seek_points.len() as u64 <= stage.bytes / DISPLAY_SEEK_STRIDE);
+     let anchor = stage.seek_points[3].0;
+     for after in [anchor, anchor + 6, 3, anchor - 1, 191, 200, 201, 0] {
+-        let (page, next) = stage.page(201, after, 3).unwrap();
++        let (page, next) = stage.page(201, after, 3, &|| false).unwrap();
+         let expected: Vec<_> = (1..=100)
+             .map(|n| 2 * n)
+             .filter(|&seq| seq > after)
+@@ -943,9 +946,12 @@ fn measure_sparse_display_seeks() {
+     );
+     for _ in 0..4 {
+         for indexed in [true, false] {
+-            assert_eq!(stage.page(100_001, 0, 1).unwrap().0[0].session_seq, 2);
++            assert_eq!(
++                stage.page(100_001, 0, 1, &|| false).unwrap().0[0].session_seq,
++                2
++            );
+             let start = std::time::Instant::now();
+-            let (page, next) = stage.page(100_001, 99_872, 64).unwrap();
++            let (page, next) = stage.page(100_001, 99_872, 64, &|| false).unwrap();
+             let elapsed = start.elapsed();
+             assert_eq!(page.len(), 64);
+             assert_eq!(page[0].session_seq, 99_874);
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 8e1fa176d611ee0786b330d63d4bf5f09a042c0d..259601e196ee2d76a48e5456675841f9e2ac5066 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -478,13 +478,13 @@ impl StorageService {
+                 after_seq,
+                 limit,
+             } => {
+-                let mut state = self.lock_state()?;
++                let mut state = lock_for_read(&self.state, cancelled)?;
+                 let sole_snapshot = !display_page && state.snapshots.len() == 1;
+                 let reader = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
+                 let (records, next_after_seq) = if display_page {
+-                    reader.display_page(after_seq, limit)?
++                    reader.display_page(after_seq, limit, cancelled)?
+                 } else {
+-                    reader.page(after_seq, limit, sole_snapshot)?
++                    reader.page(after_seq, limit, sole_snapshot, cancelled)?
+                 };
+                 // Reuse the checked handle without retaining spare capacity
+                 // carried by an in-process caller.
+@@ -1342,6 +1342,49 @@ mod writer_history_reply_tests {
+         }
+     }
+ 
++    #[test]
++    fn queued_history_pages_cancel_before_waiting_for_the_state_lock() {
++        use std::sync::mpsc;
++
++        let mut f = Fixture::new(BackendKind::Jsonl);
++        f.append(vec![text("saved row")]);
++        let service = &f.service;
++        let SessionStorageResponse::Snapshot { snapshot } = service
++            .execute(SessionStorageRequest::OpenSnapshot {
++                session: f.descriptor.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("expected snapshot");
++        };
++        for request in [
++            SessionStorageRequest::ReadRecords {
++                snapshot: snapshot.clone(),
++                after_seq: 0,
++                limit: 1,
++            },
++            SessionStorageRequest::ReadDisplayRecords {
++                snapshot: snapshot.clone(),
++                after_seq: 0,
++                limit: 1,
++            },
++        ] {
++            thread::scope(|scope| {
++                let held = service.state.lock().unwrap();
++                let (tx, rx) = mpsc::channel();
++                scope.spawn(move || {
++                    let _ = tx.send(service.execute_with_cancellation(request, &|| true));
++                });
++                let result = rx.recv_timeout(Duration::from_secs(2));
++                drop(held);
++                let error = result
++                    .expect("canceled page waited for storage state")
++                    .unwrap_err();
++                assert_eq!(error.to_string(), "storage read canceled");
++            });
++        }
++    }
++
+     #[test]
+     fn writer_history_projection_pins_the_fold_and_revalidates_every_read() {
+         for kind in backends() {
+diff --git a/storage/session-storage/src/snapshot.rs b/storage/session-storage/src/snapshot.rs
+index d929797a5c3f0a77c98d57df17bfb6314bada905..bff673effd9fef488ace1661b259386f0dc4a123 100644
+--- a/storage/session-storage/src/snapshot.rs
++++ b/storage/session-storage/src/snapshot.rs
+@@ -208,10 +208,14 @@ impl SnapshotState {
+         .map(|fold| fold.usage)
+     }
+ 
+-    fn fold_canonical_read(&mut self, capture: bool) -> Result<Option<Terminal>> {
++    fn fold_canonical_read(
++        &mut self,
++        capture: bool,
++        cancelled: &dyn Fn() -> bool,
++    ) -> Result<Option<Terminal>> {
+         let boundary = self.identity.revision.session_seq;
+         let mut terminal = None;
+-        let fold = self.fold_rows(capture, &|| false, |state, id, record, external| {
++        let fold = self.fold_rows(capture, cancelled, |state, id, record, external| {
+             if !capture || record.session_seq != boundary {
+                 return state.apply_validated_owned(id, record);
+             }
+@@ -313,7 +317,9 @@ impl SnapshotState {
+         after: u64,
+         limit: u32,
+         sole_snapshot: bool,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
++        ensure!(!cancelled(), "storage read canceled");
+         ensure!(
+             after <= self.identity.revision.session_seq,
+             "record cursor is past the snapshot prefix"
+@@ -326,7 +332,7 @@ impl SnapshotState {
+             let capture =
+                 limit > 0 && self.identity.revision.session_seq.checked_sub(1) == Some(after);
+             // Canonical pages need full verification, not the derived views.
+-            terminal = self.fold_canonical_read(capture)?;
++            terminal = self.fold_canonical_read(capture, cancelled)?;
+         }
+         // Failed pages leave no reusable cursor. Cover repositioning as well
+         // as streaming with the same source-version check.
+@@ -359,6 +365,7 @@ impl SnapshotState {
+         let mut bytes = 0_usize;
+         let mut line = Vec::new();
+         while records.len() < limit as usize {
++            ensure!(!cancelled(), "storage read canceled");
+             let cursor = (!sole_snapshot && !records.is_empty()).then(|| self.source.page_cursor());
+             let (mut record, known_bytes) = match self.pending.take() {
+                 Some(pending) => {
+@@ -421,6 +428,7 @@ impl SnapshotState {
+         if observed != page_version {
+             self.recheck_version(observed, self.verified)?;
+         }
++        ensure!(!cancelled(), "storage read canceled");
+         let last = records.last().map_or(after, |record| record.session_seq);
+         self.served_record_bytes = self.served_record_bytes.saturating_add(bytes);
+         self.page_after = Some(last);
+@@ -431,7 +439,9 @@ impl SnapshotState {
+         &mut self,
+         after: u64,
+         limit: u32,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
++        ensure!(!cancelled(), "storage read canceled");
+         let version = self.source.source_version()?;
+         if version != self.verified_version {
+             self.recheck_version(version, self.verified)?;
+@@ -440,11 +450,12 @@ impl SnapshotState {
+             .display
+             .as_mut()
+             .ok_or_else(|| anyhow::anyhow!("snapshot has no display projection"))?
+-            .page(self.identity.revision.session_seq, after, limit)?;
++            .page(self.identity.revision.session_seq, after, limit, cancelled)?;
+         let observed = self.source.source_version()?;
+         if observed != self.verified_version {
+             self.recheck_version(observed, self.verified)?;
+         }
++        ensure!(!cancelled(), "storage read canceled");
+         Ok(page)
+     }
+     pub fn conversation_at(
+diff --git a/storage/session-storage/src/tests/paging.rs b/storage/session-storage/src/tests/paging.rs
+index 88676814f86be3b003e623d17b0d5b9ce4a1bc6b..f487685bb10e5014a9b12787b7493a7b5abc9450 100644
+--- a/storage/session-storage/src/tests/paging.rs
++++ b/storage/session-storage/src/tests/paging.rs
+@@ -262,3 +262,83 @@ fn jsonl_suffix_appends_during_validation_and_between_pages_preserve_fixed_prefi
+     );
+     assert!(rest.next_after_seq.is_none());
+ }
++
++#[test]
++fn canceled_history_pages_stop_mid_read_and_retry_the_same_cursor() {
++    use std::cell::Cell;
++
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        for index in 0..32 {
++            f.append(vec![text(&format!("ordinary history row {index}"))]);
++        }
++        let canonical = f.snapshot();
++        let SessionStorageResponse::DisplaySnapshot {
++            projection: Some(display),
++        } = f
++            .service
++            .execute(SessionStorageRequest::OpenDisplaySnapshot {
++                session: f.descriptor.session.clone(),
++            })
++            .unwrap()
++        else {
++            panic!("expected display stage");
++        };
++        for (snapshot, derived) in [(canonical, false), (display.snapshot, true)] {
++            let request = |after_seq, limit| {
++                if derived {
++                    SessionStorageRequest::ReadDisplayRecords {
++                        snapshot: snapshot.clone(),
++                        after_seq,
++                        limit,
++                    }
++                } else {
++                    SessionStorageRequest::ReadRecords {
++                        snapshot: snapshot.clone(),
++                        after_seq,
++                        limit,
++                    }
++                }
++            };
++            let SessionStorageResponse::Records { page } =
++                f.service.execute(request(0, 1)).unwrap()
++            else {
++                panic!("expected first page");
++            };
++            let after = page.next_after_seq.unwrap();
++            assert_eq!(after, 1);
++
++            let polls = Cell::new(0);
++            crate::diagnostics::reset();
++            let error = f
++                .service
++                .execute_with_cancellation(request(after, 12), &|| {
++                    polls.set(polls.get() + 1);
++                    polls.get() >= 5
++                })
++                .unwrap_err();
++            assert_eq!(error.to_string(), "storage read canceled");
++            assert_eq!(polls.get(), 5);
++            if !derived {
++                let decoded = crate::diagnostics::get().decoded;
++                assert!(
++                    (1..12).contains(&decoded),
++                    "canceled after {decoded} decoded records"
++                );
++            }
++            let SessionStorageResponse::Records { page } =
++                f.service.execute(request(after, 12)).unwrap()
++            else {
++                panic!("expected retry page");
++            };
++            assert_eq!(
++                page.records
++                    .iter()
++                    .map(|record| record.session_seq)
++                    .collect::<Vec<_>>(),
++                (2..=13).collect::<Vec<_>>()
++            );
++            assert_eq!(page.next_after_seq, Some(13));
++        }
++    }
++}
+diff --git a/storage/session-storage/src/tests/seek.rs b/storage/session-storage/src/tests/seek.rs
+index 68d9f1609fc592ae322bcb2a58c7a50afc4ca6fd..bb0e73e546bff4eca6eec5659f54dd15da98cfc0 100644
+--- a/storage/session-storage/src/tests/seek.rs
++++ b/storage/session-storage/src/tests/seek.rs
+@@ -631,7 +631,7 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
+     .unwrap();
+     crate::diagnostics::reset();
+     assert_eq!(
+-        snapshot.page(1, 1, true).unwrap(),
++        snapshot.page(1, 1, true, &|| false).unwrap(),
+         (expected.records, expected.next_after_seq)
+     );
+     assert!(
