@@ -1,0 +1,150 @@
+diff --git a/components/session-storage-module/src/main.rs b/components/session-storage-module/src/main.rs
+index 260858b4d7a2c867fd4db739debd33a812078506..9950bed90a84adb3a68fe8dfa4a8606ea3b03c22 100644
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -147,8 +147,9 @@ impl Export for StorageExport {
+             // Canonical reads, metadata and disposable caches do not
+             // require projection negotiation.
+             Some(
+-                "read_records" | "read_conversation" | "read_usage" | "read_metadata"
+-                | "read_cache" | "write_cache" | "commit_status" | "list" | "list_candidates",
++                "read_records" | "read_conversation" | "read_usage" | "read_metadata" | "read_blob"
++                | "read_blob_by_hash" | "read_cache" | "write_cache" | "commit_status" | "list"
++                | "list_candidates",
+             ) => Cancellable,
+             Some("open_display_snapshot" | "read_display_records")
+                 if self.projection_negotiated =>
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 85520c94f662ed2ff2b9a126fe3695939aaafc4c..a788ae3031e428965daa4d805c84a88679403053 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -621,16 +621,26 @@ impl StorageService {
+                 .lock_state()?
+                 .put_blob(lease, operation_id, data_base64, expected),
+             ReadBlob { session, blob } => {
+-                let _state = self.lock_state()?;
+-                objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
++                let _state = lock_for_read(&self.state, cancelled)?;
++                objects::read_blob(
++                    session,
++                    blob.sha256,
++                    objects::ReadSize::Exact(blob.bytes),
++                    cancelled,
++                )
+             }
+             ReadBlobByHash {
+                 session,
+                 sha256,
+                 max_bytes,
+             } => {
+-                let _state = self.lock_state()?;
+-                objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes))
++                let _state = lock_for_read(&self.state, cancelled)?;
++                objects::read_blob(
++                    session,
++                    sha256,
++                    objects::ReadSize::UpTo(max_bytes),
++                    cancelled,
++                )
+             }
+             Delete {
+                 lease,
+@@ -940,6 +950,63 @@ mod tests {
+     use super::*;
+     use std::{sync::mpsc, time::Duration};
+ 
++    #[test]
++    fn cancelled_attachment_reads_do_not_wait_for_writer() {
++        use SessionStorageRequest::*;
++        use base64::{Engine as _, engine::general_purpose::STANDARD};
++        for kind in crate::tests::backends() {
++            let f = crate::tests::Fixture::new(kind);
++            let service = &f.service;
++            let bytes = vec![b'a'; 512 * 1024];
++            let data_base64 = STANDARD.encode(&bytes);
++            let blob = StorageBlobRef {
++                sha256: crate::io::sha256_hex(&bytes),
++                bytes: bytes.len() as u64,
++            };
++            service
++                .execute(PutBlob {
++                    lease: f.lease.clone(),
++                    operation_id: Uuid::new_v4(),
++                    data_base64: data_base64.clone(),
++                    expected: blob.clone(),
++                })
++                .unwrap();
++            for request in [
++                ReadBlob {
++                    session: f.descriptor.session.clone(),
++                    blob: blob.clone(),
++                },
++                ReadBlobByHash {
++                    session: f.descriptor.session.clone(),
++                    sha256: blob.sha256.clone(),
++                    max_bytes: blob.bytes,
++                },
++            ] {
++                thread::scope(|scope| {
++                    let held = service.state.lock().unwrap();
++                    let (send, observe) = mpsc::channel();
++                    let queued = request.clone();
++                    scope.spawn(move || {
++                        let _ = send.send(service.execute_with_cancellation(queued, &|| true));
++                    });
++                    let result = observe.recv_timeout(Duration::from_millis(250));
++                    drop(held);
++                    let error = result
++                        .expect("canceled attachment read waited for writer")
++                        .unwrap_err();
++                    assert_eq!(error.to_string(), "storage read canceled");
++                });
++                assert_eq!(
++                    service.execute(request).unwrap(),
++                    SessionStorageResponse::BlobData {
++                        blob: blob.clone(),
++                        data_base64: data_base64.clone(),
++                    }
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn model_selection_metadata_does_not_wait_for_an_unrelated_journal_fold() {
+         use crate::tests::{Fixture, backends};
+diff --git a/storage/session-storage/src/service/objects.rs b/storage/session-storage/src/service/objects.rs
+index 35f8d97f7aef7dfbaf9d3594b81861bbf2b1553b..49bc88cd922374f4b672c0b292071976620aa481 100644
+--- a/storage/session-storage/src/service/objects.rs
++++ b/storage/session-storage/src/service/objects.rs
+@@ -19,7 +19,9 @@ pub(super) fn read_blob(
+     session: SessionLocator,
+     sha256: String,
+     size: ReadSize,
++    cancelled: &dyn Fn() -> bool,
+ ) -> Result<SessionStorageResponse> {
++    ensure!(!cancelled(), "storage read canceled");
+     let (expected, maximum, mismatch) = match size {
+         ReadSize::Exact(n) => (
+             Some(n),
+@@ -37,14 +39,19 @@ pub(super) fn read_blob(
+     let (_, path) = locate_blob(&session, &sha256, expected.unwrap_or(0))?;
+     let bytes =
+         crate::io::bounded_read_with_size_hint(&path, maximum as usize, BLOB_READ_HINT_MAX_BYTES)?;
++    // Do not hash or encode a payload abandoned during the bounded file read.
++    ensure!(!cancelled(), "storage read canceled");
+     let len = bytes.len() as u64;
+     ensure!(
+         expected.is_none_or(|n| len == n) && crate::io::sha256_matches(&bytes, &sha256),
+         mismatch
+     );
++    ensure!(!cancelled(), "storage read canceled");
++    let data_base64 = encode_verified_blob(bytes);
++    ensure!(!cancelled(), "storage read canceled");
+     Ok(SessionStorageResponse::BlobData {
+         blob: StorageBlobRef { sha256, bytes: len },
+-        data_base64: encode_verified_blob(bytes),
++        data_base64,
+     })
+ }
+ 
