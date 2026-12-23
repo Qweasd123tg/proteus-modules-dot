@@ -1,0 +1,182 @@
+diff --git a/packages/files/tests/navigation.rs b/packages/files/tests/navigation.rs
+index dbb48ab994266f20c1e54875d2d4063108c369cb..b7d2ba6c566d9de9682d2fbd29dac84be3da8c45 100644
+--- a/packages/files/tests/navigation.rs
++++ b/packages/files/tests/navigation.rs
+@@ -185,3 +185,49 @@ fn refreshed_root_uses_the_current_workspace_caption_and_paths() {
+     assert_eq!(rows(&legacy).unwrap()[0]["label"], "after");
+     assert_eq!(rows(&legacy).unwrap()[1]["hint"], "/fixture/after/a.md");
+ }
++
++#[test]
++fn reopened_panel_does_not_attach_to_an_unowned_pending_directory_read() {
++    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_files"));
++    ext.send(json!({"type":"render","context":"doc","view":"doc","session_dir":"/chat",
++                    "surface":"document","argument":"notes.rs"}));
++    for _ in 0..2 {
++        let (path, stream) = ext.requests.recv_timeout(Duration::from_secs(4)).unwrap();
++        if path.starts_with("/workspace/file?") {
++            reply(stream, "200 OK", r#"{"text":"retained document"}"#);
++        } else {
++            assert!(path.starts_with("/workspace/changes/paths?"), "{path}");
++            reply(stream, "200 OK", r#"{"repository":false,"entries":[]}"#);
++        }
++    }
++    ext.read(|f| f["view"] == "doc" && f.to_string().contains("retained document"));
++    panel(&mut ext, "first");
++    let directory = "/workspace/list?path=&session_dir=%2Fchat";
++    let old = ext.request(directory);
++    panel(&mut ext, "sibling");
++    ext.render("marker", "preview", "/chat");
++    ext.read(|f| f["view"] == "marker");
++    ext.no_request(Duration::from_millis(120));
++
++    ext.send(json!({"type":"close","view":"first"}));
++    panel(&mut ext, "sibling");
++    ext.render("marker", "preview", "/chat");
++    ext.read(|f| f["view"] == "marker");
++    ext.no_request(Duration::from_millis(120));
++
++    // The user closes the final matching panel, but keeps the doc open.
++    ext.send(json!({"type":"close","view":"sibling"}));
++    panel(&mut ext, "first");
++    let (path, replacement) = ext.requests.recv_timeout(Duration::from_secs(2))
++        .expect("a reopened panel must not be held by an ownerless pending read");
++    assert_eq!(path, directory);
++    let listing = |name: &str| json!({"workspace_path":"/fixture",
++        "entries":[{"name":name,"path":name,"kind":"file"}]}).to_string();
++    reply(old, "200 OK", &listing("old.rs"));
++    reply(replacement, "200 OK", &listing("new.rs"));
++    ext.read(|f| {
++        let text = f.to_string();
++        assert!(!text.contains("old.rs"), "a discarded reply reached the new panel");
++        f["view"] == "first" && text.contains("new.rs")
++    });
++}
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index f3a7010a37026376491fe2ed0c7bbea16f11caef..f2b65079f0d2298823e16d92b2ab895988c5ac0f 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -1140,7 +1140,7 @@ impl Host {
+                 if hidden {
+                     // The view survives for later reuse, but is no longer
+                     // a deferred-read subscriber or redraw recipient.
+-                    self.http_reads.get_mut().forget_view(view);
++                    self.http_reads.get_mut().retire_view(view);
+                 }
+                 if changed_session {
+                     self.render_all_from(extension, Some(view));
+@@ -1237,7 +1237,7 @@ impl Host {
+ 
+     fn close_callback(&mut self, extension: &mut dyn Extension, view: &str) {
+         #[cfg(feature = "http-api")]
+-        self.http_reads.get_mut().forget_view(view);
++        self.http_reads.get_mut().retire_view(view);
+         let addressed = Callback::Addressed(self.view_address(view));
+         self.with_callback(Some(addressed), |host| {
+             if let Err(error) = guard(|| {
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index fdd89c3b6bd1f024585648f9fdb36c5e6f265570..bbab5678050c76a3faee32e48215c4799b943656 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -232,22 +232,41 @@ impl Reads {
+     }
+ 
+     pub(super) fn forget_view(&mut self, view: &str) {
++        // A visible redraw is about to replace this view's subscriptions;
++        // a re-registered read must still see the same admitted transfer.
++        self.remove_waiter(view, false);
++    }
++
++    pub(super) fn retire_view(&mut self, view: &str) {
++        self.remove_waiter(view, true);
++    }
++
++    fn remove_waiter(&mut self, view: &str, retiring: bool) {
+         let Some(removed) = self.waiting_views.remove(view) else {
+             return;
+         };
+-        if let Some(retry) = &self.retry
+-            && !retry.without_view.load(Ordering::Relaxed)
+-            && removed.iter().any(|wake| Arc::ptr_eq(wake, retry))
+-            && !self
+-                .waiting_views
+-                .values()
+-                .flatten()
+-                .any(|wake| Arc::ptr_eq(wake, retry))
+-        {
+-            // Admission retries have no transfer to reap. Without a consumer
+-            // they would keep the protocol loop polling a saturated cache.
++        let waiters = &self.waiting_views;
++        let orphaned = |wake: &Wake| {
++            !wake.without_view.load(Ordering::Relaxed)
++                && removed.iter().any(|old| Arc::ptr_eq(old, wake))
++                && !waiters
++                    .values()
++                    .flatten()
++                    .any(|other| Arc::ptr_eq(other, wake))
++        };
++        if self.retry.as_ref().is_some_and(&orphaned) {
++            // Admission retries have no transfer to reap.
+             self.retry = None;
+         }
++        // Forget only transfers whose final subscriber was just removed.
++        // A running socket may still finish, but its abandoned reply is
++        // neither cached nor reused by a later owner of this address.
++        if retiring {
++            self.requests.retain(|_, entry| match entry {
++                ReadEntry::Pending(_, wake) => !orphaned(wake),
++                ReadEntry::Cached { .. } => true,
++            });
++        }
+     }
+ 
+     fn retain_requests(&mut self, mut keep: impl FnMut(&ReadKey, &ReadEntry) -> bool) {
+@@ -807,6 +826,48 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn final_view_release_discards_only_pending_gets_without_an_unscoped_owner() {
++        for unscoped in [false, true] {
++            let mut reads = Reads::default();
++            let wake = Wake::default();
++            wake.without_view.store(unscoped, Ordering::Relaxed);
++            let discarded = Arc::new(AtomicBool::new(false));
++            let (_send, response) = mpsc::channel();
++            reads.requests.insert(
++                ReadKey {
++                    revision: None,
++                    inspector: false,
++                    session: None,
++                    workspace: None,
++                    path: "/fixture".into(),
++                    query: vec![],
++                },
++                ReadEntry::Pending(
++                    Transfer { response, discarded: Arc::clone(&discarded) },
++                    Arc::clone(&wake),
++                ),
++            );
++            for view in ["first", "sibling"] {
++                reads.waiting_views.insert(view.into(), vec![Arc::clone(&wake)]);
++            }
++            reads.retire_view("first");
++            assert!(reads.pending());
++            assert!(!discarded.load(Ordering::Acquire));
++
++            // An ordinary redraw replaces its subscriptions without
++            // abandoning the transfer it is about to rejoin.
++            reads.forget_view("sibling");
++            assert!(reads.pending());
++            assert!(!discarded.load(Ordering::Acquire));
++            reads.waiting_views.insert("sibling".into(), vec![Arc::clone(&wake)]);
++
++            reads.retire_view("sibling");
++            assert_eq!(reads.pending(), unscoped);
++            assert_eq!(discarded.load(Ordering::Acquire), !unscoped);
++        }
++    }
++
+     #[test]
+     fn a_full_http_cache_does_not_redraw_waiting_views_on_each_tick() {
+         use super::super::Callback;
