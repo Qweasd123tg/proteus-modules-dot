@@ -1,0 +1,170 @@
+diff --git a/packages/plan/src/cache.rs b/packages/plan/src/cache.rs
+index a07a3bb344b63f17be1f5b7dee3f087b9b992e31..daa156c8011f8ec03179f18b3d59e0c0a9b962f9 100644
+--- a/packages/plan/src/cache.rs
++++ b/packages/plan/src/cache.rs
+@@ -223,14 +223,18 @@ impl Cache {
+                 event_epoch,
+                 outcome: None,
+             });
+-            let response = host.deferred_latest_tool_state("update_plan");
++            let response = host.deferred_take_latest_tool_state("update_plan");
+             if response
+                 .as_ref()
+                 .is_err_and(|error| error.is::<HttpPending>())
+             {
+                 return None;
+             }
+-            host.invalidate_http_reads();
++            if response.is_err() {
++                // Failed reads remain cached by the SDK; the retry button
++                // must make a fresh request, not replay a cached error.
++                host.invalidate_http_reads();
++            }
+             Some(response)
+         };
+         Some(self.lookup(input, event_epoch, || response.expect("new Plan read")))
+diff --git a/sdk/src/host/api.rs b/sdk/src/host/api.rs
+index 8f899dfd65f1a8afe3ec3215e1aa29a72ae81859..3f56c8842fef01d92dc8524245d749240be211f7 100644
+--- a/sdk/src/host/api.rs
++++ b/sdk/src/host/api.rs
+@@ -96,12 +96,26 @@ impl Host {
+     /// The same checked read, without blocking the protocol callback.
+     /// HttpPending wakes the attached views when the scoped reply is ready.
+     pub fn deferred_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
++        self.read_deferred_tool_state(name, false)
++    }
++
++    /// Like the deferred read, but consumes that completed cache entry.
++    /// Use when the caller immediately keeps its own detached projection.
++    pub fn deferred_take_latest_tool_state(&self, name: &str) -> Result<Option<Value>> {
++        self.read_deferred_tool_state(name, true)
++    }
++
++    fn read_deferred_tool_state(&self, name: &str, consume: bool) -> Result<Option<Value>> {
+         const PATH: &str = "/history/tool-state";
+         self.check_tool_state_request(name)?;
+         let query = [("name", name)];
+         let reply = if self.deferred_http {
+-            let shared = self.http_reads.borrow_mut().read_session_only(self, PATH, &query)?;
+-            std::sync::Arc::unwrap_or_clone(shared)
++            let mut reads = self.http_reads.borrow_mut();
++            if consume {
++                reads.take_session_only(self, PATH, &query)?
++            } else {
++                std::sync::Arc::unwrap_or_clone(reads.read_session_only(self, PATH, &query)?)
++            }
+         } else {
+             self.api(PATH, &query)?
+         };
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index 5e03124d08ff8d706104666ba5cc66c3bd0d1c21..4c0a64d5ba1c1cf153b804de3cce3b4da3e4fc4f 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -86,6 +86,25 @@ struct ReadKey {
+     query: Vec<(String, String)>,
+ }
+ 
++impl ReadKey {
++    fn matches(
++        &self,
++        path: &str,
++        query: &[(&str, &str)],
++        session: Option<&str>,
++        workspace: Option<&str>,
++        inspector: bool,
++        revision: Option<&str>,
++    ) -> bool {
++        self.path == path
++            && self.inspector == inspector
++            && self.session.as_deref() == session
++            && self.workspace.as_deref() == workspace
++            && self.revision.as_deref() == revision
++            && self.query.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(query.iter().copied())
++    }
++}
++
+ // Only cached GETs need the encoded size. Keep that walk on the worker;
+ // one-shot POST replies go straight to their caller without re-encoding.
+ type ReadTransfer = Transfer<(Value, usize)>;
+@@ -346,6 +365,19 @@ impl Reads {
+         self.read_in_workspace(host, path, query, false, None, None)
+     }
+ 
++    /// Consume just this completed reading, so its decoded allocation can
++    /// move into a one-shot projection. An independently shared reply remains valid.
++    pub(super) fn take_session_only(
++        &mut self,
++        host: &Host,
++        path: &str,
++        query: &[(&str, &str)],
++    ) -> Result<Value> {
++        let reply = self.read_session_only(host, path, query)?;
++        self.requests.retain(|key, _| !key.matches(path, query, host.session.as_deref(), None, false, None));
++        Ok(Arc::unwrap_or_clone(reply))
++    }
++
+     fn read_in_workspace(
+         &mut self,
+         host: &Host,
+@@ -362,12 +394,7 @@ impl Reads {
+         if self.requests.len() == 1
+             && self.requests.capacity() <= 7
+             && let Some((key, entry)) = self.requests.iter().next()
+-            && key.path == path
+-            && key.inspector == inspector
+-            && key.session == host.session
+-            && key.workspace.as_deref() == workspace
+-            && key.revision.as_deref() == revision
+-            && key.query.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(query.iter().copied())
++            && key.matches(path, query, host.session.as_deref(), workspace, inspector, revision)
+             && let Some(result) = entry.reuse(host, &mut self.waiting_views, now)
+         {
+             return result;
+@@ -580,6 +607,47 @@ mod tests {
+         assert!(old.upgrade().is_none(), "displaced session still has a cached HTTP body");
+     }
+ 
++    #[test]
++    fn consuming_tool_state_moves_its_payload_without_evicting_other_reads() {
++        let session = "/fixture";
++        let mut host = Host {
++            deferred_http: true,
++            session: Some(session.into()),
++            workspace: Some("/window".into()),
++            ..Host::default()
++        };
++        host.features.insert("session.tool_state.v1".into());
++        let body = Arc::new(serde_json::json!({"revision":"proof","tool":{
++            "call_id":"saved","name":"update_plan","status":"done","effective_args":null,
++            "args":{"plan":[{"step":"task ".repeat(60_000),"status":"completed"}]}
++        }}));
++        let path = |tool: &Value| tool["args"]["plan"][0]["step"].as_str().unwrap().as_ptr();
++        let old = path(&body["tool"]);
++        for (name, value) in [("other_tool", Arc::new(Value::Null)), ("update_plan", body)] {
++            host.http_reads.get_mut().requests.insert(
++                ReadKey {
++                    revision: None,
++                    inspector: false,
++                    session: Some(session.into()),
++                    workspace: None,
++                    path: "/history/tool-state".into(),
++                    query: vec![("name".into(), name.into())],
++                },
++                ReadEntry::Cached {
++                    deadline: Instant::now() + Duration::from_secs(60),
++                    bytes: 300_100,
++                    result: Ok(value),
++                },
++            );
++        }
++        let tool = host.deferred_take_latest_tool_state("update_plan").unwrap().unwrap();
++        assert_eq!(tool["args"]["plan"][0]["step"].as_str().unwrap().len(), 300_000);
++        assert_eq!(path(&tool), old, "deep copied the decoded plan");
++        let reads = host.http_reads.borrow();
++        assert_eq!(reads.requests.len(), 1);
++        assert_eq!(reads.requests.keys().next().unwrap().query[0].1, "other_tool");
++    }
++
+     #[test]
+     fn a_single_cached_read_reuses_its_exact_key_without_copying_query_paths() {
+         let mut host = Host {
