@@ -1,0 +1,155 @@
+diff --git a/crates/proteus-core/src/core/runtime.rs b/crates/proteus-core/src/core/runtime.rs
+index 8c78297924edc6d9a2537bfdd7f4e634f460a5e5..533b55fd9a507bc168535966e74b86948ac03c51 100644
+--- a/crates/proteus-core/src/core/runtime.rs
++++ b/crates/proteus-core/src/core/runtime.rs
+@@ -196,7 +196,7 @@ struct SessionState {
+     // Only sessions without durable storage read their interruption anchors here.
+     interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
+     session_store: Option<SessionStore>,
+-    deferred_resume_validation: Mutex<bool>,
++    deferred_resume_validation: Arc<Mutex<bool>>,
+     // The writer's immutable display boundary before the first admitted turn.
+     initial_display: std::sync::OnceLock<Option<String>>,
+     steering: Arc<SessionSteering>,
+@@ -228,7 +228,7 @@ impl SessionState {
+             model_context: Default::default(),
+             interrupted_turns: Default::default(),
+             session_store,
+-            deferred_resume_validation: Mutex::new(false),
++            deferred_resume_validation: Default::default(),
+             initial_display: Default::default(),
+             steering: Arc::new(SessionSteering::default()),
+         }
+diff --git a/crates/proteus-core/src/core/runtime/builder.rs b/crates/proteus-core/src/core/runtime/builder.rs
+index e6b1264e72c6a94dbed7082ffa435bcf89912e77..1926801c4087c1f15058c41bf7fa9352ff3feb74 100644
+--- a/crates/proteus-core/src/core/runtime/builder.rs
++++ b/crates/proteus-core/src/core/runtime/builder.rs
+@@ -264,7 +264,7 @@ impl AgentRuntimeBuilder {
+             history,
+             session_started,
+         );
+-        session.deferred_resume_validation = Mutex::new(resume_history);
++        session.deferred_resume_validation = Arc::new(Mutex::new(resume_history));
+         if let Some((revision, count)) = resumed_view {
+             session
+                 .history_resident
+diff --git a/crates/proteus-core/src/core/runtime/residency.rs b/crates/proteus-core/src/core/runtime/residency.rs
+index 061dd587b7ef84e77cfe9613a0893d4fbde33f31..4d310d0a77050e4bc67fd3a452da88abad7563fc 100644
+--- a/crates/proteus-core/src/core/runtime/residency.rs
++++ b/crates/proteus-core/src/core/runtime/residency.rs
+@@ -14,10 +14,20 @@ impl SessionPages {
+         drop(self.take_generation());
+     }
+ 
+-    fn take_generation(&self) -> crate::model_standard::HistoryPages {
++    pub(super) fn take_generation(&self) -> crate::model_standard::HistoryPages {
+         std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+     }
+ 
++    pub(super) fn replace_generation(
++        &self,
++        pages: crate::model_standard::HistoryPages,
++    ) -> crate::model_standard::HistoryPages {
++        std::mem::replace(
++            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
++            pages,
++        )
++    }
++
+     pub(super) fn cool(&self, rows: &mut [crate::model_standard::CanonicalMessage]) {
+         let pages = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+         // A full scratch volume cannot invalidate an acknowledged checkpoint:
+diff --git a/crates/proteus-core/src/core/runtime/resume.rs b/crates/proteus-core/src/core/runtime/resume.rs
+index 6a38743c9732d7e164f755c8b5c09afca528219d..0ef92ca5014e593cf2fe5e55424cf67ab54b2aac 100644
+--- a/crates/proteus-core/src/core/runtime/resume.rs
++++ b/crates/proteus-core/src/core/runtime/resume.rs
+@@ -10,7 +10,7 @@ use crate::{
+     },
+ };
+ 
+-use super::AgentRuntime;
++use super::{AgentRuntime, residency::SessionPages};
+ 
+ impl AgentRuntime {
+     #[cfg(test)]
+@@ -21,13 +21,32 @@ impl AgentRuntime {
+     }
+ 
+     pub(super) async fn validate_cached_resume(&self) -> anyhow::Result<()> {
+-        let mut deferred = self.session.deferred_resume_validation.lock().await;
++        let mut deferred = self
++            .session
++            .deferred_resume_validation
++            .clone()
++            .lock_owned()
++            .await;
+         if !*deferred && self.session.history_resident.load(SeqCst) {
+             return Ok(());
+         }
+         if let Some(store) = &self.session.session_store {
+-            let state = store.prepare_resume_state().await?;
+-            self.apply_resumed_state(state).await;
++            let mut state = store.prepare_resume_state().await?;
++            if state.conversation.messages.is_empty() {
++                self.apply_resumed_state(state, None).await;
++            } else {
++                // The scratch spill may write large bodies. Keep its admission
++                // owned until it finishes even if the current turn stops, and
++                // don't retain the unpublished file in the active generation.
++                let (prepared, pages, admission) = tokio::task::spawn_blocking(move || {
++                    let pages = SessionPages::default();
++                    pages.cool(&mut state.conversation.messages);
++                    (state, pages.take_generation(), deferred)
++                })
++                .await?;
++                deferred = admission;
++                self.apply_resumed_state(prepared, Some(pages)).await;
++            }
+         }
+         *deferred = false;
+         Ok(())
+@@ -92,8 +111,12 @@ impl AgentRuntime {
+         Ok(display)
+     }
+ 
+-    async fn apply_resumed_state(&self, mut state: StorageResumeState) {
+-        self.session.pages.cool(&mut state.conversation.messages);
++    async fn apply_resumed_state(
++        &self,
++        state: StorageResumeState,
++        pages: Option<crate::model_standard::HistoryPages>,
++    ) {
++        let context = ModelContextState::from_snapshot(state.conversation.model_context);
+         let mut history = self.session.history.lock().await;
+         let mut model_context = self.session.model_context.lock().await;
+         // Acquire every guard before installing state. A canceled resume must
+@@ -104,17 +127,23 @@ impl AgentRuntime {
+             .store(state.conversation.messages.len(), SeqCst);
+         // The writer owns validation history; this is the sole additional owned
+         // history for execution. No raw projection or third copy is created.
+-        *history = state.conversation.messages.into();
+-        *model_context = ModelContextState::from_snapshot(state.conversation.model_context);
++        let retired_history = std::mem::replace(&mut *history, state.conversation.messages.into());
++        let retired_context = std::mem::replace(&mut *model_context, context);
++        let retired_pages = pages.map(|pages| self.session.pages.replace_generation(pages));
+         self.session.history_resident.store(true, SeqCst);
+         self.session
+             .history_revision
+             .store(state.conversation.revision.history_revision, SeqCst);
+         *history_turn = state.last_history_turn;
+         #[cfg(feature = "memory-diagnostics")]
+-        crate::memory_diagnostics::point(
+-            "resume.compact_state_moved",
+-            &[("history", history.len())],
+-        );
++        let history_rows = history.len();
++        drop(history_turn);
++        drop(model_context);
++        drop(history);
++        drop(retired_history);
++        drop(retired_context);
++        drop(retired_pages);
++        #[cfg(feature = "memory-diagnostics")]
++        crate::memory_diagnostics::point("resume.compact_state_moved", &[("history", history_rows)]);
+     }
+ }
