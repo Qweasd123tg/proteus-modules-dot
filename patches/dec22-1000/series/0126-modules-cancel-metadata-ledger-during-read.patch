@@ -1,0 +1,206 @@
+diff --git a/storage/session-storage/src/metadata.rs b/storage/session-storage/src/metadata.rs
+index 3402d8198cdeae46aadadbfc0a16fd5e72f3f3cf..93e6293c1c4bcb24fbacdec66a017aa6d48ab573 100644
+--- a/storage/session-storage/src/metadata.rs
++++ b/storage/session-storage/src/metadata.rs
+@@ -59,9 +59,22 @@ fn load(dir: &Path) -> Result<Envelope> {
+     }
+ }
+ 
+-pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
++pub(crate) fn read(
++    dir: &Path,
++    key: &str,
++    cancelled: &dyn Fn() -> bool,
++) -> Result<Option<StorageMetadataDocument>> {
++    // The same object checks, cap and hint used by durable mutations, but
++    // a read-only caller need not keep filling the ledger buffer after Stop.
++    let bytes = optional_file(record_store::object_io::cancellable_bounded_read(
++        &dir.join(FILE),
++        MAX_ENVELOPE,
++        ENVELOPE_READ_HINT,
++        cancelled,
++    ))?;
++    ensure!(!cancelled(), "storage read canceled");
+     // Drop the validated ledger and input bytes before opening the selected object.
+-    let entry = if let Some(bytes) = envelope_bytes(dir)? {
++    let entry = if let Some(bytes) = bytes {
+         let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
+             serde_json::from_slice(&bytes)?;
+         envelope.documents.remove(key).map(|document| {
+@@ -73,6 +86,7 @@ pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocume
+     } else {
+         None
+     };
++    ensure!(!cancelled(), "storage read canceled");
+     current_document(dir, key, entry)
+ }
+ // Both callers supply a single ASCII hex component.
+@@ -447,7 +461,7 @@ mod tests {
+         .unwrap();
+         let path = dir.path().join(FILE);
+         let original = std::fs::read(&path).unwrap();
+-        let read_ok = read(dir.path(), "settings").unwrap().unwrap();
++        let read_ok = read(dir.path(), "settings", &|| false).unwrap().unwrap();
+         assert_eq!(read_ok.etag, document.etag);
+         assert_eq!(read_ok.value, document.value);
+         let envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+@@ -460,12 +474,12 @@ mod tests {
+             let mut damaged = envelope.clone();
+             damaged["receipts"] = invalid;
+             std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+-            assert!(read(dir.path(), "settings").is_err());
++            assert!(read(dir.path(), "settings", &|| false).is_err());
+             assert!(load(dir.path()).is_err());
+         }
+         std::fs::write(&path, original).unwrap();
+         assert_eq!(
+-            read(dir.path(), "settings").unwrap().unwrap().etag,
++            read(dir.path(), "settings", &|| false).unwrap().unwrap().etag,
+             document.etag
+         );
+     }
+@@ -548,7 +562,7 @@ mod tests {
+             .unwrap()
+             .unwrap();
+         assert_eq!(replayed, saved);
+-        assert_eq!(read(dir, "key").unwrap(), Some(latest));
++        assert_eq!(read(dir, "key", &|| false).unwrap(), Some(latest));
+         assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), ledger);
+     }
+ 
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index a788ae3031e428965daa4d805c84a88679403053..bd3652e715fc49a7d8522c5af3b4054ea8092900 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -563,7 +563,7 @@ impl StorageService {
+                 // work. The atomically published ledger points to immutable objects.
+                 let _scan = lock_for_read(&self.metadata_scan, cancelled)?;
+                 let input = locator::decode(session)?;
+-                let document = crate::metadata::read(&input.checked()?.path, &key);
++                let document = crate::metadata::read(&input.checked()?.path, &key, cancelled);
+                 ensure!(!cancelled(), "storage read canceled");
+                 // Check the incarnation before exposing either data or a file error.
+                 input.checked()?;
+@@ -1007,6 +1007,48 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn metadata_read_can_stop_during_large_ledger_before_hydration() {
++        use SessionStorageRequest::*;
++        use std::cell::Cell;
++        for kind in crate::tests::backends() {
++            let f = crate::tests::Fixture::new(kind);
++            let dir = f.descriptor.local_path.as_ref().unwrap();
++            let mut docs = serde_json::Map::new();
++            for i in 0..16_384 {
++                docs.insert(
++                    format!("gone-{i:05}-{}", "x".repeat(64)),
++                    serde_json::Value::Null,
++                );
++            }
++            let ledger = serde_json::to_vec(&serde_json::json!({
++                "documents": docs,
++                "receipts": {},
++            }))
++            .unwrap();
++            assert!(ledger.len() > 1024 * 1024);
++            std::fs::write(dir.join(".storage-metadata.json"), ledger).unwrap();
++            std::fs::write(dir.join("visible.json"), b"{\"selected\":true}").unwrap();
++            let request = ReadMetadata {
++                session: f.descriptor.session.clone(),
++                key: "visible.json".into(),
++            };
++            let polls = Cell::new(0);
++            let result = f.service.execute_with_cancellation(request.clone(), &|| {
++                polls.set(polls.get() + 1);
++                polls.get() >= 8
++            });
++            assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
++            let SessionStorageResponse::Metadata {
++                document: Some(document),
++            } = f.service.execute(request).unwrap()
++            else {
++                panic!("cancelled ledger read changed the metadata");
++            };
++            assert_eq!(document.value, serde_json::json!({"selected":true}));
++        }
++    }
++
+     #[test]
+     fn model_selection_metadata_does_not_wait_for_an_unrelated_journal_fold() {
+         use crate::tests::{Fixture, backends};
+@@ -1054,6 +1096,17 @@ mod tests {
+         }
+     }
+ 
++    fn final_metadata_poll(service: &StorageService, request: &SessionStorageRequest) -> usize {
++        let checks = std::cell::Cell::new(0);
++        service
++            .execute_with_cancellation(request.clone(), &|| {
++                checks.set(checks.get() + 1);
++                false
++            })
++            .unwrap();
++        checks.get() - 1
++    }
++
+     #[test]
+     fn metadata_read_keeps_its_published_document_across_a_concurrent_compare_exchange() {
+         use SessionStorageRequest::*;
+@@ -1079,6 +1132,9 @@ mod tests {
+                 session: f.descriptor.session.clone(),
+                 key: key.into(),
+             };
++            // Calibrate the last poll on the same intact small document;
++            // chunking may add earlier checks before the document is hydrated.
++            let after_hydration = final_metadata_poll(&f.service, &read);
+             let checks = std::cell::Cell::new(0);
+             let committed = std::cell::RefCell::new(None);
+             let answer = f
+@@ -1086,7 +1142,7 @@ mod tests {
+                 .execute_with_cancellation(read.clone(), &|| {
+                     let seen = checks.get();
+                     checks.set(seen + 1);
+-                    if seen == 1 {
++                    if seen == after_hydration {
+                         let reply = f
+                             .service
+                             .execute(write(Some(doc.etag.clone()), "second"))
+@@ -1119,19 +1175,21 @@ mod tests {
+                     value: Some(serde_json::json!({"model":"old chat"})),
+                 })
+                 .unwrap();
++            let read = ReadMetadata {
++                session: f.descriptor.session.clone(),
++                key: key.into(),
++            };
++            let after_hydration = final_metadata_poll(&f.service, &read);
+             let checks = std::cell::Cell::new(0);
+             let replacement = std::cell::RefCell::new(None);
+             let result = f.service.execute_with_cancellation(
+-                ReadMetadata {
+-                    session: f.descriptor.session.clone(),
+-                    key: key.into(),
+-                },
++                read,
+                 &|| {
+                     let seen = checks.get();
+                     checks.set(seen + 1);
+-                    // The second check is after the file read. Interleave real
++                    // The final check is after the file read. Interleave real
+                     // maintenance commands using the same session ID and path.
+-                    if seen == 1 {
++                    if seen == after_hydration {
+                         f.service
+                             .execute(Delete {
+                                 lease: f.lease.clone(),
+@@ -1175,7 +1233,7 @@ mod tests {
+                     false
+                 },
+             );
+-            assert_eq!(checks.get(), 2);
++            assert_eq!(checks.get(), after_hydration + 1);
+             assert!(
+                 result
+                     .unwrap_err()
