@@ -1,0 +1,132 @@
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer.rs b/crates/proteus-core/src/core/session_store/remote/writer.rs
+index d702314a400af8f64f2d9d5b9d0f739affe281ab..812912f18810dfdae44feff1af9f0aa243db2d20 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer.rs
+@@ -79,6 +79,34 @@ pub(super) struct SessionHandles {
+     pub(super) display_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
+ }
+ 
++// Detached probes own the admission key, not a writer or lease. The key
++// persists across canceled readers dropping and reopening their handles.
++type DisplayProbeKey = (usize, proteus_contracts::contracts::SessionLocator);
++type DisplayProbeSet = std::sync::Mutex<std::collections::HashSet<DisplayProbeKey>>;
++static DISPLAY_PROBES: std::sync::LazyLock<DisplayProbeSet> =
++    std::sync::LazyLock::new(Default::default);
++
++struct ActiveDisplayProbe(DisplayProbeKey);
++
++impl ActiveDisplayProbe {
++    fn try_start(key: DisplayProbeKey) -> Option<Self> {
++        let admitted = DISPLAY_PROBES
++            .lock()
++            .expect("display probe registry poisoned")
++            .insert(key.clone());
++        admitted.then(|| Self(key))
++    }
++}
++
++impl Drop for ActiveDisplayProbe {
++    fn drop(&mut self) {
++        DISPLAY_PROBES
++            .lock()
++            .expect("display probe registry poisoned")
++            .remove(&self.0);
++    }
++}
++
+ pub(super) fn shared_handles(
+     service: &StorageService,
+     session: &proteus_contracts::contracts::SessionLocator,
+@@ -256,13 +284,19 @@ impl RemoteWriter {
+     }
+ 
+     async fn display_source(&self) -> Option<StorageSnapshot> {
++        // Display capture is optional. A canceled waiter's probe may still
++        // own a pin; do not enqueue another probe while it releases that pin.
+         let service = self.service.clone();
+-        let session = self.session.clone();
++        let active = ActiveDisplayProbe::try_start((
++            Arc::as_ptr(&service) as *const () as usize,
++            self.session.clone(),
++        ))?;
+         let revision = self.revision;
+         // The caller can stop waiting before either RPC has been acknowledged.
+         // The admitted snapshot probe owns its matching release independently,
+         // without retaining the conversation's writer lock.
+         tokio::spawn(async move {
++            let session = &active.0.1;
+             let Response::Snapshot { snapshot } = service
+                 .execute(Request::OpenSnapshot {
+                     session: session.clone(),
+@@ -278,7 +312,7 @@ impl RemoteWriter {
+                 })
+                 .await
+                 .ok()?;
+-            (snapshot.session == session && snapshot.revision == revision).then_some(snapshot)
++            (&snapshot.session == session && snapshot.revision == revision).then_some(snapshot)
+         })
+         .await
+         .ok()
+diff --git a/crates/proteus-core/src/core/session_store/remote/writer/tests.rs b/crates/proteus-core/src/core/session_store/remote/writer/tests.rs
+index e6553e92b9182c93d2db49fcac593c3f16ea3227..89314fa746736091a3458c5a1c69fcc7b762353d 100644
+--- a/crates/proteus-core/src/core/session_store/remote/writer/tests.rs
++++ b/crates/proteus-core/src/core/session_store/remote/writer/tests.rs
+@@ -710,3 +710,58 @@ async fn display_probe_releases_a_stale_snapshot_without_publishing_it() {
+     .await
+     .expect("an unusable snapshot still has to be released");
+ }
++
++#[tokio::test]
++async fn display_probe_retries_do_not_queue_behind_a_canceled_waiter() {
++    let session = SessionLocator {
++        session_id: crate::domain::new_session_id(),
++        key: "fixture-probe-retry".into(),
++    };
++    let storage = Arc::new(PausedDisplayProbe {
++        snapshot: StorageSnapshot {
++            session: session.clone(),
++            snapshot_id: "fixture-pinned-view".into(),
++            revision: START,
++            content_sha256: "a".repeat(64),
++        },
++        entered_open: Default::default(),
++        deliver_open: Default::default(),
++        released: Default::default(),
++    });
++    let service: StorageService = storage.clone();
++    let mut writer = RemoteWriter::new(service.clone(), session.clone());
++    writer.revision = START;
++    let caller = tokio::spawn(async move { writer.display_source().await });
++    storage.entered_open.notified().await;
++    caller.abort();
++    assert!(caller.await.unwrap_err().is_cancelled());
++
++    // A newly opened writer must see the canceled reader's in-flight probe
++    // even though that reader no longer owns a writer.
++    let mut writer = RemoteWriter::new(service, session);
++    writer.revision = START;
++    for _ in 0..32 {
++        let result = tokio::time::timeout(
++            std::time::Duration::from_millis(100),
++            writer.display_source(),
++        )
++        .await
++        .expect("optional capture must not wait behind canceled capture");
++        assert!(result.is_none());
++    }
++    storage.deliver_open.notify_one();
++    tokio::time::timeout(
++        std::time::Duration::from_secs(1),
++        storage.released.notified(),
++    )
++    .await
++    .expect("the original open must be released");
++    storage.deliver_open.notify_one();
++    let next = tokio::time::timeout(
++        std::time::Duration::from_secs(1),
++        writer.display_source(),
++    )
++    .await
++    .expect("the probe gate must reopen once release completes");
++    assert_eq!(next, Some(storage.snapshot.clone()));
++}
