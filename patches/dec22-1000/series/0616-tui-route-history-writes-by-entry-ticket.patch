@@ -1,0 +1,185 @@
+diff --git a/packages/cli-rs/crates/local/src/jsonl.rs b/packages/cli-rs/crates/local/src/jsonl.rs
+index 8fc7d69d96a02cb524cc61ff18b01a50ab090f6b..af8a0bfb8255ecd225cf303f4df59ed98efef9bd 100644
+--- a/packages/cli-rs/crates/local/src/jsonl.rs
++++ b/packages/cli-rs/crates/local/src/jsonl.rs
+@@ -196,6 +196,9 @@ pub fn parse_history(text: &str) -> Vec<Value> {
+ #[derive(Debug, Default)]
+ pub struct History {
+     entries: Vec<Value>,
++    // Keep tickets only for entries with a pending write from this process, in entry order.
++    tickets: Vec<Option<u64>>,
++    next_ticket: u64,
+     /// Whether an append already displaced the first entry of this in-memory sequence.
+     trimmed: bool,
+ }
+@@ -206,36 +209,52 @@ impl History {
+     pub fn load(state: &Path) -> Self {
+         let file = history_file(state);
+         let entries = load_healed(state, &file, parse_history);
+-        Self {
+-            entries: entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default())),
+-            trimmed: false,
+-        }
++        let entries = entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default()));
++        Self { tickets: vec![None; entries.len()], entries, ..Self::default() }
+     }
+ 
+     pub fn entries(&self) -> &[Value] {
+         &self.entries
+     }
+ 
+-    /// Puts `next` in the place of the last entry equal to `entry`, or drops that entry when `next` repeats the one
+-    /// before it, as a recalled prompt sent again does once its files are kept.
+-    pub fn replace(&mut self, entry: &Value, next: Value) {
+-        let Some(index) = self.entries.iter().rposition(|known| known == entry) else { return };
++    /// Completes the exact entry queued by the writer, not another copy of the same prompt.
++    pub fn replace_tracked(&mut self, ticket: u64, next: Value) {
++        let Some(index) = self.tickets.iter().position(|known| *known == Some(ticket)) else { return };
+         if index > 0 && jsonc::same(&self.entries[index - 1], &next) {
+             self.entries.remove(index);
++            self.tickets.remove(index);
+             return;
+         }
+         self.entries[index] = next;
++        self.tickets[index] = None;
+     }
+ 
+-    /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit. Returns whether the
+-    /// entry is new, so the caller saves it. Each prompt keeps its own place in the entries.
++    /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit.
+     pub fn append(&mut self, entry: Value) -> bool {
++        self.push(entry, None)
++    }
++
++    /// Appends an entry with a local ticket for its asynchronous write.
++    pub fn append_tracked(&mut self, entry: Value) -> Option<u64> {
++        let ticket = self.next_ticket;
++        if !self.push(entry, Some(ticket)) {
++            return None;
++        }
++        self.next_ticket += 1;
++        Some(ticket)
++    }
++
++    fn push(&mut self, entry: Value, ticket: Option<u64>) -> bool {
+         if self.entries.last().is_some_and(|previous| jsonc::same(previous, &entry)) {
+             return false;
+         }
+         self.entries.push(entry);
+-        self.trimmed |= self.entries.len() > MAX_HISTORY_ENTRIES;
+-        self.entries = last(std::mem::take(&mut self.entries), MAX_HISTORY_ENTRIES);
++        self.tickets.push(ticket);
++        if self.entries.len() > MAX_HISTORY_ENTRIES {
++            self.trimmed = true;
++            self.entries.remove(0);
++            self.tickets.remove(0);
++        }
+         true
+     }
+ 
+@@ -245,9 +264,16 @@ impl History {
+         if self.trimmed {
+             return;
+         }
+-        for entry in std::mem::take(&mut self.entries) {
+-            loaded.append(entry);
++        for (entry, ticket) in std::mem::take(&mut self.entries).into_iter().zip(std::mem::take(&mut self.tickets)) {
++            if !loaded.push(entry, ticket)
++                && ticket.is_some()
++                && let Some(slot @ None) = loaded.tickets.last_mut()
++            {
++                // The matching first pending entry merged into the disk tail.
++                *slot = ticket;
++            }
+         }
++        loaded.next_ticket = self.next_ticket;
+         *self = loaded;
+     }
+ }
+@@ -613,6 +639,62 @@ mod tests {
+         assert_eq!(history.entries().len(), MAX_HISTORY_ENTRIES);
+     }
+ 
++    fn schedule(history: &mut History, entry: Value) -> u64 {
++        history.append_tracked(entry).unwrap()
++    }
++
++    fn complete(history: &mut History, ticket: u64, next: Value) {
++        history.replace_tracked(ticket, next);
++    }
++
++    #[test]
++    fn history_replaces_the_scheduled_copy_of_a_repeated_prompt() {
++        let mut history = History::default();
++        let earlier = schedule(&mut history, prompt("a"));
++        assert!(history.append(prompt("b")));
++        let later = schedule(&mut history, prompt("a"));
++        complete(&mut history, earlier, prompt("first kept file"));
++        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("a")]);
++        complete(&mut history, later, prompt("second kept file"));
++        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("second kept file")]);
++    }
++
++    #[test]
++    fn history_does_not_apply_an_evicted_completion_to_a_new_copy() {
++        let mut history = History::default();
++        let evicted = schedule(&mut history, prompt("a"));
++        for i in 0..MAX_HISTORY_ENTRIES {
++            assert!(history.append(prompt(&format!("other {i}"))));
++        }
++        let latest = schedule(&mut history, prompt("a"));
++        complete(&mut history, evicted, prompt("evicted"));
++        assert_eq!(history.entries().last(), Some(&prompt("a")));
++        complete(&mut history, latest, prompt("latest"));
++        assert_eq!(history.entries().last(), Some(&prompt("latest")));
++    }
++
++    #[test]
++    fn history_preserves_completion_ticket_through_early_load() {
++        let state = opencode_util::temp::tempdir().unwrap();
++        save_history(state.path(), &prompt("disk")).unwrap();
++        let mut history = History::default();
++        let scheduled = schedule(&mut history, prompt("pending"));
++        history.finish_load(History::load(state.path()));
++        complete(&mut history, scheduled, prompt("kept"));
++        assert_eq!(history.entries(), [prompt("disk"), prompt("kept")]);
++    }
++
++    #[test]
++    fn history_keeps_ticket_when_pending_entry_matches_disk_tail() {
++        let state = opencode_util::temp::tempdir().unwrap();
++        save_history(state.path(), &prompt("same")).unwrap();
++        let mut history = History::default();
++        let scheduled = schedule(&mut history, prompt("same"));
++        history.finish_load(History::load(state.path()));
++        complete(&mut history, scheduled, prompt("kept"));
++        assert_eq!(history.entries(), [prompt("kept")]);
++    }
++
+     #[test]
+     fn last_line_reads_backwards_like_lines() {
+         let state = opencode_util::temp::tempdir().unwrap();
+diff --git a/packages/cli-rs/crates/tui/src/prompt/history.rs b/packages/cli-rs/crates/tui/src/prompt/history.rs
+index 5c9bbbdf4cdfffc81910580d200adc40a91de1ef..7f7b76fc9705536dd25997612615af2d491f4538 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/history.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/history.rs
+@@ -50,9 +50,7 @@ impl History {
+             memory.append(entry);
+             return;
+         };
+-        if !memory.append(entry.clone()) {
+-            return;
+-        }
++        let Some(ticket) = memory.append_tracked(entry.clone()) else { return };
+         drop(memory);
+         let state = state.clone();
+         let memory = self.memory.clone();
+@@ -61,7 +59,7 @@ impl History {
+             if persisted != entry
+                 && let Ok(mut memory) = memory.lock()
+             {
+-                memory.replace(&entry, persisted.clone());
++                memory.replace_tracked(ticket, persisted.clone());
+             }
+             if let Err(error) = jsonl::save_history(&state, &persisted) {
+                 log::warn!("prompt-history.jsonl: {error}");
