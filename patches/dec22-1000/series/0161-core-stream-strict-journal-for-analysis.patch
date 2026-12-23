@@ -1,0 +1,170 @@
+diff --git a/crates/proteus-core/src/app_server/http/analysis.rs b/crates/proteus-core/src/app_server/http/analysis.rs
+index 57e3b5ab57b05198687c29634670f44cac110b87..4a9648e476a816844e61368b71c008d38d9dbbfb 100644
+--- a/crates/proteus-core/src/app_server/http/analysis.rs
++++ b/crates/proteus-core/src/app_server/http/analysis.rs
+@@ -48,47 +48,48 @@ async fn project_from_store(
+ ) -> Result<AppSessionAnalysis> {
+     tokio::task::spawn_blocking(move || {
+         let store = open_store()?;
+-        let records = store.load_validated_records()?;
+-        project(store.session_id(), records, requested)
++        project(store.session_id(), requested, |consume| {
++            store.visit_validated_records(consume)
++        })
+     })
+     .await?
+ }
+ 
+ fn project(
+     session_id: proteus_contracts::domain::SessionId,
+-    mut records: Vec<JournalRecord>,
+     requested: Option<TurnId>,
++    scan: impl FnOnce(&mut dyn FnMut(JournalRecord)) -> Result<()>,
+ ) -> Result<AppSessionAnalysis> {
+-    let revision = records.last().map_or(0, |record| record.session_seq);
+-    let selected_id = requested.or_else(|| {
+-        records.iter().rev().find_map(|record| {
+-            if matches!(record.entry, JournalEntry::TurnOpened(_)) {
+-                record.turn_id
+-            } else {
+-                None
+-            }
+-        })
+-    });
++    let mut selected_id = requested;
++    let mut revision = 0;
++    let mut selected_records = Vec::new();
+     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
+     // Journal validation guarantees one opening and at most one settlement per turn.
+     // Only unsettled turns need an index; a requested turn may already have settled.
+     let mut unsettled_indices = HashMap::new();
+     let mut missing_requested = requested;
+-    // Build the catalogue while dropping payloads unrelated to the selected turn.
+-    records.retain_mut(|record| {
++    // The scan validates physical EOF before any result is published.
++    // Keep only detail records for the requested or latest opened turn.
++    scan(&mut |mut record| {
++        revision = record.session_seq;
+         let Some(turn_id) = record.turn_id else {
+-            return false;
++            return;
+         };
++        if requested.is_none() && matches!(record.entry, JournalEntry::TurnOpened(_)) {
++            selected_id = Some(turn_id);
++            // A previous provisional latest turn can be arbitrarily large.
++            selected_records = Vec::new();
++        }
+         let selected = Some(turn_id) == selected_id;
+         match &mut record.entry {
+             // Already validated; analysis never renders these context payloads
+             // or history mutations without a visible compaction report.
+             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
+-                return false;
++                return;
+             }
+             JournalEntry::HistoryMutated(history) => {
+                 if !selected || history.compaction.is_none() {
+-                    return false;
++                    return;
+                 }
+                 // The detail step consumes only the report and revision. Release
+                 // the validated checkpoint's model history and bindings now.
+@@ -122,14 +123,16 @@ fn project(
+             }
+             _ => {}
+         }
+-        selected
+-    });
++        if selected {
++            selected_records.push(record);
++        }
++    })?;
+     if missing_requested.is_some() {
+         return Err(anyhow!("requested turn does not belong to this session"));
+     }
+     drop(unsettled_indices);
+     let selected = selected_id
+-        .map(|id| turn_details(records, id))
++        .map(|id| turn_details(selected_records, id))
+         .transpose()?;
+     Ok(AppSessionAnalysis {
+         session_id,
+diff --git a/crates/proteus-core/src/app_server/http/analysis/tests.rs b/crates/proteus-core/src/app_server/http/analysis/tests.rs
+index 3487d2ce4b3c9ee85a6b1ca8ed80983d9c0566ea..38268e95baee3d74c2da70da59b182ecf24ca9b6 100644
+--- a/crates/proteus-core/src/app_server/http/analysis/tests.rs
++++ b/crates/proteus-core/src/app_server/http/analysis/tests.rs
+@@ -455,3 +455,47 @@ async fn cold_analysis_drops_unshown_context_and_history_but_reports_the_source_
+     ));
+     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+ }
++
++#[tokio::test]
++async fn cold_analysis_can_select_either_turn_after_streaming_the_same_journal() {
++    let root = tempfile::tempdir().unwrap();
++    let store = SessionStore::new(
++        crate::test_support::storage(std::path::Path::new(".")),
++        root.path(),
++        root.path(),
++        new_session_id(),
++    )
++    .unwrap();
++    let thread = new_thread_id();
++    let first = new_turn_id();
++    let second = new_turn_id();
++    for (turn, prompt) in [(first, "first"), (second, "second")] {
++        let owner =
++            ExecutionAttribution::for_turn(new_execution_id(), store.session_id(), thread, turn);
++        append(
++            &store,
++            owner,
++            JournalEntry::TurnOpened(TurnOpened {
++                task: AgentTask::new(prompt, root.path().into()),
++                intent: None,
++                base_history_revision: 0,
++                module_epoch: 0,
++                config_snapshot: serde_json::Value::Null,
++            }),
++        )
++        .await;
++    }
++    let query = format!("session_dir={}", store.session_dir().display());
++    let latest = read(Some(&query)).await.unwrap();
++    let older = read(Some(&format!("{query}&turn_id={first}")))
++        .await
++        .unwrap();
++    assert_eq!(latest.revision, 2);
++    assert_eq!(older.revision, latest.revision);
++    assert_eq!(
++        serde_json::to_value(older.turns).unwrap(),
++        serde_json::to_value(latest.turns).unwrap()
++    );
++    assert_eq!(older.selected.unwrap().task.text, "first");
++    assert_eq!(latest.selected.unwrap().task.text, "second");
++}
+diff --git a/crates/proteus-core/src/core/session_store/remote/mod.rs b/crates/proteus-core/src/core/session_store/remote/mod.rs
+index e4f77c20c286866fb4a88f28d1beb3e12881a2ac..c98cf9633c13c49d4d9d997f49b4828b8216d737 100644
+--- a/crates/proteus-core/src/core/session_store/remote/mod.rs
++++ b/crates/proteus-core/src/core/session_store/remote/mod.rs
+@@ -269,6 +269,22 @@ impl RemoteSessionStore {
+         Ok(records)
+     }
+ 
++    /// Project only owned rows the caller needs while keeping the same
++    /// strict, sequenced validation as load_validated_records.
++    pub(crate) fn visit_validated_records(
++        &self,
++        mut consume: impl FnMut(JournalRecord),
++    ) -> Result<()> {
++        let mut snapshot = self.snapshot()?;
++        let mut validation = proteus_session_semantics::JournalValidationState::default();
++        let mut expected_seq = 1;
++        snapshot.scan(|record| {
++            validation.apply_sequenced(self.session_id(), &record, &mut expected_seq)?;
++            consume(record);
++            Ok(())
++        })
++    }
++
+     pub fn load_projection(&self) -> Result<proteus_session_semantics::JournalProjection> {
+         Ok(self.load_projection_with_snapshot()?.0)
+     }
