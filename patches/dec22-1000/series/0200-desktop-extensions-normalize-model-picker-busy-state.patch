@@ -1,0 +1,139 @@
+diff --git a/packages/model/src/main.rs b/packages/model/src/main.rs
+index a17f8510565dfe9693519cf974510ea94d69c364..aa14c138c4931a5d27a32ad71b9be1f2719324c9 100644
+--- a/packages/model/src/main.rs
++++ b/packages/model/src/main.rs
+@@ -29,14 +29,17 @@ struct FallbackAttempt {
+ }
+ 
+ impl Model {
++    fn legacy_activity_busy(activity: &Value) -> Option<bool> {
++        activity.opt_str("status").map(|status| status != "idle")
++    }
++
+     fn busy(host: &Host) -> bool {
+         host.state.as_ref().is_some_and(|state| {
+-            state.at("model_run_active").as_bool().unwrap_or_else(|| {
+-                state
+-                    .at("activity")
+-                    .opt_str("status")
+-                    .is_some_and(|s| s != "idle")
+-            })
++            state
++                .at("model_run_active")
++                .as_bool()
++                .or_else(|| Self::legacy_activity_busy(state.at("activity")))
++                .unwrap_or(false)
+         })
+     }
+ 
+@@ -133,8 +136,16 @@ impl Extension for Model {
+         // the authoritative active flag, not the run or its diagnostics.
+         Some(|state| {
+             if let Some(state) = state.as_object_mut() {
+-                if let Some(execution) = state.remove("execution") {
+-                    let active = !execution.at("active").is_null();
++                let activity = state.remove("activity");
++                let active = state
++                    .remove("execution")
++                    .map(|execution| !execution.at("active").is_null());
++                // A command acknowledgement can reproject an already narrowed
++                // state. Preserve its authority rather than treating a missing
++                // raw activity object as a newly idle session.
++                let retained = state.get("model_run_active").and_then(Value::as_bool);
++                let legacy = activity.as_ref().and_then(Self::legacy_activity_busy);
++                if let Some(active) = active.or(retained).or(legacy) {
+                     state.insert("model_run_active".into(), active.into());
+                 }
+                 for name in ["pending", "context", "generation_metrics"] {
+diff --git a/packages/model/src/tests.rs b/packages/model/src/tests.rs
+index a11fc439340691e7f82f294682e341abacc71881..3de3522b1b4d72a865fb6ac1bb2b484f3ab91134 100644
+--- a/packages/model/src/tests.rs
++++ b/packages/model/src/tests.rs
+@@ -31,7 +31,7 @@ fn host(config: Value) -> Host {
+ }
+ 
+ #[test]
+-fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
++fn picker_keeps_busy_and_pending_edits_without_runs_or_chat_payloads() {
+     let mut h = host(json!({"model": {"provider":"p", "name":"current"}}));
+     let next = json!({"provider":"p", "model":"next"});
+     h.set_session("model", next.clone()).unwrap();
+@@ -40,6 +40,7 @@ fn picker_keeps_activity_and_pending_edits_without_runs_or_chat_payloads() {
+     state["activity"] = json!({"status":"running"});
+     state["future"] = json!({"key":true});
+     let mut expected = state.clone();
++    expected.as_object_mut().unwrap().remove("activity");
+     expected["model_run_active"] = true.into();
+     state["execution"] = json!({"active":{"run_id":"r"},"last":{"error":"diagnostic"}});
+     state["context"] = json!({"used":10,"max":20});
+@@ -64,7 +65,7 @@ fn selector_keeps_model_catalog_settings_and_unknown_fields_on_mount() {
+         "future_config":{"key":true}, "profile":"work", "model_catalog_error":"offline"}));
+     h.state.as_mut().unwrap()["activity"] = json!({"status":"running"});
+     let expected = json!({
+-        "activity":{"status":"running"},
++        "model_run_active":true,
+         "config":{
+             "model":{"provider":"p","name":"first"},
+             "model_options":[{"provider":"p","name":"first"}], "session_settings":[],
+diff --git a/packages/model/tests/effort_activity.rs b/packages/model/tests/effort_activity.rs
+index ba8432c3a46c4413f5df1a6921dde1037b016b85..717039efc930e7f46d62f7b129e98243cca0197d 100644
+--- a/packages/model/tests/effort_activity.rs
++++ b/packages/model/tests/effort_activity.rs
+@@ -96,3 +96,57 @@ fn automatic_effort_waits_for_authoritative_idle_and_supports_legacy_clients() {
+         "automatic phases: modern active/settled, legacy active/idle, initially settled; then manual"
+     );
+ }
++
++#[test]
++fn activity_details_do_not_republish_an_unchanged_model_picker() {
++    let mut child = Command::new(env!("CARGO_BIN_EXE_model"))
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut input = child.stdin.take().unwrap();
++    let mut stdout = child.stdout.take().unwrap();
++    let reader = std::thread::spawn(move || {
++        let mut output = String::new();
++        std::io::Read::read_to_string(&mut stdout, &mut output).unwrap();
++        output
++    });
++
++    let config = json!({
++        "model":{"provider":"fixture","name":"model-0"},
++        "model_options":(0..256).map(|n|
++            json!({"provider":"fixture","name":format!("model-{n}")})
++        ).collect::<Vec<_>>()
++    });
++    let state = |revision: usize, running: bool| json!({
++        "connected":true,
++        "activity":{
++            "status":if revision % 2 == 0 { "running" } else { "waiting_approval" },
++            "running_runs":2,"running_run_ids":["first", format!("run-{revision}")],
++            "pending_approvals":revision % 2,"pending_user_inputs":revision
++        },
++        "execution":{"active":running.then(|| json!({"run_id":"first"}))},
++        "config":config
++    });
++    let mut send = |frame: Value| writeln!(input, "{frame}").unwrap();
++    send(json!({"type":"hello","protocol":1,"features":["session.settings.v1","widgets.picker.v4"]}));
++    send(json!({"type":"session_snapshot","context":"w","session_dir":"/one","state":state(0, true)}));
++    send(json!({"type":"render","context":"w","view":"picker","surface":"popup","session_dir":"/one"}));
++    for revision in 1..=17 {
++        // The seventeenth frame settles the authoritative execution even
++        // though the session-list activity still reports busy.
++        send(json!({"type":"session_update","context":"w","session_dir":"/one",
++            "update":{"type":"state","state":state(revision, revision < 17)}}));
++    }
++    drop(input);
++    assert!(child.wait().unwrap().success());
++    let output = reader.join().unwrap();
++    let views: Vec<Value> = output.lines()
++        .map(|line| line.parse::<Value>().unwrap())
++        .filter(|frame| frame["type"] == "view" && frame["view"] == "picker")
++        .collect();
++    eprintln!("{} picker views, {} stdout bytes", views.len(), output.len());
++    assert_eq!(views.len(), 2, "only mount and actual busy→idle redraw");
++    assert!(views[0].to_string().contains("model-255"));
++    assert_eq!(views[0]["root"], views[1]["root"]);
++}
