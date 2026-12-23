@@ -1,0 +1,198 @@
+diff --git a/components/session-storage-module/src/main.rs b/components/session-storage-module/src/main.rs
+index f04e3c783de7d002adc39c35223b7af85e71ee09..24275476781c4d13b0886e9bc715f1ba6c4c6588 100644
+--- a/components/session-storage-module/src/main.rs
++++ b/components/session-storage-module/src/main.rs
+@@ -142,6 +142,7 @@ impl Export for StorageExport {
+                 | "compare_exchange_session_metadata",
+             ) => Writer,
+             Some("read_model_context_before_turn") => Cancellable,
++            Some("open_snapshot") => Cancellable,
+             // Canonical reads, metadata and disposable caches do not
+             // require projection negotiation.
+             Some(
+diff --git a/storage/session-storage/src/service.rs b/storage/session-storage/src/service.rs
+index 882d081aa04744f28dd8b4b90485d6d2ff3bb71f..ae90b1bddb4a261822b6989b7e31a32c333b41e9 100644
+--- a/storage/session-storage/src/service.rs
++++ b/storage/session-storage/src/service.rs
+@@ -450,9 +450,10 @@ impl StorageService {
+                 .commit(commit)
+                 .map(|(response, _)| response),
+             OpenSnapshot { session } => {
+-                let mut state = self.lock_state()?;
++                let mut state = lock_for_read(&self.state, cancelled)?;
+                 let (prepared, released_history) =
+-                    state.prepare_snapshot(locator::decode(session)?)?;
++                    state.prepare_snapshot(locator::decode(session)?, cancelled)?;
++                ensure!(!cancelled(), "storage read canceled");
+                 let snapshot = state.publish_snapshot(prepared);
+                 drop(state);
+                 // Return the temporary validation allocation before Core loads
+diff --git a/storage/session-storage/src/service/cache.rs b/storage/session-storage/src/service/cache.rs
+index 4ee162f983dadf2a4923536a6c5c44dadf3adc2e..2bb0f3b8320f188921e467bd17c0df7b0a14d395 100644
+--- a/storage/session-storage/src/service/cache.rs
++++ b/storage/session-storage/src/service/cache.rs
+@@ -232,7 +232,7 @@ impl State {
+             input.checked()?;
+             return Ok(true);
+         }
+-        let (fresh, _) = self.prepare_snapshot(input)?;
++        let (fresh, _) = self.prepare_snapshot(input, &|| false)?;
+         Ok(snapshot_prefix_identity(&fresh.identity) == snapshot_prefix_identity(source))
+     }
+ 
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index 77a7c46d47d24ae96d552f650a696dd3e4565d04..1c6994ffd602193dbc9ca4a0429f26f9a7492bd4 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -102,8 +102,16 @@ pub(super) fn validated_snapshot(
+     id: SessionId,
+     admission: Option<&mut Option<Box<Admission>>>,
+     observed: Option<&cache::SourceFiles>,
++    cancelled: &dyn Fn() -> bool,
+ ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
+-    validated_snapshot_with_usage_budget(owner, id, admission, observed, SNAPSHOT_USAGE_BYTES)
++    validated_snapshot_with_usage_budget(
++        owner,
++        id,
++        admission,
++        observed,
++        SNAPSHOT_USAGE_BYTES,
++        cancelled,
++    )
+ }
+ 
+ fn validated_snapshot_with_usage_budget(
+@@ -112,13 +120,14 @@ fn validated_snapshot_with_usage_budget(
+     admission: Option<&mut Option<Box<Admission>>>,
+     observed: Option<&cache::SourceFiles>,
+     mut usage_budget: usize,
++    cancelled: &dyn Fn() -> bool,
+ ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
+     let mut full = Fold::default();
+     let mut batches = None;
+     let mut revision = StorageRevision::default();
+     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
+     let mut usage = Some(UsageProjection::default());
+-    let (prefix, tail, hash) = capture(owner, id, None, &|| false, |record, head| {
++    let (prefix, tail, hash) = capture(owner, id, None, cancelled, |record, head| {
+         // Each record can advance the history at most once. A session with
+         // one mutation per record has no turn opens or workflow checkpoints.
+         // Still check the actual kinds, envelopes, revisions and identities.
+@@ -1043,7 +1052,7 @@ impl WriterBackend {
+                 tip.hash.clone(),
+             )));
+         }
+-        Ok(validated_snapshot(&self.owner, id, None, None)?.0)
++        Ok(validated_snapshot(&self.owner, id, None, None, &|| false)?.0)
+     }
+ 
+     pub(super) fn restore_fold(&mut self, id: SessionId) -> Result<Fold> {
+diff --git a/storage/session-storage/src/service/conversation/tests.rs b/storage/session-storage/src/service/conversation/tests.rs
+index e488d36a46073c546e0d5f266a9da52fea4b3334..626bf501615c44b942c72392a1f3497d9567c987 100644
+--- a/storage/session-storage/src/service/conversation/tests.rs
++++ b/storage/session-storage/src/service/conversation/tests.rs
+@@ -11,7 +11,8 @@ fn mixed_request_metadata_round_trips_through_detached_and_replay_usage() {
+     let id = identity.session.session_id;
+     let round_trip = |budget| {
+         let (snapshot, actual_revision, _) =
+-            validated_snapshot_with_usage_budget(&owner, id, None, None, budget).unwrap();
++            validated_snapshot_with_usage_budget(&owner, id, None, None, budget, &|| false)
++                .unwrap();
+         assert_eq!(actual_revision, identity.revision);
+         assert_eq!(snapshot.fingerprint(), identity.content_sha256);
+         snapshot
+diff --git a/storage/session-storage/src/service/views.rs b/storage/session-storage/src/service/views.rs
+index 19e5cd7b66e139df6d1b6f2a5b887a0adf5a122f..b95f10e69360dc075d9eb6cff9483cb564f8dc30 100644
+--- a/storage/session-storage/src/service/views.rs
++++ b/storage/session-storage/src/service/views.rs
+@@ -79,7 +79,9 @@ impl State {
+     pub(super) fn prepare_snapshot(
+         &mut self,
+         input: locator::Input,
++        cancelled: &dyn Fn() -> bool,
+     ) -> Result<(SnapshotState, bool)> {
++        ensure!(!cancelled(), "storage read canceled");
+         let dir = &input.checked()?.path;
+         let session = input.session();
+         #[cfg(all(unix, feature = "private-conversation"))]
+@@ -134,7 +136,13 @@ impl State {
+                     )
+                 } else {
+                     let slot = (!self.writers.contains_key(session)).then_some(&mut self.admission);
+-                    conversation::validated_snapshot(&owner, id, slot, observed.as_ref())?
++                    conversation::validated_snapshot(
++                        &owner,
++                        id,
++                        slot,
++                        observed.as_ref(),
++                        cancelled,
++                    )?
+                 }
+             };
+             let issue = reserve_snapshot(revision, source.fingerprint());
+@@ -150,7 +158,7 @@ impl State {
+         let cached = self
+             .prefixes
+             .get(session)
+-            .filter(|cache| cache.valid_at(dir, &stamps, &|| false));
++            .filter(|cache| cache.valid_at(dir, &stamps, cancelled));
+         let descriptor = self.describe_input(&input)?;
+         let kind = self.kind;
+         let session_id = session.session_id;
+@@ -184,7 +192,7 @@ impl State {
+             verified = true;
+             remember_and_warm(self, summary, prefix)?
+         } else if let Some((facts, prefix)) =
+-            load_facts_with_cancellation(kind, dir, &descriptor.session, &stamps, &|| false)
++            load_facts_with_cancellation(kind, dir, &descriptor.session, &stamps, cancelled)
+         {
+             remember_and_warm(self, facts.with_descriptor(descriptor), prefix)?
+         } else if matches!(kind, BackendKind::Sqlite)
+@@ -204,6 +212,7 @@ impl State {
+                 cut,
+                 |_| Default::default(),
+                 |(state, boundary), record, hash, _| {
++                    ensure!(!cancelled(), "storage read canceled");
+                     state.apply_validated_owned(session_id, record)?;
+                     if let Some(hash) = hash {
+                         *boundary = Some((state.revision(), hash));
+diff --git a/storage/session-storage/src/tests/paging.rs b/storage/session-storage/src/tests/paging.rs
+index f487685bb10e5014a9b12787b7493a7b5abc9450..727efdccb5358a79c8866f6adea4cc98c43086c9 100644
+--- a/storage/session-storage/src/tests/paging.rs
++++ b/storage/session-storage/src/tests/paging.rs
+@@ -342,3 +342,35 @@ fn canceled_history_pages_stop_mid_read_and_retry_the_same_cursor() {
+         }
+     }
+ }
++
++#[test]
++fn canceled_cold_open_abandons_replay_and_can_retry() {
++    let mut f = Fixture::new(BackendKind::Jsonl);
++    for n in 0..20 {
++        f.append(vec![text(&format!("history entry {n}"))]);
++    }
++    let pinned = f.snapshot();
++    let cold = StorageService::new(BackendKind::Jsonl);
++    let sidecar = f
++        .descriptor
++        .local_path
++        .as_ref()
++        .unwrap()
++        .join(".storage-catalog-v1.json");
++    if sidecar.exists() {
++        std::fs::remove_file(sidecar).unwrap();
++    }
++    let request = SessionStorageRequest::OpenSnapshot {
++        session: pinned.session.clone(),
++    };
++    crate::diagnostics::reset();
++    let result =
++        cold.execute_with_cancellation(request.clone(), &|| crate::diagnostics::get().decoded >= 3);
++    assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
++    assert_eq!(crate::diagnostics::get().decoded, 3);
++    let SessionStorageResponse::Snapshot { snapshot } = cold.execute(request).unwrap() else {
++        panic!("expected snapshot on retry");
++    };
++    assert_eq!(snapshot.revision, pinned.revision);
++    assert_eq!(snapshot.content_sha256, pinned.content_sha256);
++}
