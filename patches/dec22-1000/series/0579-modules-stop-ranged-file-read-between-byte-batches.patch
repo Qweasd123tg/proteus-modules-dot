@@ -1,0 +1,174 @@
+diff --git a/tool/file-tools/src/read.rs b/tool/file-tools/src/read.rs
+index e0e408585ee19db809df62453592e2f05a8f1546..d41cda3521e4e4321b19fc72f36d7623f42839e8 100644
+--- a/tool/file-tools/src/read.rs
++++ b/tool/file-tools/src/read.rs
+@@ -66,9 +66,13 @@ impl ToolModule for ReadFileTool {
+         &self,
+         call_json: String,
+         context_json: String,
+-        _host: &mut ToolModuleHostMut<'_>,
++        host: &mut ToolModuleHostMut<'_>,
+     ) -> Result<String, ProcessModuleError> {
+         let (call, context) = parse_invocation(call_json, context_json)?;
++        let canceled = || err_result(&call.id, &call.name, "read_file canceled".to_owned());
++        if host.is_cancelled()? {
++            return canceled();
++        }
+ 
+         let path_str = match required_string(&call.args, "path", &call.name) {
+             Ok(p) => p,
+@@ -139,11 +143,14 @@ impl ToolModule for ReadFileTool {
+                 }),
+             )
+         } else {
+-            match render_read_output_streaming(&path, options) {
++            match render_read_output_streaming_cancellable(&path, options, || host.is_cancelled()) {
+                 Ok(rendered) => rendered,
+                 Err(error) => return err_result(&call.id, &call.name, error),
+             }
+         };
++        if host.is_cancelled()? {
++            return canceled();
++        }
+         ok_result(&call.id, &call.name, output, metadata)
+     }
+ }
+@@ -186,17 +193,59 @@ fn read_full(path: &Path, size_hint: u64) -> Result<String, String> {
+     String::from_utf8(bytes).map_err(|e| e.to_string())
+ }
+ 
++#[cfg(test)]
+ fn render_read_output_streaming(
+     path: &Path,
+     options: ReadOptions,
++) -> Result<(String, serde_json::Value), String> {
++    render_read_output_streaming_cancellable(path, options, || Ok(false))
++}
++
++const RANGE_CANCEL_INTERVAL: usize = 64 * 1024;
++
++fn render_read_output_streaming_cancellable(
++    path: &Path,
++    options: ReadOptions,
++    is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
+ ) -> Result<(String, serde_json::Value), String> {
+     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+-    render_range(BufReader::new(file), path, options)
++
++    struct CheckedReader<F> {
++        file: File,
++        remaining: usize,
++        is_cancelled: F,
++    }
++    impl<F: FnMut() -> Result<bool, ProcessModuleError>> Read for CheckedReader<F> {
++        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
++            if self.remaining == 0 {
++                if (self.is_cancelled)().map_err(std::io::Error::other)? {
++                    // Do not use Interrupted: BufRead operations would retry it.
++                    return Err(std::io::Error::other("read_file canceled"));
++                }
++                self.remaining = RANGE_CANCEL_INTERVAL;
++            }
++            let limit = output.len().min(self.remaining);
++            let n = self.file.read(&mut output[..limit])?;
++            self.remaining -= n;
++            #[cfg(test)]
++            RANGE_READ_BYTES.with(|bytes| bytes.set(bytes.get() + n));
++            Ok(n)
++        }
++    }
++    // Check actual file reads so a single long line and skipped prefixes
++    // obey the same cancellation interval.
++    let reader = CheckedReader {
++        file,
++        remaining: RANGE_CANCEL_INTERVAL,
++        is_cancelled,
++    };
++    render_range(BufReader::new(reader), path, options)
+ }
+ 
+ #[cfg(test)]
+ thread_local! {
+     static PEAK_SELECTED_LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++    static RANGE_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ }
+ 
+ fn render_range(
+diff --git a/tool/file-tools/src/read_budget_tests.rs b/tool/file-tools/src/read_budget_tests.rs
+index dc012cf58d8a5a8948652c7a21bbea5eebc8a96e..93ba772459bd13f0f2228bebd3e337f39011d89b 100644
+--- a/tool/file-tools/src/read_budget_tests.rs
++++ b/tool/file-tools/src/read_budget_tests.rs
+@@ -283,3 +283,73 @@ fn deep_ranged_read_skips_short_prefix_rows_in_buffer_batches() {
+     println!("buffer requests for deep line range: {}", reader.fills);
+     assert!(reader.fills < 1_100);
+ }
++
++#[test]
++fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
++    use proteus_contracts::{
++        contracts::ExecutionAttribution,
++        domain::new_execution_id,
++        process_module::{ToolModuleHost, ToolModuleInvocationContext},
++    };
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++    struct Probe(AtomicUsize, usize);
++    impl ToolModuleHost for Probe {
++        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
++            Ok(self.0.fetch_add(1, Relaxed) + 1 >= self.1)
++        }
++    }
++
++    let directory = tempfile::tempdir().unwrap();
++    let path = directory.path().join("build.log");
++    let lines = 120_000;
++    let prefix = "build component compiling adequate rows for range test\r\n".repeat(lines);
++    std::fs::write(&path, format!("{prefix}last line 🧭")).unwrap();
++    let call = json!({"id":"read", "name":"read_file",
++        "args":{"path":"build.log", "start_line":lines + 1}});
++    let context = ToolModuleInvocationContext {
++        cwd: directory.path().to_path_buf(),
++        attribution: ExecutionAttribution::detached(new_execution_id()),
++        config: json!({}),
++        skills: Default::default(),
++    };
++    let run = |stop_at| {
++        let mut host = Probe(AtomicUsize::new(0), stop_at);
++        let wire = ReadFileTool
++            .invoke_json(
++                call.to_string(),
++                serde_json::to_string(&context).unwrap(),
++                &mut host,
++            )
++            .unwrap();
++        (
++            serde_json::from_str::<serde_json::Value>(&wire).unwrap(),
++            host.0.load(Relaxed),
++        )
++    };
++    RANGE_READ_BYTES.set(0);
++    let (stopped, polls) = run(2);
++    println!(
++        "cancel probes: {polls}; success: {}; range bytes: {}",
++        stopped["ok"],
++        RANGE_READ_BYTES.get()
++    );
++    assert_eq!(RANGE_READ_BYTES.get(), RANGE_CANCEL_INTERVAL);
++    assert_eq!(stopped["ok"], false);
++    assert_eq!(polls, 2);
++    assert!(
++        stopped["error"]
++            .as_str()
++            .unwrap()
++            .contains("read_file canceled")
++    );
++    assert!(!stopped["output"].as_str().unwrap().contains("last line"));
++    let (ordinary, polls) = run(usize::MAX);
++    assert_eq!(ordinary["ok"], true);
++    assert!(polls > 32);
++    assert_eq!(ordinary["output"], "last line 🧭");
++    assert_eq!(
++        ordinary["metadata"]["scanned_bytes"],
++        prefix.len() + "last line 🧭".len()
++    );
++}
