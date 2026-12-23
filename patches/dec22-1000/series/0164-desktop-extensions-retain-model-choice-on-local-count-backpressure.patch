@@ -1,0 +1,126 @@
+diff --git a/packages/model/src/main.rs b/packages/model/src/main.rs
+index 790897f1a65d6194a6f38aa5f46ca851e36109a9..a17f8510565dfe9693519cf974510ea94d69c364 100644
+--- a/packages/model/src/main.rs
++++ b/packages/model/src/main.rs
+@@ -4,6 +4,7 @@ mod settings;
+ 
+ use std::borrow::Cow;
+ use std::collections::HashMap;
++use std::io;
+ 
+ use proteus_extension::ui::{Node, badge_preview_with};
+ use proteus_extension::{Extension, Host, Result, Surface, Value, ValueExt, json, run};
+@@ -45,8 +46,19 @@ impl Model {
+             && host.state.as_ref().is_some_and(|s| s.bool("connected"))
+         {
+             let value = self.queued.take().unwrap();
+-            if settings::changed_model_value(host, &value).is_some() {
+-                host.set_session("model", value)?;
++            // Keep exactly one locally queued choice across count
++            // backpressure. Only an unadmitted value may be tried again:
++            // an accepted request or remote rejection remains terminal.
++            if settings::changed_model_value(host, &value).is_some()
++                && let Err(error) = host.set_session("model", value.clone())
++            {
++                if error
++                    .downcast_ref::<io::Error>()
++                    .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
++                {
++                    self.queued = Some(value);
++                }
++                return Err(error);
+             }
+         }
+         Ok(())
+diff --git a/packages/model/tests/queued_settings.rs b/packages/model/tests/queued_settings.rs
+index 1fac0b79e6ca592f966154309df3ee343d23011a..1d28ec4c10ca13bc5283722bff4241efa75bb0df 100644
+--- a/packages/model/tests/queued_settings.rs
++++ b/packages/model/tests/queued_settings.rs
+@@ -101,3 +101,62 @@ fn queued_provider_switch_keeps_the_old_model_settings_read_only() {
+     assert!(edits[..2].iter().all(|edit| edit["context"] == "peer"));
+     assert!(edits.iter().all(|edit| edit["session_dir"] == "/one"));
+ }
++
++#[test]
++fn queued_provider_switch_survives_full_local_settings_inbox() {
++    let mut child = Command::new(env!("CARGO_BIN_EXE_model"))
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut input = child.stdin.take().unwrap();
++    // Read alongside the writes: 128 admitted commands and their rendered
++    // updates can fill a pipe before the test reaches the idle transition.
++    let mut output = child.stdout.take().unwrap();
++    let reader = std::thread::spawn(move || {
++        let mut frames = String::new();
++        std::io::Read::read_to_string(&mut output, &mut frames).unwrap();
++        frames
++    });
++    let state = |running: bool| json!({
++        "connected":true,
++        "execution":{"active":running.then(|| json!({"run_id":"one"}))},
++        "config":{
++            "model":{"provider":"a","name":"old"},
++            "session_settings":[{"id":"quality","control":{
++                "type":"select","value":"standard","options":[
++                    {"value":"standard","name":"Standard"},
++                    {"value":"precise","name":"Precise"}
++                ]
++            }}]
++        }
++    });
++    let mut send = |frame: Value| writeln!(input, "{frame}").unwrap();
++    send(json!({"type":"hello","protocol":1,"features":["session.settings.v1"]}));
++    send(json!({"type":"session_snapshot","context":"w","session_dir":"/one","state":state(true)}));
++    send(json!({"type":"render","context":"w","view":"picker","surface":"popup","session_dir":"/one"}));
++    for n in 0..128 {
++        let value = if n % 2 == 0 { "precise" } else { "standard" };
++        send(json!({"type":"action","view":"picker","action":"setting:quality","value":value}));
++    }
++    let target = json!({"provider":"b","model":"new"});
++    send(json!({"type":"action","view":"picker","action":"model","value":target}));
++    send(json!({"type":"session_update","context":"w","session_dir":"/one",
++        "update":{"type":"state","state":state(false)}}));
++    send(json!({"type":"command_result","context":"w","session_dir":"/one","id":"setting-1"}));
++    send(json!({"type":"command_result","context":"w","session_dir":"/one","id":"setting-2"}));
++    send(json!({"type":"command_result","context":"w","session_dir":"/one","id":"setting-129",
++        "error":"provider refused the switch"}));
++    drop(input);
++    assert!(child.wait().unwrap().success());
++    let frames: Vec<Value> = reader.join().unwrap().lines()
++        .map(|line| line.parse().unwrap()).collect();
++    let edits: Vec<&Value> = frames.iter().filter(|frame| frame["type"] == "set_session").collect();
++    assert_eq!(edits.iter().filter(|edit| edit["setting"]["id"] == "quality").count(), 128);
++    assert!(frames.iter().any(|frame| frame.to_string().contains("too many pending session settings")),
++        "fixture must hit the unchanged local admission limit");
++    let models: Vec<_> = edits.iter().filter(|edit| edit["setting"]["id"] == "model").collect();
++    assert_eq!(models.len(), 1, "locally unadmitted switch must survive until an ACK frees a slot");
++    assert_eq!(models[0]["id"], "setting-129");
++    assert_eq!(models[0]["setting"]["value"], target);
++}
+diff --git a/sdk/src/host/session_settings.rs b/sdk/src/host/session_settings.rs
+index 17a76d6748a8edf6fb3837a3943f8163c82eaf98..140c05863a94ab0b8838c9c10fda3d0ad2b12e7f 100644
+--- a/sdk/src/host/session_settings.rs
++++ b/sdk/src/host/session_settings.rs
+@@ -85,6 +85,8 @@ struct Setting<'a> {
+ 
+ impl Host {
+     /// Меняет настройку сессии (`session.settings.v1`); ответ придёт как `command_result`.
++    /// `io::ErrorKind::WouldBlock` means the local count limit refused this
++    /// value before assigning a command ID or sending anything to the host.
+     pub fn set_session(&mut self, kind: &str, value: Value) -> Result {
+         if !self.has_feature("session.settings.v1") {
+             bail!("The client does not support session.settings.v1");
+@@ -130,7 +132,10 @@ fn settings_budget<'a>(
+     for session in pending {
+         count = count.saturating_add(session.len());
+         if count >= 128 {
+-            return Err(io::Error::other("too many pending session settings"));
++            return Err(io::Error::new(
++                io::ErrorKind::WouldBlock,
++                "too many pending session settings",
++            ));
+         }
+         counter
+             .charge(session.encoded_bytes())
