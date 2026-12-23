@@ -1,0 +1,169 @@
+diff --git a/hook/codex-context-preparation/src/message_text.rs b/hook/codex-context-preparation/src/message_text.rs
+index 20a251b71006fc469569ef612403ab5d8e03b92b..26512f76b8dca3dcea0c997465ddf9f6633641e9 100644
+--- a/hook/codex-context-preparation/src/message_text.rs
++++ b/hook/codex-context-preparation/src/message_text.rs
+@@ -2,12 +2,13 @@
+ use std::{borrow::Cow, fmt, io, io::Write, path::Path};
+ 
+ use proteus_contracts::{
+-    domain::ToolCall,
++    domain::{HostedToolActivity, ToolCall},
+     model_standard::{CanonicalMessage, ContentPart},
+ };
+ 
+ /// OpenAI Codex summary prefix, pinned at 67cc3c318dc8b5532db6ade4182b1dc6f3870889.
+ pub(crate) const SUMMARY_PREFIX: &str = include_str!("upstream/summary_prefix.md");
++const UNAVAILABLE_ACTIVITY: &str = "<unavailable>";
+ 
+ fn message_text_pieces(
+     message: &CanonicalMessage,
+@@ -54,6 +55,20 @@ fn part_text_len(part: &ContentPart) -> Option<usize> {
+             // without owning a second copy during compaction preflight.
+             with_tool_call_text(call, |args| count.write_fmt(args))
+         }
++        ContentPart::HostedToolActivity { activity } => {
++            // The hosted file-search record can contain large excerpts.
++            // Count its JSON bytes without materializing the rendered body.
++            let mut body = TextByteCount(0);
++            let bytes = if serde_json::to_writer(&mut body, activity).is_ok() {
++                body.0
++            } else {
++                UNAVAILABLE_ACTIVITY.len()
++            };
++            with_activity_label(activity, |label| count.write_fmt(label))
++                .expect("counting rendered text cannot fail");
++            count.0 = count.0.checked_add(bytes).expect("capacity overflow");
++            Ok(())
++        }
+         _ => return part_text(part).map(|text| text.len()),
+     }
+     .expect("counting rendered text cannot fail");
+@@ -86,6 +101,16 @@ fn with_tool_call_text<T>(call: &ToolCall, consume: impl FnOnce(fmt::Arguments<'
+     consume(format_args!("tool call {} {}", call.name, call.args))
+ }
+ 
++fn with_activity_label<T>(
++    activity: &HostedToolActivity,
++    consume: impl FnOnce(fmt::Arguments<'_>) -> T,
++) -> T {
++    consume(format_args!(
++        "provider-hosted tool {}: ",
++        activity.kind().as_str()
++    ))
++}
++
+ pub(crate) fn message_text(message: &CanonicalMessage) -> Option<Cow<'_, str>> {
+     let mut pieces = message_text_pieces(message);
+     let first = pieces.next()?;
+@@ -120,11 +145,12 @@ pub(crate) fn part_text(part: &ContentPart) -> Option<Cow<'_, str>> {
+         ContentPart::Patch { patch } => Some(Cow::Borrowed(patch.content.as_str())),
+         ContentPart::ReasoningSummary { text } => Some(Cow::Borrowed(text.as_str())),
+         ContentPart::Reasoning { .. } => None,
+-        ContentPart::HostedToolActivity { activity } => Some(Cow::Owned(format!(
+-            "provider-hosted tool {}: {}",
+-            activity.kind().as_str(),
+-            serde_json::to_string(activity).unwrap_or_else(|_| "<unavailable>".to_owned())
+-        ))),
++        ContentPart::HostedToolActivity { activity } => {
++            let body = serde_json::to_string(activity);
++            Some(Cow::Owned(with_activity_label(activity, |label| {
++                format!("{label}{}", body.as_deref().unwrap_or(UNAVAILABLE_ACTIVITY))
++            })))
++        }
+         // The cited assistant text is already present in the adjacent Text
+         // part; annotations do not add model-visible prose to summarize.
+         ContentPart::Citation { .. } => None,
+diff --git a/hook/codex-context-preparation/tests/hosted_activity_text_budget.rs b/hook/codex-context-preparation/tests/hosted_activity_text_budget.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a3aa35225337cefc4443598eb2f2175b78550d9
+--- /dev/null
++++ b/hook/codex-context-preparation/tests/hosted_activity_text_budget.rs
+@@ -0,0 +1,88 @@
++// Compile the exact preflight projection in an isolated allocator test target.
++#[allow(dead_code)]
++#[path = "../src/message_text.rs"]
++mod message_text;
++
++use proteus_contracts::{
++    domain::{FileSearchResult, HostedToolActivity, HostedToolStatus},
++    model_standard::{CanonicalMessage, ContentPart, MessageRole},
++};
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++};
++
++thread_local! {
++    static LARGE_ALLOCATION_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
++}
++
++struct AllocationCounter;
++
++impl AllocationCounter {
++    fn observe(size: usize) {
++        if size >= 512 * 1024 {
++            let _ = LARGE_ALLOCATION_BYTES.try_with(|counter| {
++                if let Some(bytes) = counter.get() {
++                    counter.set(Some(bytes + size));
++                }
++            });
++        }
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: AllocationCounter = AllocationCounter;
++
++unsafe impl GlobalAlloc for AllocationCounter {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        Self::observe(layout.size());
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        Self::observe(size);
++        unsafe { System.realloc(pointer, layout, size) }
++    }
++
++    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
++        unsafe { System.dealloc(pointer, layout) }
++    }
++}
++
++#[test]
++fn compaction_preflight_counts_hosted_file_search_without_retaining_rendered_json() {
++    let activity = HostedToolActivity::FileSearch {
++        id: "fixture".into(),
++        status: HostedToolStatus::Completed,
++        queries: vec!["ordinary reports".into()],
++        results: vec![FileSearchResult::new(
++            "report",
++            Some("отчёт.md".into()),
++            Some(0.95),
++            Some("Read \"café\" and путь 🦀\n".repeat(40_000)),
++            serde_json::json!({"kind": "report"}),
++        )],
++    };
++    let message = CanonicalMessage::new(
++        MessageRole::Assistant,
++        vec![
++            ContentPart::Text {
++                text: "prefix".into(),
++            },
++            ContentPart::HostedToolActivity { activity },
++            ContentPart::Text {
++                text: "suffix".into(),
++            },
++        ],
++    );
++    let rendered = message_text::message_text(&message).unwrap();
++    assert!(rendered.starts_with("prefix\nprovider-hosted tool file_search: "));
++    assert!(rendered.ends_with("\nsuffix"));
++
++    LARGE_ALLOCATION_BYTES.set(Some(0));
++    let length = message_text::message_text_len(&message);
++    let allocated = LARGE_ALLOCATION_BYTES.replace(None).unwrap();
++    println!("large allocation requests: {allocated} bytes; exact display: {length:?}");
++    assert_eq!(length, Some(rendered.len()));
++    assert_eq!(allocated, 0, "sizing must not allocate a rendered body");
++}
