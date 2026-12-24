@@ -1,0 +1,225 @@
+diff --git a/crates/proteus-core/src/app_server/http/workspace/routes.rs b/crates/proteus-core/src/app_server/http/workspace/routes.rs
+index 64fa09fcd648dad123b575bdb8feba3c14e4b9c9..94fcde8841e25e07aefbaf91bee792a731f4583b 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/routes.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/routes.rs
+@@ -45,10 +45,7 @@ pub(crate) async fn get(
+         }
+         "/workspace/search" => {
+             let text = search::query_text(query)?;
+-            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
+-                search::search(root, text)
+-            })
+-            .await?
++            in_workspace_search(workspace_root_for_query(state, query).await?, text).await?
+         }
+         "/workspace/diff" => {
+             let relative = query_path(query)?;
+@@ -299,6 +296,27 @@ where
+     result
+ }
+ 
++// A workspace search is read-only. Its blocking scan can retire promptly
++// when the request future is dropped instead of waiting out the old query.
++async fn in_workspace_search(root: PathBuf, text: String) -> Result<Bytes> {
++    use std::sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    };
++    struct CancelOnDrop(Arc<AtomicBool>);
++    impl Drop for CancelOnDrop {
++        fn drop(&mut self) {
++            self.0.store(true, Ordering::Release);
++        }
++    }
++    let canceled = Arc::new(AtomicBool::new(false));
++    let _cancel_on_drop = CancelOnDrop(Arc::clone(&canceled));
++    in_workspace_root(root, move |root| {
++        search::search_until(root, text, &|| canceled.load(Ordering::Acquire))
++    })
++    .await
++}
++
+ async fn in_workspace_root<T, F>(root: PathBuf, work: F) -> Result<Bytes>
+ where
+     T: Serialize,
+diff --git a/crates/proteus-core/src/app_server/http/workspace/search.rs b/crates/proteus-core/src/app_server/http/workspace/search.rs
+index a2d09a76b2de4336ab778c15ac144f82e9a79bd4..b73daeaaaed3bf5e0ea973e6c5fa8a26f9b26e2a 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/search.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/search.rs
+@@ -62,26 +62,45 @@ impl PartialOrd for Ranked<'_> {
+     }
+ }
+ 
+-pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
++#[cfg(test)]
++fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
++    search_until(root, query, &|| false)
++}
++
++fn check_canceled(canceled: &impl Fn() -> bool) -> Result<()> {
++    ensure!(!canceled(), "workspace search canceled");
++    Ok(())
++}
++
++pub(super) fn search_until(
++    root: &Path,
++    query: String,
++    canceled: &impl Fn() -> bool,
++) -> Result<WorkspaceSearch> {
++    check_canceled(canceled)?;
+     let terms = terms(&query);
+     let canonical = root.canonicalize()?;
+-    let (entries, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
+-        Some(listing) => rank(
++    let listing = super::git::visible_files(&canonical, MAX_LISTING_BYTES)?;
++    check_canceled(canceled)?;
++    let (entries, truncated) = match listing {
++        Some(listing) => rank_until(
+             root,
+             &terms,
+             listing.paths(),
+             std::iter::empty(),
+             listing.truncated,
+-        ),
++            canceled,
++        )?,
+         None => {
+-            let (files, empty_dirs, truncated) = walk(&canonical);
+-            rank(
++            let (files, empty_dirs, truncated) = walk_until(&canonical, canceled)?;
++            rank_until(
+                 root,
+                 &terms,
+                 files.iter().map(String::as_str),
+                 empty_dirs.iter().map(String::as_str),
+                 truncated,
+-            )
++                canceled,
++            )?
+         }
+     };
+     Ok(WorkspaceSearch {
+@@ -91,6 +110,7 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+     })
+ }
+ 
++#[cfg(test)]
+ fn rank<'a>(
+     root: &Path,
+     terms: &[String],
+@@ -98,16 +118,31 @@ fn rank<'a>(
+     empty_dirs: impl Iterator<Item = &'a str>,
+     truncated: bool,
+ ) -> (Vec<WorkspaceEntry>, bool) {
++    rank_until(root, terms, files, empty_dirs, truncated, &|| false).unwrap()
++}
++
++fn rank_until<'a>(
++    root: &Path,
++    terms: &[String],
++    files: impl Iterator<Item = &'a str>,
++    empty_dirs: impl Iterator<Item = &'a str>,
++    truncated: bool,
++    canceled: &impl Fn() -> bool,
++) -> Result<(Vec<WorkspaceEntry>, bool)> {
+     // Git lists files, not directories. Score each unique borrowed
+     // parent at discovery, reusing the separators needed to find it.
+     let mut directories = HashSet::new();
+     let mut scored = Vec::new();
+     let mut ascii_scratch = String::new();
+     let mut previous_parent = None;
+-    for (path, directory) in files
++    for (index, (path, directory)) in files
+         .map(|path| (path, false))
+         .chain(empty_dirs.map(|path| (path, true)))
++        .enumerate()
+     {
++        if index % 64 == 0 {
++            check_canceled(canceled)?;
++        }
+         let parent_end = path.rfind('/');
+         let parent = parent_end.map(|end| &path[..end]);
+         let name_start = parent_end.map_or(0, |end| end + 1);
+@@ -161,16 +196,22 @@ fn rank<'a>(
+         }
+     }
+     drop((directories, ascii_scratch));
++    check_canceled(canceled)?;
+     // Heapify the borrowed candidates and rank only the matches we need.
+     let mut scored = BinaryHeap::from(scored);
+     let mut entries = Vec::new();
+     let mut emitted = HashSet::new();
+     let mut candidate = PathBuf::new();
+     let mut overflow_probes = 0;
++    let mut classified = 0;
+     while let Some(Ranked { path, .. }) = scored.pop() {
++        if classified % 64 == 0 {
++            check_canceled(canceled)?;
++        }
++        classified += 1;
+         let at_limit = entries.len() == MAX_RESULTS;
+         if at_limit && (truncated || overflow_probes == MAX_OVERFLOW_PROBES) {
+-            return (entries, true);
++            return Ok((entries, true));
+         }
+         overflow_probes += usize::from(at_limit);
+         // A stale Git index can name a file at the same path as a directory
+@@ -187,7 +228,7 @@ fn rank<'a>(
+             continue;
+         };
+         if at_limit {
+-            return (entries, true);
++            return Ok((entries, true));
+         }
+         emitted.insert(path);
+         let name_len = path.rsplit('/').next().unwrap_or(path).len();
+@@ -201,16 +242,25 @@ fn rank<'a>(
+             },
+         ));
+     }
+-    (entries, truncated)
++    Ok((entries, truncated))
+ }
+ 
+-/// Files and otherwise invisible empty directories below `root`, without following symlinks.
++#[cfg(test)]
+ fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
++    walk_until(root, &|| false).unwrap()
++}
++
++/// Files and otherwise invisible empty directories below `root`, without following symlinks.
++fn walk_until(
++    root: &Path,
++    canceled: &impl Fn() -> bool,
++) -> Result<(Vec<String>, Vec<String>, bool)> {
+     let mut empty_dirs = Vec::new();
+     let mut files = Vec::new();
+     let mut pending: Vec<PathBuf> = vec![PathBuf::new()];
+     let mut seen = 0;
+     while let Some(dir) = pending.pop() {
++        check_canceled(canceled)?;
+         let Ok(read) = fs::read_dir(root.join(&dir)) else {
+             continue;
+         };
+@@ -228,8 +278,11 @@ fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
+         }
+         for entry in read.flatten() {
+             seen += 1;
++            if seen % 64 == 0 {
++                check_canceled(canceled)?;
++            }
+             if seen > MAX_WALK_ENTRIES {
+-                return (files, empty_dirs, true);
++                return Ok((files, empty_dirs, true));
+             }
+             let Ok(name) = entry.file_name().into_string() else {
+                 continue;
+@@ -255,7 +308,7 @@ fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
+             }
+         }
+     }
+-    (files, empty_dirs, false)
++    Ok((files, empty_dirs, false))
+ }
+ 
+ /// Every term must match the path; `None` otherwise. Higher is better:
