@@ -1,0 +1,139 @@
+diff --git a/workflow/opencode-runtime/instructions.mjs b/workflow/opencode-runtime/instructions.mjs
+index c66e9f74b347e193e543f8def90823b73056667d..712525fdb14180b2a4d3de1d2672f0ec9db3d777 100644
+--- a/workflow/opencode-runtime/instructions.mjs
++++ b/workflow/opencode-runtime/instructions.mjs
+@@ -7,7 +7,7 @@ import { requestContextPart } from "../../components/module-runtime-js/canonical
+ const KEY = "opencode/synthetic";
+ const PROJECTED = "opencode/instruction_projection";
+ 
+-function collectInstructionEvents(message, events, durable = false) {
++function collectInstructionEvents(message, events, durable = false, visitParts) {
+     if (!durable && message.metadata?.[PROJECTED]) {
+         events.push(message.metadata[PROJECTED]);
+         return;
+@@ -19,14 +19,16 @@ function collectInstructionEvents(message, events, durable = false) {
+         if (originals != null && !Array.isArray(originals)) originals = [...(message.metadata?.[KEY] ?? [])];
+     }
+     for (const event of (durable ? originals : message.metadata?.[KEY]) ?? []) events.push(event);
+-    message.parts.forEach(part => {
++    const collectPart = part => {
+         const records = part.payload.ToolResult?.result.metadata?.[KEY];
+         // Match the one-level flatMap of ToolResult records, including sparse arrays.
+         if (Array.isArray(records)) {
+             for (let i = 0, length = records.length; i < length; i++)
+                 if (i in records) events.push(records[i]);
+         } else if (records != null) events.push(records);
+-    });
++    };
++    if (visitParts) return visitParts(message.parts, collectPart);
++    message.parts.forEach(collectPart);
+ }
+ 
+ // Checkpoints retain original records, never the temporary request projection.
+@@ -64,18 +66,17 @@ export async function projectInstructions(messages, model, { omitUnchanged = fal
+         }
+         if (index in messages && messages[index] == null) return messages.filter(eligible);
+     }
+-    const append = (message, index) => {
+-        // Keep the dense unchanged prefix in the original history. Sparse
+-        // input or the first edit makes the replacement array necessary.
+-        if (!source && index !== prefix) source = messages.slice(0, prefix);
+-        if (!eligible(message)) {
+-            source ??= messages.slice(0, index);
+-            return;
++    async function visitWideParts(parts, collect) {
++        for (let part = 0, length = parts.length; part < length; part++) {
++            if (budget-- === 0) {
++                await yieldIO();
++                signal.throwIfAborted();
++                budget = projectionBatch - 1;
++            }
++            if (part in parts) collect(parts[part]);
+         }
+-        if (source) source.push(message);
+-        else prefix++;
+-        events.length = 0;
+-        collectInstructionEvents(message, events);
++    }
++    function publishEvents(message) {
+         for (const [index, event] of events.entries()) {
+             const paths = event.metadata?.instruction?.paths ?? [];
+             if (paths.every(path => seen.has(path))) continue;
+@@ -92,6 +93,23 @@ export async function projectInstructions(messages, model, { omitUnchanged = fal
+                 metadata: { [PROJECTED]: event },
+             });
+         }
++    }
++    const append = (message, index) => {
++        // Keep the dense unchanged prefix in the original history. Sparse
++        // input or the first edit makes the replacement array necessary.
++        if (!source && index !== prefix) source = messages.slice(0, prefix);
++        if (!eligible(message)) {
++            source ??= messages.slice(0, index);
++            return;
++        }
++        if (source) source.push(message);
++        else prefix++;
++        events.length = 0;
++        if (signal && Array.isArray(message.parts) && message.parts.length > projectionBatch) {
++            return collectInstructionEvents(message, events, false, visitWideParts).then(() => publishEvents(message));
++        }
++        collectInstructionEvents(message, events);
++        publishEvents(message);
+     };
+     for (let index = 0, length = messages.length; index < length; index++) {
+         // Include sparse slots in the budget: a mostly empty history can
+@@ -101,7 +119,10 @@ export async function projectInstructions(messages, model, { omitUnchanged = fal
+             signal.throwIfAborted();
+             budget = projectionBatch - 1;
+         }
+-        if (index in messages) append(messages[index], index);
++        if (index in messages) {
++            const pending = append(messages[index], index);
++            if (pending) await pending;
++        }
+     }
+     signal?.throwIfAborted();
+     // A trailing hole also shortens the replacement supplied by forEach.
+diff --git a/workflow/opencode-runtime/tests/unchanged-prompt-history.test.mjs b/workflow/opencode-runtime/tests/unchanged-prompt-history.test.mjs
+index 1b6ac3a401ec86bf9c2b174e9722302aaa20b455..7275779b6e09f9492b8e1b1cac554717943e1040 100644
+--- a/workflow/opencode-runtime/tests/unchanged-prompt-history.test.mjs
++++ b/workflow/opencode-runtime/tests/unchanged-prompt-history.test.mjs
+@@ -71,3 +71,37 @@ test("Stop interrupts BeforeModel while it projects a long history", async t =>
+     assert.equal(outcome, stop);
+     assert.ok(visits > 0 && visits <= 2048);
+ });
++
++test("BeforeModel Stop also bounds the part scan of one wide saved row", async t => {
++    const hook = createPromptExport({ slot: "hook", module_id: "opencode_prompt", contract_version: "v1",
++        composition: "ordered_many", module_config: {} });
++    const row = message("User", "retained details"), controller = new AbortController();
++    const stop = new Error("Stop inside a wide row");
++    let visits = 0;
++    row.parts = Array(50_000).fill({ get payload() {
++        if (++visits === 1) setImmediate(() => controller.abort(stop));
++        return { Text: { text: "saved data" } };
++    } });
++    const request = { model, messages: [row], instructions: [], tools: [] };
++    const outcome = await hook.invoke("hook.invoke", { event: { event: "before_model", request } },
++        { signal: controller.signal }).then(() => null, error => error);
++    t.diagnostic(`wide row parts visited before Stop: ${visits}`);
++    assert.equal(outcome, stop);
++    assert.ok(visits > 0 && visits <= 1024);
++});
++
++test("batched instruction extraction keeps sparse and duplicate ToolResult records in order", async () => {
++    const row = message("Tool", "");
++    row.parts = Array(2050);
++    const event = { type: "synthetic", text: "rules",
++        metadata: { instruction: { paths: ["AGENTS.md"] } } };
++    const part = { payload: { ToolResult: { result: {
++        metadata: { "opencode/synthetic": [event, , event] },
++    } } } };
++    row.parts[3] = part;
++    row.parts[2049] = part;
++    const expected = await projectInstructions([row], model);
++    const actual = await projectInstructions([row], model, { signal: new AbortController().signal });
++    assert.deepEqual(actual, expected);
++    assert.equal(actual.length, 2);
++});
