@@ -1,0 +1,158 @@
+diff --git a/sdk/src/analytics.rs b/sdk/src/analytics.rs
+index 2714acd5876e338e6d8f1bf9b4ea8d468f4d091f..2c8e207199818f88da57d7d32f567daba74d56b5 100644
+--- a/sdk/src/analytics.rs
++++ b/sdk/src/analytics.rs
+@@ -162,17 +162,22 @@ impl Cache {
+             self.entries.retain(|entry| now.saturating_duration_since(entry.fetched) < ttl);
+         }
+ 
+-        // Own a key only when there is an answer to retain.
+         let value = host.api_for(path, query, session)?;
+-        let key = (
+-            path.to_owned(),
+-            session.map(str::to_owned),
+-            query
+-                .iter()
+-                .map(|&(name, value)| (name.into(), value.into()))
+-                .collect(),
+-        );
+-        Ok(self.remember(key, value))
++        // Measure the borrowed key before copying it. A large reply or
++        // query that cannot enter the cache needs no owned request strings.
++        let bytes = encoded_size_parts(path, session, query, &value, self.byte_limit);
++        Ok(self.remember_measured(value, bytes, || {
++            #[cfg(test)]
++            OWNED_ANALYTICS_KEYS.set(OWNED_ANALYTICS_KEYS.get() + 1);
++            (
++                path.to_owned(),
++                session.map(str::to_owned),
++                query
++                    .iter()
++                    .map(|&(name, value)| (name.into(), value.into()))
++                    .collect(),
++            )
++        }))
+     }
+ 
+     fn lookup(
+@@ -215,9 +220,20 @@ impl Cache {
+         Some(value)
+     }
+ 
++    #[cfg(test)]
+     fn remember(&mut self, key: Key, value: Value) -> Arc<Value> {
++        let bytes = encoded_size(&key, &value, self.byte_limit);
++        self.remember_measured(value, bytes, || key)
++    }
++
++    fn remember_measured(
++        &mut self,
++        value: Value,
++        bytes: Option<usize>,
++        key: impl FnOnce() -> Key,
++    ) -> Arc<Value> {
+         let value = Arc::new(value);
+-        let Some(bytes) = encoded_size(&key, &value, self.byte_limit) else {
++        let Some(bytes) = bytes else {
+             // Keep an oversized answer only in its active view, without an
+             // extra cache copy or eviction of useful small answers.
+             return value;
+@@ -233,7 +249,7 @@ impl Cache {
+             retained -= removed.bytes;
+         }
+         self.entries.push_back(Cached {
+-            key,
++            key: key(),
+             fetched: Instant::now(),
+             value: Arc::clone(&value),
+             bytes,
+@@ -488,16 +504,82 @@ mod session_preview_tests {
+     }
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    static OWNED_ANALYTICS_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++#[cfg(test)]
++#[test]
++fn oversized_analytics_reads_do_not_copy_an_unretained_query_key() {
++    use std::io::{BufRead, BufReader, Write};
++    use std::net::TcpListener;
++
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let mut host = Host::default();
++    host.server = Some(crate::Server {
++        origin: format!("http://{}", listener.local_addr().unwrap()),
++        token: "fixture".into(),
++    });
++    host.session = Some("/fixture".into());
++    let worker = std::thread::spawn(move || {
++        for (expected, body) in [("big", "{\"result\":1}"), ("short", "{\"result\":2}")] {
++            let (mut stream, _) = listener.accept().unwrap();
++            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
++            let mut reader = BufReader::new(&mut stream);
++            let mut request = String::new();
++            reader.read_line(&mut request).unwrap();
++            assert!(request.contains(expected), "{request}");
++            loop {
++                request.clear();
++                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
++                if request == "\r\n" {
++                    break;
++                }
++            }
++            write!(
++                stream,
++                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                body.len()
++            ).unwrap();
++        }
++    });
++
++    let mut page = Analytics::new(None);
++    page.cache.byte_limit = 120;
++    let long = format!("big{}", "x".repeat(8192));
++    OWNED_ANALYTICS_KEYS.set(0);
++    let first = page.fetch_shared(&host, "/analysis", &[("turn_id", &long)], true).unwrap();
++    assert_eq!(first["result"], 1);
++    assert!(page.cache.entries.is_empty());
++    let rejected = OWNED_ANALYTICS_KEYS.get();
++    let query = [("turn_id", "short")];
++    let next = page.fetch_shared(&host, "/analysis", &query, true).unwrap();
++    let hit = page.fetch_shared(&host, "/analysis", &query, true).unwrap();
++    assert_eq!(next["result"], 2);
++    assert!(Arc::ptr_eq(&next, &hit));
++    worker.join().unwrap();
++    assert_eq!((rejected, OWNED_ANALYTICS_KEYS.get()), (0, 1));
++}
++
++#[cfg(test)]
++fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
++    encoded_size_parts(&key.0, key.1.as_deref(), &key.2, value, limit)
++}
++
+ /// Measure serde's exact UTF-8 encoding without allocating a second JSON body.
+ /// Stop walking a large answer as soon as retaining it would exceed the budget.
+-fn encoded_size(key: &Key, value: &Value, limit: usize) -> Option<usize> {
+-    let bytes = key
+-        .0
+-        .len()
+-        .checked_add(key.1.as_ref().map_or(0, String::len))?;
++fn encoded_size_parts(
++    path: &str,
++    session: Option<&str>,
++    query: &(impl std::fmt::Debug + ?Sized),
++    value: &Value,
++    limit: usize,
++) -> Option<usize> {
++    let bytes = path.len().checked_add(session.map_or(0, str::len))?;
+     let mut size = EncodedByteBudget::new(bytes, limit, "analytics cache budget exceeded");
+-    // Keep the previous encoded-key charge without materializing a Debug string.
+-    std::fmt::write(&mut size, format_args!("{:?}", key.2)).ok()?;
++    // Borrowed string pairs and boxed pairs have the same Debug representation.
++    std::fmt::write(&mut size, format_args!("{query:?}")).ok()?;
+     serde_json::to_writer(&mut size, value).ok()?;
+     Some(size.bytes())
+ }
