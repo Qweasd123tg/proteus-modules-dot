@@ -1,0 +1,136 @@
+diff --git a/components/model-runtime-js/opencode/tools.mjs b/components/model-runtime-js/opencode/tools.mjs
+index 06953aecbfb4b5375f8629314513dba0b1e8bb7c..8c4a806d4627e8d9420ccc17e287d3a637ca625b 100644
+--- a/components/model-runtime-js/opencode/tools.mjs
++++ b/components/model-runtime-js/opencode/tools.mjs
+@@ -46,9 +46,10 @@ export async function modelToolContentWithCheckpoints(result, unsupported, check
+ 
+ // The native history projection skips holes. As on the sampling path, JSON
+ // is text only in this copy; the canonical tool result still owns the JSON.
+-export const compactionToolContent = result => {
++export const compactionToolContent = (result, visit) => {
+     const projected = [text(result.output)];
+-    (result.content ?? []).forEach(block => {
++    const blocks = result.content ?? [];
++    const append = block => {
+         if (block.type === "text") projected.push(text(block.text));
+         else if (block.type === "json" && Object.hasOwn(block, "value")) {
+             const json = JSON.stringify(block.value);
+@@ -58,6 +59,8 @@ export const compactionToolContent = result => {
+             /^image\//i.test(block.mime_type) && typeof block.data === "string") projected.push(inlineFilePart(block));
+         else if (pdfResult(block)) projected.push(omittedPdf());
+         else throw new Error("Unsupported canonical OpenCode tool-result content; only text, JSON, and inline images are bridged");
+-    });
++    };
++    if (visit) return visit(blocks, append).then(() => projected);
++    blocks.forEach(append);
+     return projected;
+ };
+diff --git a/workflow/opencode-runtime/context-projection.mjs b/workflow/opencode-runtime/context-projection.mjs
+index b0064b70c96d28e19d0be8950d67daf9f39ccf37..12f27a56b1afbbbc777bb67173970f81a6143a9d 100644
+--- a/workflow/opencode-runtime/context-projection.mjs
++++ b/workflow/opencode-runtime/context-projection.mjs
+@@ -26,14 +26,17 @@ function appendTextFragment(message, fragments, payload) {
+ 
+ const projectionBatch = 1024;
+ 
+-async function visitWide(parts, visit, signal) {
+-    for (let i = 0, length = parts.length; i < length; i++) {
++async function visitWide(parts, visit, signal, start = 0, length = parts.length) {
++    for (let i = start; i < length; i++) {
+         if (i !== 0 && i % projectionBatch === 0) {
+             await yieldIO();
+             signal.throwIfAborted();
+         }
+         // Preserve forEach's sparse positions for reverse result lookup.
+-        if (i in parts) visit(parts[i], i);
++        if (i in parts) {
++            const pending = visit(parts[i], i);
++            if (pending) await pending;
++        }
+     }
+ }
+ 
+@@ -119,17 +122,30 @@ export async function nativeContext(input, messages, config = {}, contextRow, si
+                 if (payload.Opaque || isAssistantDisplayRecord(message, payload)) return;
+                 if (!payload.ToolCall) throw new Error("Unsupported assistant part in OpenCode compaction");
+                 const call = payload.ToolCall.call, result = results.get(offset - index - 1);
+-                const toolContent = result ? compactionToolContent(result) : [];
+-                content.push({ type: "tool", id: call.id, name: call.name,
+-                    state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
+-                        { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :
+-                        { status: "pending", input: call.args } });
++                const projectTool = toolContent => {
++                    content.push({ type: "tool", id: call.id, name: call.name,
++                        state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
++                            { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :
++                            { status: "pending", input: call.args } });
++                };
++                if (signal && Array.isArray(result?.content) && result.content.length > projectionBatch) {
++                    return compactionToolContent(result,
++                        (blocks, visit) => visitWide(blocks, visit, signal)).then(projectTool);
++                }
++                projectTool(result ? compactionToolContent(result) : []);
+             };
+             const finish = () => native.push({ ...common, type: "assistant",
+                 model: message.metadata?.opencode_model ?? ref, content,
+                 ...(message.metadata?.opencode_tokens ? { tokens: message.metadata.opencode_tokens } : {}) });
+             if (wide) return visitWide(parts, append, signal).then(finish);
+-            parts.forEach(append);
++            if (signal && Array.isArray(parts)) {
++                for (let i = 0, length = parts.length; i < length; i++) {
++                    if (!(i in parts)) continue;
++                    const pending = append(parts[i], i);
++                    if (pending) return pending.then(() =>
++                        visitWide(parts, append, signal, i + 1, length)).then(finish);
++                }
++            } else parts.forEach(append);
+             finish();
+         } else if (message.role !== "Tool") throw new Error(`Unsupported canonical role ${message.role}`);
+     }
+diff --git a/workflow/opencode-runtime/tests/cancel-large-assistant-projection.test.mjs b/workflow/opencode-runtime/tests/cancel-large-assistant-projection.test.mjs
+index 22aa44855c10c7bb191b80c760dc49f7b530b104..c5c177620c17685baec6b349a1a95b97225c1231 100644
+--- a/workflow/opencode-runtime/tests/cancel-large-assistant-projection.test.mjs
++++ b/workflow/opencode-runtime/tests/cancel-large-assistant-projection.test.mjs
+@@ -111,3 +111,42 @@ test("wide User rows project text and inline files in one forward visit", async
+     t.diagnostic(`payload reads: ${payloadReads}, including the separate reverse index`);
+     assert.equal(payloadReads, 2 * size);
+ });
++
++function toolHistory(content) {
++    return [{ id: "assistant", role: "Assistant", parts: [
++        { payload: { ToolCall: { call: { id: "read", name: "read", args: {} } } } },
++        { payload: { Text: { text: "after the call" } } },
++    ] }, { id: "result", role: "Tool", parts: [
++        { payload: { ToolResult: { result: { call_id: "read", output: "saved", ok: true, content } } } },
++    ] }];
++}
++
++test("Stop bounds compaction projection inside one wide tool result", async t => {
++    const controller = new AbortController();
++    const reason = new Error("Stop during attached tool text");
++    let visits = 0;
++    const blocks = Array(50_000).fill({ type: "text", get text() {
++        if (++visits === 1) setImmediate(() => controller.abort(reason));
++        return "retained text";
++    } });
++    const error = await nativeContext(input, toolHistory(blocks), {}, undefined, controller.signal)
++        .then(() => null, error => error);
++    t.diagnostic(`tool-result block visits: ${visits}`);
++    assert.equal(error, reason);
++    assert.equal(visits, 1024);
++});
++
++test("batched tool results retain sparse slots and ordering with surrounding messages", async () => {
++    const blocks = Array(2050);
++    blocks[0] = { type: "text", text: "first" };
++    blocks[2049] = { type: "json", value: { last: true } };
++    const history = toolHistory(blocks);
++    const paged = await nativeContext(input, history, {}, undefined, new AbortController().signal);
++    assert.deepEqual(paged, await nativeContext(input, history));
++    assert.deepEqual(paged.messages[0].content[0].state.content, [
++        { type: "text", text: "saved" },
++        { type: "text", text: "first" },
++        { type: "text", text: '{"last":true}' },
++    ]);
++    assert.equal(paged.messages[0].content[1].text, "after the call");
++});
