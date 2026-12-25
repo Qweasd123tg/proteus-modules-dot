@@ -106,7 +106,7 @@ real navigation/ready/first-turn timings, and peak/idle PSS_Anon across the
 whole process tree. A moved peak, a stock path with no eligible resident
 canonical pages, or a material latency regression is a rejection.
 
-## Native fixture and route gate (scripts prepared, not a native result)
+## Native Core/Conversation correctness pilot
 
 Use the real `conversation` export in the pinned Modules binary. The legacy
 `examples/performance/history-scale/clone_read.py` runner expects a
@@ -126,11 +126,18 @@ python3 verification/native_fixture.py create --core "$BEFORE" --storage "$STORA
 python3 verification/native_fixture.py admit --core "$BEFORE" --storage "$STORAGE" \
     --output "$NEW_ABSOLUTE_SEED" --case mixed16
 ```
-The large positive has 128 independent appends of an exactly 128 KiB user
-message, a short assistant reply and a unique hosted search-card. This puts
-16 MiB of eligible text into 384 canonical rows. The smaller positive is
-`mixed6` (48 such appends); `plain16` (no hosted records, 256 texts) and
-`short` (100-byte users, hosted cards, 384 rows) are negative controls.
+Each fixture creates closed `TurnOpened → HistoryMutated(append) →
+TurnSettled` turns, using the native storage contract. The large positive has
+128 exactly 128 KiB user messages, short assistant replies and unique hosted
+search cards. It has 16 MiB of candidate text within 384 canonical rows.
+The smaller positive is `mixed6` (48 closed turns); `plain16` (no hosted
+records, 256 texts) and `short` (100-byte users, 384 rows including cards) are
+negative controls. A native append-only mixed6 seed returned no projection:
+`DisplayWriter::{discards_terminal_history,finish_projection}` can decline
+a journal made of only Append records once the equivalent canonical display
+payload reaches the separate **4 MiB page budget**, even when some messages
+contain hosted cards. Closed-turn fixtures avoid that bulk-import special
+case by recording real lifecycle facts, not changing or bypassing the cap.
 The source does not assume that a state fits because its body sum is <32 MiB:
 it requires the real worker to return `DisplaySnapshot{projection:Some}`,
 verifies every canonical identity, part and payload, checks the revision,
@@ -146,8 +153,8 @@ For an **independent, untimed** proof of the actual branch, apply
 checkout and build with `--features memory-diagnostics`. Launch Core with its
 own fixture config/workspace/`--resume-session` from `case.json` and absolute
 `PROTEUS_MEMORY_TRACE`. Observe the completed history, not the first bounded
-tail preview. Then feed the trace and actual Core PID (a single isolated
-launch) to:
+tail preview. Then feed the trace and actual Core PID (one isolated cold launch) and the
+separately admitted fixture receipt to:
 ```sh
 python3 verification/native_gate.py --trace "$TRACE" --pid "$CORE_PID" \
     --admission "$NEW_ABSOLUTE_SEED/admission.json" --case mixed16
@@ -163,3 +170,90 @@ workloads, identical synthetic IDs, direct output/page parity and checked
 tails/history counts, turn readiness, and tree-wide anonymous/PSS sampling.
 The first HTTP/SSE tail preview can precede background publication: require
 all 384 rows via paged reads and wait for publication before marking settled.
+
+
+### Executed native checks
+
+Both stock and patched ELF binaries were built from the pinned Core base with
+`cargo +1.100.1 build --locked --offline --release -j1 -p proteus-core --bin proteus`.
+When swapping checkouts under one reusable target, Cargo initially offered an
+identical stock artifact. That output was rejected. Invalidating only the
+Core package's release products and checking its new compile and ELF digest
+prevented a false A/A result. Same real Modules
+`2d8220093ce7c48328e663cfd858d8e7a21ae3dc` Conversation worker and same local
+fake reference binary for both sides. Evidence (including full hashes):
+`native-parity.json`.
+
+| Fixture | Admitted encoded state | Transcript rows | Verified HTTP pages per launch |
+| --- | ---: | ---: | ---: |
+| Mixed, 6 MiB bodies | 6,335,976 B | 144 | 6 |
+| Mixed, 16 MiB bodies | 16,895,473 B | 384 | 16 |
+| No hosted cards, 16 MiB bodies | 16,844,639 B | 256 | 11 |
+| Short with hosted cards | 131,057 B | 384 | 16 |
+
+For all **16 independent Core starts** (one cold explicit resume and one
+repeat per fixture per ELF), full `GET /history` was byte-identical between
+variants and launches within each fixture. All **196** bounded
+`GET /history/page` reads matched those exact displayed rows and the
+per-launch revision. Check order, user/assistant IDs, text and timestamps,
+and validate hosted card IDs/status. The real storage still reported every
+expected canonical row and the same logical revision after both resumes.
+This is not a physical SQLite byte comparison or a proof that a repeat
+hit the saved cache. Run with a fresh isolated output:
+```sh
+bash verification/native_series.sh "$BEFORE" "$STOCK" "$CANDIDATE"     "$STORAGE" "$REF" "$NEW_PILOT_DIR"
+```
+
+### Diagnostic branch witness and calibrated headless memory result
+
+An independent release ELF compiled with only the extra diagnostic witness
+and `--features memory-diagnostics` exercised the general paged projection
+**before HTTP ready**. On cold resumes it shared 48 rows / 6 MiB and
+128 rows / 16 MiB for mixed6 and mixed16 respectively. Plain16 and short
+shared zero. The four separately checked repeats did not enter the cold
+path. Diagnostics were **disabled** in every performance comparison;
+see `native-witness.json`.
+
+The serial comparison pinned the workload to four logical CPUs and the
+observer elsewhere. Each of six balanced blocks per fixture ran two stock
+and one candidate cold/repeat pair (144 native starts total). Each cold
+run restored a byte-identical seed at the same locator with no application
+display cache; repeat used the generated cache. OS pages were not flushed.
+The identical SSE history window was checked in all starts. Process-tree
+PSS includes Core and its storage/reference children, no Desktop or Python
+observer; peaks are sample-aligned sums, not sums of per-process maxima.
+The driver waited 6 ms between startup reads and 18 ms during idle, plus
+observation overhead; sample gaps fluctuate and brief peaks can be missed.
+There was no swap.
+
+Approximate MiB, median of stock-block means → candidate median. The
+paired delta compares the candidate with the mean of the two stock starts
+within that block and is not the difference of the two marginal medians.
+A/A is the largest absolute difference between stock starts within a block.
+
+| Cold fixture | Anonymous peak through first SSE history | Paired Δ / max A/A | PSS peak through first SSE history | PSS idle |
+| --- | ---: | ---: | ---: | ---: |
+| mixed6 | 29.53 → 27.87 | −1.03 / 2.71 | 68.40 → 69.84 | 54.47 → 58.59 |
+| mixed16 | 47.09 → 43.56 | −2.89 / 7.00 | 82.03 → 84.30 | 55.00 → 58.61 |
+| plain16 | 49.98 → 50.30 | +0.15 / 28.50 | 87.79 → 93.15 | 55.67 → 59.43 |
+| short | 13.10 → 14.15 | +1.02 / 2.10 | 50.68 → 55.12 | 52.59 → 56.09 |
+
+On mixed16, anonymous peak is lower in 5/6 cold blocks, but the median
+paired reduction is smaller than the observed A/A range; peak total PSS
+does not fall. Idle anonymous memory is essentially unchanged; idle **total
+PSS rises in 6/6 blocks on all eight cold/repeat scenarios**. The increase
+comes from Core's file-backed pages, not the storage workers or an increased
+anonymous heap: +3.57 to +4.17 MiB median paired Core Pss_File across the
+eight scenarios. The candidate ELF file is only 24 KiB larger, so that
+does not identify the mapping or cause of additional observed residency.
+No stable first-history latency improvement; mixed16's marginal medians
+507→497 ms mask considerable A/A noise (up to 284 ms) and a +42 ms paired
+median. All results, including negative/warm controls and coverage:
+`native-ram-readout.json`.
+
+**HOLD.** The supported product route really reuses the bytes, but this
+removes neither a large reliably measured headless peak nor total PSS in
+the tested workload. Do not count it toward the user's 500 RAM cuts or
+port the isolated −31.87 MiB result to the product. Still untested: the
+Desktop-selected provisional resume/scroll path, GPU/FPS, first real model
+tool turn, multi-client concurrency, and cache corruption.
