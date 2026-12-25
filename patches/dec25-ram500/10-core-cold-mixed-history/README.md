@@ -62,7 +62,16 @@ short candidate (8.27 in both, 4 KiB apart).
 | 256 × 128 KiB user texts + 256 answers + 256 hosted tool cards | 67.02 → 35.15 MiB | 87.78 → 70.23 ms | 256/768 |
 | 1,000 × 100-byte test bodies + answers/cards | 8.27 → 8.27 MiB | 35.85 → 44.11 ms | 0/3,000 |
 
-The big case removed **31.87 MiB** at this process boundary. The first short-case
+The big case removed **31.87 MiB** at this process boundary. Its ~32 MiB
+of user bodies alone already reaches the stock **32 MiB maximum for display
+resume state** (`SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES`); the fast remote
+projection can decline that state before rendering. The isolated process
+does not implement that upstream admission check. Do not extrapolate the
+32 MiB fixture to a normal product session. For a native positive control use
+128–160 × 128 KiB (16–20 MiB), confirm the **encoded full state** fits and
+observe the selected path. The old "mixed6m1" fixture mixes lengths of
+`history_mutated/append` user text alone and can stay on the untouched causal
+path; it is a negative, not a positive, control. The first short-case
 series was slower. A second, unsampled series pinned each process to the same
 allowed logical CPU for **20 alternating pairs per fixture**: big 128.75 →
 82.13 ms (median paired ratio 0.592); short 35.21 → 33.71 ms (paired 1.023).
@@ -89,10 +98,68 @@ python3 "$EVIDENCE/verification/repeat.py" "$CARGO_TARGET_DIR/release/mixed_befo
 
 Do **not** roll out on these numbers alone. The complete changed Core library and binaries
 passed `cargo +1.100.1 check --locked --offline -p proteus-core --lib --bins`
-against the pinned dependency set. This is a type/build check, not a process-tree
-benchmark or product test. Needed: full runtime tests, stock
+against the pinned dependency set; a separate `cargo check --locked --offline -p proteus-core --tests` passed for the complete test targets. These are type/build
+checks, not a process-tree benchmark or product test. Needed: full runtime tests, stock
 Core+storage/GUI A/B on true cold mixed and control plain/warm sessions,
 page- and cache-byte parity through publication, cache corruption/failure,
 real navigation/ready/first-turn timings, and peak/idle PSS_Anon across the
 whole process tree. A moved peak, a stock path with no eligible resident
 canonical pages, or a material latency regression is a rejection.
+
+## Native fixture and route gate (scripts prepared, not a native result)
+
+Use the real `conversation` export in the pinned Modules binary. The legacy
+`examples/performance/history-scale/clone_read.py` runner expects a
+`journal.jsonl` and its default profile requests `jsonl`; it is **not** an
+appropriate unchanged tool for this run. Current storage keeps a private
+`.conversation` backend (SQLite family) and fences the writer. The fixture
+here commits via the native worker's contract, releases its lease and closes
+the worker: no journal/DB rewriting. The fake reference profile runs locally
+without model calls. Its frame limit is the same 128 MiB as the pinned stock
+example; the 32 MiB *display state* limit is a separate Core/Modules contract.
+
+In a disposable harness directory, with no user sessions:
+```sh
+python3 verification/native_fixture.py create --core "$BEFORE" --storage "$STORAGE" \
+    --reference "$REF" --output "$NEW_ABSOLUTE_SEED" --case mixed16
+# Use a sacrificial seeded instance for admission, not the timed cold instance.
+python3 verification/native_fixture.py admit --core "$BEFORE" --storage "$STORAGE" \
+    --output "$NEW_ABSOLUTE_SEED" --case mixed16
+```
+The large positive has 128 independent appends of an exactly 128 KiB user
+message, a short assistant reply and a unique hosted search-card. This puts
+16 MiB of eligible text into 384 canonical rows. The smaller positive is
+`mixed6` (48 such appends); `plain16` (no hosted records, 256 texts) and
+`short` (100-byte users, hosted cards, 384 rows) are negative controls.
+The source does not assume that a state fits because its body sum is <32 MiB:
+it requires the real worker to return `DisplaySnapshot{projection:Some}`,
+verifies every canonical identity, part and payload, checks the revision,
+and records the size and hash of encoded state/rows. The current private
+storage drops a display stage when `fold.payload_at_least(32 MiB)` or when
+the final typed state exceeds its encoded bound. The hosted card makes
+`CausalStage::note` reject the shortcut; final donor status still depends on
+the actual decoded residency and path. If either state or donors are absent,
+this benchmark is not a valid native positive.
+
+For an **independent, untimed** proof of the actual branch, apply
+`verification/native_witness.patch` on top of the candidate in a scratch
+checkout and build with `--features memory-diagnostics`. Launch Core with its
+own fixture config/workspace/`--resume-session` from `case.json` and absolute
+`PROTEUS_MEMORY_TRACE`. Observe the completed history, not the first bounded
+tail preview. Then feed the trace and actual Core PID (a single isolated
+launch) to:
+```sh
+python3 verification/native_gate.py --trace "$TRACE" --pid "$CORE_PID" \
+    --admission "$NEW_ABSOLUTE_SEED/admission.json" --case mixed16
+```
+This requires both a positive native storage projection and the later general
+paged renderer sharing **exactly 128 rows/16 MiB** in that Core process;
+short and no-card controls must share zero bytes. A failed gate is not a
+performance result. Diagnose a validation fallback separately. For timings
+and peaks use **stock and candidate without diagnostic instrumentation**:
+isolated synthetic runs only, independent re-creations or stopped-worker
+copies at the same path, cold and warm per build, representative
+workloads, identical synthetic IDs, direct output/page parity and checked
+tails/history counts, turn readiness, and tree-wide anonymous/PSS sampling.
+The first HTTP/SSE tail preview can precede background publication: require
+all 384 rows via paged reads and wait for publication before marking settled.
