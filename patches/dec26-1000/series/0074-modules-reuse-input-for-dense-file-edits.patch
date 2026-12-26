@@ -1,0 +1,144 @@
+diff --git a/tool/file-tools/src/edit.rs b/tool/file-tools/src/edit.rs
+index 7ae5ab1..54c2895 100644
+--- a/tool/file-tools/src/edit.rs
++++ b/tool/file-tools/src/edit.rs
+@@ -6,6 +6,7 @@ use std::{
+     path::Path,
+ };
+ 
++use memchr::memmem::Finder;
+ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
+ use serde_json::json;
+ 
+@@ -15,6 +16,7 @@ use crate::util::{
+ };
+ 
+ const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
++const LARGE_EDIT_BYTES: usize = 256 * 1024;
+ 
+ #[cfg(test)]
+ thread_local! {
+@@ -175,15 +177,20 @@ impl ToolModule for EditFileTool {
+             Ok(file) => file,
+             Err(error) => return err_result(&call.id, &call.name, error),
+         };
+-        // Sparse edits in large documents can write the borrowed spans
+-        // directly. Retain the materialized path for dense, non-growing edits.
+-        let sparse_large = bytes_written >= 256 * 1024 && replacements <= 32;
++        // Sparse edits in large documents can write borrowed spans directly.
++        // Dense, non-growing edits deliberately coalesce writes.
++        let sparse_large = bytes_written >= LARGE_EDIT_BYTES && replacements <= 32;
+         let written = if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
+-            // A dense, non-growing edit can efficiently coalesce all its writes.
+-            let replaced = content.replace(old_string, new_string);
+-            #[cfg(test)]
+-            MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
+-            target.write_all(replaced.as_bytes())
++            if should_reuse_dense_input(content.len(), old_string, new_string, replacements) {
++                let bytes = replace_nongrowing(content, old_string, new_string);
++                debug_assert_eq!(bytes.len(), bytes_written);
++                target.write_all(&bytes)
++            } else {
++                let replaced = content.replace(old_string, new_string);
++                #[cfg(test)]
++                MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
++                target.write_all(replaced.as_bytes())
++            }
+         } else {
+             write_replacements(
+                 &mut target,
+@@ -220,6 +227,48 @@ impl ToolModule for EditFileTool {
+     }
+ }
+ 
++fn should_reuse_dense_input(bytes: usize, needle: &str, replacement: &str, count: usize) -> bool {
++    // Keep the library's fast single-byte substitution and very short,
++    // tightly repeated multibyte cases. The general finder restarts at each hit.
++    bytes >= LARGE_EDIT_BYTES
++        && ((needle.len() == 1 && replacement.is_empty())
++            || (needle.len() >= 4 && bytes / count >= 32))
++}
++
++fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u8> {
++    debug_assert!(!needle.is_empty() && replacement.len() <= needle.len());
++    let needle = needle.as_bytes();
++    let replacement = replacement.as_bytes();
++    let mut bytes = content.into_bytes();
++    if let ([old], []) = (needle, replacement) {
++        bytes.retain(|byte| byte != old);
++        return bytes;
++    }
++
++    // UTF-8 substring boundaries agree with the byte finder: a valid,
++    // nonempty UTF-8 string never starts with a continuation byte.
++    let finder = Finder::new(needle);
++    let mut read = 0;
++    let mut written = 0;
++    while let Some(offset) = finder.find(&bytes[read..]) {
++        let start = read + offset;
++        if read != written && offset != 0 {
++            bytes.copy_within(read..start, written);
++        }
++        written += offset;
++        bytes[written..written + replacement.len()].copy_from_slice(replacement);
++        written += replacement.len();
++        read = start + needle.len();
++    }
++    // The replacement never grows. Every destination ends at or before
++    // the unread suffix, including when replacement contains the needle.
++    if read != written {
++        bytes.copy_within(read.., written);
++        bytes.truncate(written + bytes.len() - read);
++    }
++    bytes
++}
++
+ /// Расширенный результат не хранится целиком. Ошибка отложенной записи
+ /// должна вернуться до публикации временного файла.
+ fn write_replacements<'a>(
+diff --git a/tool/file-tools/src/tests/edit_stream.rs b/tool/file-tools/src/tests/edit_stream.rs
+index 3663c90..0bc7cd5 100644
+--- a/tool/file-tools/src/tests/edit_stream.rs
++++ b/tool/file-tools/src/tests/edit_stream.rs
+@@ -92,3 +92,41 @@ fn sparse_shrinking_edit_does_not_build_another_full_file() {
+     assert!(std::fs::read_to_string(&path).unwrap() == dense_expected);
+     assert_eq!(MATERIALIZED_EDIT_BYTES.get(), dense_expected.len());
+ }
++
++#[test]
++fn large_dense_edits_reuse_the_input_allocation() {
++    use crate::edit::MATERIALIZED_EDIT_BYTES;
++
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("dense.txt");
++    for (part, needle, replacement) in [
++        ("α₀\r\nx\0xxyx\n", "x", ""),
++        (
++            "/// λ🌲 original identifier = α; keep this\r\n",
++            "identifier",
++            "field",
++        ),
++        (
++            "/// λ🌲 оригинал = α; everything else stays\r\n",
++            "оригинал",
++            "пример α",
++        ),
++        ("/// λ🌲 aaaa = α; unchanged data remains\r\n", "aaaa", "aa"),
++    ] {
++        let input = part.repeat(36_000);
++        let expected = input.replace(needle, replacement);
++        let count = input.matches(needle).count();
++        std::fs::write(&path, &input).unwrap();
++        MATERIALIZED_EDIT_BYTES.set(0);
++        let result = invoke(
++            &EditFileTool,
++            dir.path(),
++            json!({"path":"dense.txt","old_string":needle,"new_string":replacement,"replace_all":true}),
++        );
++        assert_eq!(result["ok"], true, "{result}");
++        assert_eq!(result["metadata"]["replacements"], count);
++        assert_eq!(result["metadata"]["bytes_written"], expected.len());
++        assert!(std::fs::read_to_string(&path).unwrap() == expected);
++        assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0, "needle {needle:?}");
++    }
++}
