@@ -1,0 +1,358 @@
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+index 572d28f..468d576 100644
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -8,7 +8,8 @@ use proteus_session_semantics::UsageProjection;
+ use record_store::object_io::lower_hex;
+ use record_store::{
+     sqlite_conversation::{
+-        CanonicalAppend, CanonicalRecord, CanonicalRevision, CanonicalSnapshot, CanonicalWriter,
++        CanonicalAppend, CanonicalReceipt, CanonicalRecord, CanonicalRevision, CanonicalSnapshot,
++        CanonicalWriter,
+     },
+     sqlite_stage::PinnedStage,
+ };
+@@ -294,20 +295,19 @@ fn replay_rows(
+         stage.rows() == base.session_seq && current == base,
+         "Conversation base revision differs from the sealed history"
+     );
+-    let mut consume =
+-        |receipt: record_store::sqlite_conversation::CanonicalReceipt, record| -> Result<()> {
+-            ensure!(!cancelled(), "Conversation read canceled");
+-            ensure!(
+-                revision(receipt.previous) == current,
+-                "Conversation row preceding revision differs from the journal"
+-            );
+-            current = apply(record, head)?;
+-            ensure!(
+-                revision(receipt.current) == current,
+-                "Conversation row resulting revision differs from the journal"
+-            );
+-            Ok(())
+-        };
++    let mut consume = |receipt: CanonicalReceipt, record| -> Result<()> {
++        ensure!(!cancelled(), "Conversation read canceled");
++        ensure!(
++            revision(receipt.previous) == current,
++            "Conversation row preceding revision differs from the journal"
++        );
++        current = apply(record, head)?;
++        ensure!(
++            revision(receipt.current) == current,
++            "Conversation row resulting revision differs from the journal"
++        );
++        Ok(())
++    };
+     // Keep short scans inline, including empty writer admission.
+     let tail = if head.session_seq - base.session_seq < 128 {
+         tail.visit_after(base.session_seq, |row| {
+@@ -326,50 +326,21 @@ fn replay_rows(
+         })?;
+         tail
+     } else {
+-        // Keep the pinned reader authenticating the next checkpoint while this
+-        // thread decodes and applies the previous one. Let short lifecycle rows
+-        // pass through between them, but allow only one large body in flight.
+-        use std::sync::mpsc::sync_channel;
+-        const SMALL: usize = 64 * 1024;
+-        std::thread::scope(|scope| -> Result<_> {
+-            let (tx, rx) = sync_channel(16);
+-            let (recycle, pool) = sync_channel(1);
+-            recycle.send(Vec::new()).expect("local replay buffer");
+-            let reader =
+-                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+-                    visit_tail(&tail, base.session_seq, fingerprint, |row| {
+-                        let body = if row.body.len() <= SMALL {
+-                            row.body.to_vec()
+-                        } else {
+-                            let mut buf = pool.recv().context("Conversation read canceled")?;
+-                            buf.clear();
+-                            buf.try_reserve_exact(row.body.len())?;
+-                            buf.extend_from_slice(row.body);
+-                            buf
+-                        };
+-                        tx.send((row.receipt, body))
+-                            .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
+-                    })?;
+-                    Ok(tail)
+-                })?;
+-            for (receipt, body) in rx {
+-                let record = decode(
++        replay_parallel(
++            tail,
++            base.session_seq,
++            fingerprint,
++            |receipt, body| {
++                decode(
+                     &owner.root,
+                     id,
+                     receipt.current.session_seq,
+                     receipt.record_id,
+-                    &body,
+-                )?;
+-                if body.len() > SMALL {
+-                    // The reader may already have finished the pinned suffix.
+-                    let _ = recycle.send(body);
+-                }
+-                consume(receipt, record)?;
+-            }
+-            reader
+-                .join()
+-                .map_err(|_| anyhow::anyhow!("Conversation reader panicked"))?
+-        })?
++                    body,
++                )
++            },
++            consume,
++        )?
+     };
+     ensure!(
+         head == current && !cancelled(),
+@@ -378,6 +349,110 @@ fn replay_rows(
+     Ok((stage, tail))
+ }
+ 
++#[derive(Default)]
++struct ReplayBatch {
++    // One buffer per group of tiny rows, with the authenticated receipts in
++    // the same order and the end offset of each record.
++    bytes: Vec<u8>,
++    rows: Vec<(CanonicalReceipt, usize)>,
++}
++
++enum ReplayBlock {
++    Batch(ReplayBatch),
++    Single(CanonicalReceipt, Vec<u8>),
++}
++
++fn replay_parallel(
++    tail: CanonicalSnapshot,
++    after: u64,
++    fingerprint: Option<&mut HashContext>,
++    mut decode: impl FnMut(&CanonicalReceipt, &[u8]) -> Result<JournalRecord>,
++    mut consume: impl FnMut(CanonicalReceipt, JournalRecord) -> Result<()>,
++) -> Result<CanonicalSnapshot> {
++    use std::sync::mpsc::sync_channel;
++    const BATCH_BYTES: usize = 16 * 1024;
++    const BATCH_ROWS: usize = 32;
++    const SMALL: usize = 64 * 1024;
++    std::thread::scope(|scope| {
++        let (tx, rx) = sync_channel(8);
++        let (recycle_batch, spare_batch) = sync_channel(2);
++        let (recycle_large, spare_large) = sync_channel(1);
++        recycle_large.send(Vec::new()).expect("local replay buffer");
++        let reader = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
++            let mut batch = ReplayBatch::default();
++            let send = |block| {
++                tx.send(block)
++                    .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
++            };
++            let flush = |batch: &mut ReplayBatch| {
++                if !batch.rows.is_empty() {
++                    let block =
++                        std::mem::replace(batch, spare_batch.try_recv().unwrap_or_default());
++                    send(ReplayBlock::Batch(block))?;
++                }
++                Ok::<_, anyhow::Error>(())
++            };
++            let result = visit_tail(&tail, after, fingerprint, |row| {
++                let len = row.body.len();
++                if batch.rows.len() == BATCH_ROWS || batch.bytes.len() + len > BATCH_BYTES {
++                    flush(&mut batch)?;
++                }
++                if len <= BATCH_BYTES {
++                    // Bound queue bytes and metadata independently of row sizes.
++                    if batch.rows.is_empty() {
++                        batch.bytes.reserve_exact(BATCH_BYTES);
++                        batch.rows.reserve_exact(BATCH_ROWS);
++                    }
++                    batch.bytes.extend_from_slice(row.body);
++                    batch.rows.push((row.receipt, batch.bytes.len()));
++                    return Ok(());
++                }
++                let body = if len > SMALL {
++                    // A large body still travels alone, with only one in flight.
++                    let mut bytes = spare_large.recv().context("Conversation read canceled")?;
++                    bytes.clear();
++                    bytes.try_reserve_exact(len)?;
++                    bytes.extend_from_slice(row.body);
++                    bytes
++                } else {
++                    row.body.to_vec()
++                };
++                send(ReplayBlock::Single(row.receipt, body))
++            });
++            // Forward already authenticated rows before reporting a later
++            // reader error, as with one send per row. No unverified row is sent.
++            let pending = flush(&mut batch);
++            result.and(pending)?;
++            Ok(tail)
++        })?;
++        for block in rx {
++            match block {
++                ReplayBlock::Batch(mut batch) => {
++                    let mut start = 0;
++                    for (receipt, end) in batch.rows.drain(..) {
++                        let record = decode(&receipt, &batch.bytes[start..end])?;
++                        consume(receipt, record)?;
++                        start = end;
++                    }
++                    batch.bytes.clear();
++                    let _ = recycle_batch.try_send(batch);
++                }
++                ReplayBlock::Single(receipt, body) => {
++                    let record = decode(&receipt, &body)?;
++                    if body.len() > SMALL {
++                        // The pinned reader may already have reached the end.
++                        let _ = recycle_large.send(body);
++                    }
++                    consume(receipt, record)?;
++                }
++            }
++        }
++        reader
++            .join()
++            .map_err(|_| anyhow::anyhow!("Conversation reader panicked"))?
++    })
++}
++
+ // The digest covers the exact logical byte stream, including repeated data in
+ // older checkpoints. Hash it in order alongside authenticated reads and JSON
+ // decoding. A fixed pool bounds the extra payload even for multi-MiB records.
+diff --git a/storage/session-storage/src/service/conversation/tests.rs b/storage/session-storage/src/service/conversation/tests.rs
+index aab89ee..d32f323 100644
+--- a/storage/session-storage/src/service/conversation/tests.rs
++++ b/storage/session-storage/src/service/conversation/tests.rs
+@@ -49,3 +49,132 @@ fn mixed_request_metadata_round_trips_through_detached_and_replay_usage() {
+         expected
+     );
+ }
++
++#[test]
++fn replay_live_suffix_persists_exact_order_and_fingerprint_across_small_batches() {
++    use crate::tests::{Fixture, text};
++    use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
++    use std::time::Instant;
++
++    let mut fixture = Fixture::new(BackendKind::Jsonl);
++    fixture.append(vec![text("sealed")]);
++    let dir = fixture.descriptor.local_path.as_ref().unwrap();
++    let id = fixture.descriptor.session.session_id;
++    fixture
++        .service
++        .execute(SessionStorageRequest::ReleaseWriter {
++            lease: fixture.lease,
++        })
++        .unwrap();
++    activate_conversation(dir, id).unwrap();
++    let owner = owner(dir).unwrap().unwrap();
++    let mut expected = HashContext::new();
++    prepared::load_prepared(&owner.root)
++        .unwrap()
++        .open_stage(|_, _, body| {
++            expected.update(body);
++            Ok(())
++        })
++        .unwrap();
++
++    let benchmark_rows = std::env::var("PROTEUS_REPLAY_SAMPLE_ROWS")
++        .ok()
++        .and_then(|n| n.parse::<usize>().ok());
++    let count = benchmark_rows.unwrap_or(259);
++    let large_row = "L".repeat(96 * 1024);
++    let middle_row = "M".repeat(24 * 1024);
++    let ordinary_row = "x".repeat(72);
++    let mut previous = position(owner.source_revision);
++    let mut writer = CanonicalWriter::open(
++        &owner.root,
++        &prepared::carrier(&owner.launch),
++        previous.session_seq,
++    )
++    .unwrap();
++    let mut messages = Vec::new();
++    for i in 0..count {
++        // Force tiny batches on both sides of standalone medium/large rows.
++        let payload = match i {
++            34 | 204 => &large_row,
++            70 | 123 => &middle_row,
++            _ => &ordinary_row,
++        };
++        let current = CanonicalRevision {
++            session_seq: previous.session_seq + 1,
++            history_revision: previous.history_revision + 1,
++        };
++        let message = text(&format!("{i:06}: {payload}"));
++        messages.push(message.id);
++        let record = JournalRecord {
++            schema_version: JOURNAL_SCHEMA_VERSION,
++            record_id: Uuid::new_v4(),
++            session_seq: current.session_seq,
++            timestamp_ms: 1000 + i as i64,
++            session_id: id,
++            execution_id: None,
++            thread_id: None,
++            turn_id: None,
++            entry: JournalEntry::HistoryMutated(HistoryMutated {
++                previous_revision: previous.history_revision,
++                new_revision: current.history_revision,
++                mutation: HistoryMutationKind::Append,
++                messages: vec![message],
++                compaction: None,
++                tool_results: Vec::new(),
++            }),
++        };
++        let body = serde_json::to_vec(&record).unwrap();
++        expected.update(&body);
++        writer
++            .append(CanonicalAppend {
++                previous,
++                current,
++                record_id: record.record_id,
++                body: &body,
++            })
++            .unwrap();
++        previous = current;
++    }
++    drop(writer);
++    let expected = lower_hex(&expected.finalize());
++    let run = || {
++        replay(&owner, id, &|| false, |fold, row, _| {
++            fold.apply_replayed(id, row.into(), |_| {})?;
++            Ok(())
++        })
++        .unwrap()
++    };
++    let populated = run();
++    assert_eq!(populated.0.fingerprint(), expected);
++    assert_eq!(populated.0.revision(), revision(previous));
++    let history = populated.1.validation.history();
++    assert_eq!(history.len(), count + 1);
++    assert!(history[1..].iter().map(|message| message.id).eq(messages));
++    drop(populated);
++
++    let polls = std::cell::Cell::new(0usize);
++    let canceled = || {
++        polls.set(polls.get() + 1);
++        polls.get() >= 36
++    };
++    let error = replay(&owner, id, &canceled, |fold, row, _| {
++        fold.apply_replayed(id, row.into(), |_| {})?;
++        Ok(())
++    })
++    .err()
++    .expect("Stop must not publish a partial snapshot");
++    assert_eq!(error.to_string(), "Conversation read canceled");
++    assert_eq!(polls.get(), 36);
++
++    if benchmark_rows.is_some() {
++        let mut milliseconds = Vec::new();
++        for _ in 0..9 {
++            let start = Instant::now();
++            let (snapshot, _) = run();
++            milliseconds.push(start.elapsed().as_secs_f64() * 1000.0);
++            assert_eq!(snapshot.fingerprint(), expected);
++        }
++        milliseconds.sort_by(|a, b| a.total_cmp(b));
++        eprintln!("{count} live rows, native pinned replay milliseconds: {milliseconds:?}");
++    }
++}
