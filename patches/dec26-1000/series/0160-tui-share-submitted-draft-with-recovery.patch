@@ -1,0 +1,155 @@
+diff --git a/packages/cli-rs/crates/local/src/jsonl.rs b/packages/cli-rs/crates/local/src/jsonl.rs
+index d79f75c..5bb6de8 100644
+--- a/packages/cli-rs/crates/local/src/jsonl.rs
++++ b/packages/cli-rs/crates/local/src/jsonl.rs
+@@ -248,7 +248,12 @@ impl History {
+ 
+     /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit.
+     pub fn append(&mut self, entry: Value) -> bool {
+-        self.push(Arc::new(entry), None)
++        self.append_shared(Arc::new(entry))
++    }
++
++    /// Adds the already-shared snapshot without reserving a write ticket.
++    pub fn append_shared(&mut self, entry: Arc<Value>) -> bool {
++        self.push(entry, None)
+     }
+ 
+     /// Appends an entry with a local ticket for its asynchronous write.
+@@ -664,6 +669,17 @@ mod tests {
+         history.replace_tracked(ticket, Arc::new(next));
+     }
+ 
++    #[test]
++    fn shared_memory_entries_do_not_consume_write_tickets() {
++        let mut history = History::default();
++        let entry = Arc::new(prompt("no writer"));
++        assert!(history.append_shared(entry.clone()));
++        assert!(Arc::ptr_eq(&history.entries()[0], &entry));
++        assert!(!history.append_shared(Arc::new(prompt("no writer"))));
++        assert_eq!(history.append_tracked(Arc::new(prompt("scheduled"))), Some(0));
++        assert_eq!(history.entries().len(), 2);
++    }
++
+     #[test]
+     fn pending_history_and_writer_share_entry_identity() {
+         let mut history = History::default();
+diff --git a/packages/cli-rs/crates/tui/src/prompt/history.rs b/packages/cli-rs/crates/tui/src/prompt/history.rs
+index f375fd7..97e1037 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/history.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/history.rs
+@@ -45,12 +45,16 @@ impl History {
+     /// `append(entry)`: in memory at once, and written after the load and every earlier entry. The written entry keeps
+     /// its videos as files (`persistablePrompt`), which replaces the one in memory once they are written.
+     pub fn append(&self, _app: &App, entry: Value, server: String) {
++        self.append_shared(Arc::new(entry), server);
++    }
++
++    /// Also used when a pending send needs the original draft back if it fails.
++    pub(super) fn append_shared(&self, entry: Arc<Value>, server: String) {
+         let Ok(mut memory) = self.memory.lock() else { return };
+         let Some((state, writer)) = &self.file else {
+-            memory.append(entry);
++            memory.append_shared(entry);
+             return;
+         };
+-        let entry = Arc::new(entry);
+         let Some(ticket) = memory.append_tracked(entry.clone()) else { return };
+         drop(memory);
+         let state = state.clone();
+diff --git a/packages/cli-rs/crates/tui/src/prompt/submit.rs b/packages/cli-rs/crates/tui/src/prompt/submit.rs
+index 31afec8..fa00967 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/submit.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/submit.rs
+@@ -208,7 +208,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
+         let (owner, weak) = (tui.weak(), prompt.this.clone());
+         tui.app.spawn(async move { commit.run().await }, move |_, result| {
+             if let Err(error) = result {
+-                fail(&owner, &weak, "Failed to prepare session", &error, entry);
++                fail(&owner, &weak, "Failed to prepare session", &error, || entry);
+             } else if let Some(tui) = weak.upgrade().and_then(|prompt| prompt.tui.upgrade())
+                 && let Some(session) = weak.upgrade().and_then(|prompt| prompt.session.clone())
+             {
+@@ -218,7 +218,9 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
+         return true;
+     }
+ 
+-    tui.prompt.history.append(&tui.app, entry.clone(), server);
++    // History, its writer, and recovery all retain the same immutable snapshot.
++    let entry = RecoveryDraft::new(entry);
++    tui.prompt.history.append_shared(entry.clone(), server);
+     prompt.history.reset();
+     let failure = Failure {
+         tui: tui.weak(),
+@@ -303,7 +305,9 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
+                         match result {
+                             Ok(()) => send(&tui, failure),
+                             Err(error) => {
+-                                fail(&failure.tui, &failure.prompt, "Failed to commit revert", &error, failure.entry)
++                                fail(&failure.tui, &failure.prompt, "Failed to commit revert", &error, || {
++                                    RecoveryDraft::unwrap_or_clone(failure.entry)
++                                })
+                             }
+                         }
+                     },
+@@ -360,19 +364,21 @@ impl Commit {
+     }
+ }
+ 
++type RecoveryDraft = std::sync::Arc<Value>;
++
+ struct Failure {
+     tui: std::rc::Weak<Tui>,
+     prompt: std::rc::Weak<Inner>,
+     session: Option<SessionID>,
+     startup_id: Option<SessionID>,
+-    entry: Value,
++    entry: RecoveryDraft,
+ }
+ 
+ impl Failure {
+     fn check<T>(self, title: &str, result: Result<T, Error>) {
+         let Err(error) = result else { return };
+         let Some(session) = self.session else {
+-            fail(&self.tui, &self.prompt, title, &error, self.entry);
++            fail(&self.tui, &self.prompt, title, &error, || RecoveryDraft::unwrap_or_clone(self.entry));
+             return;
+         };
+         let Some(tui) = self.tui.upgrade() else { return };
+@@ -388,7 +394,11 @@ impl Failure {
+         let typed = active.as_ref().map(|inner| inner.snapshot()).filter(|prompt| prompt["text"] != "");
+         let draft = match typed {
+             Some(prompt) => Draft { prompt, cursor: u32::MAX },
+-            None => tui.prompt.drafts.take(Some(&session)).unwrap_or(Draft { prompt: self.entry, cursor: u32::MAX }),
++            None => tui
++                .prompt
++                .drafts
++                .take(Some(&session))
++                .unwrap_or_else(|| Draft { prompt: RecoveryDraft::unwrap_or_clone(self.entry), cursor: u32::MAX }),
+         };
+         tui.prompt.drafts.save(None, draft);
+         if let Some(active) = active {
+@@ -403,7 +413,13 @@ impl Failure {
+ }
+ 
+ /// Report submission failure even after unmount; restore the draft only if no new input replaces it.
+-fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, error: &Error, entry: Value) {
++fn fail(
++    tui: &std::rc::Weak<Tui>,
++    prompt: &std::rc::Weak<Inner>,
++    title: &str,
++    error: &Error,
++    recover: impl FnOnce() -> Value,
++) {
+     let Some(tui) = tui.upgrade() else { return };
+     tui.toasts.show(ToastOptions::new(Variant::Error, error.tui_message()).title(title));
+     let Some(prompt) = prompt.upgrade() else { return };
+@@ -414,7 +430,7 @@ fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, er
+             .any(|key| draft.get(*key).and_then(Value::as_array).is_some_and(|parts| !parts.is_empty()))
+     };
+     if !attached && prompt.textarea.text().is_empty() {
+-        prompt.restore(entry);
++        prompt.restore(recover());
+         prompt.textarea.set_cursor_offset(prompt.text_end());
+     }
+ }
