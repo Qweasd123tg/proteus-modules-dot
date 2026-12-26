@@ -1,0 +1,157 @@
+diff --git a/packages/cli-rs/crates/store/src/driver/mod.rs b/packages/cli-rs/crates/store/src/driver/mod.rs
+index e50ee2a..2d5a1e3 100644
+--- a/packages/cli-rs/crates/store/src/driver/mod.rs
++++ b/packages/cli-rs/crates/store/src/driver/mod.rs
+@@ -18,6 +18,7 @@ use opencode_util::lock;
+ use tokio::runtime::Handle;
+ use tokio::sync::{Notify, Semaphore, TryAcquireError, oneshot};
+ use tokio::task::AbortHandle;
++use tokio_util::sync::CancellationToken;
+ 
+ use crate::changes::Dirty;
+ use crate::core::{Completion, Delta, Effect, Ticket};
+@@ -38,6 +39,8 @@ pub const MAILBOX: usize = 4096;
+ /// The header and capability that opt a read into `media:` refs (`withMediaRefs` in TypeScript).
+ const CAPABILITIES: &str = "x-opencode-capabilities";
+ const MEDIA_REFS: &str = "experimental-media-uri";
++/// The old-message reads that inline file payloads again, across all open sessions.
++const FILE_RESTORE_PARALLELISM: usize = 2;
+ 
+ /// A spawned request any number of callers can await.
+ pub type Task<T> = Shared<BoxFuture<'static, Result<T, Error>>>;
+@@ -79,10 +82,15 @@ struct Inner {
+     on_error: RefCell<Option<ErrorHandler>>,
+     /// The drained mail's buffer, kept between drains.
+     drained: Cell<VecDeque<Mail>>,
++    file_restore: RefCell<Option<CancellationToken>>,
++    file_restore_slots: Arc<Semaphore>,
+ }
+ 
+ impl Drop for Inner {
+     fn drop(&mut self) {
++        if let Some(restore) = self.file_restore.get_mut().take() {
++            restore.cancel();
++        }
+         self.remote.close();
+     }
+ }
+@@ -121,6 +129,8 @@ impl Data {
+                 disposed: Cell::new(false),
+                 on_error: RefCell::new(None),
+                 drained: Cell::default(),
++                file_restore: RefCell::default(),
++                file_restore_slots: Arc::new(Semaphore::new(FILE_RESTORE_PARALLELISM)),
+             }),
+         }
+     }
+@@ -194,6 +204,7 @@ impl Data {
+     /// Stops follow-up reads, as disposing the TS owner does.
+     pub fn dispose(&self) {
+         self.inner.disposed.set(true);
++        self.cancel_file_restore();
+         self.write_tasks(|state, tasks| {
+             for (_, token) in state.settling.drain() {
+                 if let Some(timer) = tasks.timers.remove(&token) {
+@@ -208,6 +219,12 @@ impl Data {
+         Ref::map(self.store(), |store| &store.state)
+     }
+ 
++    fn cancel_file_restore(&self) {
++        if let Some(restore) = self.inner.file_restore.take() {
++            restore.cancel();
++        }
++    }
++
+     /// Reads the state; see [`Data::state`].
+     pub fn read<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+         f(&self.state())
+diff --git a/packages/cli-rs/crates/store/src/driver/requests.rs b/packages/cli-rs/crates/store/src/driver/requests.rs
+index 5c7f6b2..4baea8e 100644
+--- a/packages/cli-rs/crates/store/src/driver/requests.rs
++++ b/packages/cli-rs/crates/store/src/driver/requests.rs
+@@ -6,11 +6,12 @@ use std::sync::Arc;
+ 
+ use futures_util::FutureExt;
+ use futures_util::future::{BoxFuture, try_join_all};
++use futures_util::stream::{self, StreamExt};
+ use opencode_api::client::Client;
+ use opencode_api::generated::*;
+ use tokio_util::sync::CancellationToken;
+ 
+-use super::{Data, Remote, Task, Tasks};
++use super::{Data, FILE_RESTORE_PARALLELISM, Remote, Task, Tasks};
+ use crate::core::{
+     Asks, CatalogRead, Completion, Effect, Head, Info, Jobs, List, LocationRead, MessageRead, Projects, Restore, Shells,
+ };
+@@ -432,28 +433,56 @@ impl Data {
+     /// and events stored from now on. Turning it off does not bring back dropped payloads; see [`Data::restore_files`].
+     pub fn set_omit_tool_file_data(&self, omit: bool) {
+         self.lock().omit_file_data = omit;
++        if omit {
++            self.cancel_file_restore();
++        }
+     }
+ 
+-    /// Re-reads every loaded message whose tool file data was dropped, for a client that starts showing tool files
+-    /// (`message.restoreFiles`). Each session's messages are re-read one at a time, so many screenshots don't fan out
+-    /// at once.
++    /// Re-reads loaded messages whose tool files were dropped. Keep each session in order and bound the number of
++    /// large responses across sessions until the owner consumes them. Hiding previews supersedes these reads.
+     pub fn restore_files(&self) {
+-        for (session, ids) in self.read(State::dropped_files) {
+-            let remote = self.remote();
+-            self.runtime().spawn(async move {
+-                for message in ids {
+-                    let completion = Restore { session: session.clone(), message }.fetch(&remote).await;
+-                    let finished = remote.call(move |data| {
+-                        if let Err(error) = data.finish(completion, |_| {}) {
+-                            data.refresh_failed(&error);
++        self.cancel_file_restore();
++        if self.inner.disposed.get() {
++            return;
++        }
++        let messages = self.read(|state| if state.omit_file_data { Vec::new() } else { state.dropped_files() });
++        if messages.is_empty() {
++            return;
++        }
++        let restore = CancellationToken::new();
++        self.inner.file_restore.replace(Some(restore.clone()));
++        let slots = self.inner.file_restore_slots.clone();
++        let remote = self.remote();
++        self.runtime().spawn(async move {
++            let reads = stream::iter(messages).for_each_concurrent(FILE_RESTORE_PARALLELISM, |(session, ids)| {
++                let (remote, slots, restore) = (remote.clone(), slots.clone(), restore.clone());
++                async move {
++                    for message in ids {
++                        let Ok(slot) = slots.clone().acquire_owned().await else { return };
++                        let completion = Restore { session: session.clone(), message }.fetch(&remote).await;
++                        let current = restore.clone();
++                        let finished = remote.call(move |data| {
++                            // The completion may already be queued when a new restore starts. Its slot still
++                            // accounts for those bytes until the owner drops or applies the response.
++                            let _slot = slot;
++                            if !current.is_cancelled()
++                                && let Err(error) = data.finish(completion, |_| {})
++                            {
++                                data.refresh_failed(&error);
++                            }
++                        });
++                        if finished.await.is_err() {
++                            return;
+                         }
+-                    });
+-                    if finished.await.is_err() {
+-                        return;
+                     }
+                 }
+             });
+-        }
++            tokio::select! {
++                biased;
++                _ = restore.cancelled() => {},
++                _ = reads => {},
++            }
++        });
+     }
+ 
+     /// Refetches one projected message and upserts it (the `session.model.selected` read). A response that
