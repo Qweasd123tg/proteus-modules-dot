@@ -1,0 +1,201 @@
+diff --git a/crates/proteus-core/src/core/runtime/history.rs b/crates/proteus-core/src/core/runtime/history.rs
+index 5aadf55..4cf2d6f 100644
+--- a/crates/proteus-core/src/core/runtime/history.rs
++++ b/crates/proteus-core/src/core/runtime/history.rs
+@@ -3,6 +3,7 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
+ mod compacted_user;
+ 
+ use anyhow::{Result, ensure};
++use proteus_session_semantics::journal::redaction::redacted_history_row;
+ 
+ use crate::{
+     contracts::WorkflowHistoryUpdate,
+@@ -332,13 +333,10 @@ pub(super) fn refresh_committed_history(
+             // With unique aligned IDs, only differing rows need replacement.
+             // Record their positions first: an error must not partially update live history.
+             let mut changed = Vec::new();
+-            for (batch, live) in history.chunks(BATCH).enumerate() {
+-                let start = batch * BATCH;
+-                let redacted = crate::core::session_journal::redacted_history(live)?;
+-                changed.extend(redacted.iter().enumerate().filter_map(|(offset, row)| {
+-                    let index = start + offset;
+-                    (row != &prefix[index]).then_some(index)
+-                }));
++            for (index, (live, stored)) in history.iter().zip(prefix).enumerate() {
++                if redacted_history_row(live)?.as_ref() != stored {
++                    changed.push(index);
++                }
+             }
+             for index in changed {
+                 std::mem::swap(&mut history[index], &mut durable[index]);
+@@ -391,7 +389,7 @@ pub(super) fn refresh_committed_history(
+     let Some(extra) = matches.next() else {
+         drop(matches);
+         drop(originals);
+-        return refresh_sparse_checkpoint::<BATCH>(history, durable, &mut sparse[..matched]);
++        return refresh_sparse_checkpoint(history, durable, &mut sparse[..matched]);
+     };
+ 
+     // For a dense replacement, assign one contiguous range per live
+@@ -449,8 +447,9 @@ pub(super) fn refresh_committed_history(
+ }
+ 
+ /// A compaction with a handful of surviving IDs needs no worklists indexed
+-/// by the old history length. Keep batch validation even for no survivors.
+-fn refresh_sparse_checkpoint<const BATCH: usize>(
++/// by the old history length. Validate unmatched live rows too, without
++/// retaining a batch of redacted bodies just to compare a few values.
++fn refresh_sparse_checkpoint(
+     history: &mut Vec<CanonicalMessage>,
+     mut durable: Vec<CanonicalMessage>,
+     targets: &mut [(usize, usize)],
+@@ -458,14 +457,14 @@ fn refresh_sparse_checkpoint<const BATCH: usize>(
+     // Duplicate destinations for the same source stay in durable order.
+     targets.sort_unstable();
+     let mut remaining = targets.iter_mut().peekable();
+-    for (batch, live) in history.chunks(BATCH).enumerate() {
+-        let redacted = crate::core::session_journal::redacted_history(live)?;
++    for (position, live) in history.iter().enumerate() {
++        let redacted = redacted_history_row(live)?;
+         while remaining
+             .peek()
+-            .is_some_and(|(source, _)| *source / BATCH == batch)
++            .is_some_and(|(source, _)| *source == position)
+         {
+-            let (source, index) = remaining.next().expect("matched source in batch");
+-            if durable[*index] != redacted[*source % BATCH] {
++            let (source, index) = remaining.next().expect("matched source at position");
++            if &durable[*index] != redacted.as_ref() {
+                 *source = usize::MAX;
+             }
+         }
+@@ -564,6 +563,57 @@ mod tests {
+         assert_eq!(history[17].parts.as_ptr(), tail);
+     }
+ 
++    #[test]
++    fn aligned_refresh_keeps_unmodified_cold_bodies_and_applies_a_durable_edit() {
++        use crate::{
++            domain::ToolResult,
++            model_standard::{ContentPart, HistoryPages},
++        };
++        let mut history: Vec<_> = (0..33)
++            .map(|n| {
++                CanonicalMessage::new(
++                    MessageRole::Tool,
++                    vec![ContentPart::ToolResult {
++                        result: ToolResult::ok(format!("call-{n}"), "output ".repeat(2048))
++                            .with_metadata(serde_json::json!({"aUtHoRiZaTiOn": n})),
++                    }],
++                )
++            })
++            .collect();
++        // A recent body fills the ordinary hot tail, making the older rows cold.
++        history.push(CanonicalMessage::text(
++            MessageRole::Assistant,
++            "x".repeat(2 << 20),
++        ));
++        HistoryPages::default().evict(&mut history).unwrap();
++        history.pop();
++        assert!(history.iter().all(|row| row.parts.is_cold()));
++        let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
++        let disk = serde_json::to_value(&durable[16]).unwrap();
++        assert_eq!(
++            disk["parts"][0]["payload"]["ToolResult"]["result"]["metadata"]["aUtHoRiZaTiOn"],
++            "[REDACTED]"
++        );
++        durable[16].name = Some("durable edit".into());
++        let completed = CanonicalMessage::text(MessageRole::Assistant, "checkpoint result");
++        durable.push(completed.clone());
++
++        refresh_committed_history(&mut history, durable).unwrap();
++
++        assert_eq!(history.len(), 34);
++        assert_eq!(history[16].name.as_deref(), Some("durable edit"));
++        assert_eq!(history[33], completed);
++        for (n, row) in history[..33].iter().enumerate().filter(|(n, _)| *n != 16) {
++            assert!(row.parts.is_cold());
++            row.parts.with_parts(|parts| {
++                let ContentPart::ToolResult { result } = &parts[0].payload else {
++                    panic!("expected tool result");
++                };
++                assert_eq!(result.metadata["aUtHoRiZaTiOn"], n);
++            });
++        }
++    }
++
+     #[test]
+     fn refreshing_with_a_repeated_id_uses_the_same_last_live_row() {
+         let first = CanonicalMessage::text(MessageRole::Assistant, "same text")
+diff --git a/crates/proteus-session-semantics/src/journal/redaction.rs b/crates/proteus-session-semantics/src/journal/redaction.rs
+index 2643210..971b9b3 100644
+--- a/crates/proteus-session-semantics/src/journal/redaction.rs
++++ b/crates/proteus-session-semantics/src/journal/redaction.rs
+@@ -1,4 +1,6 @@
+-use crate::model_standard::is_sensitive_history_key as is_sensitive_key;
++use std::borrow::Cow;
++
++use crate::model_standard::{CanonicalMessage, is_sensitive_history_key as is_sensitive_key};
+ use serde_json::Value;
+ 
+ const REDACTED: &str = "[REDACTED]";
+@@ -13,23 +15,28 @@ pub fn redact_sensitive_values(value: &mut Value) -> bool {
+     redact_at_path(value, &mut Vec::new())
+ }
+ 
+-pub fn redacted_history(
+-    messages: &[crate::model_standard::CanonicalMessage],
+-) -> anyhow::Result<Vec<crate::model_standard::CanonicalMessage>> {
++/// A row projected at its journal path, borrowing the immutable value only
++/// when the normal redaction classifier allows it.
++pub fn redacted_history_row(
++    message: &CanonicalMessage,
++) -> anyhow::Result<Cow<'_, CanonicalMessage>> {
++    // Preserve the immutable page (including its identity) when serialization
++    // cannot hide a value. Unknown payloads still take the full serde path.
++    if message.can_share_for_redaction() {
++        return Ok(Cow::Borrowed(message));
++    }
++    // This row still occupies messages[] in the journal document.
++    let mut row = serde_json::to_value(message)?;
++    let mut path = Vec::with_capacity(8);
++    path.extend([PathSegment::Key("messages"), PathSegment::ArrayItem]);
++    redact_at_path(&mut row, &mut path);
++    Ok(Cow::Owned(serde_json::from_value(row)?))
++}
++
++pub fn redacted_history(messages: &[CanonicalMessage]) -> anyhow::Result<Vec<CanonicalMessage>> {
+     let mut redacted = Vec::with_capacity(messages.len());
+     for message in messages {
+-        // Preserve the immutable page (including its identity) when serialization
+-        // cannot hide a value. Unknown payloads still take the full serde path.
+-        if message.can_share_for_redaction() {
+-            redacted.push(message.clone());
+-            continue;
+-        }
+-        // This row still occupies messages[] in the journal document.
+-        let mut row = serde_json::to_value(message)?;
+-        let mut path = Vec::with_capacity(8);
+-        path.extend([PathSegment::Key("messages"), PathSegment::ArrayItem]);
+-        redact_at_path(&mut row, &mut path);
+-        redacted.push(serde_json::from_value(row)?);
++        redacted.push(redacted_history_row(message)?.into_owned());
+     }
+     Ok(redacted)
+ }
+@@ -147,6 +154,15 @@ mod tests {
+                 CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
+             let mut expected = json!({"messages":[&row]});
+             redact_sensitive_values(&mut expected);
++            let projected = redacted_history_row(&row).unwrap();
++            assert_eq!(
++                matches!(projected, Cow::Borrowed(value) if std::ptr::eq(value, &row)),
++                clean
++            );
++            assert_eq!(
++                serde_json::to_value(projected).unwrap(),
++                expected["messages"][0]
++            );
+             let rows = redacted_history(std::slice::from_ref(&row)).unwrap();
+             assert_eq!(serde_json::to_value(&rows).unwrap(), expected["messages"]);
+             assert_eq!(rows[0].parts.as_ptr() == row.parts.as_ptr(), clean);
