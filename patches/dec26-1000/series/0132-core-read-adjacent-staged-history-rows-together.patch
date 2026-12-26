@@ -1,0 +1,226 @@
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/publishing/staged.rs b/crates/proteus-core/src/core/session_store/remote/view/publishing/staged.rs
+index df41cec..7bd32ee 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/publishing/staged.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/publishing/staged.rs
+@@ -20,6 +20,8 @@ use std::{
+     sync::Mutex,
+ };
+ 
++const READ_WINDOW_BYTES: usize = 64 * 1024;
++
+ pub(in super::super) struct Staged {
+     #[cfg(unix)]
+     file: File,
+@@ -112,9 +114,13 @@ impl Staged {
+             data.resize(bytes, 0);
+         }
+         let data = &mut data[..bytes];
+-        // A streaming cache writer and foreground pages share this immutable
+-        // handle. Positional reads avoid serializing unrelated rows through a
+-        // cursor lock and save a separate seek per row.
++        self.read_at(start, data)?;
++        decode_row(data, &expected)
++    }
++
++    fn read_at(&self, start: usize, data: &mut [u8]) -> Option<()> {
++        // Streaming publication and foreground pages share an immutable
++        // handle. Positional reads leave other consumers' positions untouched.
+         #[cfg(unix)]
+         self.file.read_exact_at(data, start as u64).ok()?;
+         #[cfg(not(unix))]
+@@ -123,18 +129,68 @@ impl Staged {
+             file.seek(SeekFrom::Start(start as u64)).ok()?;
+             file.read_exact(data).ok()?;
+         }
+-        if digest(&SHA256, data).as_ref() != expected.as_ref() {
++        Some(())
++    }
++
++    fn read_window_bounds(&self, start: usize, end: usize) -> Option<(usize, Range<usize>)> {
++        let &(offset, bytes, _) = self.offsets.get(start)?;
++        let mut stop = offset.checked_add(bytes)?;
++        if bytes > READ_WINDOW_BYTES {
+             return None;
+         }
+-        serde_json::from_slice(data).ok()
++        let mut next = start + 1;
++        for &(row_offset, bytes, _) in self.offsets.get(next..end.min(self.len()))? {
++            let row_end = row_offset.checked_add(bytes)?;
++            if row_offset != stop || row_end - offset > READ_WINDOW_BYTES {
++                break;
++            }
++            stop = row_end;
++            next += 1;
++        }
++        (next > start + 1).then_some((next, offset..stop))
+     }
+ 
+     pub(in super::super) fn iter_range(
+         &self,
+         range: Range<usize>,
+     ) -> impl Iterator<Item = Option<AppTranscriptMessage>> + '_ {
++        let end = range.end;
+         let mut scratch = Vec::new();
+-        range.map(move |index| self.read_with_scratch(index, &mut scratch))
++        let mut rows_in_window = 0..0;
++        let mut buffered_from = 0;
++        let mut next_window = 0;
++        range.map(move |index| {
++            if !rows_in_window.contains(&index) {
++                rows_in_window = 0..0;
++                if index >= next_window
++                    && let Some((next, bytes)) = self.read_window_bounds(index, end)
++                {
++                    // A failed bulk read could end after a valid early row.
++                    // Fall back to individual reads for this window instead
++                    // of shifting the error or retrying the same read repeatedly.
++                    next_window = next;
++                    if scratch.capacity() < bytes.len() {
++                        let capacity = scratch
++                            .capacity()
++                            .saturating_mul(2)
++                            .clamp(bytes.len(), READ_WINDOW_BYTES);
++                        scratch.reserve_exact(capacity - scratch.len());
++                    }
++                    scratch.resize(bytes.len(), 0);
++                    if self.read_at(bytes.start, &mut scratch).is_some() {
++                        buffered_from = bytes.start;
++                        rows_in_window = index..next;
++                    }
++                }
++            }
++            if rows_in_window.contains(&index) {
++                let (offset, bytes, expected) = self.offsets.get(index)?;
++                let start = offset - buffered_from;
++                decode_row(scratch.get(start..start + bytes)?, expected)
++            } else {
++                self.read_with_scratch(index, &mut scratch)
++            }
++        })
+     }
+ 
+     pub(in super::super) fn range(&self, range: Range<usize>) -> Option<Vec<AppTranscriptMessage>> {
+@@ -176,11 +232,103 @@ impl Staged {
+     }
+ }
+ 
++fn decode_row(data: &[u8], expected: &Digest) -> Option<AppTranscriptMessage> {
++    if digest(&SHA256, data).as_ref() != expected.as_ref() {
++        return None;
++    }
++    serde_json::from_slice(data).ok()
++}
++
+ #[cfg(all(test, unix))]
+ mod tests {
+     use super::*;
+     use std::io::{Seek, SeekFrom};
+ 
++    fn sample_row(text: String) -> AppTranscriptMessage {
++        AppTranscriptMessage {
++            message_id: None,
++            timestamp_ms: None,
++            phase: None,
++            role: "user".into(),
++            text,
++            images: vec![],
++            tool: None,
++            subagent: None,
++            streaming: false,
++            turn_metrics: None,
++        }
++    }
++
++    #[test]
++    fn staged_windows_bound_adjacent_reads_without_changing_page_bytes() {
++        let rows = (0..257)
++            .map(|n| {
++                let text = if n == 78 || n == 207 {
++                    "oversized text with escapes 🦀\n".repeat(4096)
++                } else {
++                    format!("row {n}\t{}", "short text é ".repeat(43))
++                };
++                sample_row(text)
++            })
++            .collect::<Vec<_>>();
++        let archive = Staged::write(&DisplayRows::Full(rows.clone())).unwrap();
++        assert!(archive.offsets[78].1 > READ_WINDOW_BYTES);
++        assert!(archive.read_window_bounds(0, 78).unwrap().1.len() <= READ_WINDOW_BYTES);
++        assert!(archive.read_window_bounds(78, 100).is_none());
++
++        for range in [0..0, 55..119, 77..80, 187..257, 0..257] {
++            let read = archive.range(range.clone()).unwrap();
++            assert_eq!(
++                serde_json::to_vec(&read).unwrap(),
++                serde_json::to_vec(&rows[range]).unwrap()
++            );
++        }
++        let page = archive
++            .page(
++                TranscriptWindow::new(Some(120), 50).unwrap().bounded(),
++                "verified",
++            )
++            .unwrap();
++        assert_eq!(
++            serde_json::to_vec(&page.messages).unwrap(),
++            serde_json::to_vec(&rows[70..120]).unwrap()
++        );
++        assert_eq!((page.start, page.total), (70, rows.len()));
++    }
++
++    #[test]
++    fn failed_batch_reads_and_a_bad_middle_digest_preserve_individual_results() {
++        let rows = (0..5).map(|n| sample_row(format!("row {n}"))).collect();
++        let archive = Staged::write(&DisplayRows::Full(rows)).unwrap();
++        let bad_start = archive.offsets[1].0 as u64;
++        assert_eq!(archive.file.write_at(b"[", bad_start).unwrap(), 1);
++        let expected = vec![
++            Some("row 0".into()),
++            None,
++            Some("row 2".into()),
++            Some("row 3".into()),
++            Some("row 4".into()),
++        ];
++        let collect = || {
++            archive
++                .iter_range(0..5)
++                .map(|row| row.map(|row| row.text))
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(collect(), expected);
++
++        // read_exact_at on the full window must fail. The good rows before
++        // the truncation still succeed just as on a direct row read.
++        archive
++            .file
++            .set_len(archive.offsets[4].0 as u64 + 1)
++            .unwrap();
++        let mut expected = expected;
++        expected[4] = None;
++        assert_eq!(collect(), expected);
++        assert!(archive.range(0..5).is_none());
++    }
++
+     #[test]
+     fn staged_ranges_leave_the_shared_file_cursor_untouched() {
+         let mut file = tempfile::tempfile().unwrap();
+@@ -189,18 +337,7 @@ mod tests {
+         let offsets = rows
+             .iter()
+             .map(|text| {
+-                let row = AppTranscriptMessage {
+-                    message_id: None,
+-                    timestamp_ms: None,
+-                    phase: None,
+-                    role: "user".into(),
+-                    text: (*text).into(),
+-                    images: vec![],
+-                    tool: None,
+-                    subagent: None,
+-                    streaming: false,
+-                    turn_metrics: None,
+-                };
++                let row = sample_row((*text).into());
+                 let bytes = serde_json::to_vec(&row).unwrap();
+                 let start = file.stream_position().unwrap() as usize;
+                 file.write_all(&bytes).unwrap();
