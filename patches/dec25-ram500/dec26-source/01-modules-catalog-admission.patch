@@ -1,0 +1,178 @@
+diff --git a/storage/session-storage/src/service/cache.rs b/storage/session-storage/src/service/cache.rs
+--- a/storage/session-storage/src/service/cache.rs
++++ b/storage/session-storage/src/service/cache.rs
+@@ -48,7 +48,7 @@
+ }
+ 
+ #[cfg(all(unix, feature = "private-conversation"))]
+-#[derive(PartialEq, Eq, Serialize)]
++#[derive(Clone, PartialEq, Eq, Serialize)]
+ pub(super) struct SourceFiles {
+     rows: catalog::SourceStamp,
+     receipt: catalog::FileStamp,
+diff --git a/storage/session-storage/src/service/catalog.rs b/storage/session-storage/src/service/catalog.rs
+--- a/storage/session-storage/src/service/catalog.rs
++++ b/storage/session-storage/src/service/catalog.rs
+@@ -481,9 +481,18 @@
+             {
+                 return Ok(SessionListFacts::from_writer(fold).with_descriptor(descriptor));
+             }
++            let resident = state
++                .admission
++                .as_deref()
++                .filter(|_| !audit)
++                .and_then(|saved| saved.catalog_candidate(&owner));
+             drop(state);
+             let id = descriptor.session.session_id;
+-            let facts = if !audit && let Some(facts) = conversation::working_catalog(&owner) {
++            let facts = if !audit
++                && let Some(facts) = resident
++                    .and_then(conversation::CatalogCandidate::confirm)
++                    .or_else(|| conversation::working_catalog(&owner))
++            {
+                 facts
+             } else {
+                 let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
+diff --git a/storage/session-storage/src/service/conversation.rs b/storage/session-storage/src/service/conversation.rs
+--- a/storage/session-storage/src/service/conversation.rs
++++ b/storage/session-storage/src/service/conversation.rs
+@@ -718,6 +718,35 @@
+     proof: record_store::sqlite_conversation::VerifiedTail,
+ }
+ 
++// Only detached, bounded data leaves the state mutex for a catalog lookup.
++pub(super) struct CatalogCandidate<'owner> {
++    owner: &'owner ConversationOwner,
++    files: cache::SourceFiles,
++    revision: StorageRevision,
++    facts: catalog::SessionListFacts,
++}
++
++fn current_admission_tail(
++    owner: &ConversationOwner,
++    files: &cache::SourceFiles,
++    at: StorageRevision,
++) -> Option<CanonicalSnapshot> {
++    if cache::SourceFiles::observe(owner).as_ref() != Some(files) {
++        return None;
++    }
++    let tail = open_tail(owner).ok()?;
++    (revision(tail.head()) == at && cache::SourceFiles::observe(owner).as_ref() == Some(files))
++        .then_some(tail)
++}
++
++impl CatalogCandidate<'_> {
++    pub(super) fn confirm(self) -> Option<catalog::SessionListFacts> {
++        let _pin = current_admission_tail(self.owner, &self.files, self.revision)?;
++        let dir = self.owner.root.parent()?;
++        (owner(dir).ok()?.as_ref() == Some(self.owner)).then_some(self.facts)
++    }
++}
++
+ impl Admission {
+     pub(super) fn oversized_display(&self, owner: &ConversationOwner) -> bool {
+         use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+@@ -726,21 +755,37 @@
+             && self.snapshot(owner).is_some()
+     }
+ 
++    fn paged_source(
++        &self,
++        owner: &ConversationOwner,
++    ) -> Option<(&Fold, &cache::SourceFiles, &Arc<VerifiedPrefix>)> {
++        if self.owner != *owner {
++            return None;
++        }
++        match &self.fold {
++            SavedFold::Paged(fold, files, prefix)
++            | SavedFold::Working(fold, files, _, Some(prefix)) => Some((fold, files, prefix)),
++            _ => None,
++        }
++    }
++
++    pub(super) fn catalog_candidate<'owner>(
++        &self,
++        owner: &'owner ConversationOwner,
++    ) -> Option<CatalogCandidate<'owner>> {
++        let (fold, files, _) = self.paged_source(owner)?;
++        // Never walk cold rows under the service lock just to find a preview.
++        fold.has_resident_preview().then(|| CatalogCandidate {
++            owner,
++            files: files.clone(),
++            revision: fold.revision(),
++            facts: catalog::SessionListFacts::from_writer(fold),
++        })
++    }
++
+     pub(super) fn snapshot(&self, owner: &ConversationOwner) -> Option<ConversationSnapshot> {
+-        let (fold, files, prefix) = match &self.fold {
+-            SavedFold::Paged(fold, files, prefix)
+-            | SavedFold::Working(fold, files, _, Some(prefix)) => (fold, files, prefix),
+-            _ => return None,
+-        };
+-        if self.owner != *owner || cache::SourceFiles::observe(owner).as_ref() != Some(files) {
+-            return None;
+-        }
+-        let tail = open_tail(owner).ok()?;
+-        if revision(tail.head()) != fold.revision()
+-            || cache::SourceFiles::observe(owner).as_ref() != Some(files)
+-        {
+-            return None;
+-        }
++        let (fold, files, prefix) = self.paged_source(owner)?;
++        let tail = current_admission_tail(owner, files, fold.revision())?;
+         Some(ConversationSnapshot::new(
+             prefix.clone(),
+             tail,
+diff --git a/storage/session-storage/src/fold/residency.rs b/storage/session-storage/src/fold/residency.rs
+--- a/storage/session-storage/src/fold/residency.rs
++++ b/storage/session-storage/src/fold/residency.rs
+@@ -157,8 +157,13 @@
+         paged
+     }
+ 
++    // If true, preview() only copies a bounded excerpt, even if all history is cold.
++    pub(crate) fn has_resident_preview(&self) -> bool {
++        self.residency.pages.is_some()
++    }
++
+     pub(crate) fn preview(&self) -> Option<String> {
+-        if self.residency.pages.is_some() {
++        if self.has_resident_preview() {
+             self.residency
+                 .preview
+                 .as_ref()
+diff --git a/storage/session-storage/src/tests/residency.rs b/storage/session-storage/src/tests/residency.rs
+--- a/storage/session-storage/src/tests/residency.rs
++++ b/storage/session-storage/src/tests/residency.rs
+@@ -171,6 +171,30 @@
+         Response::DisplaySnapshot { projection: None }
+     ));
+     assert_eq!(crate::diagnostics::get().decoded, f.revision.session_seq);
++    let list = |audit| {
++        let Response::Sessions { sessions } = f
++            .service
++            .execute(Request::List {
++                config_root: f.root.path().to_owned(),
++                workspace_path: None,
++                audit,
++            })
++            .unwrap()
++        else {
++            panic!("expected session list");
++        };
++        assert_eq!(sessions.len(), 1);
++        sessions.into_iter().next().unwrap()
++    };
++    crate::diagnostics::reset();
++    let summary = list(false);
++    assert_eq!(summary.message_count, 8);
++    assert_eq!(crate::diagnostics::get().decoded, 0);
++    // A strict audit still walks the journal and gets identical facts.
++    let audited = list(true);
++    assert_eq!(summary.preview, audited.preview);
++    assert_eq!(summary.message_count, audited.message_count);
++    assert!(crate::diagnostics::get().decoded > 0);
+     crate::diagnostics::reset();
+     assert!(matches!(
+         f.service.execute(display()).unwrap(),
