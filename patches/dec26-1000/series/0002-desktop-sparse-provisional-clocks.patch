@@ -1,0 +1,172 @@
+diff --git a/src/transcript/mod.rs b/src/transcript/mod.rs
+index 0d61f5834d736e141fe6c28b8dd2d23562e13fb6..291270db1e3629b7d7193874bdc0c8056de1f08f 100644
+--- a/src/transcript/mod.rs
++++ b/src/transcript/mod.rs
+@@ -139,8 +139,7 @@ impl Transcript {
+         let previous = matching_rows(&messages, old.iter().rev(), |entry| Cell::new(Some(entry)));
+         let mut entries = Vec::with_capacity(messages.len());
+         let first_key = self.reserve_keys(messages.len());
+-        let mut local_rows = old;
+-        let mut clock_lookups = 0;
++        let mut local_clocks = LocalClocks::new(old);
+         for (index, message) in messages.into_iter().enumerate() {
+             let role = role_of(&message.role);
+             // A sliding server page uses document ordinals, not local indices.
+@@ -191,23 +190,7 @@ impl Transcript {
+             );
+             entry.time = entry.time.or_else(|| match reused {
+                 Some((_, time)) => time,
+-                None => {
+-                    // Most snapshots need at most a few optimistic clocks.
+-                    // When an import supplies many untimed rows, find the
+-                    // first possible old clock once instead of rescanning a
+-                    // settled history behind each missing identity.
+-                    if clock_lookups < 5 {
+-                        if clock_lookups == 4 {
+-                            let start = local_rows
+-                                .iter()
+-                                .position(has_provisional_clock)
+-                                .unwrap_or(local_rows.len());
+-                            local_rows = &local_rows[start..];
+-                        }
+-                        clock_lookups += 1;
+-                    }
+-                    local_time_of(&mut local_rows, &entry)
+-                }
++                None => local_clocks.time_of(&entry),
+             });
+             entries.push(entry);
+         }
+@@ -870,24 +853,74 @@ fn has_provisional_clock(row: &Entry) -> bool {
+     row.message_id.is_none() && row.time.is_some()
+ }
+ 
+-fn local_time_of(old: &mut &[Entry], entry: &Entry) -> Option<i64> {
+-    // A suffix with no provisional timestamps cannot serve any lookup in this
+-    // reset. Forget it once, without indexing or hashing message bodies.
+-    while let Some((last, rest)) = old.split_last() {
+-        if has_provisional_clock(last) {
+-            break;
++// Old clocks are only a fallback for new untimed rows. Start without a
++// side index; when misses repeat, skip settled islands between sparse
++// provisional rows without hashing (or copying) the messages themselves.
++struct LocalClocks<'a> {
++    rows: &'a [Entry],
++    misses: u8,
++    sparse: Option<Vec<&'a Entry>>,
++}
++
++impl<'a> LocalClocks<'a> {
++    fn new(rows: &'a [Entry]) -> Self {
++        Self {
++            rows,
++            misses: 0,
++            sparse: None,
+         }
+-        *old = rest;
+     }
+-    old.iter()
+-        .rev()
+-        .find(|before| {
+-            has_provisional_clock(before)
+-                && before.role == entry.role
+-                && before.text == entry.text
+-                && before.images == entry.images
+-        })
+-        .and_then(|before| before.time)
++
++    fn time_of(&mut self, entry: &Entry) -> Option<i64> {
++        // The suffix is stable for this snapshot. Trim it once without
++        // allocating a side index on ordinary short or successful lookups.
++        while let Some((last, rest)) = self.rows.split_last() {
++            if has_provisional_clock(last) {
++                break;
++            }
++            self.rows = rest;
++        }
++        if self.misses == 4 {
++            self.misses += 1; // Prepare at most once per snapshot.
++            let start = self
++                .rows
++                .iter()
++                .position(has_provisional_clock)
++                .unwrap_or(self.rows.len());
++            self.rows = &self.rows[start..];
++            // Dense histories keep the slice. Even on a large import, at
++            // most sixteen borrowed rows survive this preparation.
++            const MAX: usize = 16;
++            if self.rows.len() >= 4 * MAX {
++                let mut rows = self
++                    .rows
++                    .iter()
++                    .rev()
++                    .filter(|row| has_provisional_clock(row));
++                let sparse: Vec<_> = rows.by_ref().take(MAX).collect();
++                if rows.next().is_none() {
++                    self.sparse = Some(sparse);
++                }
++            }
++        }
++        let matches = |before: &&Entry| {
++            before.role == entry.role && before.text == entry.text && before.images == entry.images
++        };
++        let found = match &self.sparse {
++            Some(rows) => rows.iter().copied().find(matches),
++            None => self
++                .rows
++                .iter()
++                .rev()
++                .filter(|row| has_provisional_clock(row))
++                .find(matches),
++        }
++        .and_then(|row| row.time);
++        if found.is_none() && !self.rows.is_empty() && self.misses < 4 {
++            self.misses += 1;
++        }
++        found
++    }
+ }
+ 
+ fn delta_keep(current: &str, offset: usize) -> usize {
+diff --git a/src/transcript/tests.rs b/src/transcript/tests.rs
+index 0406caf7e7dab11f01a1bff4d943259ceeedd568..33aa85a14e4aa7fe25177c0b1229efdcaafadba2 100644
+--- a/src/transcript/tests.rs
++++ b/src/transcript/tests.rs
+@@ -703,6 +703,37 @@ fn many_untimed_snapshot_rows_keep_only_matching_provisional_clocks() {
+     assert_eq!(rows[21].time, Some(71), "server timestamp wins");
+ }
+ 
++#[test]
++fn interleaved_provisional_clocks_survive_sparse_and_dense_imports() {
++    for count in [0, 2, 16, 17, 40] {
++        let mut transcript = Transcript::default();
++        let mut old: Vec<_> = (1..=2_048)
++            .map(|i| {
++                let mut row = message("user", Some(Uuid::from_u128(i)), "draft");
++                row.timestamp_ms = Some(99_000); // Not a provisional clock.
++                row
++            })
++            .collect();
++        for i in 0..count {
++            let mut row = message("user", None, "draft");
++            row.timestamp_ms = Some(i as i64 + 1);
++            old[i * 50 + usize::from(i != 0) * 20] = row;
++        }
++        transcript.reset(old);
++        let mut incoming: Vec<_> = (3_000..3_032)
++            .map(|i| message("assistant", Some(Uuid::from_u128(i)), "draft"))
++            .collect();
++        incoming.push(message("user", Some(Uuid::from_u128(4_000)), "draft"));
++        incoming.push(message("user", Some(Uuid::from_u128(4_001)), "draft"));
++        transcript.reset(incoming);
++        let rows = transcript.entries();
++        assert!(rows[..32].iter().all(|entry| entry.time.is_none()));
++        let latest = (count != 0).then_some(count as i64);
++        assert_eq!(rows[32].time, latest);
++        assert_eq!(rows[33].time, latest);
++    }
++}
++
+ #[test]
+ fn repeated_snapshots_reuse_metrics_and_remeasure_only_changed_footers() {
+     use proteus_contracts::domain::ModelRef;
