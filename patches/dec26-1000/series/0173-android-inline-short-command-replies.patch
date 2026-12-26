@@ -1,0 +1,264 @@
+diff --git a/gpui-lab/src/remote.rs b/gpui-lab/src/remote.rs
+index 07c6ef27f5fc31514affa61ea045a679b54c35aa..cc34b5318b389d9dafd2939210a23743ce1ddc41 100644
+--- a/gpui-lab/src/remote.rs
++++ b/gpui-lab/src/remote.rs
+@@ -377,6 +377,15 @@ fn encode_header<'a>(header: &impl Serialize, payload: &'a [u8]) -> Result<Encod
+ }
+ 
+ impl Query {
++    fn expects_small_reply(&self) -> bool {
++        // Changing a model/effort is a write too, but returns the complete
++        // option catalog rather than a small acknowledgement.
++        matches!(self, Self::Do(
++            Action::Send(..) | Action::Cancel(..) | Action::Approve(..)
++            | Action::Answer(..) | Action::New(..) | Action::Forget
++        ))
++    }
++
+     fn encode(&self, chat: &str) -> Result<EncodedQuery<'_>> {
+         use Action::*;
+         let data = match self {
+@@ -490,11 +499,16 @@ impl Query {
+     }
+ }
+ 
+-fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
+-    // Read into the response's own backing buffer. Ordinary one-chunk
+-    // replies no longer need a second allocation and copy.
+-    let mut bytes = vec![0; READ_BUFFER_BYTES];
+-    let mut len = 0;
++fn read_rpc_bytes(read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
++    // Bulk replies read into the response's own backing buffer.
++    read_rpc_tail(read, vec![0; READ_BUFFER_BYTES], 0)
++}
++
++fn read_rpc_tail(
++    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
++    mut bytes: Vec<u8>,
++    mut len: usize,
++) -> Result<Vec<u8>> {
+     loop {
+         if len == bytes.len() {
+             if len == MAX_FRAME {
+@@ -531,6 +545,41 @@ fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Ve
+     Ok(bytes)
+ }
+ 
++const INLINE_REPLY_BYTES: usize = 192;
++
++enum SmallReplyBytes {
++    Inline { bytes: [u8; INLINE_REPLY_BYTES + 1], len: usize },
++    Spill(Vec<u8>),
++}
++
++impl std::ops::Deref for SmallReplyBytes {
++    type Target = [u8];
++
++    fn deref(&self) -> &[u8] {
++        match self {
++            Self::Inline { bytes, len } => &bytes[..*len],
++            Self::Spill(bytes) => bytes,
++        }
++    }
++}
++
++fn read_small_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<SmallReplyBytes> {
++    // Keep one extra byte for the EOF check at the inline boundary. A
++    // longer reply proves that it must spill without a separate probe.
++    let mut bytes = [0; INLINE_REPLY_BYTES + 1];
++    let mut len = 0;
++    while len < bytes.len() {
++        let got = read(&mut bytes[len..])?;
++        if got == 0 {
++            return Ok(SmallReplyBytes::Inline { bytes, len });
++        }
++        len += got;
++    }
++    let mut spill = vec![0; READ_BUFFER_BYTES];
++    spill[..len].copy_from_slice(&bytes);
++    read_rpc_tail(read, spill, len).map(SmallReplyBytes::Spill)
++}
++
+ fn parse_rpc(bytes: &[u8]) -> Result<Reply> {
+     parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
+ }
+@@ -540,6 +589,11 @@ fn rpc(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+     read_rpc_bytes(|buffer| stream.read_into(buffer).map_err(|_| Failure::Link))
+ }
+ 
++fn rpc_small(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<SmallReplyBytes> {
++    stream.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
++    read_small_rpc_bytes(|buffer| stream.read_into(buffer).map_err(|_| Failure::Link))
++}
++
+ pub struct Link {
+     client: Client,
+     ahead: prefetch::ReadAhead,
+@@ -575,7 +629,7 @@ impl Link {
+                 r#"{{"op":"pair","code":"{code}","name":"Proteus GPUI"}}"#
+             ));
+             let stream = link.client.stream().map_err(|_| Failure::Link)?;
+-            if !matches!(parse_rpc(&rpc(&stream, data.as_bytes(), &[])?)?, Reply::Paired) {
++            if !matches!(parse_rpc(&rpc_small(&stream, data.as_bytes(), &[])?)?, Reply::Paired) {
+                 return Err(Failure::Protocol);
+             }
+         }
+@@ -583,6 +637,12 @@ impl Link {
+     }
+     pub fn query(&self, chat: &str, query: &Query) -> Result<Reply> {
+         let request = query.encode(chat)?;
++        if query.expects_small_reply() {
++            return self.ahead.foreground_with(chat, query, || {
++                let stream = self.client.stream().map_err(|_| Failure::Link)?;
++                rpc_small(&stream, &request.header, request.payload)
++            });
++        }
+         self.ahead.foreground(chat, query, || {
+             let stream = self.client.stream().map_err(|_| Failure::Link)?;
+             rpc(&stream, &request.header, request.payload)
+diff --git a/gpui-lab/src/remote/prefetch.rs b/gpui-lab/src/remote/prefetch.rs
+index 4db8befe7a694cb8ca48a2e374ee8a03933964f1..1e58336748283861c6343ad2be84c5be7fbfe1c2 100644
+--- a/gpui-lab/src/remote/prefetch.rs
++++ b/gpui-lab/src/remote/prefetch.rs
+@@ -135,6 +135,15 @@ impl ReadAhead {
+         chat: &str,
+         query: &Query,
+         fetch: impl FnOnce() -> Result<Vec<u8>>,
++    ) -> Result<Reply> {
++        self.foreground_with(chat, query, fetch)
++    }
++
++    pub(super) fn foreground_with<B: std::ops::Deref<Target = [u8]>>(
++        &self,
++        chat: &str,
++        query: &Query,
++        fetch: impl FnOnce() -> Result<B>,
+     ) -> Result<Reply> {
+         let hit = {
+             let mut state = self.state.lock().unwrap();
+@@ -270,6 +279,36 @@ impl Link {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn inline_ack_holds_and_releases_the_same_foreground_permit() {
++        let ahead = ReadAhead::default();
++        let step = rows(101);
++        assert!(ahead.state.lock().unwrap().select("a", Some(step)));
++        let q = Query::Do(Action::Cancel("run".into()));
++        for reply in [
++            b"{\"type\":\"ok\"}\n".as_slice(),
++            b"{\"type\":\"ok\"}".as_slice(),
++        ] {
++            let mut rest = reply;
++            let got = ahead.foreground_with("a", &q, || {
++                let state = ahead.state.lock().unwrap();
++                assert_eq!(state.interactive, 1);
++                assert!(state.wanted().is_none());
++                drop(state);
++                read_small_rpc_bytes(|out| {
++                    let n = rest.len().min(out.len());
++                    out[..n].copy_from_slice(&rest[..n]);
++                    rest = &rest[n..];
++                    Ok(n)
++                })
++            });
++            assert_eq!(matches!(got, Ok(Reply::Ok)), reply.ends_with(b"\n"));
++            let state = ahead.state.lock().unwrap();
++            assert_eq!(state.interactive, 0);
++            assert_eq!(state.wanted(), Some(step));
++        }
++    }
++
+     fn rows(before: usize) -> Step {
+         let cursor = HistoryCursor {
+             watch: Uuid::from_u128(1),
+diff --git a/gpui-lab/src/remote/tests.rs b/gpui-lab/src/remote/tests.rs
+index b583a3d8535cf016c117ea955322d5e6ac3767b7..68d688407fdf65385e4dfbd84e8bb52dd82c3198 100644
+--- a/gpui-lab/src/remote/tests.rs
++++ b/gpui-lab/src/remote/tests.rs
+@@ -59,6 +59,84 @@ fn unary_reply_limit_counts_all_chunks_and_preserves_io_failures() {
+     assert_eq!(read_rpc_bytes(|_| Err(Failure::Link)), Err(Failure::Link));
+ }
+ 
++#[test]
++fn small_unary_reply_keeps_real_eof_fragmentation_and_limit() {
++    fn read(size: usize, chunk: usize) -> Result<SmallReplyBytes> {
++        let mut delivered = 0;
++        read_small_rpc_bytes(|out| {
++            let count = out.len().min(chunk).min(size - delivered);
++            for (i, dst) in out[..count].iter_mut().enumerate() {
++                *dst = (delivered + i) as u8;
++            }
++            delivered += count;
++            Ok(count)
++        })
++    }
++    for (size, chunk) in [
++        (0, 1),
++        (14, 3),
++        (INLINE_REPLY_BYTES - 1, 17),
++        (INLINE_REPLY_BYTES, 47),
++        (INLINE_REPLY_BYTES + 1, 50),
++        (READ_BUFFER_BYTES + 11, 4096),
++        (MAX_FRAME, READ_BUFFER_BYTES),
++    ] {
++        let bytes = read(size, chunk).unwrap();
++        assert_eq!(bytes.len(), size);
++        assert!(bytes.iter().enumerate().all(|(i, &value)| value == i as u8));
++        assert_eq!(matches!(bytes, SmallReplyBytes::Inline { .. }), size <= INLINE_REPLY_BYTES);
++    }
++    assert!(matches!(read(MAX_FRAME + 1, READ_BUFFER_BYTES), Err(Failure::TooLarge)));
++    let mut sent_full = false;
++    let result = read_small_rpc_bytes(|buffer| {
++        if sent_full { Err(Failure::Link) } else {
++            sent_full = true;
++            assert_eq!(buffer.len(), INLINE_REPLY_BYTES + 1);
++            Ok(INLINE_REPLY_BYTES)
++        }
++    });
++    assert!(matches!(result, Err(Failure::Link)), "full inline reply skipped the EOF/transport check");
++}
++
++#[test]
++fn small_reply_policy_keeps_catalog_commands_and_foreground_validation() {
++    for q in [
++        Query::Do(Send("reply".into(), None)),
++        Query::Do(Approve("approval".into(), true)),
++        Query::Do(Answer("form".into(), BTreeMap::new())),
++        Query::Do(Cancel("turn".into())),
++        Query::Do(New(None)),
++        Query::Do(Forget),
++    ] {
++        assert!(q.expects_small_reply());
++    }
++    for q in [
++        Query::Options,
++        Query::List,
++        Query::Folders(None),
++        Query::Do(Set("model".into(), "provider/name".into())),
++    ] {
++        assert!(!q.expects_small_reply());
++    }
++    let ahead = prefetch::ReadAhead::default();
++    let q = Query::Do(Cancel("run".into()));
++    for (wire, accepts) in [
++        (b"{\"type\":\"ok\"}\n".as_slice(), true),
++        (b"{\"type\":\"ok\"}".as_slice(), false),
++        (b"{\"type\":\"paired\"}\n".as_slice(), false),
++        (b"{\"type\":\"ok\"}\n{\"type\":\"ok\"}\n".as_slice(), false),
++    ] {
++        let mut rest = wire;
++        let got = ahead.foreground_with("chat", &q, || read_small_rpc_bytes(|buf| {
++            let n = buf.len().min(6).min(rest.len());
++            buf[..n].copy_from_slice(&rest[..n]);
++            rest = &rest[n..];
++            Ok(n)
++        }));
++        assert_eq!(matches!(got, Ok(Reply::Ok)), accepts, "{wire:?}");
++    }
++}
++
+ #[test]
+ fn watch_row_checks_accept_any_order_and_reject_duplicate_or_invalid_rows() {
+     let state: State = serde_json::from_value(serde_json::json!({
