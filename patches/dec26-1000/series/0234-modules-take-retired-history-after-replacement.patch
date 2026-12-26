@@ -1,0 +1,199 @@
+diff --git a/storage/session-storage/src/snapshot.rs b/storage/session-storage/src/snapshot.rs
+index 0a34b5d..58dd51d 100644
+--- a/storage/session-storage/src/snapshot.rs
++++ b/storage/session-storage/src/snapshot.rs
+@@ -8,6 +8,7 @@ use proteus_contracts::domain::SessionId;
+ use proteus_contracts::model_standard::CanonicalMessage;
+ use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
+ use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
++use std::sync::Arc;
+ 
+ struct Terminal {
+     record: JournalRecord,
+@@ -508,6 +509,11 @@ impl SnapshotState {
+         // but cannot return to it; validated revisions never decrease.
+         let mut context_finalized = selected.is_some();
+         let state = self.fold_rows(false, cancelled, |state, id, record, _| {
++            let mut retiring = None;
++            let replaces_history = matches!(
++                &record.entry,
++                JournalEntry::HistoryMutated(m) if m.mutation.is_full_history()
++            );
+             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
+                 let compacted = mutation
+                     .compaction
+@@ -531,7 +537,16 @@ impl SnapshotState {
+                         && contains(&mutation.messages)
+                         && !contains(state.validation.history())
+                     {
+-                        selected = Some((state.conversation(), None));
++                        let before = if replaces_history {
++                            retiring = Some((
++                                state.validation.history_snapshot(),
++                                state.validation.history().len(),
++                            ));
++                            state.conversation_with_messages(Vec::new())
++                        } else {
++                            state.conversation()
++                        };
++                        selected = Some((before, None));
+                     }
+                 }
+             }
+@@ -539,7 +554,7 @@ impl SnapshotState {
+                 && let Some(prefix) = pending
+                 && !prefix.take_final_history
+                 && match &record.entry {
+-                    JournalEntry::HistoryMutated(m) => m.mutation.is_full_history(),
++                    JournalEntry::HistoryMutated(_) => replaces_history,
+                     JournalEntry::TurnOpened(_) => {
+                         prefix.opened_after_cut = true;
+                         false
+@@ -560,14 +575,32 @@ impl SnapshotState {
+                     | JournalEntry::SubagentSessionBoundRecorded(_) => false,
+                 }
+             {
+-                answer.messages = state.validation.history()[..prefix.len].to_vec();
++                if replaces_history {
++                    retiring = Some((state.validation.history_snapshot(), prefix.len));
++                } else {
++                    answer.messages = state.validation.history()[..prefix.len].to_vec();
++                }
+                 *pending = None;
+             }
+             if context_finalized {
+                 // Still validate every row and apply the prefix/reset rules above.
+-                return state.apply_validated_owned(id, record);
++                state.apply_validated_owned(id, record)?;
++            } else {
++                state.apply_context(id, record)?;
++            }
++            if let Some((rows, len)) = retiring {
++                // A successful full replacement installs a different vector.
++                // Take the retired allocation now, before another journal row
++                // arrives. A historical prefix must not pin its later suffix.
++                selected
++                    .as_mut()
++                    .expect("retired history was selected")
++                    .0
++                    .messages = take_retired_history(rows, len);
++            }
++            if context_finalized {
++                return Ok(());
+             }
+-            state.apply_context(id, record)?;
+             if let StorageHistoryPoint::Revision { history_revision } = point
+                 && selected.is_none()
+                 && state.validation.history_revision() == history_revision
+@@ -612,3 +645,18 @@ impl SnapshotState {
+         Ok(answer)
+     }
+ }
++
++fn take_retired_history(rows: Arc<Vec<CanonicalMessage>>, len: usize) -> Vec<CanonicalMessage> {
++    match Arc::try_unwrap(rows) {
++        Ok(mut owned) => {
++            assert!(
++                len <= owned.len(),
++                "selected revision exceeds retired history"
++            );
++            owned.truncate(len);
++            owned.shrink_to_fit();
++            owned
++        }
++        Err(shared) => shared[..len].to_vec(),
++    }
++}
+diff --git a/storage/session-storage/src/tests/journal.rs b/storage/session-storage/src/tests/journal.rs
+index 92a02f0..9982c6b 100644
+--- a/storage/session-storage/src/tests/journal.rs
++++ b/storage/session-storage/src/tests/journal.rs
+@@ -438,6 +438,88 @@ fn opaque_checkpoint_can_read_original_history_without_interpreting_provider_dat
+     }
+ }
+ 
++#[test]
++fn historical_reads_keep_replaced_rows_without_later_suffixes_or_resets() {
++    for kind in backends() {
++        let mut f = Fixture::new(kind);
++        let original = text("earlier revision");
++        let later = CanonicalMessage::text(MessageRole::Assistant, "later reply");
++        f.append_owned(vec![original.clone()]);
++        let earlier_revision = f.revision.history_revision;
++        f.append_owned(vec![later.clone()]);
++        let before_replacement = f.revision;
++        let checkpoint = CanonicalMessage::text(MessageRole::Assistant, "compacted checkpoint");
++        let part = checkpoint.parts[0].part_id;
++
++        let replace = |f: &Fixture, messages, compaction| StorageCommit {
++            lease: f.lease.clone(),
++            operation_id: new_record_id(),
++            expected: f.revision,
++            timestamp_ms: 4567,
++            attribution: StorageRecordAttribution {
++                execution_id: None,
++                thread_id: Some(f.thread),
++                turn_id: None,
++            },
++            entry: JournalEntry::HistoryMutated(HistoryMutated {
++                previous_revision: f.revision.history_revision,
++                new_revision: f.revision.history_revision + 1,
++                mutation: HistoryMutationKind::Replace,
++                messages,
++                compaction,
++                tool_results: vec![],
++            }),
++        };
++        let mut report = HistoryCompactionReport::unchanged(2, None);
++        report.changed = true;
++        let compact = replace(&f, vec![original.clone(), checkpoint.clone()], Some(report));
++        f.submit_append(compact);
++        let after = text("message after compaction");
++        f.append_owned(vec![after.clone()]);
++        let snapshot = f.snapshot();
++        let prior = StorageHistoryPoint::Revision {
++            history_revision: earlier_revision,
++        };
++        let before = StorageHistoryPoint::BeforeReplacement { part_id: part };
++        let older = f.conversation(snapshot.clone(), prior.clone());
++        assert_eq!(older.revision.history_revision, earlier_revision);
++        assert_eq!(older.messages, [original.clone()]);
++        let retired = f.conversation(snapshot.clone(), before.clone());
++        assert_eq!(retired.revision, before_replacement);
++        assert_eq!(retired.messages, [original.clone(), later]);
++        assert_eq!(
++            f.conversation(snapshot.clone(), StorageHistoryPoint::Current)
++                .messages,
++            [original.clone(), checkpoint, after],
++        );
++
++        let clean = text("fresh branch");
++        let reset = replace(&f, vec![clean.clone()], None);
++        f.submit_append(reset);
++        let after_reset = f.snapshot();
++        for point in [prior.clone(), before] {
++            let error = f
++                .service
++                .execute(SessionStorageRequest::ReadConversation {
++                    snapshot: after_reset.clone(),
++                    point,
++                })
++                .unwrap_err();
++            assert!(
++                error
++                    .to_string()
++                    .contains("unavailable after the latest reset")
++            );
++        }
++        assert_eq!(
++            f.conversation(after_reset, StorageHistoryPoint::Current)
++                .messages,
++            [clean],
++        );
++        assert_eq!(f.conversation(snapshot, prior).messages, [original]);
++    }
++}
++
+ #[test]
+ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
+     use crate::backend::{JournalBackend, Jsonl};
