@@ -1,0 +1,289 @@
+diff --git a/hook/codex-context-preparation/src/remote_history.rs b/hook/codex-context-preparation/src/remote_history.rs
+index 2f0ea58..74c7fcb 100644
+--- a/hook/codex-context-preparation/src/remote_history.rs
++++ b/hook/codex-context-preparation/src/remote_history.rs
+@@ -49,6 +49,28 @@ fn message_tokens(message: &CanonicalMessage) -> usize {
+     })
+ }
+ 
++/// The preview has no provider estimates. Replacements consist of one
++/// nonempty text-only tool result, so the byte count gives its exact score.
++pub(crate) fn estimate_excerpt_projection(
++    messages: &[CanonicalMessage],
++    mut lengths: Vec<(usize, usize)>,
++) -> Option<u32> {
++    if lengths.is_empty() {
++        return None;
++    }
++    lengths.sort_unstable_by_key(|&(index, _)| index);
++    let mut lengths = lengths.into_iter().peekable();
++    let total = messages.iter().enumerate().fold(0usize, |total, (i, row)| {
++        let tokens = if lengths.peek().is_some_and(|&(index, _)| index == i) {
++            estimate_text_bytes(lengths.next().unwrap().1)
++        } else {
++            message_tokens(row)
++        };
++        total.saturating_add(tokens.max(1))
++    });
++    Some(u32::try_from(total).unwrap_or(u32::MAX))
++}
++
+ fn part_tokens(part: &ContentPart) -> usize {
+     match part {
+         ContentPart::Text { text } | ContentPart::ReasoningSummary { text } => {
+diff --git a/hook/codex-context-preparation/src/working.rs b/hook/codex-context-preparation/src/working.rs
+index 0f81dff..4301229 100644
+--- a/hook/codex-context-preparation/src/working.rs
++++ b/hook/codex-context-preparation/src/working.rs
+@@ -285,13 +285,11 @@ fn invoke(
+                         .flat_map(|m| &m.parts)
+                         .any(|p| matches!(p.payload, ContentPart::Opaque { .. }))
+                 {
+-                    let mut preview = rows.to_vec();
+-                    let plan = excerpts::apply(&output.messages, &mut preview, &[], &store);
+-                    if plan.count > 0 {
+-                        let projected = crate::remote_history::estimate_messages(&preview);
+-                        if projected < trigger {
+-                            input.token_estimate = Some(projected);
+-                        }
++                    if let Some(projected) =
++                        excerpts::preview_tokens(&output.messages, rows, &store)
++                        && projected < trigger
++                    {
++                        input.token_estimate = Some(projected);
+                     }
+                 }
+             }
+diff --git a/hook/codex-context-preparation/src/working/excerpts.rs b/hook/codex-context-preparation/src/working/excerpts.rs
+index d50bd3c..89bbb27 100644
+--- a/hook/codex-context-preparation/src/working/excerpts.rs
++++ b/hook/codex-context-preparation/src/working/excerpts.rs
+@@ -1,7 +1,7 @@
+ //! Bound plain-text output without making the call, steering or its status
+ //! disappear. The host checks the exact marker and original head and tail.
+ use super::{Block, Store, blocks, reread};
+-use proteus_contracts::domain::ToolResult;
++use proteus_contracts::domain::{MessageId, ToolResult};
+ use proteus_contracts::model_standard::{
+     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
+ };
+@@ -35,20 +35,41 @@ fn archive_id(text: &str) -> String {
+     hex::encode(&hash.finish().as_ref()[..12])
+ }
+ 
+-fn excerpt(result: &ToolResult, id: &str, side: usize) -> CanonicalPart {
+-    let text = &result.output;
+-    let head = &text[..text.floor_char_boundary(side)];
+-    let tail = &text[text.ceil_char_boundary(text.len() - side)..];
+-    let output = format!(
+-        "{head}\n[OCM: middle omitted; original $PROTEUS_CONTEXT/archive/blocks/{id}.txt]\n{tail}"
+-    );
+-    let result =
+-        ToolResult::ok(result.call_id.clone(), output).with_metadata(result.metadata.clone());
+-    CanonicalPart::new(
+-        PartProvenance::ContextBuilder,
+-        PartScope::Request,
+-        ContentPart::ToolResult { result },
+-    )
++const MARKER_START: &str = "\n[OCM: middle omitted; original $PROTEUS_CONTEXT/archive/blocks/";
++const MARKER_END: &str = ".txt]\n";
++
++struct Excerpt<'a> {
++    head: &'a str,
++    tail: &'a str,
++    id: &'a str,
++}
++
++impl<'a> Excerpt<'a> {
++    fn new(text: &'a str, id: &'a str, side: usize) -> Self {
++        Self {
++            head: &text[..text.floor_char_boundary(side)],
++            tail: &text[text.ceil_char_boundary(text.len() - side)..],
++            id,
++        }
++    }
++
++    fn pieces(&self) -> [&str; 5] {
++        [self.head, MARKER_START, self.id, MARKER_END, self.tail]
++    }
++
++    fn len(&self) -> usize {
++        self.pieces().into_iter().map(str::len).sum()
++    }
++
++    fn part(self, result: &ToolResult) -> CanonicalPart {
++        let result = ToolResult::ok(result.call_id.clone(), self.pieces().concat())
++            .with_metadata(result.metadata.clone());
++        CanonicalPart::new(
++            PartProvenance::ContextBuilder,
++            PartScope::Request,
++            ContentPart::ToolResult { result },
++        )
++    }
+ }
+ 
+ // Like CCM v13 (Kiwunaka/codex-context-manager, 6133fb8), select a
+@@ -138,6 +159,59 @@ pub(super) fn apply(
+         }
+     }
+     drop(visible_ids);
++    let rows = visible
++        .iter_mut()
++        .filter(|m| m.role == MessageRole::Tool)
++        .map(|m| (m.id, m))
++        .collect();
++    visit(
++        original,
++        rows,
++        blocks,
++        store,
++        plan,
++        |row, result, excerpt| {
++            row.parts = vec![excerpt.part(result)].into();
++        },
++    )
++}
++
++/// Preflight checks the same archive and reread rules as real projection,
++/// but needs only the projected token count, never a second conversation.
++pub(super) fn preview_tokens(
++    original: &[CanonicalMessage],
++    visible: &[CanonicalMessage],
++    store: &Store,
++) -> Option<u32> {
++    let rows: HashMap<_, _> = visible
++        .iter()
++        .enumerate()
++        .filter(|(_, message)| message.role == MessageRole::Tool)
++        .map(|(index, message)| (message.id, index))
++        .collect();
++    if rows.is_empty() {
++        return None;
++    }
++    let mut lengths = Vec::new();
++    visit(
++        original,
++        rows,
++        &[],
++        store,
++        Plan::default(),
++        |index, _, excerpt| lengths.push((index, excerpt.len())),
++    );
++    crate::remote_history::estimate_excerpt_projection(visible, lengths)
++}
++
++fn visit<T>(
++    original: &[CanonicalMessage],
++    mut rows: HashMap<MessageId, T>,
++    blocks: &[Block],
++    store: &Store,
++    mut plan: Plan,
++    mut replace: impl FnMut(T, &ToolResult, Excerpt<'_>),
++) -> Plan {
+     let counts = blocks::counts(original);
+     let pairs = blocks::exchanges(original, &counts);
+     let previous = store.short_reads();
+@@ -148,11 +222,6 @@ pub(super) fn apply(
+         .rposition(|m| m.role != MessageRole::Tool)
+         .map_or(0, |i| i + 1);
+     let mut singles = reread::Singles::default();
+-    let mut rows: HashMap<_, _> = visible
+-        .iter_mut()
+-        .filter(|m| m.role == MessageRole::Tool)
+-        .map(|m| (m.id, m))
+-        .collect();
+     let mut groups = blocks.iter().peekable();
+     let mut remaining = MAX_ARCHIVE_BYTES;
+     for pair in &pairs {
+@@ -233,17 +302,14 @@ pub(super) fn apply(
+             }
+             receipts.insert(receipt);
+         }
+-        let part = excerpt(result, &id, side);
+-        let ContentPart::ToolResult { result: short } = &part.payload else {
+-            unreachable!()
+-        };
+-        let saved = bytes - short.output.len();
++        let excerpt = Excerpt::new(&result.output, &id, side);
++        let saved = bytes - excerpt.len();
+         if let Some(block) = group {
+             *plan.savings.entry(block.range.start).or_default() += saved;
+         }
+         plan.bytes += saved;
+         plan.count += 1;
+-        row.parts = vec![part].into();
++        replace(row, result, excerpt);
+     }
+     plan.eligible = singles.into_candidates(&plan);
+     plan.short_reads = (previous != receipts).then_some(receipts);
+diff --git a/hook/codex-context-preparation/src/working/tests/excerpts.rs b/hook/codex-context-preparation/src/working/tests/excerpts.rs
+index 7c7e26e..6307387 100644
+--- a/hook/codex-context-preparation/src/working/tests/excerpts.rs
++++ b/hook/codex-context-preparation/src/working/tests/excerpts.rs
+@@ -366,6 +366,66 @@ fn preflight_uses_a_verified_window_and_never_compacts_a_preview() {
+     }
+ }
+ 
++#[test]
++fn preflight_sizes_the_same_excerpts_without_changing_visible_history() {
++    use super::super::excerpts::{apply, preview_tokens};
++    use crate::remote_history::estimate_messages;
++
++    let mut original = vec![
++        CanonicalMessage::text(MessageRole::User, "question"),
++        CanonicalMessage::new(MessageRole::Assistant, vec![]),
++    ];
++    for (id, body, meta) in [
++        ("short", "tiny".to_owned(), json!({"exited":true})),
++        (
++            "unicode",
++            format!("a{}🦀", "中é🦀".repeat(4700)),
++            json!({"exited":true}),
++        ),
++        (
++            "active",
++            "running".repeat(7000),
++            json!({"exited":false,"session_id":3}),
++        ),
++        ("hidden", "hidden".repeat(8000), json!({"exited":true})),
++        ("last", "last".repeat(7200), json!({"exited":true})),
++    ] {
++        original.extend(exchange(id, &body, meta));
++    }
++    original.push(CanonicalMessage::text(MessageRole::User, "next"));
++    let saved = original.clone();
++    let mut visible = original.clone();
++    visible.remove(9); // result "hidden" is not part of the projected history
++    let mut materialized = visible.clone();
++
++    let a = Session::new();
++    let b = Session::new();
++    let a_store = Store::open(a.path(""), "abc").unwrap();
++    let b_store = Store::open(b.path(""), "abc").unwrap();
++    assert_eq!(apply(&original, &mut materialized, &[], &a_store).count, 2);
++    assert_eq!(
++        preview_tokens(&original, &visible, &b_store),
++        Some(estimate_messages(&materialized)),
++    );
++    assert_eq!(b_store.short_reads(), Default::default()); // no model receipt
++    for entry in fs::read_dir(a.path("archive/blocks")).unwrap() {
++        let entry = entry.unwrap();
++        assert_eq!(
++            fs::read(entry.path()).unwrap(),
++            fs::read(b.path("archive/blocks").join(entry.file_name())).unwrap(),
++        );
++    }
++    assert_eq!(fs::read_dir(b.path("archive/blocks")).unwrap().count(), 2);
++    assert_eq!(visible[5], original[5]); // UTF-8 source row remains untouched
++    assert_eq!(original, saved);
++
++    let missing = Session::new();
++    fs::remove_dir(missing.path("archive/blocks")).unwrap();
++    let store = Store::open(missing.path(""), "abc").unwrap();
++    assert_eq!(preview_tokens(&original, &visible, &store), None);
++    assert_eq!(preview_tokens(&original, &visible[..2], &store), None);
++}
++
+ fn reading(id: &str, cmd: &str, body: &str) -> [CanonicalMessage; 2] {
+     let [mut call, output] = exchange(id, body, json!({"exited":true,"exit_code":0}));
+     let ContentPart::ToolCall { call: tool } = &mut call.parts[0].payload else {
