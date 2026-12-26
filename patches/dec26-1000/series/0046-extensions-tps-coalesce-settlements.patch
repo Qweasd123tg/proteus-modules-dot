@@ -1,0 +1,274 @@
+diff --git a/packages/tps/src/main.rs b/packages/tps/src/main.rs
+index 48f459dbe381418e201a5d08fff64930d43017f3..525b0fbe3d320b729f651d0c372eaf8e80983968 100644
+--- a/packages/tps/src/main.rs
++++ b/packages/tps/src/main.rs
+@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
+ use proteus_extension::json;
+ use proteus_extension::ui::{Node, badge_preview_with, metric_badge, muted, note, stack, text};
+ use proteus_extension::{
+-    Extension, Host, Result, Surface, Value, ValueExt, ViewReaders, bail, run,
++    Extension, Host, HttpPending, Result, Surface, Value, ValueExt, ViewReaders, bail, run,
+ };
+ use sample::{Model, Sample, decimal};
+ 
+@@ -89,6 +89,7 @@ impl Measurement {
+ #[derive(Clone, Copy)]
+ enum Refresh {
+     Requested,
++    Pending { retries: u8, superseded: bool },
+     Waiting { until: Instant, retries: u8 },
+ }
+ 
+@@ -96,7 +97,17 @@ impl Refresh {
+     fn retries(self) -> u8 {
+         match self {
+             Self::Requested => CACHED_USAGE_RETRIES,
+-            Self::Waiting { retries, .. } => retries,
++            Self::Pending { retries, .. } | Self::Waiting { retries, .. } => retries,
++        }
++    }
++
++    fn start_read(self) -> Self {
++        match self {
++            Self::Pending { .. } => self,
++            _ => Self::Pending {
++                retries: self.retries(),
++                superseded: false,
++            },
+         }
+     }
+ 
+@@ -113,7 +124,7 @@ impl Refresh {
+ 
+     fn until_due(self, running: bool) -> Option<Duration> {
+         match self {
+-            Self::Requested => Some(Duration::ZERO),
++            Self::Requested | Self::Pending { .. } => Some(Duration::ZERO),
+             Self::Waiting { until, retries } if running || retries > 0 => {
+                 Some(until.saturating_duration_since(Instant::now()))
+             }
+@@ -122,11 +133,14 @@ impl Refresh {
+     }
+ 
+     fn poll_delay(self, running: bool) -> Option<Duration> {
+-        if matches!(self, Self::Requested) {
+-            return Some(POLL);
++        match self {
++            Self::Requested => Some(POLL),
++            // The SDK wakes this read's subscribers when the HTTP job finishes.
++            Self::Pending { .. } => None,
++            _ => self
++                .until_due(running)
++                .map(|delay| delay.max(Duration::from_millis(50))),
+         }
+-        self.until_due(running)
+-            .map(|delay| delay.max(Duration::from_millis(50)))
+     }
+ }
+ 
+@@ -259,7 +273,7 @@ impl Extension for Tps {
+             self.popups.release(view);
+         }
+         if !reads_samples(surface) {
+-            self.readers.release(view);
++            self.release_latest_reader(host, view);
+             if host.is_poll_render() && matches!(surface, Surface::Page | Surface::Preview) {
+                 return Ok(());
+             }
+@@ -317,7 +331,7 @@ impl Extension for Tps {
+                 self.popups.acquire(host, view);
+             }
+         } else {
+-            self.readers.release(view);
++            self.release_latest_reader(host, view);
+             self.popups.release(view);
+         }
+         self.running =
+@@ -328,7 +342,7 @@ impl Extension for Tps {
+             .until_due(self.running)
+             .is_some_and(|delay| delay.is_zero());
+         let latest_pending = if due && can_read {
+-            let retries = match self.usage(host) {
++            let retries = match self.read_latest(host) {
+                 Ok(snapshot) if snapshot.is_null() => {
+                     let retries = self.refresh.retries().saturating_sub(1);
+                     if retries == 0 && matches!(self.measurement, Measurement::Loading) {
+@@ -341,7 +355,7 @@ impl Extension for Tps {
+                         .map_or_else(Measurement::Unmeasured, Measurement::Loaded);
+                     Some(0)
+                 }
+-                Err(error) if error.is::<proteus_extension::HttpPending>() => None,
++                Err(error) if error.is::<HttpPending>() => None,
+                 Err(error) => {
+                     let status = error
+                         .downcast_ref::<proteus_extension::ApiError>()
+@@ -356,6 +370,8 @@ impl Extension for Tps {
+                     until: Instant::now() + POLL,
+                     retries,
+                 };
++            } else {
++                self.refresh = self.refresh.start_read();
+             }
+             retries.is_none()
+         } else {
+@@ -406,8 +422,8 @@ impl Extension for Tps {
+         Ok(())
+     }
+ 
+-    fn closed(&mut self, _: &mut Host, view: &str) {
+-        self.readers.release(view);
++    fn closed(&mut self, host: &mut Host, view: &str) {
++        self.release_latest_reader(host, view);
+         self.popups.release(view);
+     }
+ 
+@@ -415,9 +431,15 @@ impl Extension for Tps {
+         if matches!(event, "session_opened" | "run_settled") {
+             // Discard the old freshness deadline: live surfaces sample immediately,
+             // while settings and previews do not trigger a read.
+-            self.refresh = Refresh::Requested;
+             self.average = Average::Requested;
+-            host.invalidate_http_reads();
++            if let Refresh::Pending { superseded, .. } = &mut self.refresh {
++                // Retiring a subscription doesn't stop work on Core. Drain
++                // this read once, then start one for all newer settlements.
++                *superseded = true;
++            } else {
++                self.refresh = Refresh::Requested;
++                host.invalidate_http_reads();
++            }
+         }
+     }
+ 
+@@ -436,9 +458,38 @@ impl Extension for Tps {
+ }
+ 
+ impl Tps {
++    fn release_latest_reader(&mut self, host: &Host, view: &str) {
++        if self.readers.release(view) && matches!(self.refresh, Refresh::Pending { .. }) {
++            self.refresh = Refresh::Requested;
++            host.invalidate_http_reads();
++        }
++    }
++
++    fn read_latest(&mut self, host: &Host) -> Result<Arc<Value>> {
++        let reply = self.usage(host);
++        if matches!(
++            self.refresh,
++            Refresh::Pending {
++                superseded: true,
++                ..
++            }
++        ) && !reply.as_ref().is_err_and(|error| error.is::<HttpPending>())
++        {
++            // Neither a sample nor a diagnostic from the replaced read
++            // describes this turn. Also release a previous average waiter.
++            drop(reply);
++            host.invalidate_http_reads();
++            self.refresh = Refresh::Requested;
++            return self.usage(host);
++        }
++        reply
++    }
++
+     fn can_read_average(&self) -> bool {
+-        matches!(self.measurement, Measurement::Loaded(_) | Measurement::Unmeasured(_))
+-            && self.refresh.retries() == 0
++        matches!(
++            self.measurement,
++            Measurement::Loaded(_) | Measurement::Unmeasured(_)
++        ) && matches!(self.refresh, Refresh::Waiting { retries: 0, .. })
+     }
+ 
+     fn read_average(&mut self, host: &Host) {
+diff --git a/packages/tps/tests/process.rs b/packages/tps/tests/process.rs
+index fc0b6f32f29da04b11c3bf20ecb6e39ede7de9ea..ec7f8d50ece7f298402e0e645801e7bd50df1ef9 100644
+--- a/packages/tps/tests/process.rs
++++ b/packages/tps/tests/process.rs
+@@ -371,6 +371,86 @@ fn held_latest_request_does_not_block_settings_or_duplicate_the_read() {
+     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
+ }
+ 
++#[test]
++fn settled_runs_share_one_fresh_latest_read_after_draining_the_old_reply() {
++    let (ready, pending) = mpsc::channel();
++    let api = serve_with_delays(None, Some(ready));
++    let mut process = Process::start(&api.origin);
++    process.render("badge", "badge", Some("/a"));
++    let old = pending.recv_timeout(Duration::from_secs(2)).unwrap();
++    process.read(|m| m["view"] == "badge" && m["face"]["text"] == "— TPS");
++    process.render("sibling", "badge", Some("/a"));
++    process.read(|m| m["view"] == "sibling");
++
++    let settled =
++        json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"});
++    for _ in 0..8 {
++        process.send(settled.clone());
++    }
++    process.render("barrier", "page", Some("/a"));
++    process.read(|m| m["view"] == "barrier");
++    assert!(
++        matches!(
++            pending.recv_timeout(Duration::from_millis(200)),
++            Err(mpsc::RecvTimeoutError::Timeout)
++        ),
++        "settlements enqueued another request while the first was still in flight"
++    );
++    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
++
++    reply_ledger(old, "model", 380);
++    let latest = pending.recv_timeout(Duration::from_secs(2)).unwrap();
++    reply_ledger(latest, "model", 95);
++    let (mut badge, mut sibling) = (false, false);
++    process.read(|m| {
++        assert_ne!(m["face"]["text"], "380 TPS", "published an obsolete sample");
++        if m["face"]["text"] == "95 TPS" {
++            badge |= m["view"] == "badge";
++            sibling |= m["view"] == "sibling";
++        }
++        badge && sibling
++    });
++    assert!(
++        matches!(
++            pending.recv_timeout(Duration::from_millis(200)),
++            Err(mpsc::RecvTimeoutError::Timeout)
++        ),
++        "coalesced run settlements started more than one fresh request"
++    );
++    assert_eq!(api.requests.load(Ordering::SeqCst), 2);
++}
++
++#[test]
++fn rebinding_the_last_latest_reader_does_not_drain_its_retired_request() {
++    let (ready, pending) = mpsc::channel();
++    let api = serve_with_delays(None, Some(ready));
++    let mut process = Process::start(&api.origin);
++    process.render("slot", "badge", Some("/a"));
++    let old = pending.recv_timeout(Duration::from_secs(2)).unwrap();
++    process
++        .send(json!({"type":"event","context":"fixture","event":"run_settled","session_dir":"/a"}));
++    process.render("slot", "page", Some("/a"));
++    process.read(|m| m["view"] == "slot" && m["type"] == "view");
++    assert_eq!(api.requests.load(Ordering::SeqCst), 1);
++
++    process.render("slot", "badge", Some("/a"));
++    let latest = pending.recv_timeout(Duration::from_secs(2)).unwrap();
++    reply_ledger(old, "model", 380);
++    reply_ledger(latest, "model", 95);
++    process.read(|m| {
++        assert_ne!(
++            m["face"]["text"], "380 TPS",
++            "published an unmounted reading"
++        );
++        m["view"] == "slot" && m["face"]["text"] == "95 TPS"
++    });
++    assert!(matches!(
++        pending.recv_timeout(Duration::from_millis(200)),
++        Err(mpsc::RecvTimeoutError::Timeout)
++    ));
++    assert_eq!(api.requests.load(Ordering::SeqCst), 2);
++}
++
+ #[test]
+ fn exact_rate_popup_session_switch_missing_and_automatic_refresh_failure() {
+     let api = serve();
