@@ -1,0 +1,224 @@
+diff --git a/crates/proteus-core/src/app_server/context_map/telemetry.rs b/crates/proteus-core/src/app_server/context_map/telemetry.rs
+index 589b100..7779280 100644
+--- a/crates/proteus-core/src/app_server/context_map/telemetry.rs
++++ b/crates/proteus-core/src/app_server/context_map/telemetry.rs
+@@ -2,12 +2,13 @@ use std::{
+     collections::BTreeSet,
+     fs::File,
+     io::{BufRead, BufReader, Read, Seek, SeekFrom},
++    ops::Range,
+     path::Path,
+     sync::Arc,
+ };
+ 
+ use anyhow::{Context, Result};
+-use serde::Serialize;
++use serde::{Deserialize, Serialize};
+ use serde_json::Value;
+ 
+ use crate::{
+@@ -37,8 +38,8 @@ pub(super) struct Telemetry {
+ 
+ /// The indicator only needs the most recent sample. A chat can append many
+ /// events per second, invalidating the full-report cache on every read. Try
+-/// one bounded tail first and leave older, split or missing samples to the
+-/// normal reader. Never install partial telemetry in the full-report cache.
++/// bounded tails first and leave older or missing samples to the normal
++/// reader. Never install partial telemetry in the full-report cache.
+ pub(super) fn recent_usage(
+     path: &Path,
+     session: SessionId,
+@@ -60,21 +61,77 @@ pub(super) fn recent_usage(
+ }
+ 
+ const USAGE_TAIL_BYTES: u64 = 64 * 1024;
++const USAGE_TOOL_TAIL_BYTES: u64 = 256 * 1024;
++const USAGE_EXTENDED_TAIL_BYTES: u64 = 512 * 1024;
++
++#[derive(Deserialize)]
++struct UsageCandidate {
++    session_id: SessionId,
++    #[serde(rename = "event")]
++    _event: UsageCandidateEvent,
++}
++
++#[derive(Deserialize)]
++enum UsageCandidateEvent {
++    TokenUsageUpdated(serde::de::IgnoredAny),
++}
+ 
+ fn tail_usage(
+     file: &mut (impl Read + Seek),
+     len: u64,
+     session: SessionId,
+ ) -> Result<Option<AppContextUsageSnapshot>> {
+-    let start = len.saturating_sub(USAGE_TAIL_BYTES);
+-    file.seek(SeekFrom::Start(start))?;
+-    let mut bytes = Vec::with_capacity((len - start) as usize);
+-    file.take(len - start).read_to_end(&mut bytes)?;
+-    let mut lines = bytes.split(|b| *b == b'\n');
+-    if start != 0 {
+-        lines.next();
+-    } // Never decode a suffix of a truncated record.
+-    for line in lines.rev() {
++    // Keep the small hint cheap. A tool result can push the sample outside
++    // it; widen only on a miss, without reexamining complete lines. Include
++    // the discarded partial prefix so a record crossing the boundary counts.
++    let mut end = len;
++    for budget in [
++        USAGE_TAIL_BYTES,
++        USAGE_TOOL_TAIL_BYTES,
++        USAGE_EXTENDED_TAIL_BYTES,
++    ] {
++        let start = len.saturating_sub(budget);
++        let (usage, examined_from) =
++            scan_usage_window(file, start..end, session, budget != USAGE_TAIL_BYTES)?;
++        if usage.is_some() || start == 0 {
++            return Ok(usage);
++        }
++        end = examined_from;
++    }
++    Ok(None)
++}
++
++fn scan_usage_window(
++    file: &mut (impl Read + Seek),
++    range: Range<u64>,
++    session: SessionId,
++    skip_unrelated_payloads: bool,
++) -> Result<(Option<AppContextUsageSnapshot>, u64)> {
++    file.seek(SeekFrom::Start(range.start))?;
++    let count = range.end - range.start;
++    let mut bytes = Vec::with_capacity(count as usize);
++    file.take(count).read_to_end(&mut bytes)?;
++    let skip = if range.start == 0 {
++        0
++    } else {
++        bytes
++            .iter()
++            .position(|&byte| byte == b'\n')
++            .map_or(bytes.len(), |end| end + 1)
++    };
++    let examined_from = range.start + skip as u64;
++    for line in bytes[skip..].rsplit(|&byte| byte == b'\n') {
++        // On the wider scan, an unrelated variant need not allocate its
++        // tool result or arguments. A possible match is still validated as
++        // the ordinary EventEnvelope; neither a hint nor a foreign row wins.
++        // Keep the full decoder for accepted sequence-form envelopes.
++        if skip_unrelated_payloads
++            && line.trim_ascii_start().starts_with(b"{")
++            && !serde_json::from_slice::<UsageCandidate>(line)
++                .is_ok_and(|candidate| candidate.session_id == session)
++        {
++            continue;
++        }
+         if let Ok(EventEnvelope {
+             session_id,
+             turn_id,
+@@ -84,17 +141,20 @@ fn tail_usage(
+         }) = serde_json::from_slice(line)
+             && session_id == session
+         {
+-            return Ok(Some(
+-                UsageSample {
+-                    usage,
+-                    turn_id,
+-                    timestamp_ms,
+-                }
+-                .into_snapshot(),
++            return Ok((
++                Some(
++                    UsageSample {
++                        usage,
++                        turn_id,
++                        timestamp_ms,
++                    }
++                    .into_snapshot(),
++                ),
++                examined_from,
+             ));
+         }
+     }
+-    Ok(None)
++    Ok((None, examined_from))
+ }
+ 
+ /// Both the live runtime and stored sessions supply the authoritative UUID.
+@@ -408,7 +468,7 @@ mod tail_tests {
+         assert_eq!(reader.1 as u64, USAGE_TAIL_BYTES);
+         let mut bytes = sample(session, 78);
+         bytes.extend_from_slice(b"\n");
+-        bytes.extend(vec![b'x'; USAGE_TAIL_BYTES as usize]);
++        bytes.extend(vec![b'x'; USAGE_EXTENDED_TAIL_BYTES as usize]);
+         let file = tempfile::NamedTempFile::new().unwrap();
+         std::fs::write(file.path(), bytes).unwrap();
+         assert!(recent_usage(file.path(), session).unwrap().is_none());
+@@ -417,4 +477,68 @@ mod tail_tests {
+             .unwrap();
+         assert_eq!(older.estimated_input_tokens, 78);
+     }
++    #[test]
++    fn extended_tail_recovers_usage_behind_a_large_tool_result() {
++        let session = new_session_id();
++        let thread = new_thread_id();
++        let mut bytes = Vec::new();
++        let usage = |id, n| {
++            EventEnvelope::new(
++                EventContext::new(id, thread, None),
++                n as u64,
++                Event::TokenUsageUpdated {
++                    usage: TokenUsageSnapshot::new(ModelRef::new("fixture", "model"), n, vec![]),
++                },
++            )
++        };
++        for item in [usage(session, 50), usage(session, 78)] {
++            serde_json::to_writer(&mut bytes, &item).unwrap();
++            bytes.push(b'\n');
++        }
++        let as_object = serde_json::to_value(usage(session, 79)).unwrap();
++        let sequence = [
++            "schema_version",
++            "event_id",
++            "session_id",
++            "thread_id",
++            "turn_id",
++            "seq",
++            "timestamp_ms",
++            "event",
++        ]
++        .map(|key| &as_object[key]);
++        serde_json::to_writer(&mut bytes, &sequence).unwrap();
++        bytes.push(b'\n');
++        for item in [
++            EventEnvelope::new(
++                EventContext::new(session, thread, None),
++                80,
++                Event::ToolFinished {
++                    result: crate::domain::ToolResult::ok("tool".into(), "x".repeat(160 * 1024)),
++                },
++            ),
++            usage(new_session_id(), 81),
++        ] {
++            serde_json::to_writer(&mut bytes, &item).unwrap();
++            bytes.push(b'\n');
++        }
++        // This has a plausible usage discriminator and UUID but is not an
++        // EventEnvelope. It must not conceal the older valid sample.
++        bytes.extend_from_slice(
++            format!(r#"{{"session_id":"{session}","event":{{"TokenUsageUpdated":{{}}}}}}"#)
++                .as_bytes(),
++        );
++        let mut reader = Cursor::new(bytes.as_slice());
++        let current = tail_usage(&mut reader, bytes.len() as u64, session)
++            .unwrap()
++            .unwrap();
++        assert_eq!(current.estimated_input_tokens, 79);
++        let exact = parse(std::io::BufReader::new(bytes.as_slice()), session).unwrap();
++        assert_eq!(
++            serde_json::to_value(&current).unwrap(),
++            serde_json::to_value(exact.latest_usage).unwrap(),
++        );
++        assert_eq!(exact.tools.finished, 1);
++        assert_eq!(exact.diagnostics, ["skipped 1 malformed event log lines"]);
++    }
+ }
