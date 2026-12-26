@@ -1,0 +1,213 @@
+diff --git a/gpui-lab/src/remote/watch_state.rs b/gpui-lab/src/remote/watch_state.rs
+index f21f1ac8822a7ac1a7c025b91f2297ca65c086c2..f611ce7d8c0e7dd28fb142d878f50c9c079b860d 100644
+--- a/gpui-lab/src/remote/watch_state.rs
++++ b/gpui-lab/src/remote/watch_state.rs
+@@ -4,7 +4,7 @@
+ //! content tree before decoding State. Watches already expect State or Ping.
+ //! Consume the one envelope field here; let the actual State derive decode
+ //! every value. Unfamiliar envelopes keep using the complete Reply decoder.
+-use crate::wire::State;
++use crate::wire::{Quota, State};
+ use serde::{
+     Deserialize, Deserializer,
+     de::{
+@@ -24,18 +24,29 @@ enum Field {
+     RunId,
+     Context,
+     LiveUsage,
++    Quota,
+     Messages,
+     Requests,
+     Older,
+     Truncated,
+ }
+ 
+-struct Body<M> {
++// Keep the original Serde content checks for provider metadata, including
++// unknown nested values. Buffer only this small subtree, not the transcript.
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum QuotaField {
++    Value(Option<Quota>),
++}
++
++struct Body<'a, M> {
+     map: M,
+     tagged: bool,
++    // Outer None means the field was absent, not explicitly null.
++    quota: &'a mut Option<Option<Quota>>,
+ }
+ 
+-impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<M> {
++impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<'_, M> {
+     type Error = M::Error;
+ 
+     fn next_key_seed<K: DeserializeSeed<'de>>(
+@@ -59,6 +70,14 @@ impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<M> {
+                 Some(Field::RunId) => "run_id",
+                 Some(Field::Context) => "context",
+                 Some(Field::LiveUsage) => "live_usage",
++                Some(Field::Quota) => {
++                    if self.quota.is_some() {
++                        return Err(de::Error::duplicate_field("quota"));
++                    }
++                    let QuotaField::Value(quota) = self.map.next_value()?;
++                    *self.quota = Some(quota);
++                    continue;
++                }
+                 Some(Field::Messages) => "messages",
+                 Some(Field::Requests) => "requests",
+                 Some(Field::Older) => "older",
+@@ -87,8 +106,14 @@ impl<'de> Deserialize<'de> for WatchState {
+                 f.write_str("a watch state object")
+             }
+             fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<WatchState, M::Error> {
+-                State::deserialize(MapAccessDeserializer::new(Body { map, tagged: false }))
+-                    .map(WatchState)
++                let mut quota = None;
++                let mut state = State::deserialize(MapAccessDeserializer::new(Body {
++                    map,
++                    tagged: false,
++                    quota: &mut quota,
++                }))?;
++                state.quota = quota.flatten();
++                Ok(WatchState(state))
+             }
+         }
+         de.deserialize_map(Snapshot)
+@@ -147,6 +172,135 @@ mod tests {
+         direct_and_previous(extension.as_bytes());
+     }
+ 
++    // The phone's bundled preview uses the same quota types as Desktop.
++    // Construct a valid watched tail around that sample rather than send
++    // the preview's local-only example child handle over the wire.
++    fn quota_frame() -> serde_json::Value {
++        let sample: serde_json::Value =
++            serde_json::from_str(include_str!("../preview.json")).unwrap();
++        let mut quota = sample["quota"].clone();
++        quota["buckets"][0]["windows"][0]["amount"] =
++            json!({"used":0.0049,"limit":5.25,"unit":"USD"});
++        quota["buckets"][0]["windows"][0]["used_percent"] = json!(100.025);
++        quota["buckets"][0]["windows"][0]["extra"] = json!({"future":true});
++        quota["buckets"][0]["windows"][1]["resets_at"] = serde_json::Value::Null;
++        let mut info = quota["buckets"][0].clone();
++        info["informational"] = json!(true);
++        info["allowed"] = json!(false);
++        info["limit_reached"] = json!(true);
++        quota["buckets"].as_array_mut().unwrap().push(info);
++        json!({
++            "type":"state","chat":"a","title": sample["title"], "requests":[],
++            "run_id":"root","messages":[{"id":"row","role":"assistant","text":"hello","streaming":true}],
++            "truncated":false,"context":sample["context"],"quota":quota,
++        })
++    }
++
++    #[test]
++    fn current_quota_envelopes_do_not_park_the_fast_watch_decoder() {
++        let mut state = quota_frame();
++        for next in [
++            Some(state["quota"].clone()),
++            Some(serde_json::Value::Null),
++            None,
++        ] {
++            state.as_object_mut().unwrap().remove("quota");
++            if let Some(q) = next {
++                state["quota"] = q;
++            }
++            for early in [true, false] {
++                let mut body = state.clone();
++                body.as_object_mut().unwrap().remove("type");
++                let body = body.to_string();
++                let body = &body[1..body.len() - 1];
++                let input = if early {
++                    format!(r#"{{"type":"state",{body}}}"#)
++                } else {
++                    format!(r#"{{{body},"type":"state"}}"#)
++                };
++                direct_and_previous(input.as_bytes());
++                assert!(serde_json::from_str::<WatchState>(&input).is_ok());
++                let mut frames = Frames::default();
++                let framed = format!("{input}\n");
++                let mut received = 0;
++                for part in framed.as_bytes().chunks(19) {
++                    frames
++                        .feed(part, "a", |decoded| {
++                            if let Some(q) = &decoded.quota {
++                                assert_eq!(
++                                    q.buckets[0].windows[0].amount.as_ref().unwrap().used,
++                                    0.0049
++                                );
++                                assert!(q.buckets[1].informational);
++                            }
++                            received += 1;
++                            Ok(())
++                        })
++                        .unwrap();
++                }
++                assert_eq!(received, 1);
++                assert!(
++                    !frames.legacy_state,
++                    "current schema must not park direct decoding"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn quota_keeps_existing_fallback_and_envelope_validation() {
++        let input = quota_frame().to_string();
++        let mut frames = Frames::default();
++        let late = format!(
++            r#"{{{},"zz_future":[{{"enabled":true}}]}}"#,
++            &input[1..input.len() - 1]
++        );
++        assert!(serde_json::from_str::<WatchState>(&late).is_err());
++        let wire = format!("{late}\n");
++        frames
++            .feed(wire.as_bytes(), "a", |s| {
++                assert!(s.quota.is_some());
++                Ok(())
++            })
++            .unwrap();
++        assert!(
++            frames.legacy_state,
++            "unfamiliar top-level field still falls back"
++        );
++
++        // An ignored field must not make the new path accept a provider
++        // frame that the original buffered quota decoder would reject.
++        for ignored in [r#"{"value":1e309}"#, r#"{"value":["\ud800"]}"#] {
++            let invalid_nested = format!(
++                r#"{{"type":"state","chat":"a","title":"t","truncated":false,"quota":{{"observed_at":123,"buckets":[],"unknown":{ignored}}},"requests":[],"messages":[]}}"#,
++            );
++            assert!(matches!(
++                parse(invalid_nested.as_bytes()),
++                Err(Failure::Protocol)
++            ));
++            assert!(matches!(
++                parse_watch(invalid_nested.as_bytes(), &mut false),
++                Err(Failure::Protocol)
++            ));
++        }
++
++        let duplicate = format!(r#"{{{},"quota":null}}"#, &input[1..input.len() - 1]);
++        let mut invalid = quota_frame();
++        invalid["quota"]["buckets"][0]["windows"][0]["used_percent"] = json!("bad");
++        for bad in [duplicate, invalid.to_string()] {
++            assert!(matches!(parse(bad.as_bytes()), Err(Failure::Protocol)));
++            assert!(matches!(
++                parse_watch(bad.as_bytes(), &mut false),
++                Err(Failure::Protocol)
++            ));
++        }
++        // A quota does not admit a response for another chat.
++        assert!(matches!(
++            Frames::default().feed(format!("{input}\n").as_bytes(), "other", |_| panic!()),
++            Err(Failure::Protocol)
++        ));
++    }
++
+     #[test]
+     fn watch_state_retains_envelope_and_existing_frame_checks() {
+         let fields = r#""chat":"a","title":"Test","requests":[],"messages":[],"truncated":false"#;
