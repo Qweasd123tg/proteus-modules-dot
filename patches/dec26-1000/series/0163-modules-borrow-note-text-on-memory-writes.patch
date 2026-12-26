@@ -1,0 +1,277 @@
+diff --git a/context_provider/memory-adapter/src/lib.rs b/context_provider/memory-adapter/src/lib.rs
+index 6525041..07a2ba3 100644
+--- a/context_provider/memory-adapter/src/lib.rs
++++ b/context_provider/memory-adapter/src/lib.rs
+@@ -2,12 +2,13 @@
+ mod provider;
+ mod tools;
+ 
+-use std::sync::Arc;
++use std::{borrow::Cow, io, sync::Arc};
+ 
+ use proteus_contracts::{
+     domain::{MemoryItem, MemoryQuery},
+     process_module::{ModuleRegistry, ProcessModuleResult},
+ };
++use serde::Serialize;
+ use serde_json::Value;
+ 
+ pub trait MemoryStore: Send + Sync + 'static {
+@@ -70,3 +71,123 @@ pub fn can_skip_metadata_roundtrip(value: &Value, mode: DirectMetadata) -> bool
+         (value, _) => scalar(value),
+     }
+ }
++
++// The stock MemoryItem wire shape, with no need to copy caller-owned text.
++#[derive(Serialize)]
++pub struct RememberItem<'a> {
++    pub kind: &'a str,
++    pub content: &'a str,
++    pub metadata: Cow<'a, Value>,
++}
++
++/// Preserve the legacy row envelope and normalize its metadata only.
++/// An error leaves the backend on its original path, including diagnostics
++/// with columns measured from the full note instead of an empty probe.
++pub fn remember_item_view(item: &MemoryItem, direct: DirectMetadata) -> Option<RememberItem<'_>> {
++    let metadata = Cow::Borrowed(&item.metadata);
++    let metadata = if can_skip_metadata_roundtrip(&metadata, direct) {
++        metadata
++    } else {
++        // Tiny notes can use the old path without building a second
++        // buffer. A probe must stay much smaller than the text it avoids.
++        const MAX_PROBE_BYTES: usize = 4 * 1024;
++        let limit = (item.content.len().saturating_add(item.kind.len()) / 8).min(MAX_PROBE_BYTES);
++        let mut budget = limit;
++        if limit < 128 || !small_remember_metadata(&item.metadata, &mut budget, 16) {
++            return None;
++        }
++        let probe = RememberItem {
++            kind: "",
++            content: "",
++            metadata,
++        };
++        let mut bytes = [0u8; MAX_PROBE_BYTES];
++        let mut wire = io::Cursor::new(&mut bytes[..limit]);
++        serde_json::to_writer(&mut wire, &probe).ok()?;
++        let written = wire.position() as usize;
++        let normalized: MemoryItem = serde_json::from_slice(&bytes[..written]).ok()?;
++        Cow::Owned(normalized.metadata)
++    };
++    Some(RememberItem {
++        kind: &item.kind,
++        content: &item.content,
++        metadata,
++    })
++}
++
++// Serde may scan an entire string for escapes before writing its first
++// bytes. Refuse large strings/collections by size before starting the probe.
++fn small_remember_metadata(value: &Value, left: &mut usize, depth: u8) -> bool {
++    fn charge(left: &mut usize, bytes: usize) -> bool {
++        let Some(remaining) = left.checked_sub(bytes) else {
++            return false;
++        };
++        *left = remaining;
++        true
++    }
++    if depth == 0 {
++        return false;
++    }
++    match value {
++        Value::String(s) => charge(left, s.len().saturating_add(2)),
++        Value::Array(values) => {
++            charge(left, values.len().saturating_add(2))
++                && values
++                    .iter()
++                    .all(|item| small_remember_metadata(item, left, depth - 1))
++        }
++        Value::Object(values) => {
++            charge(left, values.len().saturating_mul(5).saturating_add(2))
++                && values.iter().all(|(key, item)| {
++                    charge(left, key.len()) && small_remember_metadata(item, left, depth - 1)
++                })
++        }
++        Value::Number(_) => charge(left, 1),
++        Value::Bool(_) | Value::Null => charge(left, 4),
++    }
++}
++
++#[test]
++fn remember_normalizes_numeric_metadata_and_borrows_large_note_text() {
++    let item = MemoryItem::new(
++        "préférence\n",
++        "Ж\n\t\"🦀".repeat(65_536),
++        serde_json::json!({
++            "nested": ["line\u{0000}end", 1.2345678901234567, -0.0],
++            "entries": {"$serde_json::private::Number": "7"},
++        }),
++    );
++    let wire = serde_json::to_vec(&item).unwrap();
++    let normalized: MemoryItem = serde_json::from_slice(&wire).unwrap();
++    let target = serde_json::to_vec(&normalized).unwrap();
++    for mode in [DirectMetadata::JsonlFlat, DirectMetadata::SqliteNested(4)] {
++        let view = remember_item_view(&item, mode).unwrap();
++        assert!(matches!(view.metadata, Cow::Owned(_)));
++        assert_eq!(view.content.as_ptr(), item.content.as_ptr());
++        assert_eq!(view.kind.as_ptr(), item.kind.as_ptr());
++        assert_eq!(serde_json::to_vec(&view).unwrap(), target);
++    }
++}
++
++#[test]
++fn remember_only_probes_when_metadata_is_smaller_than_the_note() {
++    let make = |body: &str, metadata| MemoryItem::new("note", body, metadata);
++    let item = make("short note", serde_json::json!({"confidence": 1.5}));
++    assert!(remember_item_view(&item, DirectMetadata::JsonlFlat).is_none());
++    let direct = make("short note", serde_json::json!({"source":"manual"}));
++    assert!(matches!(
++        remember_item_view(&direct, DirectMetadata::JsonlFlat)
++            .unwrap()
++            .metadata,
++        Cow::Borrowed(_)
++    ));
++    let oversized = make(
++        &"long ".repeat(6000),
++        serde_json::json!({"number": 2, "large": "тест".repeat(4096)}),
++    );
++    assert!(!small_remember_metadata(&oversized.metadata, &mut 4096, 16));
++    assert!(remember_item_view(&oversized, DirectMetadata::JsonlFlat).is_none());
++    let deep = (0..140).fold(Value::Null, |value, _| Value::Array(vec![value]));
++    let invalid = make(&"Ж\n".repeat(4096), deep);
++    assert!(remember_item_view(&invalid, DirectMetadata::JsonlFlat).is_none());
++}
+diff --git a/context_provider/memory-pack/src/lib.rs b/context_provider/memory-pack/src/lib.rs
+index 6e9b0ac..8193f2a 100644
+--- a/context_provider/memory-pack/src/lib.rs
++++ b/context_provider/memory-pack/src/lib.rs
+@@ -11,7 +11,7 @@ use std::{
+ };
+ 
+ use anyhow::{Context, Result, anyhow};
+-use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
++use memory_adapter::{DirectMetadata, remember_item_view};
+ use proteus_contracts::{
+     domain::{MemoryItem, MemoryQuery},
+     process_module::{ModuleRegistry, ProcessModuleError, ProcessModuleResult},
+@@ -104,11 +104,11 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
+ }
+ 
+ fn encode_memory_line(item: &MemoryItem) -> Result<Vec<u8>> {
+-    let item_json = serde_json::to_string(item)?;
+-    // Preserve legacy numeric/depth normalization for nontrivial metadata.
+-    let mut line = if can_skip_metadata_roundtrip(&item.metadata, DirectMetadata::JsonlFlat) {
+-        item_json.into_bytes()
++    let mut line = if let Some(view) = remember_item_view(item, DirectMetadata::JsonlFlat) {
++        serde_json::to_vec(&view)?
+     } else {
++        // If probing failed, retain the legacy diagnostic and byte column.
++        let item_json = serde_json::to_string(item)?;
+         let normalized: MemoryItem =
+             serde_json::from_str(&item_json).context("invalid MemoryItem JSON")?;
+         let mut bytes = item_json.into_bytes();
+@@ -438,7 +438,7 @@ mod tests {
+         assert_eq!(fs::read(&path).unwrap(), expected);
+ 
+         let deep = (0..140).fold(Value::Null, |value, _| Value::Array(vec![value]));
+-        let deep = MemoryItem::new("deep", "depth fixture", deep);
++        let deep = MemoryItem::new("deep", "строка\n🦀\"".repeat(32768), deep);
+         let payload = serde_json::to_string(&deep).unwrap();
+         let legacy_error = serde_json::from_str::<MemoryItem>(&payload).unwrap_err();
+         let actual = store.remember(&deep).unwrap_err();
+diff --git a/context_provider/sqlite-memory/src/lib.rs b/context_provider/sqlite-memory/src/lib.rs
+index c66ba38..1dafb17 100644
+--- a/context_provider/sqlite-memory/src/lib.rs
++++ b/context_provider/sqlite-memory/src/lib.rs
+@@ -15,7 +15,7 @@ use std::{
+ };
+ 
+ use anyhow::{Context, Result, anyhow};
+-use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
++use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip, remember_item_view};
+ use proteus_contracts::{
+     domain::{MemoryItem, MemoryQuery},
+     process_module::{ModuleRegistry, ProcessModuleError},
+@@ -93,8 +93,8 @@ const DIRECT_METADATA: DirectMetadata = DirectMetadata::SqliteNested(4);
+ 
+ impl memory_adapter::MemoryStore for SqliteMemoryStore {
+     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
+-        let saved = if can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA) {
+-            remember_item(&self.conn, item)
++        let saved = if let Some(view) = remember_item_view(item, DIRECT_METADATA) {
++            remember_fields(&self.conn, view.kind, view.content, &view.metadata)
+         } else {
+             let payload = serde_json::to_string(item)
+                 .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+@@ -172,7 +172,7 @@ fn normalize_recall(
+ fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
+     let item: MemoryItem =
+         serde_json::from_str(payload).with_context(|| "failed to deserialize MemoryItem JSON")?;
+-    remember_item(conn, &item)
++    remember_fields(conn, &item.kind, &item.content, &item.metadata)
+ }
+ 
+ #[cfg(test)]
+@@ -187,18 +187,23 @@ fn observe_local_preparation(conn: &Mutex<Connection>) {
+     });
+ }
+ 
+-fn remember_item(conn: &Mutex<Connection>, item: &MemoryItem) -> Result<()> {
++fn remember_fields(
++    conn: &Mutex<Connection>,
++    kind: &str,
++    content: &str,
++    metadata: &Value,
++) -> Result<()> {
+     let created_at = chrono::Utc::now().timestamp_millis();
+     // Only SQLite operations need the shared connection. Serialize the
+     // caller-owned note before taking it, even when metadata is large.
+     #[cfg(test)]
+     observe_local_preparation(conn);
+-    let metadata = item.metadata.to_string();
++    let metadata = metadata.to_string();
+     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
+     c.prepare_cached(
+         "INSERT INTO memory_items (kind, content, metadata, created_at) VALUES (?1, ?2, ?3, ?4)",
+     )
+-    .and_then(|mut stmt| stmt.execute(params![item.kind, item.content, metadata, created_at]))
++    .and_then(|mut stmt| stmt.execute(params![kind, content, metadata, created_at]))
+     .with_context(|| "failed to insert memory item")?;
+     Ok(())
+ }
+@@ -627,10 +632,34 @@ mod tests {
+                 )
+             );
+         }
++        let long = MemoryItem::new(
++            "fact",
++            format!("needle match {}", "строка\n🦀\"".repeat(16_384)),
++            json!({"score": -0.0, "details": [{"count": 1, "value": 1.2345678901234567}]}),
++        );
++        store.remember(&long).unwrap();
++        remember_impl(&reference, &serde_json::to_string(&long).unwrap()).unwrap();
++        let text_columns = |conn: &Mutex<Connection>| {
++            conn.lock()
++                .unwrap()
++                .query_row(
++                    "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT 1",
++                    [],
++                    |row| {
++                        Ok((
++                            row.get::<_, String>(0)?,
++                            row.get::<_, String>(1)?,
++                            row.get::<_, String>(2)?,
++                        ))
++                    },
++                )
++                .unwrap()
++        };
++        assert_eq!(text_columns(&store.conn), text_columns(&reference));
+         let last = MemoryItem::new("fact", "lookup fixture phrase", Value::Null);
+         store.remember(&last).unwrap();
+         remember_impl(&reference, &serde_json::to_string(&last).unwrap()).unwrap();
+-        for term in ["", "lookup fixture"] {
++        for term in ["", "lookup fixture", "needle match"] {
+             let q = MemoryQuery::new(term, 20);
+             assert_eq!(
+                 store.recall(&q).unwrap(),
