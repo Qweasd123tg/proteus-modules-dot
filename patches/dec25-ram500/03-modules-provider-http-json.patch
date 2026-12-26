@@ -1,0 +1,186 @@
+--- a/model/model-pack/src/adapters/mod.rs
++++ b/model/model-pack/src/adapters/mod.rs
+@@ -2,6 +2,7 @@
+ pub mod codex_auth;
+ pub mod config_schema;
+ mod context_render;
++mod http_json;
+ mod http_retry;
+ pub mod openai;
+ mod secrets;
+--- a/model/model-pack/src/adapters/anthropic.rs
++++ b/model/model-pack/src/adapters/anthropic.rs
+@@ -246,14 +246,12 @@
+             "ANTHROPIC_API_KEY",
+             "anthropic_api_key",
+         )?;
+-        // The builder owns reusable JSON bytes. Do not keep the rendered Value
+-        // alive while sending or waiting to retry.
+         let builder = self
+             .http
+             .post(url)
+             .header("anthropic-version", &self.api_version)
+-            .header(CONTENT_TYPE, "application/json")
+-            .json(&body);
++            .header(CONTENT_TYPE, "application/json");
++        let builder = super::http_json::attach(builder, body);
+         Ok(match self.auth {
+             AnthropicAuth::XApiKey => builder.header("x-api-key", api_key.as_str()),
+             AnthropicAuth::Bearer => builder.header(AUTHORIZATION, format!("Bearer {api_key}")),
+--- a/model/model-pack/src/adapters/openai/transport.rs
++++ b/model/model-pack/src/adapters/openai/transport.rs
+@@ -295,18 +295,14 @@
+         {
+             return Ok(Transport::Events(socket.start(self, body).await?));
+         }
+-        let mut request = self
+-            .http
+-            .post(url)
+-            .header(CONTENT_TYPE, "application/json")
+-            .json(&body);
+-        if body.get("stream").and_then(Value::as_bool) == Some(true) {
++        let accepts_events = body.get("stream").and_then(Value::as_bool) == Some(true);
++        let request = self.http.post(url).header(CONTENT_TYPE, "application/json");
++        let mut request = crate::adapters::http_json::attach(request, body);
++        if accepts_events {
+             request = request.header(ACCEPT, "text/event-stream");
+         }
+         let request = request.build()?;
+-        // Reuse the encoded bytes across both credential phases, rather than
+-        // keeping the rendered Value alive during network waits and backoff.
+-        drop(body);
++        // Reuse the encoded bytes across both credential phases.
+         let send = |headers: HeaderMap| {
+             let request = &request;
+             self.request_retry.send(move || {
+--- /dev/null
++++ b/model/model-pack/src/adapters/http_json.rs
+@@ -0,0 +1,128 @@
++//! Serialize an owned provider request through reqwest's ordinary JSON builder.
++use std::cell::RefCell;
++
++use reqwest::RequestBuilder;
++use serde::{
++    Serialize, Serializer,
++    ser::{Error as _, SerializeMap, SerializeSeq},
++};
++use serde_json::Value;
++
++/// The synchronous builder calls the serializer at most once and keeps only
++/// reusable bytes. Free the old history as it is written instead of holding all
++/// image strings and long tool results next to their complete encoded copy.
++pub(super) fn attach(request: RequestBuilder, body: Value) -> RequestBuilder {
++    request.json(&Owned::new(body, Level::Request))
++}
++
++#[derive(Clone, Copy)]
++enum Level {
++    Request,
++    Messages,
++    Message,
++    Content,
++}
++
++struct Owned {
++    value: RefCell<Option<Value>>,
++    level: Level,
++}
++
++impl Owned {
++    fn new(value: Value, level: Level) -> Self {
++        Self {
++            value: RefCell::new(Some(value)),
++            level,
++        }
++    }
++}
++
++impl Serialize for Owned {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let value = self
++            .value
++            .borrow_mut()
++            .take()
++            .ok_or_else(|| S::Error::custom("provider JSON body was already serialized"))?;
++        match (self.level, value) {
++            (Level::Request | Level::Message, Value::Object(fields)) => {
++                let mut map = serializer.serialize_map(Some(fields.len()))?;
++                for (key, value) in fields {
++                    let child = match (self.level, key.as_str()) {
++                        (Level::Request, "input" | "messages") => Some(Level::Messages),
++                        (Level::Message, "content") => Some(Level::Content),
++                        _ => None,
++                    };
++                    if let Some(child) = child {
++                        map.serialize_entry(&key, &Self::new(value, child))?;
++                    } else {
++                        map.serialize_entry(&key, &value)?;
++                    }
++                }
++                map.end()
++            }
++            (Level::Messages, Value::Array(rows)) => {
++                let mut seq = serializer.serialize_seq(Some(rows.len()))?;
++                for row in rows {
++                    seq.serialize_element(&Self::new(row, Level::Message))?;
++                }
++                seq.end()
++            }
++            (Level::Content, Value::Array(parts)) => {
++                let mut seq = serializer.serialize_seq(Some(parts.len()))?;
++                for part in parts {
++                    seq.serialize_element(&part)?;
++                }
++                seq.end()
++            }
++            (_, other) => other.serialize(serializer),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use reqwest::header::{ACCEPT, CONTENT_TYPE};
++    use serde_json::json;
++
++    #[test]
++    fn request_body_preserves_bytes_and_retry_clone() {
++        let blob = "a".repeat(128 * 1024);
++        for body in [
++            json!({"model":"fixture","stream":true,"input":[
++                {"type":"message","role":"user","content":[
++                    {"type":"input_text","text":"before π\n\""},
++                    {"type":"input_image","image_url":format!("data:image/png;base64,{blob}")},
++                    {"type":"input_text","text":"after"}]},
++                {"type":"function_call_output","call_id":"c","output":"value"}
++            ],"tools":[{"name":"tool","parameters":{"number":-0.0,"key":null}}]}),
++            json!({"model":"fixture","max_tokens":7,"messages":[
++                {"role":"user","content":[
++                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":blob}},
++                    {"type":"text","text":"following field"}]},
++                {"role":"assistant","content":[{"type":"text","text":"answer"}]}
++            ],"metadata":{}}),
++            json!({"input":null,"messages":[{"content":"a legacy string"},null],"n":18446744073709551615u64}),
++        ] {
++            let expected = serde_json::to_vec(&body).unwrap();
++            let request = reqwest::Client::new()
++                .post("http://127.0.0.1/fixture")
++                .header(CONTENT_TYPE, "application/json")
++                .header(ACCEPT, "text/event-stream");
++            let request = attach(request, body).build().unwrap();
++            for request in [&request, &request.try_clone().expect("buffered reusable body")] {
++                assert_eq!(request.body().and_then(reqwest::Body::as_bytes), Some(expected.as_slice()));
++                assert_eq!(request.headers()[CONTENT_TYPE], "application/json");
++                assert_eq!(request.headers()[ACCEPT], "text/event-stream");
++            }
++        }
++    }
++
++    #[test]
++    fn a_consumed_owner_cannot_silently_send_another_body() {
++        let payload = Owned::new(json!({"input":[]}), Level::Request);
++        assert_eq!(serde_json::to_string(&payload).unwrap(), r#"{"input":[]}"#);
++        assert!(serde_json::to_string(&payload).is_err());
++    }
++}
