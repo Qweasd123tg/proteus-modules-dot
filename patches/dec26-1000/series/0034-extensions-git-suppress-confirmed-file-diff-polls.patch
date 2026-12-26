@@ -1,0 +1,303 @@
+diff --git a/packages/git/src/document.rs b/packages/git/src/document.rs
+index 06931265bb12c2dc9783da142d2cc49c7f369224..bef35a34abb58aaf6064d04a56c674c6d75fbad9 100644
+--- a/packages/git/src/document.rs
++++ b/packages/git/src/document.rs
+@@ -1,12 +1,14 @@
+ //! Document tabs: a working tree diff, all changes, a commit and the commit graph.
+ 
++use std::rc::{Rc, Weak};
++
+ use proteus_extension::ui::{
+     Node, button, confirm, diff, diff_owned, fill, muted, note, row, spacer, stack, text,
+ };
+ use proteus_extension::{Host, Value, ValueExt, json};
+ 
+-use crate::cache::HistorySnapshot;
+-use crate::model::{self, Document};
++use crate::cache::{HistorySnapshot, WorkingDiff};
++use crate::model::{self, Document, Staging};
+ use crate::widgets::{danger, diff_info, file_header, icon_button, stage_action};
+ use crate::{Git, history_data};
+ 
+@@ -14,6 +16,15 @@ fn patch_file(data: &Value, entry: Option<&Value>) -> Value {
+     Value::Array(vec![diff_info(data, entry).into()])
+ }
+ 
++/// A mounted document remembers only confirmed presentation inputs. The
++/// bounded worktree cache, not this receipt, owns the potentially large patch.
++pub(super) struct DiffPublication {
++    patch: Weak<WorkingDiff>,
++    status: Box<str>,
++    stage: Staging,
++    untracked: bool,
++}
++
+ impl Git {
+     pub fn document(
+         &mut self,
+@@ -23,7 +34,7 @@ impl Git {
+     ) -> proteus_extension::Result<Value> {
+         let notice = self.error.as_ref().map(danger);
+         let body = match document {
+-            Document::Diff(path) => self.diff_document(host, path),
++            Document::Diff(path) => self.diff_document(host, view, path),
+             Document::Changes => self.changes_document(host, view),
+             Document::Commit(hash) => self.commit_document(host, hash),
+             Document::Graph => self.graph_document(host),
+@@ -39,30 +50,79 @@ impl Git {
+         Ok(fill(children))
+     }
+ 
+-    fn diff_document(&mut self, host: &Host, path: &str) -> proteus_extension::Result<Vec<Value>> {
++    fn diff_document(
++        &mut self,
++        host: &Host,
++        view: &str,
++        path: &str,
++    ) -> proteus_extension::Result<Vec<Value>> {
+         let entry = self
+             .changes
+             .list("entries")
+             .iter()
+             .find(|entry| entry.str("path") == path);
+         let expected = entry.and_then(|entry| entry.opt_str("revision"));
+-        let working_diff = self.diffs.read_patch(host, path, expected)?;
++        let working_diff = match self.diffs.read_patch(host, path, expected) {
++            Ok(diff) => diff,
++            Err(error) => {
++                if !host.is_background_render() || !error.is::<proteus_extension::HttpPending>() {
++                    self.shown_diffs.remove(view);
++                }
++                return Err(error);
++            }
++        };
+         let data = working_diff.data();
+         // A diff can be newer than the status that selected it. Show the
+         // patch but not controls or status from a known different version.
+         // Older replies without revisions keep their existing behavior.
+-        let diverged = expected
+-            .zip(data.opt_str("revision"))
+-            .is_some_and(|(status, patch)| status != patch);
++        let revisions = expected.zip(data.opt_str("revision"));
++        let diverged = revisions.is_some_and(|(status, patch)| status != patch);
+         let entry = entry.filter(|_| !diverged);
++        let controls = entry.map(|entry| (model::staging(entry), model::untracked(entry)));
++        if self.error.is_none()
++            && revisions.is_some_and(|(status, patch)| !status.is_empty() && status == patch)
++            && data.str("kind") == "text"
++            && Rc::strong_count(&working_diff) > 1
++            && let Some(entry) = entry
++            && let Some((stage, untracked)) = controls
++            && let status = entry.str("status")
++            && status.len() <= 128
++        {
++            let same = self.shown_diffs.get(view).is_some_and(|shown| {
++                shown.patch.as_ptr() == Rc::as_ptr(&working_diff)
++                    && shown.status.as_ref() == status
++                    && shown.stage == stage
++                    && shown.untracked == untracked
++            });
++            if same && host.is_background_render() && host.is_shown(view) {
++                // As with the aggregate changes page, keep polling without
++                // publishing the same document through the SDK.
++                return Err(proteus_extension::HttpPending.into());
++            }
++            if !same {
++                let receipt = DiffPublication {
++                    patch: Rc::downgrade(&working_diff),
++                    status: status.into(),
++                    stage,
++                    untracked,
++                };
++                if let Some(shown) = self.shown_diffs.get_mut(view) {
++                    *shown = receipt;
++                } else {
++                    self.shown_diffs.insert(view.to_owned(), receipt);
++                }
++            }
++        } else {
++            self.shown_diffs.remove(view);
++        }
+         let mut header = Vec::with_capacity(4);
+         if diverged {
+             header.push(note("Состояние файла изменилось. Ожидаем обновления…"));
+         }
+         header.push(spacer());
+-        if let Some(entry) = entry {
+-            header.push(stage_action(button, path, model::staging(entry)));
+-            let (label, action, title) = if model::untracked(entry) {
++        if let Some((stage, untracked)) = controls {
++            header.push(stage_action(button, path, stage));
++            let (label, action, title) = if untracked {
+                 ("Удалить", "trash", "Удалить")
+             } else {
+                 ("Отменить", "discard", "Отменить изменения в")
+diff --git a/packages/git/src/main.rs b/packages/git/src/main.rs
+index 16ebeb7d48af1f30c12d391badb3a9d9312a77b2..8eeb36b3819e274e0fade415f9ffef1d16da7e55 100644
+--- a/packages/git/src/main.rs
++++ b/packages/git/src/main.rs
+@@ -82,6 +82,7 @@ pub struct Git {
+     mutation: Option<(PendingHttp, Mutation)>,
+     /// Revision-invalidated working diffs with a separate 16-entry/8 MiB LRU.
+     diffs: cache::WorkingCache,
++    shown_diffs: HashMap<String, document::DiffPublication>,
+     change_pages: HashMap<String, changes::Page>,
+     /// Immutable commits and file patches share an entry/byte-bounded LRU.
+     history_cache: cache::HistoryCache,
+@@ -246,6 +247,7 @@ impl Extension for Git {
+         self.panels.remove(view);
+         self.release_branch_reader(view);
+         self.release_status_reader(view);
++        self.shown_diffs.remove(view);
+         self.change_pages.remove(view);
+         self.diffs.release_reader(view);
+         self.release_graph(view);
+@@ -289,6 +291,9 @@ impl Extension for Git {
+         if document != Some(Document::Changes) {
+             self.change_pages.remove(view);
+         }
++        if !has_session || !matches!(document, Some(Document::Diff(_))) {
++            self.shown_diffs.remove(view);
++        }
+         if document.is_none() {
+             self.diffs.release_reader(view);
+         }
+@@ -357,7 +362,14 @@ impl Extension for Git {
+         };
+         if document.reads_worktree() {
+             self.diffs.read_from(host, view);
+-            self.refresh(host)?;
++            if let Err(error) = self.refresh(host) {
++                // A visible failure or an explicit request awaiting status
++                // must be followed by a publication, even for the same diff.
++                if !host.is_background_render() || !error.is::<proteus_extension::HttpPending>() {
++                    self.shown_diffs.remove(view);
++                }
++                return Err(error);
++            }
+         } else {
+             self.diffs.release_reader(view);
+             if document == Document::Graph {
+@@ -376,13 +388,13 @@ impl Extension for Git {
+                 }
+             }
+         }
++        let root = self.document(host, view, &document)?;
+         let title = match &document {
+             Document::Commit(hash) => format!("Commit {hash}"),
+             Document::Graph => "Commit Graph".into(),
+             Document::Changes => "Working Tree".into(),
+             Document::Diff(path) => format!("{} · Diff", model::name(path)),
+         };
+-        let root = self.document(host, view, &document)?;
+         if document == Document::Graph {
+             if let Some(stamp) = self.clean_graph_stamp() {
+                 match self.shown_graph_pages.get_mut(view) {
+diff --git a/packages/git/tests/diff_revision_controls.rs b/packages/git/tests/diff_revision_controls.rs
+index 9181e288d3d15053cbc1b65e8d928489fc0df214..dce955c0520121386093e572b6d0c54d6db7a3a6 100644
+--- a/packages/git/tests/diff_revision_controls.rs
++++ b/packages/git/tests/diff_revision_controls.rs
+@@ -53,3 +53,103 @@ fn different_status_revision_never_labels_a_new_diff_with_old_file_controls() {
+         );
+     }
+ }
++
++#[test]
++fn ready_single_file_ignores_unrelated_polls_but_publishes_controls_and_recovers() {
++    use std::time::Duration;
++
++    const STATUS: &str = "/workspace/changes?session_dir=%2Fa";
++    const DIFF: &str = "/workspace/diff?path=a.txt&session_dir=%2Fa";
++    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_git"));
++    let render = |ext: &mut Fixture| {
++        ext.send(json!({"type":"render","context":"window","view":"patch",
++            "surface":"document","argument":"a.txt","session_dir":"/a"}));
++    };
++    let status = |ahead, staged, revision| {
++        json!({"repository":true,"branch":"main","ahead":ahead,"entries":[{
++            "path":"a.txt","status":"modified","staged":staged,"revision":revision
++        }]})
++        .to_string()
++    };
++    let patch = format!("+BEGIN\n{}", "+ordinary source data 🦀\n".repeat(16000));
++    render(&mut ext);
++    reply(ext.request(STATUS), "200 OK", &status(1, false, "one"));
++    reply(
++        ext.request(DIFF),
++        "200 OK",
++        &json!({"path":"a.txt","kind":"text","revision":"one","patch":patch}).to_string(),
++    );
++    let working = |f: &Value| f["view"] == "patch" && f["title"] == "a.txt · Diff";
++    let initial = ext.read(working);
++    assert!(initial["root"]["children"][0]["children"][1]["action"] == "stage");
++    let poll = |ext: &Fixture| {
++        let (path, request) = ext.requests.recv_timeout(Duration::from_secs(8)).unwrap();
++        assert_eq!(path, STATUS);
++        request
++    };
++
++    reply(poll(&ext), "200 OK", &status(2, false, "one"));
++    if let Ok(frame) = ext.frames.recv_timeout(Duration::from_millis(500)) {
++        panic!(
++            "unrelated status republished {} bytes",
++            frame.to_string().len()
++        );
++    }
++    ext.no_request(Duration::from_millis(100));
++
++    render(&mut ext);
++    assert_eq!(
++        initial,
++        ext.read(working),
++        "explicit refresh still gets the same view"
++    );
++    ext.send(json!({"type":"action","view":"patch","action":"fixture_noop","sequence":17}));
++    let acknowledged = ext.read(working);
++    assert_eq!(acknowledged["sequence"], 17);
++    assert_eq!(acknowledged["root"], initial["root"]);
++
++    let pending = poll(&ext);
++    render(&mut ext);
++    // Observe an input-order barrier without unblocking the status read or
++    // acting on the document. An explicit render is now waiting for status.
++    ext.render("barrier", "preview", "/a");
++    ext.read(|f| f["view"] == "barrier");
++    ext.send(json!({"type":"close","view":"barrier"}));
++    reply(pending, "200 OK", &status(3, false, "one"));
++    assert_eq!(
++        acknowledged,
++        ext.read(working),
++        "deferred explicit render must publish"
++    );
++
++    reply(poll(&ext), "200 OK", &status(2, true, "one"));
++    let staged = ext.read(working);
++    assert_eq!(
++        staged["root"]["children"][0]["children"][1]["action"],
++        "unstage"
++    );
++    assert_eq!(staged["root"]["children"][1]["patch"], patch);
++    ext.no_request(Duration::from_millis(100));
++
++    reply(
++        poll(&ext),
++        "503 Unavailable",
++        r#"{"error":"pending workspace"}"#,
++    );
++    ext.read(|f| f["view"] == "patch" && f.to_string().contains("pending workspace"));
++    reply(poll(&ext), "200 OK", &status(2, true, "one"));
++    assert_eq!(
++        staged,
++        ext.read(working),
++        "success clears the temporary overlay"
++    );
++
++    reply(poll(&ext), "200 OK", &status(2, true, "two"));
++    reply(
++        ext.request(DIFF),
++        "200 OK",
++        &json!({"path":"a.txt","kind":"text","revision":"two","patch":"+changed\n"}).to_string(),
++    );
++    let changed = ext.read(working);
++    assert_eq!(changed["root"]["children"][1]["patch"], "+changed\n");
++}
