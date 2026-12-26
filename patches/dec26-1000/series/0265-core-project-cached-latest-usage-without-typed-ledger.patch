@@ -1,0 +1,211 @@
+diff --git a/crates/proteus-core/src/app_server/http/sessions.rs b/crates/proteus-core/src/app_server/http/sessions.rs
+index 6cf0929..b1c11e5 100644
+--- a/crates/proteus-core/src/app_server/http/sessions.rs
++++ b/crates/proteus-core/src/app_server/http/sessions.rs
+@@ -410,13 +410,21 @@ pub(super) async fn usage_response(
+ ) -> Result<HttpResponse> {
+     let [source] = query_params(query, ["source"])?;
+-    project_usage_json(
+-        state,
+-        query,
+-        usage_cache_only(source.as_deref())?,
+-        |usage| json_response(StatusCode::OK, &usage.as_deref()),
+-    )
++    let projection = if usage_cache_only(source.as_deref())? {
++        UsageRead::Published
++    } else {
++        UsageRead::Current
++    };
++    project_usage_json(state, query, projection, |usage| {
++        json_response(StatusCode::OK, &usage.as_deref())
++    })
+     .await
+ }
+ 
++enum UsageRead {
++    Current,
++    Published,
++    PublishedLatest(Option<(String, String)>),
++}
++
+ fn usage_cache_only(source: Option<&str>) -> Result<bool> {
+     match source {
+@@ -430,15 +438,23 @@ async fn project_usage_json<T: Send + 'static>(
+     state: &HttpAppState,
+     query: Option<&str>,
+-    cache_only: bool,
++    projection: UsageRead,
+     project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
+ ) -> Result<T> {
+-    let (store, live, resolved) = usage_store(state, query, cache_only).await?;
+-    match store {
+-        Some(store) if cache_only => store.project_cached_usage(live, project).await,
+-        Some(store) => {
++    let (store, live, resolved) =
++        usage_store(state, query, !matches!(projection, UsageRead::Current)).await?;
++    let Some(store) = store else {
++        return Ok(project(None));
++    };
++    match projection {
++        UsageRead::Published => store.project_cached_usage(live, project).await,
++        UsageRead::PublishedLatest(model) => {
++            store
++                .project_cached_latest_usage(live, model, project)
++                .await
++        }
++        UsageRead::Current => {
+             let result = store.project_usage(move |usage| project(Some(usage))).await;
+             checked_projection(state, resolved, result).await
+         }
+-        None => Ok(project(None)),
+     }
+ }
+@@ -514,16 +530,16 @@ pub(super) async fn latest_usage_response(
+         "provider and model must be supplied together"
+     );
+-    project_usage_json(
+-        state,
+-        query,
+-        usage_cache_only(source.as_deref())?,
+-        move |usage| {
+-            let model = provider.as_deref().zip(model.as_deref());
+-            let latest = usage
+-                .as_deref()
+-                .map(|usage| latest_usage(&usage.requests, model));
+-            json_response(StatusCode::OK, &latest)
+-        },
+-    )
++    let projection = if usage_cache_only(source.as_deref())? {
++        UsageRead::PublishedLatest(provider.clone().zip(model.clone()))
++    } else {
++        UsageRead::Current
++    };
++    project_usage_json(state, query, projection, move |usage| {
++        let model = provider.as_deref().zip(model.as_deref());
++        let latest = usage
++            .as_deref()
++            .map(|usage| latest_usage(&usage.requests, model));
++        json_response(StatusCode::OK, &latest)
++    })
+     .await
+ }
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index 4f271da..2422e02 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -574,12 +574,50 @@ impl RemoteSessionStore {
+     }
+ 
++    pub(crate) async fn project_cached_latest_usage<T: Send + 'static>(
++        self,
++        last_published: bool,
++        model: Option<(String, String)>,
++        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
++    ) -> Result<T> {
++        Ok(tokio::task::spawn_blocking(move || {
++            self.with_cached_usage_header(
++                last_published,
++                |store, published| {
++                    let model = model.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
++                    cache::latest_usage_header(store, published, model)
++                },
++                |usage, _| project(usage),
++            )
++        })
++        .await?)
++    }
++
+     fn with_cached_usage<T>(
+         &self,
+         last_published: bool,
+         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>, Option<String>) -> T,
++    ) -> T {
++        self.with_cached_usage_header(
++            last_published,
++            |store, published| {
++                if published {
++                    cache::header(store)
++                } else {
++                    cache::fresh_header(store)
++                }
++            },
++            project,
++        )
++    }
++
++    fn with_cached_usage_header<T>(
++        &self,
++        last_published: bool,
++        read_header: impl FnOnce(&Self, bool) -> Option<cache::Header>,
++        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>, Option<String>) -> T,
+     ) -> T {
+         // Do not retain display rows or a publication permit through projection.
+         if last_published {
+-            let saved = cache::header(self).map(|h| h.usage);
++            let saved = read_header(self, true).map(|h| h.usage);
+             if let Some(usage) = saved {
+                 return project(Some(Cow::Owned(usage)), None);
+@@ -593,5 +631,5 @@ impl RemoteSessionStore {
+             return project(Some(Cow::Borrowed(&usage)), Some(revision));
+         }
+-        match cache::fresh_header(self) {
++        match read_header(self, false) {
+             Some(header) => project(Some(Cow::Owned(header.usage)), header.source.revision()),
+             None => project(None, None),
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index def2214..9feebaf 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -370,4 +370,52 @@ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
+ }
+ 
++pub(super) fn latest_usage_header(
++    store: &RemoteSessionStore,
++    last_published: bool,
++    model: Option<(&str, &str)>,
++) -> Option<Header> {
++    let header = decode_latest_usage_header(read_value(store, HEAD)?, model).ok()?;
++    (matches(store, &header) && (last_published || header.source.display_is_current(store)))
++        .then_some(header)
++}
++
++fn decode_latest_usage_header(
++    mut value: Value,
++    model: Option<(&str, &str)>,
++) -> serde_json::Result<Header> {
++    use proteus_contracts::{contracts::ModelCallOrigin, domain::ModelUsageStatus};
++
++    let mut latest = None;
++    if let Some(Value::Array(rows)) = value
++        .get_mut("usage")
++        .and_then(|usage| usage.get_mut("requests"))
++    {
++        // Validate every row, even after finding a winner. The surrounding
++        // header still uses its ordinary decoder and all source/shape checks.
++        // Keep the last row on equal finish timestamps.
++        let mut latest_finish = None;
++        for raw in std::mem::take(rows) {
++            let row: ModelRequestUsage = serde_json::from_value(raw)?;
++            if row.origin == ModelCallOrigin::Direct
++                && row.status == ModelUsageStatus::Completed
++                && let Some(finish) = row.finished_at_ms
++                && latest_finish.is_none_or(|previous| finish >= previous)
++                && model.is_none_or(|(provider, model)| {
++                    row.model.provider == provider && row.model.model == model
++                })
++            {
++                latest_finish = Some(finish);
++                latest = Some(row);
++            }
++        }
++    }
++    // Other encodings retain the old decoder and projection path.
++    let mut header: Header = serde_json::from_value(value)?;
++    if let Some(row) = latest {
++        header.usage.requests.push(row);
++    }
++    Ok(header)
++}
++
+ /// Append writers replace usage; display readers only need its validated identity.
+ fn checked_header_without_ledger(
