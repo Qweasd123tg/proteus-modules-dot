@@ -1,0 +1,242 @@
+diff --git a/packages/cli-rs/crates/store/src/messages.rs b/packages/cli-rs/crates/store/src/messages.rs
+index e70ff20..acc89b4 100644
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -34,6 +34,39 @@ pub(crate) struct HeadPages {
+     pub(crate) refreshed: HashMap<String, SessionMessageInfo>,
+ }
+ 
++/// A row in a head plan. Resident rows keep their source position until the plan is published.
++#[derive(Clone, Copy)]
++enum HeadRow {
++    Fetched(usize),
++    Resident(usize),
++}
++
++impl HeadRow {
++    fn fetched(rows: &mut Vec<SessionMessageInfo>, item: SessionMessageInfo) -> Self {
++        let at = rows.len();
++        rows.push(item);
++        Self::Fetched(at)
++    }
++
++    fn id<'a>(self, fetched: &'a [SessionMessageInfo], resident: &'a [SessionMessageInfo]) -> &'a str {
++        match self {
++            Self::Fetched(at) => fetched[at].id(),
++            Self::Resident(at) => resident[at].id(),
++        }
++    }
++
++    fn take(self, fetched: &mut [SessionMessageInfo], resident: &mut [SessionMessageInfo]) -> SessionMessageInfo {
++        match self {
++            Self::Fetched(at) => take_head_row(fetched, at),
++            Self::Resident(at) => take_head_row(resident, at),
++        }
++    }
++}
++
++fn take_head_row(rows: &mut [SessionMessageInfo], at: usize) -> SessionMessageInfo {
++    std::mem::replace(&mut rows[at], SessionMessageInfo::Unknown(Value::Null))
++}
++
+ /// An anchored view of the history while a head read reconciles its pages.
+ struct HeadHistory<'a> {
+     items: &'a [SessionMessageInfo],
+@@ -722,18 +755,29 @@ impl State {
+         let cuts = page_cuts(&pages.data, pages.next.clone(), pages.previous.clone(), false);
+         let created = read.created_sequences();
+         let seq = |id: &str| created.get(id).copied();
++        let transcript = self.transcript(session);
++        let resident = transcript.map(Transcript::items).unwrap_or_default();
++        let position = |id: &str| transcript.and_then(|transcript| transcript.id_position(id));
++        let mut incoming = Vec::new();
+         // The stream saw the whole life of a row it created during the read, deltas included.
+         let mut ids = HashSet::with_capacity(pages.data.len());
+         let mut fetched: Vec<_> = pages
+             .data
+             .into_iter()
+             .filter(|item| ids.insert(item.id().to_owned()))
+-            .map(|item| match seq(item.id()).and_then(|_| self.message(session, item.id())) {
+-                Some(local) => local.clone(),
+-                None => self.stored(item),
++            .map(|item| match seq(item.id()).and_then(|_| position(item.id())) {
++                Some(at) => HeadRow::Resident(at),
++                None => HeadRow::fetched(&mut incoming, self.stored(item)),
+             })
+             .collect();
+         fetched.reverse();
++        // Keep the incoming arena in transcript order, including when nothing comes from the old window.
++        incoming.reverse();
++        for row in &mut fetched {
++            if let HeadRow::Fetched(at) = row {
++                *at = incoming.len() - 1 - *at;
++            }
++        }
+         let mut refreshed = pages.refreshed;
+         for item in refreshed.values_mut() {
+             prepare_stored(item, self.omit_file_data);
+@@ -743,7 +787,7 @@ impl State {
+         // positions in the transcript, ascending.
+         let prefix: Option<Vec<usize>> = fetched.first().and_then(|first| {
+             let history = self.history_for_head(session, &read, Some(&created))?;
+-            let at = history.position(first.id())?;
++            let at = history.position(first.id(&incoming, resident))?;
+             let mut kept = Vec::new();
+             for (position, item) in history.items[..at].iter().enumerate() {
+                 let id = item.id();
+@@ -768,11 +812,7 @@ impl State {
+             false => pages.next,
+         };
+         let prefix = prefix.unwrap_or_default();
+-        let transcript = self.transcript(session);
+-        let in_prefix = |id: &str| {
+-            let position = transcript.and_then(|transcript| transcript.id_position(id));
+-            position.is_some_and(|position| prefix.binary_search(&position).is_ok())
+-        };
++        let in_prefix = |id: &str| position(id).is_some_and(|at| prefix.binary_search(&at).is_ok());
+         // A read racing an admission must not wipe its local transcript row.
+         let admitted: HashSet<&str> = self
+             .pending(session)
+@@ -785,7 +825,7 @@ impl State {
+         let delivered: Vec<String> =
+             admitted.iter().filter(|id| ids.contains(**id)).map(|id| (*id).to_owned()).collect();
+         let mut kept = ids;
+-        let anchor = fetched.iter().filter_map(|item| seq(item.id())).min();
++        let anchor = fetched.iter().filter_map(|item| seq(item.id(&incoming, resident))).min();
+         let mut streamed: Vec<&(String, i64)> =
+             read.created.iter().filter(|(id, _)| !kept.contains(id) && !in_prefix(id)).collect();
+         let unknown = read.overflowed || (next.is_some() && anchor.is_none() && !streamed.is_empty());
+@@ -795,25 +835,24 @@ impl State {
+             .filter(|(id, seq)| {
+                 !unknown && (next.is_none() || Some(*seq) > anchor) && !in_prefix(id) && kept.insert(id.clone())
+             })
+-            .filter_map(|(id, _)| self.message(session, id).cloned())
++            .filter_map(|(id, _)| position(id).map(HeadRow::Resident))
+             .collect();
+-        let mut local: Vec<_> = self
+-            .messages(session)
++        let local = resident
+             .iter()
+-            .filter(|item| {
++            .enumerate()
++            .filter(|(_, item)| {
+                 (self.outbox.contains(item.id()) || admitted.contains(item.id()))
+                     && !in_prefix(item.id())
+                     && kept.insert(item.id().to_owned())
+             })
+-            .cloned()
+-            .collect();
+-        // A window short of the tail dropped the rows of the inbox: they show again with the tail.
+-        let unshown =
+-            self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
+-        local.extend(unshown.filter_map(crate::inbox::row));
++            .map(|(at, _)| HeadRow::Resident(at));
+         let mut rest = fetched;
+         rest.extend(streamed);
+         rest.extend(local);
++        // A window short of the tail dropped the rows of the inbox: they show again with the tail.
++        let unshown =
++            self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
++        rest.extend(unshown.filter_map(crate::inbox::row).map(|item| HeadRow::fetched(&mut incoming, item)));
+         for id in &delivered {
+             self.outbox.remove(id);
+             self.remove_pending(session, id);
+@@ -833,8 +872,17 @@ impl State {
+             && transcript.items[prefix.len()..]
+                 .iter()
+                 .map(SessionMessageInfo::id)
+-                .eq(rest.iter().map(SessionMessageInfo::id));
++                .eq(rest.iter().map(|row| row.id(&incoming, &transcript.items)));
+         if same {
++            // Usually every resident row already sits at its destination. If duplicate IDs refer to a different
++            // occurrence, snapshot only that occurrence before any earlier replacement changes it.
++            for (offset, row) in rest.iter_mut().enumerate() {
++                if let HeadRow::Resident(at) = *row
++                    && at != prefix.len() + offset
++                {
++                    *row = HeadRow::fetched(&mut incoming, transcript.items[at].clone());
++                }
++            }
+             let mut changed = false;
+             let keys = &transcript.keys;
+             let mut replace = |items: &mut [SessionMessageInfo], position: usize, message| {
+@@ -849,21 +897,28 @@ impl State {
+                     replace(&mut transcript.items, position, message);
+                 }
+             }
+-            for (offset, message) in rest.into_iter().enumerate() {
+-                replace(&mut transcript.items, prefix.len() + offset, message);
++            for (offset, row) in rest.into_iter().enumerate() {
++                if let HeadRow::Fetched(at) = row {
++                    replace(&mut transcript.items, prefix.len() + offset, take_head_row(&mut incoming, at));
++                }
+             }
+             if changed {
+                 self.touch_key(key, Touched::CONTENT);
+             }
++        } else if prefix.is_empty() && incoming.len() == rest.len() {
++            // An all-server window can take the incoming buffer directly, as on the first read of a chat.
++            transcript.replace(incoming);
++            self.touch_key(key, Touched::SHAPE);
+         } else {
+-            let mut wanted = prefix.iter().copied().peekable();
+-            let mut messages: Vec<_> = std::mem::take(&mut transcript.items)
+-                .into_iter()
+-                .enumerate()
+-                .filter(|(position, _)| wanted.next_if_eq(position).is_some())
+-                .map(|(_, item)| refreshed.remove(item.id()).unwrap_or(item))
+-                .collect();
+-            messages.extend(rest);
++            // The kept IDs make resident slots in the plan disjoint from each other and from the prefix.
++            let mut previous = std::mem::take(&mut transcript.items);
++            let mut messages = Vec::with_capacity(prefix.len() + rest.len());
++            messages.extend(prefix.into_iter().map(|at| {
++                let item = take_head_row(&mut previous, at);
++                refreshed.remove(item.id()).unwrap_or(item)
++            }));
++            messages.extend(rest.into_iter().map(|row| row.take(&mut incoming, &mut previous)));
++            drop(previous);
+             transcript.replace(messages);
+             self.touch_key(key, Touched::SHAPE);
+         }
+@@ -2383,6 +2438,40 @@ mod tests {
+             .unwrap()
+     }
+ 
++    #[test]
++    fn publishing_a_changed_head_moves_prepared_local_rows_with_their_keys() {
++        let session = SessionID("s".to_owned());
++        let mut state = State::default();
++        let mut input = message("pending");
++        let SessionMessageInfo::User(user) = &mut input else { unreachable!() };
++        user.text = "draft ".repeat(1024);
++        let bytes = user.text.as_ptr();
++        let transcript = state.transcript_mut(&session);
++        transcript.append(message("old"));
++        transcript.append(input);
++        let key = transcript.key("pending").unwrap();
++        state.outbox.insert("pending".to_owned());
++        let reread = state.publish_head(
++            &session,
++            HeadRead::default(),
++            HeadPages {
++                data: vec![message("new"), message("anchor")],
++                next: None,
++                previous: None,
++                refreshed: HashMap::new(),
++            },
++        );
++        assert!(!reread);
++        let transcript = state.transcript(&session).unwrap();
++        assert_eq!(
++            transcript.items().iter().map(SessionMessageInfo::id).collect::<Vec<_>>(),
++            ["anchor", "new", "pending"]
++        );
++        assert_eq!(transcript.key("pending"), Some(key));
++        let Some(SessionMessageInfo::User(user)) = transcript.by_key(key) else { panic!() };
++        assert_eq!(user.text.as_ptr(), bytes);
++    }
++
+     /// A message keeps its key while it stays, also through a reload of its page, so its rows stay; a key that left
+     /// is never given to another message.
+     #[test]
