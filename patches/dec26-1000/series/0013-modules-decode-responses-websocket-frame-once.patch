@@ -1,0 +1,233 @@
+diff --git a/model/model-pack/src/adapters/openai/stream_state.rs b/model/model-pack/src/adapters/openai/stream_state.rs
+index f4a0c18adca75400f0a8295ba9691f1e1491ff65..80d81c324da353bb3b876cd6baaed7e1387dc539 100644
+--- a/model/model-pack/src/adapters/openai/stream_state.rs
++++ b/model/model-pack/src/adapters/openai/stream_state.rs
+@@ -61,10 +61,14 @@ impl OpenAiStreamState {
+     }
+ 
+     pub(super) fn translate_frame(&mut self, data: String) -> Option<ModelStreamEvent> {
+-        let mut parsed = serde_json::from_str::<Value>(&data).ok()?;
++        let parsed = serde_json::from_str::<Value>(&data).ok()?;
+         // The JSON tree owns its strings. Don't keep the wire copy while
+         // building canonical messages or repairing the terminal response.
+         drop(data);
++        self.translate_parsed(parsed)
++    }
++
++    pub(super) fn translate_parsed(&mut self, mut parsed: Value) -> Option<ModelStreamEvent> {
+         // Responses dispatches on the JSON envelope. The SSE event-name field
+         // may be absent or unrelated; it is never a second protocol reader.
+         let event_type = parsed.get("type")?.as_str()?;
+diff --git a/model/model-pack/src/adapters/openai/websocket.rs b/model/model-pack/src/adapters/openai/websocket.rs
+index f94a6c55a03381d082e6fff38c2999d0ec24c9f1..75ce40f524ac37269013f1e4faee2178eb422ac9 100644
+--- a/model/model-pack/src/adapters/openai/websocket.rs
++++ b/model/model-pack/src/adapters/openai/websocket.rs
+@@ -17,7 +17,7 @@ use std::{
+ use tokio_tungstenite::{
+     WebSocketStream,
+     tungstenite::{
+-        Message,
++        Message, Utf8Bytes,
+         handshake::{client::generate_key, derive_accept_key},
+         protocol::{Role, frame::coding::CloseCode},
+     },
+@@ -265,10 +265,10 @@ async fn connect(base: &str, headers: &HeaderMap) -> Result<Wire> {
+     Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
+ }
+ 
+-async fn read(wire: &mut Wire) -> Result<String, Disconnect> {
++async fn read(wire: &mut Wire) -> Result<Utf8Bytes, Disconnect> {
+     loop {
+         match wire.next().await {
+-            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
++            Some(Ok(Message::Text(text))) => return Ok(text),
+             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+             // Report the code without exposing arbitrary peer-supplied text.
+             Some(Ok(Message::Close(Some(frame)))) => {
+@@ -314,26 +314,30 @@ impl Socket {
+                         break;
+                     }
+                 };
+-                if connection_limit(&frame) {
+-                    // Not an overload. Discard this connection and its prefix; let
+-                    // the workflow checkpoint any completed tools before retrying
+-                    // with fresh credentials. Don't replay response.create here.
+-                    yield Ok(ModelStreamEvent::Error { failure: ModelFailure::new(
+-                        ModelFailureKind::StreamDisconnected,
+-                        "Responses WebSocket connection lifetime reached".to_owned(),
+-                    ) });
+-                    break;
+-                }
+-                if let Some(original) = full.take() && missing_reference(&frame) {
+-                    let retry = serde_json::to_string(&original).expect("JSON value");
+-                    drop(original);
+-                    if self.wire.send(Message::Text(retry.into())).await.is_err() {
+-                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("send failed")) });
++                let parsed = match decode_frame(frame, &mut full) {
++                    Incoming::Ignore => continue,
++                    Incoming::Expired => {
++                        // Not an overload. Discard this connection and its prefix; let
++                        // the workflow checkpoint any completed tools before retrying
++                        // with fresh credentials. Don't replay response.create here.
++                        yield Ok(ModelStreamEvent::Error { failure: ModelFailure::new(
++                            ModelFailureKind::StreamDisconnected,
++                            "Responses WebSocket connection lifetime reached".to_owned(),
++                        ) });
+                         break;
+                     }
+-                    continue;
+-                }
+-                let Some(mut event) = state.translate_frame(frame) else { continue };
++                    Incoming::Replay(original) => {
++                        let retry = serde_json::to_string(&original).expect("JSON value");
++                        drop(original);
++                        if self.wire.send(Message::Text(retry.into())).await.is_err() {
++                            yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("send failed")) });
++                            break;
++                        }
++                        continue;
++                    }
++                    Incoming::Event(parsed) => parsed,
++                };
++                let Some(mut event) = state.translate_parsed(parsed) else { continue };
+                 match &mut event {
+                     ModelStreamEvent::Response { response } => {
+                         self.prefix = prefix.completed(response);
+@@ -352,28 +356,48 @@ impl Socket {
+     }
+ }
+ 
+-fn connection_limit(frame: &str) -> bool {
++enum Incoming {
++    Ignore,
++    Expired,
++    Replay(Value),
++    Event(Value),
++}
++
++fn decode_frame(frame: Utf8Bytes, full: &mut Option<Value>) -> Incoming {
++    // Only the first wire frame can request full replay. Release the
++    // retained request before decoding the usual large reply.
++    let replay = full.take().filter(|_| frame.contains(MISSING_REFERENCE));
++    let Ok(event) = serde_json::from_str::<Value>(frame.as_str()) else {
++        return Incoming::Ignore;
++    };
++    if connection_limit(frame.as_str(), &event) {
++        return Incoming::Expired;
++    }
++    if let Some(original) = replay
++        && missing_reference(&event)
++    {
++        return Incoming::Replay(original);
++    }
++    Incoming::Event(event)
++}
++
++const MISSING_REFERENCE: &str = "previous_response_not_found";
++
++fn connection_limit(frame: &str, event: &Value) -> bool {
+     const CODE: &str = "websocket_connection_limit_reached";
+     const NOTICE: &str = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
+-    if !frame.contains(CODE) && !frame.contains(NOTICE) {
+-        return false;
+-    }
+-    let Ok(event) = serde_json::from_str::<Value>(frame) else {
+-        return false;
+-    };
+     let error = match event["type"].as_str() {
+-        Some("error" | "response.error") => event.get("error").unwrap_or(&event),
++        Some("error" | "response.error") => event.get("error").unwrap_or(event),
+         Some("response.failed") => &event["response"]["error"],
+         _ => return false,
+     };
+-    error["code"] == CODE || (error["code"].is_null() && error["message"] == NOTICE)
++    // Preserve the literal wire guard but do not search every text response.
++    (error["code"] == CODE || (error["code"].is_null() && error["message"] == NOTICE))
++        && (frame.contains(CODE) || frame.contains(NOTICE))
+ }
+ 
+-fn missing_reference(frame: &str) -> bool {
+-    frame.contains("previous_response_not_found")
+-        && serde_json::from_str::<Value>(frame).is_ok_and(|v| {
+-            v["type"] == "error" && v["error"]["code"] == "previous_response_not_found"
+-        })
++fn missing_reference(event: &Value) -> bool {
++    event["type"] == "error" && event["error"]["code"] == MISSING_REFERENCE
+ }
+ 
+ #[cfg(test)]
+diff --git a/model/model-pack/src/adapters/openai/websocket/tests.rs b/model/model-pack/src/adapters/openai/websocket/tests.rs
+index 3cf0e1840785eba1c5f2f1a8693e9950ee981ea0..36bc5b225f422de240ce17b06d531f2c1b17f6cb 100644
+--- a/model/model-pack/src/adapters/openai/websocket/tests.rs
++++ b/model/model-pack/src/adapters/openai/websocket/tests.rs
+@@ -477,15 +477,63 @@ async fn expiry_after_progress_returns_to_checkpoint_owner_without_cooldown_or_w
+ #[test]
+ fn expiration_requires_a_matching_error_envelope() {
+     let notice = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
+-    assert!(connection_limit(
+-        &json!({"type":"error","error":{"message":notice}}).to_string()
++    let is_expiry = |event: Value| connection_limit(&event.to_string(), &event);
++    assert!(is_expiry(
++        json!({"type":"error","error":{"message":notice}})
+     ));
+-    assert!(connection_limit(&json!({"type":"response.failed","response":{"error":{"code":"websocket_connection_limit_reached"}}}).to_string()));
+-    assert!(!connection_limit(
+-        &json!({"type":"error","error":{"code":"rate_limit_exceeded","message":notice}})
+-            .to_string()
++    assert!(is_expiry(
++        json!({"type":"response.failed","response":{"error":{"code":"websocket_connection_limit_reached"}}})
++    ));
++    assert!(!is_expiry(
++        json!({"type":"error","error":{"code":"rate_limit_exceeded","message":notice}})
++    ));
++    assert!(!is_expiry(
++        json!({"type":"response.completed","response":{"output":[notice]}})
+     ));
++    let escaped = r#"{"type":"error","error":{"code":"websocket_connection_limit_\u0072eached"}}"#;
+     assert!(!connection_limit(
+-        &json!({"type":"response.completed","response":{"output":[notice]}}).to_string()
++        escaped,
++        &serde_json::from_str(escaped).unwrap()
++    ));
++}
++
++#[tokio::test]
++async fn receives_large_unicode_frames_without_reinterpreting_error_words() {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let client = client(&listener);
++    let text = "проверка 🦀 websocket_connection_limit_reached previous_response_not_found "
++        .repeat(16 * 1024);
++    let expected = text.clone();
++    let server = tokio::spawn(async move {
++        let mut socket = accept_async(listener.accept().await.unwrap().0)
++            .await
++            .unwrap();
++        next(&mut socket).await;
++        // Keep the prior tolerant handling of malformed provider events.
++        socket.send(Message::Text("{".into())).await.unwrap();
++        let delta = json!({"type":"response.output_text.delta", "delta":text, "output_index":0});
++        socket
++            .send(Message::Text(delta.to_string().into()))
++            .await
++            .unwrap();
++        let final_event = json!({"type":"response.completed","response":{"id":"wide","output":[]}});
++        socket
++            .send(Message::Text(final_event.to_string().into()))
++            .await
++            .unwrap();
++    });
++    let mut response = client.stream(request()).await.unwrap();
++    let Some(Ok(ModelStreamEvent::TextDelta { text, .. })) = response.next().await else {
++        panic!("expected a text delta");
++    };
++    assert!(text == expected);
++    let Some(Ok(ModelStreamEvent::Response { response: done })) = response.next().await else {
++        panic!("expected the repaired terminal response");
++    };
++    assert_eq!(done.messages.len(), 1);
++    assert!(matches!(&done.messages[0].parts[0].payload,
++        crate::model_standard::ContentPart::Text { text } if text == &expected
+     ));
++    assert!(response.next().await.is_none());
++    server.await.unwrap();
+ }
