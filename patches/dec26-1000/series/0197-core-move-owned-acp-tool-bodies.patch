@@ -1,0 +1,167 @@
+diff --git a/crates/proteus-core/src/app_server/acp/projection.rs b/crates/proteus-core/src/app_server/acp/projection.rs
+index e0de1bd..df0a1b5 100644
+--- a/crates/proteus-core/src/app_server/acp/projection.rs
++++ b/crates/proteus-core/src/app_server/acp/projection.rs
+@@ -4,5 +4,7 @@ use crate::app_server::AppServerEvent;
+ #[cfg(test)]
+ use crate::domain::EventEnvelope;
+-use crate::domain::{Event, MessageId, SessionId as RuntimeSessionId, ThreadId};
++use crate::domain::{
++    Event, MessageId, SessionId as RuntimeSessionId, ThreadId, ToolContent, ToolResult,
++};
+ use Channel::{Answer, Thought};
+ use agent_client_protocol::{Result, schema::v1::*};
+@@ -254,10 +256,11 @@ impl Projection {
+ }
+ 
+-fn finished_tool_output(
+-    result: Cow<'_, crate::domain::ToolResult>,
+-) -> Result<(String, serde_json::Value)> {
+-    // The raw output needs its own JSON value, but an additional complete
+-    // ToolResult clone would copy every metadata field and content part.
+-    let raw = serde_json::to_value(result.as_ref()).map_err(super::internal)?;
++fn finished_tool_output(mut result: Cow<'_, ToolResult>) -> Result<(String, serde_json::Value)> {
++    // A shared event cannot donate its payload. Keep the borrowed serializer
++    // without first cloning the structured tool result.
++    let raw = match &mut result {
++        Cow::Borrowed(result) => serde_json::to_value(result).map_err(super::internal)?,
++        Cow::Owned(result) => owned_raw_tool_output(result)?,
++    };
+     let text = match result {
+         Cow::Borrowed(result) => result.error.as_ref().unwrap_or(&result.output).clone(),
+@@ -274,4 +277,43 @@ fn finished_tool_output(
+ }
+ 
++// Preserve the ordinary ToolResult serializer's shape and field order.
++// For a privately owned result, its large raw-only strings need not be
++// materialized twice. The displayed error/output still follows the old path.
++fn owned_raw_tool_output(result: &mut ToolResult) -> Result<serde_json::Value> {
++    use serde_json::Value;
++    const MOVE_MIN_BYTES: usize = 64 * 1024;
++    let raw_only_output = (result.error.is_some() && result.output.len() >= MOVE_MIN_BYTES)
++        .then(|| std::mem::take(&mut result.output));
++    let large_contents: Vec<_> = result
++        .content
++        .iter_mut()
++        .enumerate()
++        .filter_map(|(index, content)| {
++            let (field, text) = match content {
++                ToolContent::Text { text } => ("text", text),
++                ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
++                    ("data", data)
++                }
++                ToolContent::Json {
++                    value: Value::String(text),
++                } => ("value", text),
++                _ => return None,
++            };
++            (text.len() >= MOVE_MIN_BYTES).then(|| (index, field, std::mem::take(text)))
++        })
++        .collect();
++    let mut raw = serde_json::to_value(result).map_err(super::internal)?;
++    let tight_string = |text: String| Value::String(text.into_boxed_str().into_string());
++    if let Some(text) = raw_only_output {
++        raw["output"] = tight_string(text);
++    }
++    for (index, field, text) in large_contents {
++        // Each field was serialized as a present empty string above. Assign
++        // the original allocation into the same key, not a new map entry.
++        raw["content"][index][field] = tight_string(text);
++    }
++    Ok(raw)
++}
++
+ fn text_chunk(text: String) -> ContentChunk {
+     ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+@@ -326,2 +368,91 @@ fn verified_delta_reuses_only_a_tight_whole_chunk() {
+     assert_eq!(current, "é界!");
+ }
++
++#[cfg(test)]
++#[test]
++fn owned_large_tool_contents_match_borrowed_wire_and_reuse_tight_strings() {
++    use crate::domain::{EventContext, new_session_id, new_thread_id, new_turn_id};
++    use serde_json::json;
++
++    let session = new_session_id();
++    let thread = new_thread_id();
++    let context = EventContext::new(session, thread, None);
++    let mut projector = Projection::new(session);
++    projector
++        .collect_event(EventEnvelope::new(
++            context.clone(),
++            1,
++            Event::TurnStarted {
++                session_id: session,
++                thread_id: thread,
++                turn_id: new_turn_id(),
++            },
++        ))
++        .unwrap();
++
++    let image = "Q".repeat(64 * 1024).into_boxed_str().into_string();
++    let image_ptr = image.as_ptr();
++    let raw_output = "raw".repeat(30_000).into_boxed_str().into_string();
++    let output_ptr = raw_output.as_ptr();
++    let mut oversized = String::with_capacity(512 * 1024);
++    oversized.push_str(&"🦀\n".repeat(20_000));
++    let result = ToolResult::error("fixture".into(), "displayed error")
++        .with_content(vec![
++            ToolContent::Image {
++                mime_type: "image/png".into(),
++                data: image,
++            },
++            ToolContent::Text { text: oversized },
++            ToolContent::Binary {
++                mime_type: "application/octet-stream".into(),
++                data: "0".repeat(64 * 1024 - 1),
++            },
++            ToolContent::Json {
++                value: json!("β\n".repeat(24_000)),
++            },
++            ToolContent::Json {
++                value: json!({"arr":[1, "abc", true]}),
++            },
++        ])
++        .with_metadata(json!({"source": "tool", "count": 5}));
++    let mut result = result;
++    result.output = raw_output;
++    let event = Arc::new(AppServerEvent::Runtime {
++        envelope: Box::new(EventEnvelope::new(
++            context,
++            2,
++            Event::ToolFinished { result },
++        )),
++    });
++    let mut borrowed = Vec::new();
++    projector
++        .event(Arc::clone(&event), |update| {
++            borrowed.push(update);
++            Ok(())
++        })
++        .unwrap();
++    let mut owned = Vec::new();
++    projector
++        .event(event, |update| {
++            owned.push(update);
++            Ok(())
++        })
++        .unwrap();
++    assert_eq!(
++        serde_json::to_vec(&borrowed).unwrap(),
++        serde_json::to_vec(&owned).unwrap()
++    );
++    let [SessionUpdate::ToolCallUpdate(update)] = owned.as_slice() else {
++        panic!("expected one tool result");
++    };
++    let raw = update.fields.raw_output.as_ref().unwrap();
++    assert_eq!(raw["output"].as_str().unwrap().as_ptr(), output_ptr);
++    assert_eq!(
++        raw["content"][0]["data"].as_str().unwrap().as_ptr(),
++        image_ptr
++    );
++    let serde_json::Value::String(tight) = &raw["content"][1]["text"] else {
++        panic!("expected compacted text");
++    };
++    assert_eq!(tight.capacity(), tight.len());
++}
