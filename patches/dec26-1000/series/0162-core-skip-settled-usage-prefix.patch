@@ -1,0 +1,303 @@
+diff --git a/crates/proteus-core/src/app_server/events/session.rs b/crates/proteus-core/src/app_server/events/session.rs
+index ca1d542..1325e43 100644
+--- a/crates/proteus-core/src/app_server/events/session.rs
++++ b/crates/proteus-core/src/app_server/events/session.rs
+@@ -224,6 +224,5 @@ impl SessionView {
+                         .and_then(|runtime| runtime.live_turn_usage())
+                 {
+-                    self.progress
+-                        .close_steering_block(usage.lock().expect("live usage").requests());
++                    self.progress.close_steering_block(&usage);
+                 }
+                 self.progress.apply(envelope);
+diff --git a/crates/proteus-core/src/app_server/transcript/journal/metrics.rs b/crates/proteus-core/src/app_server/transcript/journal/metrics.rs
+index 81529b1..5095540 100644
+--- a/crates/proteus-core/src/app_server/transcript/journal/metrics.rs
++++ b/crates/proteus-core/src/app_server/transcript/journal/metrics.rs
+@@ -195,13 +195,27 @@ pub(in crate::app_server) fn live_block_metrics(
+     turn: TurnId,
+     counted: &mut std::collections::HashSet<ExchangeId>,
++    first_unsettled: &mut usize,
+ ) -> Option<Box<AppTurnMetrics>> {
+     let mut block = Turn::default();
+-    for request in requests {
+-        if request.turn_id == Some(turn)
+-            && request.origin == ModelCallOrigin::Direct
+-            && request.status == ModelUsageStatus::Completed
+-            && counted.insert(request.exchange_id)
+-        {
+-            block.add(request);
++    // The same live ledger only appends new request rows. A response may
++    // resolve any earlier unfinished row, so never skip that mutable suffix.
++    let start = if *first_unsettled <= requests.len() {
++        *first_unsettled
++    } else {
++        0
++    };
++    *first_unsettled = requests.len();
++    for (offset, request) in requests[start..].iter().enumerate() {
++        if request.turn_id != Some(turn) || request.origin != ModelCallOrigin::Direct {
++            continue;
++        }
++        match request.status {
++            ModelUsageStatus::Completed => {
++                if counted.insert(request.exchange_id) {
++                    block.add(request);
++                }
++            }
++            ModelUsageStatus::Error => {}
++            _ => *first_unsettled = (*first_unsettled).min(start + offset),
+         }
+     }
+diff --git a/crates/proteus-core/src/app_server/transcript/journal/tests/turn_metrics.rs b/crates/proteus-core/src/app_server/transcript/journal/tests/turn_metrics.rs
+index 98b37a1..546f3be 100644
+--- a/crates/proteus-core/src/app_server/transcript/journal/tests/turn_metrics.rs
++++ b/crates/proteus-core/src/app_server/transcript/journal/tests/turn_metrics.rs
+@@ -444,5 +444,5 @@ fn tool_before_steering_gets_the_same_usage_in_live_and_replayed_blocks() {
+     }));
+     let model = ModelRef::new("fixture", "live");
+-    let mut usage = UsageProjection::default();
++    let usage = std::sync::Arc::new(std::sync::Mutex::new(UsageProjection::default()));
+     let mut applied = 0;
+     for (at, id, tokens) in [(10, "one", Some(12)), (100, "two", None)] {
+@@ -476,10 +476,13 @@ fn tool_before_steering_gets_the_same_usage_in_live_and_replayed_blocks() {
+             parent_call_id: None,
+         }));
+-        for record in &fixture.records[applied..] {
+-            usage.apply(record);
++        {
++            let mut usage = usage.lock().unwrap();
++            for record in &fixture.records[applied..] {
++                usage.apply(record);
++            }
+         }
+         applied = fixture.records.len();
+         let user = CanonicalMessage::text(MessageRole::User, "steer");
+-        progress.close_steering_block(usage.requests());
++        progress.close_steering_block(&usage);
+         progress.apply(&event(Event::SteeringDelivered {
+             message_id: user.id,
+diff --git a/crates/proteus-core/src/app_server/turn_progress.rs b/crates/proteus-core/src/app_server/turn_progress.rs
+index f6d787c..a66cc17 100644
+--- a/crates/proteus-core/src/app_server/turn_progress.rs
++++ b/crates/proteus-core/src/app_server/turn_progress.rs
+@@ -1,5 +1,9 @@
+-use std::{borrow::Cow, collections::HashMap};
++use std::{
++    borrow::Cow,
++    collections::{HashMap, HashSet},
++    sync::{Arc, Mutex, Weak},
++};
+ 
+-use proteus_session_semantics::session_preview::TextPreview;
++use proteus_session_semantics::{UsageProjection, session_preview::TextPreview};
+ 
+ use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
+@@ -67,4 +71,13 @@ impl StreamingRows {
+ }
+ 
++type UsageLedger = Mutex<UsageProjection>;
++
++#[derive(Default)]
++struct MeasuredUsage {
++    ledger: Weak<UsageLedger>,
++    first_unsettled: usize,
++    counted: HashSet<crate::domain::ExchangeId>,
++}
++
+ /// Живой прогресс незавершённого хода: сегменты текста и tool-вызовы,
+ /// накопленные из stream-событий. History получает сообщения хода только при
+@@ -75,5 +88,5 @@ impl StreamingRows {
+ pub(super) struct TurnProgress {
+     messages: Vec<AppTranscriptMessage>,
+-    measured: std::collections::HashSet<crate::domain::ExchangeId>,
++    measured: MeasuredUsage,
+     text_slots: Option<text::TextSlots>,
+     root_tool_rows: Option<HashMap<String, usize>>,
+@@ -353,10 +366,22 @@ impl TurnProgress {
+     }
+ 
+-    pub(super) fn close_steering_block(&mut self, requests: &[crate::domain::ModelRequestUsage]) {
++    pub(super) fn close_steering_block(&mut self, ledger: &Arc<UsageLedger>) {
+         if let Some(turn) = self.turn_id
+             && let Some(last) = self.messages.last_mut().filter(|row| row.role != "user")
+         {
+-            last.turn_metrics =
+-                super::transcript::live_block_metrics(requests, turn, &mut self.measured);
++            let measured = &mut self.measured;
++            if !std::ptr::eq(measured.ledger.as_ptr(), Arc::as_ptr(ledger)) {
++                // A fresh owner may publish a different prefix. The weak
++                // identity cannot be reused while the cursor still exists.
++                measured.ledger = Arc::downgrade(ledger);
++                measured.first_unsettled = 0;
++            }
++            let usage = ledger.lock().expect("live usage");
++            last.turn_metrics = super::transcript::live_block_metrics(
++                usage.requests(),
++                turn,
++                &mut measured.counted,
++                &mut measured.first_unsettled,
++            );
+         }
+     }
+diff --git a/crates/proteus-core/src/app_server/turn_progress/tests.rs b/crates/proteus-core/src/app_server/turn_progress/tests.rs
+index d55a87f..c8325bc 100644
+--- a/crates/proteus-core/src/app_server/turn_progress/tests.rs
++++ b/crates/proteus-core/src/app_server/turn_progress/tests.rs
+@@ -907,4 +907,5 @@ fn terminal_button_is_bound_before_tool_result_and_survives_final_metadata() {
+ #[path = "tests/reasoning.rs"]
+ mod reasoning;
++mod usage;
+ 
+ #[test]
+diff --git a/crates/proteus-core/src/app_server/turn_progress/tests/usage.rs b/crates/proteus-core/src/app_server/turn_progress/tests/usage.rs
+new file mode 100644
+index 0000000..b0e3df5
+--- /dev/null
++++ b/crates/proteus-core/src/app_server/turn_progress/tests/usage.rs
+@@ -0,0 +1,145 @@
++use super::*;
++use crate::{
++    contracts::{ModelCallOrigin, OperationOwner},
++    domain::{ExchangeId, ModelRef, TurnId, new_record_id},
++    model_standard::{
++        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, FinishReason, MessageRole,
++        TokenUsage,
++    },
++};
++use proteus_contracts::storage::journal::{
++    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ModelRequestRecorded,
++    ModelResponseOutcome, ModelResponseRecorded, TurnSettled, TurnSettlementStatus,
++};
++
++fn record(ledger: &Arc<UsageLedger>, turn: TurnId, at: i64, entry: JournalEntry) {
++    ledger.lock().unwrap().apply(&JournalRecord {
++        schema_version: JOURNAL_SCHEMA_VERSION,
++        record_id: new_record_id(),
++        session_seq: at as u64,
++        timestamp_ms: at,
++        session_id: new_session_id(),
++        thread_id: Some(root_thread_id()),
++        execution_id: None,
++        turn_id: Some(turn),
++        entry,
++    });
++}
++
++fn request(ledger: &Arc<UsageLedger>, turn: TurnId, id: u128, at: i64) {
++    record(
++        ledger,
++        turn,
++        at,
++        JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
++            exchange_id: ExchangeId::from_u128(id),
++            origin: ModelCallOrigin::Direct,
++            owner: OperationOwner::Workflow,
++            request: CanonicalModelRequest::new(ModelRef::new("test", id.to_string()), Vec::new()),
++        }),
++    );
++}
++
++fn response(ledger: &Arc<UsageLedger>, turn: TurnId, id: u128, at: i64, usage: Option<TokenUsage>) {
++    let mut response = CanonicalModelResponse::new(
++        CanonicalMessage::text(MessageRole::Assistant, "answer"),
++        Vec::new(),
++        FinishReason::Stop,
++    );
++    response.usage = usage;
++    record(
++        ledger,
++        turn,
++        at,
++        JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
++            exchange_id: ExchangeId::from_u128(id),
++            outcome: ModelResponseOutcome::Response { response },
++        }),
++    );
++}
++
++#[test]
++fn steering_footer_revisits_pending_prefix_and_resets_for_a_new_ledger() {
++    let turn = new_turn_id();
++    let session = new_session_id();
++    let thread = root_thread_id();
++    let envelope =
++        |event| EventEnvelope::new(EventContext::new(session, thread, Some(turn)), 1, event);
++    let mut progress = TurnProgress::default();
++    progress.apply(&envelope(Event::TurnStarted {
++        session_id: session,
++        thread_id: thread,
++        turn_id: turn,
++    }));
++
++    let first = Arc::new(UsageLedger::default());
++    request(&first, turn, 1, 10);
++    response(&first, turn, 1, 12, Some(TokenUsage::new(20, 2)));
++    request(&first, turn, 2, 13);
++    request(&first, new_turn_id(), 3, 14);
++    request(&first, turn, 4, 15);
++    response(&first, turn, 4, 20, Some(TokenUsage::new(30, 3)));
++
++    // A stopped status is not permanent while the projection still awaits
++    // a response. A later receipt is valid and must be placed in the next footer.
++    record(
++        &first,
++        turn,
++        21,
++        JournalEntry::TurnSettled(TurnSettled {
++            status: TurnSettlementStatus::Canceled,
++            output: None,
++            error: None,
++        }),
++    );
++    progress.close_steering_block(&first);
++    assert!(progress.measured.counted.is_empty());
++
++    let mut footer = |ledger, item| {
++        progress.apply(&envelope(Event::AssistantMessageCompleted {
++            message_id: crate::domain::MessageId::from_u128(item),
++            phase: None,
++            text: "answer".into(),
++        }));
++        progress.close_steering_block(ledger);
++        progress.messages.last().unwrap().turn_metrics.clone()
++    };
++
++    let early = footer(&first, 1).unwrap();
++    assert_eq!(
++        early.models,
++        [ModelRef::new("test", "1"), ModelRef::new("test", "4")]
++    );
++    assert_eq!(early.output_tokens, Some(5));
++    assert_eq!(early.elapsed_ms, Some(7));
++
++    response(&first, turn, 2, 22, None);
++    request(&first, turn, 5, 23);
++    response(&first, turn, 5, 25, Some(TokenUsage::new(10, 1)));
++    let later = footer(&first, 2).unwrap();
++    assert_eq!(
++        later.models,
++        [ModelRef::new("test", "2"), ModelRef::new("test", "5")]
++    );
++    assert_eq!(later.output_tokens, None);
++    assert_eq!(later.elapsed_ms, Some(11));
++    assert!(footer(&first, 3).is_none());
++
++    let second = Arc::new(UsageLedger::default());
++    for id in [1, 6, 7, 8, 9] {
++        request(&second, turn, id, 26 + id as i64);
++        response(
++            &second,
++            turn,
++            id,
++            36 + id as i64,
++            Some(TokenUsage::new(10, 1)),
++        );
++    }
++    let replacement = footer(&second, 4).unwrap();
++    assert_eq!(
++        replacement.models,
++        ["6", "7", "8", "9"].map(|id| ModelRef::new("test", id)),
++    );
++    assert_eq!(replacement.output_tokens, Some(4));
++}
