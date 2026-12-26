@@ -1,0 +1,298 @@
+diff --git a/gpui-lab/Platform.java b/gpui-lab/Platform.java
+index 3accf042d125f1cd2169c88f640856e2dd58f3cf..f6311436fef6151e3e6849169842eaf855addd8c 100644
+--- a/gpui-lab/Platform.java
++++ b/gpui-lab/Platform.java
+@@ -26,6 +26,8 @@ final class Platform {
+     private static final String ALIAS = "proteus-lab-identity-v1";
+     private static final int LIMIT = 5 * 1024 * 1024;
+     private static native void picked(int kind, long token, String name, byte[] payload);
++    private static native int fileChunk(long token, byte[] payload, int length, int sizeHint);
++    private static native void filePicked(long token, String name);
+ 
+     // Called on a worker. Keys in the Android Keystore never leave the device.
+     static synchronized byte[] identity(Context context, byte[] input) throws Exception {
+@@ -123,51 +125,53 @@ final class Platform {
+                     // The name is optional; the stream still has to open
+                     // through the same resolver and URI.
+                 }
+-                byte[] bytes;
++                DocumentRead result;
+                 try(InputStream in=ctx.getContentResolver().openInputStream(uri)) {
+-                    bytes = readDocument(in);
++                    result = readDocument(in, (bytes, length, hint) -> fileChunk(token, bytes, length, hint));
+                 }
+-                if (bytes == null) picked(kind,token,"large",null);
+-                else picked(kind,token,name,bytes);
++                if (result == DocumentRead.TOO_LARGE) picked(kind,token,"large",null);
++                else if (result == DocumentRead.COMPLETE) filePicked(token,name);
+             }catch(Exception e){picked(kind,token,"error",null);}
+         },"ProteusDocument").start();
+     }
+ 
+-    /** Keep backing storage within the attachment limit, even on growth. */
+-    private static byte[] readDocument(InputStream in) throws IOException {
++    private enum DocumentRead { COMPLETE, TOO_LARGE, RETIRED }
++    private interface DocumentSink {
++        // Positive: accepted; zero: picker retired; negative: transfer failed.
++        int append(byte[] bytes, int length, int sizeHint);
++    }
++
++    /** Borrow one Java block; native code owns the bytes that reach the composer. */
++    private static DocumentRead readDocument(InputStream in, DocumentSink sink) throws IOException {
+         final int block = 32 * 1024;
+-        // For streams backed by an ordinary file, available() often
+-        // covers the whole attachment. Other providers may report zero or a
+-        // partial amount, so the read loop still enforces the actual limit.
+         int hint = 0;
+-        try {
+-            hint = in.available();
+-        } catch (IOException | UnsupportedOperationException ignored) {
+-            // A provider need not support a size hint to supply the file.
++        if (in instanceof FileInputStream) {
++            try {
++                int available = in.available();
++                if (available > 0 && available <= LIMIT) hint = available;
++            } catch (IOException | UnsupportedOperationException ignored) {
++                // Not all descriptors support a size hint.
++            }
+         }
+-        // A generic provider may overestimate what it can return in this
+-        // stream. Commit at most two blocks up front in that case. Ordinary
+-        // file streams keep the one-buffer path for a known available size.
+-        int initialLimit = in instanceof FileInputStream ? LIMIT : 2 * block;
+-        int initial = hint > block && hint <= LIMIT ? Math.min(hint, initialLimit) : block;
+-        byte[] bytes = new byte[initial];
++        byte[] bytes = new byte[block];
+         int size = 0;
+-        for (;;) {
+-            int room = bytes.length - size;
+-            int n = room == 0 ? 0 : in.read(bytes, size, Math.min(block, room));
+-            if (n < 0) break;
+-            if (n > 0) {
+-                size += n;
+-                continue;
++        while (size < LIMIT) {
++            int n = in.read(bytes, 0, Math.min(bytes.length, LIMIT - size));
++            if (n < 0) return DocumentRead.COMPLETE;
++            if (n == 0) {
++                // Some content providers stall a bulk read instead of
++                // returning EOF. Keep the existing single-byte fallback.
++                int next = in.read();
++                if (next < 0) return DocumentRead.COMPLETE;
++                bytes[0] = (byte) next;
++                n = 1;
+             }
+-            // Check EOF before growing. One extra byte distinguishes a full
+-            // attachment from an oversized one, without retaining that byte.
+-            int next = in.read();
+-            if (next < 0) break;
+-            if (size == LIMIT) return null;
+-            if (room == 0) bytes = Arrays.copyOf(bytes, Math.min(LIMIT, size * 2));
+-            bytes[size++] = (byte) next;
++            int status = sink.append(bytes, n, hint);
++            if (status == 0) return DocumentRead.RETIRED;
++            if (status < 0) throw new IOException("Attachment transfer failed");
++            size += n;
++            hint = 0;
+         }
+-        return size == bytes.length ? bytes : Arrays.copyOf(bytes, size);
++        return in.read() < 0 ? DocumentRead.COMPLETE : DocumentRead.TOO_LARGE;
+     }
+ }
+diff --git a/gpui-lab/src/platform.rs b/gpui-lab/src/platform.rs
+index bc99d9ec5f2b56c10d2a26336613568d3ed152c5..c9825ecb09b4372eaadbf6d48a5e83770bfd81f1 100644
+--- a/gpui-lab/src/platform.rs
++++ b/gpui-lab/src/platform.rs
+@@ -1,6 +1,6 @@
+ //! JNI calls are limited to Android-owned capabilities; no raw pointers are
+ //! carried between threads. Picker returns are tied to the initiating visit.
+-use crate::remote::{Failure, Result, Upload};
++use crate::remote::{Failure, MAX_UPLOAD_BYTES, Result, Upload};
+ use jni::{
+     Env, EnvUnowned, JavaVM,
+     errors::ThrowRuntimeExAndDefault,
+@@ -23,8 +23,47 @@ pub enum Pick {
+     Cancel,
+     Error(Failure),
+ }
+-type Pending = (i64, async_channel::Sender<Pick>);
++const PICK_FILE: i32 = 51;
++const FILE_CHUNK: usize = 32 * 1024;
++
++struct Pending {
++    token: i64,
++    kind: i32,
++    tx: async_channel::Sender<Pick>,
++    bytes: Vec<u8>,
++}
++impl Pending {
++    fn matches(&self, kind: i32, token: i64) -> bool {
++        self.token == token && self.kind == kind
++    }
++
++    fn append_file(&mut self, bytes: &[i8], size_hint: usize) -> bool {
++        let needed = self.bytes.len() + bytes.len();
++        if needed > MAX_UPLOAD_BYTES {
++            return false;
++        }
++        let capacity = self.bytes.capacity();
++        if needed > capacity {
++            let target = if capacity == 0 {
++                size_hint.min(MAX_UPLOAD_BYTES).max(FILE_CHUNK)
++            } else {
++                capacity.saturating_mul(2).min(MAX_UPLOAD_BYTES)
++            }
++            .max(needed);
++            if self.bytes.try_reserve_exact(target - self.bytes.len()).is_err() {
++                return false;
++            }
++        }
++        self.bytes.extend(bytes.iter().map(|&byte| byte as u8));
++        true
++    }
++}
+ static PICK: Mutex<Option<Pending>> = Mutex::new(None);
++
++fn take_pick(kind: i32, token: i64) -> Option<Pending> {
++    PICK.lock().unwrap().take_if(|pending| pending.matches(kind, token))
++}
++
+ impl Platform {
+     pub fn attach(
+         env: &mut Env,
+@@ -112,7 +151,13 @@ impl Platform {
+     pub fn pick(&self, kind: i32) -> Result<async_channel::Receiver<Pick>> {
+         let (tx, rx) = async_channel::bounded(1);
+         let token = getrandom::u64().map_err(|_| Failure::Storage)? as i64;
+-        *PICK.lock().unwrap() = Some((token, tx));
++        let previous = PICK.lock().unwrap().replace(Pending {
++            token,
++            kind,
++            tx,
++            bytes: Vec::new(),
++        });
++        drop(previous);
+         if let Err(error) = self.access(|env, activity| {
+             env.call_method(
+                 activity,
+@@ -124,7 +169,7 @@ impl Platform {
+         }) {
+             // A launch that throws cannot hand ownership to Android.
+             // Retire only this request; a newer launch may already own the slot.
+-            let retired = PICK.lock().unwrap().take_if(|(id, _)| *id == token);
++            let retired = take_pick(kind, token);
+             drop(retired);
+             return Err(error);
+         }
+@@ -140,9 +185,10 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
+     name: JString<'a>,
+     data: JByteArray<'a>,
+ ) {
+-    let Some((_, tx)) = PICK.lock().unwrap().take_if(|(id, _)| *id == token) else {
++    let Some(Pending { tx, bytes, .. }) = take_pick(kind, token) else {
+         return;
+     };
++    drop(bytes);
+     raw.with_env(|env| -> jni::errors::Result<()> {
+         let name = name.try_to_string(env)?;
+         let result = if data.is_null() {
+@@ -151,10 +197,11 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
+                 "large" => Pick::Error(Failure::TooLarge),
+                 _ => Pick::Error(Failure::Rejected),
+             }
++        } else if kind == PICK_FILE {
++            // Files are committed only after the streamed read reaches EOF.
++            Pick::Error(Failure::Rejected)
+         } else if let Ok(bytes) = env.convert_byte_array(&data) {
+-            if kind == 51 {
+-                Pick::File(Upload { name, bytes })
+-            } else if let Ok(s) = String::from_utf8(bytes) {
++            if let Ok(s) = String::from_utf8(bytes) {
+                 Pick::Code(Zeroizing::new(s))
+             } else {
+                 Pick::Error(Failure::Pairing)
+@@ -168,6 +215,63 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
+     .resolve::<ThrowRuntimeExAndDefault>();
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_dev_proteus_gpuilab_Platform_fileChunk<'a>(
++    mut raw: EnvUnowned<'a>,
++    _: JClass<'a>,
++    token: i64,
++    data: JByteArray<'a>,
++    length: i32,
++    size_hint: i32,
++) -> i32 {
++    if !(1..=FILE_CHUNK as i32).contains(&length) {
++        return -1;
++    }
++    raw.with_env(|env| -> jni::errors::Result<i32> {
++        // One fixed JNI scratch block. Don't take the picker lock across
++        // a call to the JVM; recheck the owner before appending anything.
++        let mut scratch = [0i8; FILE_CHUNK];
++        let bytes = &mut scratch[..length as usize];
++        data.get_region(env, 0, bytes)?;
++        let mut slot = PICK.lock().unwrap();
++        if let Some(retired) =
++            slot.take_if(|pick| pick.matches(PICK_FILE, token) && pick.tx.is_closed())
++        {
++            drop(slot);
++            drop(retired);
++            return Ok(0);
++        }
++        let Some(pending) = slot.as_mut().filter(|pick| pick.matches(PICK_FILE, token)) else {
++            return Ok(0);
++        };
++        Ok(if pending.append_file(bytes, size_hint.max(0) as usize) {
++            1
++        } else {
++            -1
++        })
++    })
++    .resolve::<ThrowRuntimeExAndDefault>()
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_dev_proteus_gpuilab_Platform_filePicked<'a>(
++    mut raw: EnvUnowned<'a>,
++    _: JClass<'a>,
++    token: i64,
++    name: JString<'a>,
++) {
++    let Some(Pending { tx, mut bytes, .. }) = take_pick(PICK_FILE, token) else {
++        return;
++    };
++    raw.with_env(|env| -> jni::errors::Result<()> {
++        let name = name.try_to_string(env)?;
++        bytes.shrink_to_fit();
++        let _ = tx.try_send(Pick::File(Upload { name, bytes }));
++        Ok(())
++    })
++    .resolve::<ThrowRuntimeExAndDefault>();
++}
++
+ // Updated on the Android UI thread, consumed by GPUI's single activity.
+ use std::sync::atomic::{AtomicU64, Ordering};
+ static BARS: AtomicU64 = AtomicU64::new(0);
+diff --git a/gpui-lab/src/remote.rs b/gpui-lab/src/remote.rs
+index 07c6ef27f5fc31514affa61ea045a679b54c35aa..6922785faf67ca199c0622973b065f59029eda76 100644
+--- a/gpui-lab/src/remote.rs
++++ b/gpui-lab/src/remote.rs
+@@ -16,6 +16,7 @@ mod prefetch;
+ 
+ const MAX_FRAME: usize = 4 * 1024 * 1024;
+ pub const MAX_TEXT: usize = 32000;
++pub(crate) const MAX_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
+ const MAX_LINK: usize = 2048;
+ #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+ pub enum Failure {
+@@ -304,7 +305,7 @@ pub struct Upload {
+ // Let the composer reject an impossible send without disturbing its draft.
+ pub(crate) fn validate_send_size(text: &str, file: Option<&Upload>) -> Result<()> {
+     if text.len() > MAX_TEXT
+-        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > 5 * 1024 * 1024)
++        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > MAX_UPLOAD_BYTES)
+     {
+         return Err(Failure::TooLarge);
+     }
