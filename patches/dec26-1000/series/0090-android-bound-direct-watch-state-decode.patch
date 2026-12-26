@@ -1,0 +1,297 @@
+diff --git a/gpui-lab/src/remote.rs b/gpui-lab/src/remote.rs
+index 07c6ef27f5fc31514affa61ea045a679b54c35aa..2b0cc55c1cb5eaed7d2f20ad85fa2e5cc7dd5148 100644
+--- a/gpui-lab/src/remote.rs
++++ b/gpui-lab/src/remote.rs
+@@ -13,6 +13,7 @@ use uuid::Uuid;
+ use zeroize::Zeroizing;
+ 
+ mod prefetch;
++mod watch_state;
+ 
+ const MAX_FRAME: usize = 4 * 1024 * 1024;
+ pub const MAX_TEXT: usize = 32000;
+@@ -259,6 +260,30 @@ fn parse(bytes: &[u8]) -> Result<Reply> {
+         return Err(Protocol);
+     }
+     let frame: Reply = serde_json::from_slice(bytes).map_err(|_| Protocol)?;
++    validate_reply(frame)
++}
++
++const MAX_DIRECT_WATCH_FRAME: usize = 256 * 1024;
++
++fn parse_watch(bytes: &[u8], legacy: &mut bool) -> Result<Reply> {
++    // Keep tiny heartbeats and large snapshots on the established path.
++    // A future valid envelope can cost one speculative decode per watch,
++    // not one on every streamed snapshot after the schema has changed.
++    if !*legacy && (32..=MAX_DIRECT_WATCH_FRAME).contains(&bytes.len()) {
++        if let Ok(watch_state::WatchState(state)) = serde_json::from_slice(bytes) {
++            return validate_reply(Reply::State(state));
++        }
++        let frame = parse(bytes)?;
++        if matches!(frame, Reply::State(_)) {
++            *legacy = true;
++        }
++        return Ok(frame);
++    }
++    parse(bytes)
++}
++
++fn validate_reply(frame: Reply) -> Result<Reply> {
++    use Failure::*;
+     match &frame {
+         Reply::Error { code } => return Err(Failure::from_remote_code(code)),
+         Reply::Chats { chats, .. } if !chats.iter().all(|c| valid(&c.id)) => return Err(Protocol),
+@@ -620,6 +645,7 @@ pub struct Frames {
+     bytes: Vec<u8>,
+     smaller_frames: u8,
+     idle_pings: u8,
++    legacy_state: bool,
+ }
+ impl Frames {
+     pub fn feed(
+@@ -642,10 +668,10 @@ impl Frames {
+             };
+             let reply = if self.bytes.is_empty() {
+                 // A line already contained in the transport chunk needs no scratch copy.
+-                parse(line)?
++                parse_watch(line, &mut self.legacy_state)?
+             } else {
+                 append_frame_part(&mut self.bytes, line);
+-                parse(&self.bytes)?
++                parse_watch(&self.bytes, &mut self.legacy_state)?
+             };
+             self.bytes.clear();
+             let capacity = self.bytes.capacity();
+diff --git a/gpui-lab/src/remote/watch_state.rs b/gpui-lab/src/remote/watch_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f21f1ac8822a7ac1a7c025b91f2297ca65c086c2
+--- /dev/null
++++ b/gpui-lab/src/remote/watch_state.rs
+@@ -0,0 +1,227 @@
++//! Decode ordinary watch snapshots directly into the shared wire State.
++//!
++//! The general internally tagged Reply decoder buffers an intermediate Serde
++//! content tree before decoding State. Watches already expect State or Ping.
++//! Consume the one envelope field here; let the actual State derive decode
++//! every value. Unfamiliar envelopes keep using the complete Reply decoder.
++use crate::wire::State;
++use serde::{
++    Deserialize, Deserializer,
++    de::{
++        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
++    },
++};
++use std::fmt;
++
++pub(super) struct WatchState(pub State);
++
++#[derive(Deserialize)]
++#[serde(field_identifier, rename_all = "snake_case")]
++enum Field {
++    Type,
++    Chat,
++    Title,
++    RunId,
++    Context,
++    LiveUsage,
++    Messages,
++    Requests,
++    Older,
++    Truncated,
++}
++
++struct Body<M> {
++    map: M,
++    tagged: bool,
++}
++
++impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<M> {
++    type Error = M::Error;
++
++    fn next_key_seed<K: DeserializeSeed<'de>>(
++        &mut self,
++        seed: K,
++    ) -> Result<Option<K::Value>, Self::Error> {
++        loop {
++            let field = match self.map.next_key::<Field>()? {
++                Some(Field::Type) => {
++                    if self.tagged {
++                        return Err(de::Error::duplicate_field("type"));
++                    }
++                    if self.map.next_value::<&str>()? != "state" {
++                        return Err(de::Error::custom("not a watch state"));
++                    }
++                    self.tagged = true;
++                    continue;
++                }
++                Some(Field::Chat) => "chat",
++                Some(Field::Title) => "title",
++                Some(Field::RunId) => "run_id",
++                Some(Field::Context) => "context",
++                Some(Field::LiveUsage) => "live_usage",
++                Some(Field::Messages) => "messages",
++                Some(Field::Requests) => "requests",
++                Some(Field::Older) => "older",
++                Some(Field::Truncated) => "truncated",
++                None if self.tagged => return Ok(None),
++                None => return Err(de::Error::missing_field("type")),
++            };
++            return seed.deserialize(field.into_deserializer()).map(Some);
++        }
++    }
++
++    fn next_value_seed<V: DeserializeSeed<'de>>(
++        &mut self,
++        seed: V,
++    ) -> Result<V::Value, Self::Error> {
++        self.map.next_value_seed(seed)
++    }
++}
++
++impl<'de> Deserialize<'de> for WatchState {
++    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
++        struct Snapshot;
++        impl<'de> Visitor<'de> for Snapshot {
++            type Value = WatchState;
++            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                f.write_str("a watch state object")
++            }
++            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<WatchState, M::Error> {
++                State::deserialize(MapAccessDeserializer::new(Body { map, tagged: false }))
++                    .map(WatchState)
++            }
++        }
++        de.deserialize_map(Snapshot)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::remote::{Failure, Frames, MAX_DIRECT_WATCH_FRAME, Reply, parse, parse_watch};
++    use serde_json::json;
++
++    fn direct_and_previous(input: &[u8]) {
++        let Reply::State(a) = parse(input).unwrap() else {
++            panic!("expected state")
++        };
++        let Reply::State(b) = parse_watch(input, &mut false).unwrap() else {
++            panic!("expected state")
++        };
++        assert_eq!(
++            serde_json::to_vec(&a).unwrap(),
++            serde_json::to_vec(&b).unwrap()
++        );
++    }
++
++    #[test]
++    fn direct_state_matches_the_legacy_decoder_independent_of_tag_order() {
++        let base = json!({"chat":"a","title":"Запись 🦀","requests":[],"truncated":false,
++            "messages":[{"id":"α","role":"assistant","text":"one\n二","streaming":true}]});
++        let fields = base.to_string();
++        let fields = &fields[1..fields.len() - 1];
++        for input in [
++            format!(r#"{{"type":"state",{fields}}}"#),
++            format!(r#"{{{fields},"type":"state"}}"#),
++        ] {
++            assert!(serde_json::from_str::<WatchState>(&input).is_ok());
++            direct_and_previous(input.as_bytes());
++            let bytes = format!("{input}\n").into_bytes();
++            let mut parsed = 0;
++            let mut frames = Frames::default();
++            for chunk in bytes.chunks(19) {
++                frames
++                    .feed(chunk, "a", |state| {
++                        assert_eq!(state.messages[0].text, "one\n二");
++                        parsed += 1;
++                        Ok(())
++                    })
++                    .unwrap();
++            }
++            assert_eq!(parsed, 1);
++        }
++        // A future field falls back to the common decoder, with no loss
++        // of compatibility or change to the State representation.
++        let extension = format!(r#"{{"future":{{"extra":42}},{fields},"type":"state"}}"#);
++        assert!(serde_json::from_str::<WatchState>(&extension).is_err());
++        direct_and_previous(extension.as_bytes());
++    }
++
++    #[test]
++    fn watch_state_retains_envelope_and_existing_frame_checks() {
++        let fields = r#""chat":"a","title":"Test","requests":[],"messages":[],"truncated":false"#;
++        for tail in [
++            "",
++            r#", "type":"state", "type":"state""#,
++            r#", "type":"state", "messages":[]"#,
++        ] {
++            let input = format!("{{{fields}{tail}}}");
++            assert!(matches!(
++                parse_watch(input.as_bytes(), &mut false),
++                Err(Failure::Protocol)
++            ));
++        }
++        let wrong = format!(r#"{{"type":"state",{fields}}}"#);
++        let wire = format!("{wrong}\n");
++        assert!(matches!(
++            Frames::default().feed(wire.as_bytes(), "different", |_| panic!()),
++            Err(Failure::Protocol)
++        ));
++        assert!(matches!(
++            parse_watch(
++                br#"{"type":"error","code":"busy","message":"try later"}"#,
++                &mut false
++            ),
++            Err(Failure::Busy)
++        ));
++        assert!(matches!(
++            parse_watch(br#"{"type":"ping"}"#, &mut false),
++            Ok(Reply::Ping)
++        ));
++        let invalid = json!({"type":"state","chat":"a","title":"Test","requests":[],"truncated":false,
++            "messages":[{"id":"","role":"assistant","text":"one","streaming":false}]});
++        let invalid = invalid.to_string();
++        assert!(serde_json::from_str::<WatchState>(&invalid).is_ok());
++        assert!(matches!(
++            parse_watch(invalid.as_bytes(), &mut false),
++            Err(Failure::Protocol)
++        ));
++    }
++
++    #[test]
++    fn future_metadata_falls_back_once_and_only_within_the_direct_size_budget() {
++        fn frame(text: &str) -> String {
++            // The novel property is last so the direct reader must reach
++            // the end before discovering a future envelope.
++            format!(
++                r#"{{"type":"state","chat":"a","title":"Title","requests":[],"messages":[{{"id":"row","role":"assistant","text":"{text}","streaming":false}}],"truncated":false,"future":true}}"#
++            )
++        }
++        let empty = frame("").len();
++        for target in [
++            MAX_DIRECT_WATCH_FRAME - 1,
++            MAX_DIRECT_WATCH_FRAME,
++            MAX_DIRECT_WATCH_FRAME + 1,
++        ] {
++            let mut frames = Frames::default();
++            let input = frame(&"x".repeat(target - empty));
++            assert_eq!(input.len(), target);
++            let wire = format!("{input}\n");
++            frames
++                .feed(wire.as_bytes(), "a", |state| {
++                    assert_eq!(state.messages[0].text.len(), target - empty);
++                    Ok(())
++                })
++                .unwrap();
++            let uses_legacy_only = target <= MAX_DIRECT_WATCH_FRAME;
++            assert_eq!(frames.legacy_state, uses_legacy_only);
++            // Ping and subsequent normal frames never re-enable the
++            // speculative decode after a successful compatibility fallback.
++            frames
++                .feed(b"{\"type\":\"ping\"}\n", "a", |_| panic!())
++                .unwrap();
++            frames.feed(wire.as_bytes(), "a", |_| Ok(())).unwrap();
++            assert_eq!(frames.legacy_state, uses_legacy_only);
++        }
++    }
++}
