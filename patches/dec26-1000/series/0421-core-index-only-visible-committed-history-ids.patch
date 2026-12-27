@@ -1,0 +1,154 @@
+diff --git a/crates/proteus-core/src/app_server/transcript/journal/source.rs b/crates/proteus-core/src/app_server/transcript/journal/source.rs
+index ff23070892839e994ffe061db8ee5144db17a37d..100e62c15c7178e5771f4893fff0e8aadb2faea8 100644
+--- a/crates/proteus-core/src/app_server/transcript/journal/source.rs
++++ b/crates/proteus-core/src/app_server/transcript/journal/source.rs
+@@ -15,7 +15,7 @@ use crate::{
+         ModelResponseOutcome, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
+     },
+     domain::{MessageId, ModelRequestUsage, SubagentSessionBinding, TurnId},
+-    model_standard::ContentPart,
++    model_standard::{CanonicalMessage, ContentPart},
+ };
+ 
+ use super::{
+@@ -113,6 +113,8 @@ fn transcript_from_passes(
+     let mut visibility = TranscriptVisibility::default();
+     let mut last_response_with_parts = None;
+     let mut last_response_with_calls = None;
++    let mut committed_rows = 0usize;
++    let mut wanted_parts = None;
+     let mut final_results = std::collections::HashSet::new();
+     let mut subagent_bindings = std::collections::HashMap::new();
+     scan(ScanPass::Discover, &mut |record| {
+@@ -124,6 +126,9 @@ fn transcript_from_passes(
+             )
+         {
+             start = record.session_seq;
++            // Later responses cannot query IDs from responses discarded by the
++            // frontier. History witnesses before the frontier remain relevant.
++            wanted_parts = None;
+         }
+         visibility.observe_root(&record);
+         causal_history &= matches!(
+@@ -134,17 +139,32 @@ fn transcript_from_passes(
+         );
+         match record.entry {
+             // A hosted card can take its date from a later tool call.
+-            JournalEntry::HistoryMutated(mutation) if causal_history && start == 0 => {
+-                causal_history = !mutation
+-                    .messages
+-                    .iter()
+-                    .flat_map(|m| &m.parts)
+-                    .any(|p| matches!(p.payload, ContentPart::HostedToolActivity { .. }));
++            JournalEntry::HistoryMutated(mutation) => {
++                committed_rows = committed_rows.saturating_add(mutation.messages.len());
++                if causal_history && start == 0 {
++                    causal_history = !mutation
++                        .messages
++                        .iter()
++                        .flat_map(|m| &m.parts)
++                        .any(|p| matches!(p.payload, ContentPart::HostedToolActivity { .. }));
++                }
+             }
+             JournalEntry::ModelResponseRecorded(item) => {
+                 if let ModelResponseOutcome::Response { response } = item.outcome {
+                     if response.messages.iter().any(|m| !m.parts.is_empty()) {
++                        // Only start a bounded index at the first eligible
++                        // response, after a reset of an already wide history.
++                        // Otherwise the ordinary index covers the whole suffix.
++                        if start != 0
++                            && last_response_with_parts.is_none_or(|seq| seq < start)
++                            && committed_rows >= 4_096
++                        {
++                            wanted_parts = Some(std::collections::HashSet::new());
++                        }
+                         last_response_with_parts = Some(record.session_seq);
++                        if wanted_parts.is_some() {
++                            collect_replayed_part_ids(&mut wanted_parts, &response.messages);
++                        }
+                     }
+                     if !response.tool_calls.is_empty() {
+                         last_response_with_calls = Some(record.session_seq);
+@@ -201,6 +221,9 @@ fn transcript_from_passes(
+     // Its evidence may precede a reset or follow the response itself.
+     let need_commits = last_response_with_parts.is_some_and(|seq| seq >= start);
+     let need_workflow_calls = last_response_with_calls.is_some_and(|seq| seq >= start);
++    // For a thin response suffix, the exact intersection is sufficient.
++    // An old witness can still establish a replayed response's visibility.
++    let mut wanted_parts = wanted_parts.filter(|_| need_commits);
+     let mut committed_parts = std::collections::HashSet::new();
+     let mut workflow_root_calls = std::collections::HashSet::new();
+     let mut timestamps = TranscriptTimestamps::default();
+@@ -226,8 +249,16 @@ fn transcript_from_passes(
+         if commits || suffix {
+             for message in projected_messages(&record.entry) {
+                 if commits {
+-                    for part in &message.parts {
+-                        committed_parts.insert(part.part_id);
++                    if let Some(wanted) = &mut wanted_parts {
++                        for part in &message.parts {
++                            if wanted.remove(&part.part_id) {
++                                committed_parts.insert(part.part_id);
++                            }
++                        }
++                    } else {
++                        for part in &message.parts {
++                            committed_parts.insert(part.part_id);
++                        }
+                     }
+                 }
+                 if suffix {
+@@ -238,6 +269,8 @@ fn transcript_from_passes(
+         Ok(())
+     })?;
+ 
++    drop(wanted_parts);
++
+     // Resolve first occurrences in journal order, including model-message
+     // records and retained parts rehosted by replacement or compaction.
+     scan(ScanPass::Render, &mut |record| {
+@@ -271,6 +304,44 @@ fn transcript_from_passes(
+     Ok(replay.finish())
+ }
+ 
++fn collect_replayed_part_ids(
++    wanted: &mut Option<std::collections::HashSet<crate::domain::PartId>>,
++    messages: &[CanonicalMessage],
++) {
++    const MAX_WANTED_PARTS: usize = 64;
++    for message in messages {
++        let Some(parts) = wanted.as_mut() else {
++            return;
++        };
++        // A dense response history keeps the ordinary committed-part index.
++        // This bound is conservative when a response repeats a known ID.
++        if message.parts.len() > MAX_WANTED_PARTS - parts.len() {
++            *wanted = None;
++            return;
++        }
++        message.parts.for_each_binding(|id, _, _| {
++            parts.insert(id);
++        });
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn part_witness_probe_falls_back_before_exceeding_its_bound() {
++    use crate::model_standard::MessageRole;
++    let mut exact = Some(std::collections::HashSet::new());
++    let messages = (0..64)
++        .map(|_| CanonicalMessage::text(MessageRole::Assistant, "stored reply"))
++        .collect::<Vec<_>>();
++    collect_replayed_part_ids(&mut exact, &messages);
++    let set = exact.as_ref().unwrap();
++    assert_eq!(set.len(), 64);
++    assert!(set.contains(&messages[0].parts[0].part_id));
++    let extra = CanonicalMessage::text(MessageRole::Assistant, "next reply");
++    collect_replayed_part_ids(&mut exact, std::slice::from_ref(&extra));
++    assert!(exact.is_none());
++}
++
+ pub(super) fn render_causal(
+     scan: &mut impl FnMut(&mut dyn FnMut(StagedRenderRecord) -> Result<()>) -> Result<()>,
+     live_turn_id: Option<TurnId>,
