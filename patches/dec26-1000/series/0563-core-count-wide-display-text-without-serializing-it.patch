@@ -1,0 +1,281 @@
+diff --git a/crates/proteus-core/src/core/session_store.rs b/crates/proteus-core/src/core/session_store.rs
+index c34534c290053452eb5120715b381396bc2e8053..66625f8cc1eae6d309293f249ea35f1a0abc2d19 100644
+--- a/crates/proteus-core/src/core/session_store.rs
++++ b/crates/proteus-core/src/core/session_store.rs
+@@ -39,6 +39,7 @@ pub(crate) mod read_cache {
+         // These text bodies are always emitted with their full UTF-8 bytes
+         // or a longer JSON escape, in addition to the row object itself.
+         fn raw_body_bytes(&self) -> usize;
++        fn bytes_within(&self, budget: usize) -> Option<usize>;
+     }
+ 
+     impl TranscriptRowSize for AppTranscriptMessage {
+@@ -50,12 +51,20 @@ pub(crate) mod read_cache {
+                     .map_or(0, String::len),
+             )
+         }
++
++        fn bytes_within(&self, budget: usize) -> Option<usize> {
++            super::remote::view::full_transcript_row_bytes(self, budget)
++        }
+     }
+ 
+     impl TranscriptRowSize for super::CompactTextRow {
+         fn raw_body_bytes(&self) -> usize {
+             self.text.as_str().len()
+         }
++
++        fn bytes_within(&self, budget: usize) -> Option<usize> {
++            self.bytes_within(budget)
++        }
+     }
+ 
+     /// One validated display window. On-disk leaves and startup snapshots
+@@ -100,9 +109,15 @@ pub(crate) mod read_cache {
+                 let row = &rows[i];
+                 // The mandatory bodies alone exhaust the budget. Do not
+                 // walk a huge string in the serializer merely to reject it.
+-                if row.raw_body_bytes() < budget
+-                    && let Some(bytes) = crate::json_size::encoded_len(row, budget)
+-                {
++                let raw = row.raw_body_bytes();
++                let bytes = if raw >= budget {
++                    None
++                } else if raw >= super::remote::view::WIDE_TEXT_BYTES {
++                    row.bytes_within(budget)
++                } else {
++                    crate::json_size::encoded_len(row, budget)
++                };
++                if let Some(bytes) = bytes {
+                     budget -= bytes;
+                 } else {
+                     range.start = (i + 1).min(range.end - 1);
+diff --git a/crates/proteus-core/src/core/session_store/remote/view.rs b/crates/proteus-core/src/core/session_store/remote/view.rs
+index 209f5dd03a30dbeef39986b81eff4a401ab8f55c..cb19e9d89f0cdbced2a8e3b221c06b86b1660c2f 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view.rs
+@@ -33,7 +33,10 @@ mod text_rows;
+ pub(crate) use cache::RemoteCacheSource;
+ pub(crate) use prefix::PrefixIdentities;
+ use startup_history::StartupHistory;
+-pub(crate) use text_rows::{CompactTextRow, DisplayRows, TranscriptRowRef, transcript_role};
++pub(crate) use text_rows::{
++    CompactTextRow, DisplayRows, TranscriptRowRef, WIDE_TEXT_BYTES, full_transcript_row_bytes,
++    transcript_role,
++};
+ 
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+index 7215f14b16b95cadc2035f5326e067ebbd51b3e9..165816e063aee799fee2b1a4337f443ffa1b325f 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/text_rows.rs
+@@ -2,8 +2,10 @@
+ //! Do not change AppTranscriptMessage or the persisted page wire format.
+ use super::super::plain_history::TextBody;
+ use proteus_contracts::{
+-    app_protocol::AppTranscriptMessage,
+-    domain::MessageId,
++    app_protocol::{
++        AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool, AppTurnMetrics,
++    },
++    domain::{ImageRef, MessageId},
+     model_standard::{MessagePhase, MessageRole},
+ };
+ use serde::{Serialize, Serializer};
+@@ -155,26 +157,188 @@ struct TextWire<'a> {
+     phase: Option<MessagePhase>,
+     role: &'a str,
+     text: &'a str,
+-    images: [(); 0],
+-    tool: Option<()>,
+-    subagent: Option<()>,
++    images: &'a [ImageRef],
++    tool: Option<&'a AppTranscriptTool>,
++    subagent: Option<&'a AppTranscriptSubagent>,
+     streaming: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    turn_metrics: Option<&'a AppTurnMetrics>,
+ }
+ 
+-impl Serialize for CompactTextRow {
+-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++impl CompactTextRow {
++    fn wire(&self) -> TextWire<'_> {
+         TextWire {
+             message_id: Some(self.message_id),
+             timestamp_ms: Some(self.timestamp_ms),
+             phase: self.phase,
+             role: transcript_role(&self.role),
+             text: self.text.as_str(),
+-            images: [],
++            images: &[],
+             tool: None,
+             subagent: None,
+             streaming: false,
++            turn_metrics: None,
++        }
++    }
++
++    pub(crate) fn bytes_within(&self, budget: usize) -> Option<usize> {
++        if self.text.as_str().len() < WIDE_TEXT_BYTES {
++            return crate::json_size::encoded_len(self, budget);
++        }
++        self.wire().count_wide_text(budget)
++    }
++}
++
++impl Serialize for CompactTextRow {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        self.wire().serialize(serializer)
++    }
++}
++
++pub(crate) const WIDE_TEXT_BYTES: usize = 64 * 1024;
++
++pub(crate) fn full_transcript_row_bytes(
++    row: &AppTranscriptMessage,
++    budget: usize,
++) -> Option<usize> {
++    if row.text.len() < WIDE_TEXT_BYTES {
++        return crate::json_size::encoded_len(row, budget);
++    }
++    // Destructure explicitly so a new wire field cannot silently go uncounted.
++    let AppTranscriptMessage {
++        message_id,
++        timestamp_ms,
++        phase,
++        role,
++        text,
++        images,
++        tool,
++        subagent,
++        streaming,
++        turn_metrics,
++    } = row;
++    TextWire {
++        message_id: *message_id,
++        timestamp_ms: *timestamp_ms,
++        phase: *phase,
++        role,
++        text,
++        images,
++        tool: tool.as_ref(),
++        subagent: subagent.as_ref(),
++        streaming: *streaming,
++        turn_metrics: turn_metrics.as_deref(),
++    }
++    .count_wide_text(budget)
++}
++
++impl TextWire<'_> {
++    // The row format already guarantees a present string for text. Let Serde
++    // size all other fields and its delimiters, then count only escape growth
++    // on the valid UTF-8 body. Neither counting pass creates JSON bytes.
++    #[inline(never)]
++    fn count_wide_text(self, budget: usize) -> Option<usize> {
++        let bytes = self.text.as_bytes();
++        let room = budget.checked_sub(bytes.len())?;
++        let shell = crate::json_size::encoded_len(&Self { text: "", ..self }, room)?;
++        let mut room = room - shell;
++        for chunk in bytes.chunks(4_096) {
++            // A compact JSON escape adds at most five bytes per input byte.
++            // Bound the sum in u16 so release builds can group byte work.
++            let (words, _) = chunk.as_chunks::<8>();
++            let plain = words
++                .iter()
++                .position(word_needs_json_escape)
++                .unwrap_or(words.len())
++                * 8;
++            let extras = chunk[plain..]
++                .iter()
++                .map(|&b| {
++                    let short_control = matches!(b, b'\x08'..=b'\x0a' | b'\x0c'..=b'\x0d');
++                    let short = short_control || matches!(b, b'"' | b'\\');
++                    u16::from(short) + 5 * u16::from(b < b' ' && !short_control)
++                })
++                .sum::<u16>();
++            room = room.checked_sub(usize::from(extras))?;
++        }
++        Some(budget - room)
++    }
++}
++
++// Test for any matching byte; inter-lane borrow can set extra high bits,
++// but cannot change whether at least one byte matched.
++fn word_needs_json_escape(bytes: &[u8; 8]) -> bool {
++    fn any_zero(w: u64) -> bool {
++        w.wrapping_sub(u64::from_ne_bytes([1; 8])) & !w & u64::from_ne_bytes([0x80; 8]) != 0
++    }
++    let w = u64::from_ne_bytes(*bytes);
++    any_zero(w & u64::from_ne_bytes([0xe0; 8]))
++        || any_zero(w ^ u64::from_ne_bytes([b'"'; 8]))
++        || any_zero(w ^ u64::from_ne_bytes([b'\\'; 8]))
++}
++
++#[cfg(test)]
++#[test]
++fn wide_row_budget_matches_actual_wire_with_metrics_and_escapes() {
++    for background in [0, b' ', b'x', 0x80, 0xff] {
++        for byte in 0..=u8::MAX {
++            for lane in 0..8 {
++                let mut bytes = [background; 8];
++                bytes[lane] = byte;
++                assert_eq!(
++                    word_needs_json_escape(&bytes),
++                    bytes.iter().any(|&b| b < b' ' || matches!(b, b'"' | b'\\'))
++                );
++            }
+         }
+-        .serialize(serializer)
++    }
++    let body = format!(
++        "{}{}",
++        "Unicode 🦀 é\u{2028}".repeat(4_096),
++        "\0\t\\\"\n\r\u{0008}\u{000c}\u{001f}".repeat(800)
++    );
++    let compact = CompactTextRow {
++        message_id: MessageId::from_u128(7),
++        timestamp_ms: i64::MIN,
++        phase: Some(MessagePhase::FinalAnswer),
++        role: MessageRole::Assistant,
++        text: body.into(),
++    };
++    let mut full = compact.clone().into_full();
++    assert!(full.text.len() >= WIDE_TEXT_BYTES);
++    let compact_len = serde_json::to_vec(&compact).unwrap().len();
++    for budget in [0, compact_len - 1, compact_len, compact_len + 1] {
++        assert_eq!(
++            compact.bytes_within(budget),
++            (compact_len <= budget).then_some(compact_len)
++        );
++    }
++    full.streaming = true;
++    full.role = "\0assistant 🦀".into();
++    full.turn_metrics = Some(Box::new(AppTurnMetrics {
++        models: Vec::new(),
++        input_tokens: None,
++        cached_input_tokens: Some(u64::MAX),
++        output_tokens: Some(4),
++        elapsed_ms: None,
++    }));
++    full.tool = Some(AppTranscriptTool {
++        parent_call_id: Some("root".into()),
++        terminal: None,
++        call_id: "a".into(),
++        name: "probe".into(),
++        args: serde_json::json!({"requested": [10, true, "\n"]}),
++        effective_args: Some(serde_json::json!({"effective":false})),
++        status: "done".into(),
++        result: Some("и\\n".into()),
++        metadata: serde_json::Value::Null,
++    });
++    let len = serde_json::to_vec(&full).unwrap().len();
++    for budget in [64, len - 1, len, len + 1] {
++        assert_eq!(
++            full_transcript_row_bytes(&full, budget),
++            (len <= budget).then_some(len)
++        );
+     }
+ }
+ 
