@@ -1,0 +1,224 @@
+diff --git a/packages/cli-rs/crates/tui/src/routes/session/actions.rs b/packages/cli-rs/crates/tui/src/routes/session/actions.rs
+index 0932593..da540c6 100644
+--- a/packages/cli-rs/crates/tui/src/routes/session/actions.rs
++++ b/packages/cli-rs/crates/tui/src/routes/session/actions.rs
+@@ -1,6 +1,6 @@
+ //! Session commands are global for palette and slash completion; their keyboard bindings are base-mode only.
+ 
+-use std::{borrow::Cow, collections::HashMap, future::Future, io::Write};
++use std::{collections::HashMap, future::Future, io::Write};
+ 
+ use futures_util::{StreamExt, stream};
+ 
+@@ -498,30 +498,83 @@ fn has_refs(prompt: &Value) -> bool {
+         .is_some_and(|files| files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| media_hash(uri).is_some())))
+ }
+ 
+-fn media_read_plan<'a>(hashes: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<usize>) {
+-    let mut slots = HashMap::new();
+-    let mut unique = Vec::new();
+-    let occurrences = hashes
+-        .map(|hash| {
+-            *slots.entry(hash).or_insert_with(|| {
+-                let index = unique.len();
+-                unique.push(hash.to_owned());
+-                index
+-            })
+-        })
+-        .collect();
+-    (unique, occurrences)
++const DEFAULT_MEDIA_MIME: &str = "application/octet-stream";
++// The fast path carries one MIME string across the worker boundary. Leave
++// unusual large legacy metadata on the existing path rather than copying it.
++const MAX_DIRECT_MIME_BYTES: usize = 256;
++
++struct MediaRead {
++    hash: String,
++    // A shared blob may have been recorded with different MIME types. Only
++    // such a read needs a bare Base64 string instead of the final URI.
++    mime: Option<String>,
+ }
+ 
+-/// Drop each encoded payload as soon as its last attachment has built a data URI.
+-fn take_media<'a, E>(read: &'a mut [Result<String, E>], remaining: &mut [usize], slot: usize) -> Option<Cow<'a, str>> {
+-    let data = read.get_mut(slot)?.as_mut().ok()?;
+-    remaining[slot] -= 1;
+-    if remaining[slot] == 0 {
+-        Some(Cow::Owned(std::mem::take(data)))
+-    } else {
+-        Some(Cow::Borrowed(data.as_str()))
++fn media_read_plan(files: &[Value]) -> (Vec<MediaRead>, Vec<usize>) {
++    let mut slots: HashMap<&str, usize> = HashMap::new();
++    let mut reads: Vec<MediaRead> = Vec::new();
++    let mut occurrences = Vec::new();
++    for file in files {
++        let Some(hash) = file["uri"].as_str().and_then(media_hash) else { continue };
++        let mime = file["mime"].as_str().unwrap_or(DEFAULT_MEDIA_MIME);
++        let next = reads.len();
++        let slot = *slots.entry(hash).or_insert(next);
++        if slot == next {
++            reads.push(MediaRead {
++                hash: hash.to_owned(),
++                mime: (mime.len() <= MAX_DIRECT_MIME_BYTES).then(|| mime.to_owned()),
++            });
++        } else if reads[slot].mime.as_deref() != Some(mime) {
++            reads[slot].mime = None;
++        }
++        occurrences.push(slot);
+     }
++    (reads, occurrences)
++}
++
++enum EncodedMedia {
++    Uri(String),
++    Base64(String),
++}
++
++fn encode_media(mime: Option<&str>, bytes: &[u8]) -> EncodedMedia {
++    use base64::Engine;
++    match mime {
++        Some(mime) => EncodedMedia::Uri(opencode_ui::prompt_input::attach::inline_data_uri(mime, bytes)),
++        None => EncodedMedia::Base64(base64::engine::general_purpose::STANDARD.encode(bytes)),
++    }
++}
++
++fn apply_media_files<E>(files: &mut Vec<Value>, mut read: Vec<Result<EncodedMedia, E>>, occurrences: Vec<usize>) {
++    let mut remaining = vec![0; read.len()];
++    for &slot in &occurrences {
++        remaining[slot] += 1;
++    }
++    let mut occurrences = occurrences.into_iter();
++    files.retain_mut(|file| {
++        if file["uri"].as_str().and_then(media_hash).is_none() {
++            return true;
++        }
++        let Some(slot) = occurrences.next() else { return false };
++        let Some(media) = read.get_mut(slot).and_then(|entry| entry.as_mut().ok()) else { return false };
++        remaining[slot] -= 1;
++        let last = remaining[slot] == 0;
++        let mime = file.as_object_mut().and_then(|file| file.remove("mime"));
++        let mime = mime.as_ref().and_then(Value::as_str).unwrap_or(DEFAULT_MEDIA_MIME);
++        let uri = match media {
++            EncodedMedia::Uri(uri) if last => std::mem::take(uri),
++            EncodedMedia::Uri(uri) => uri.clone(),
++            EncodedMedia::Base64(data) => {
++                let uri = format!("data:{mime};base64,{data}");
++                if last {
++                    *data = String::new();
++                }
++                uri
++            }
++        };
++        file["uri"] = Value::String(uri);
++        true
++    });
+ }
+ 
+ // An old message can point to many attachments. Keep only a few response bodies in flight,
+@@ -537,24 +590,21 @@ async fn collect_media_reads<T>(reads: impl Iterator<Item = impl Future<Output =
+ /// out with a warning. Any other failed read may leave a file that still exists: a `strict` caller, which has changed
+ /// nothing yet, stops instead, to retry (`usePromptRestore`); the others leave the file out too.
+ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl FnOnce(&Tui, Value) + 'static) {
+-    let (refs, occurrences) = media_read_plan(
+-        prompt["files"].as_array().into_iter().flatten().filter_map(|file| media_hash(file["uri"].as_str()?)),
+-    );
++    let (refs, occurrences) = media_read_plan(prompt["files"].as_array().map(Vec::as_slice).unwrap_or_default());
+     if refs.is_empty() {
+         return then(tui, prompt);
+     }
+     let client = tui.data.client().clone();
+-    let reads = refs.into_iter().map(move |hash| {
++    let reads = refs.into_iter().map(move |MediaRead { hash, mime }| {
+         let client = client.clone();
+         async move {
+-            use base64::Engine;
+             let bytes = client.experimental_media_get(&ExperimentalMediaGetInput { hash: MediaHash(hash) }).await;
+-            bytes.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
++            bytes.map(|bytes| encode_media(mime.as_deref(), &bytes))
+         }
+     });
+     tui.app.spawn(
+         collect_media_reads(reads),
+-        bind!(tui, |tui, _, mut read: Vec<Result<String, opencode_api::error::Error>>| {
++        bind!(tui, |tui, _, read: Vec<Result<EncodedMedia, opencode_api::error::Error>>| {
+             let missing = |error: &opencode_api::error::Error| {
+                 error.declared().is_some_and(|declared| declared.is::<FileNotFoundError>())
+             };
+@@ -571,24 +621,8 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
+             if let Some(message) = message {
+                 tui.toasts.show(ToastOptions::new(Variant::Warning, message));
+             }
+-            let mut remaining = vec![0; read.len()];
+-            for &slot in &occurrences {
+-                remaining[slot] += 1;
+-            }
+-            let mut occurrences = occurrences.into_iter();
+             if let Some(files) = prompt["files"].as_array_mut() {
+-                files.retain_mut(|file| {
+-                    if file["uri"].as_str().and_then(media_hash).is_none() {
+-                        return true;
+-                    }
+-                    let Some(data) = occurrences.next().and_then(|slot| take_media(&mut read, &mut remaining, slot)) else {
+-                        return false;
+-                    };
+-                    let mime = file.as_object_mut().and_then(|file| file.remove("mime"));
+-                    let mime = mime.as_ref().and_then(Value::as_str).unwrap_or("application/octet-stream");
+-                    file["uri"] = Value::String(format!("data:{mime};base64,{data}"));
+-                    true
+-                });
++                apply_media_files(files, read, occurrences);
+             }
+             then(&tui, prompt)
+         }),
+@@ -941,7 +975,50 @@ mod media_read_tests {
+     use std::future::{Future, poll_fn};
+     use std::task::{Context, Poll, Waker};
+ 
+-    use super::collect_media_reads;
++    use super::{EncodedMedia, apply_media_files, collect_media_reads, encode_media, media_read_plan};
++    use serde_json::json;
++
++    #[test]
++    fn ordered_media_moves_the_last_compatible_uri_and_keeps_mixed_types() {
++        let first = format!("media:{}", "1".repeat(64));
++        let shared = format!("media:{}", "2".repeat(64));
++        let lost = format!("media:{}", "3".repeat(64));
++        let mut files = vec![
++            json!({"uri": first, "mime": "image/png", "name": "first"}),
++            json!({"uri": shared, "mime": "image/jpeg"}),
++            json!({"uri": "file:///fixture/plain.txt", "mime": "text/plain"}),
++            json!({"uri": shared, "mime": null}),
++            json!({"uri": first, "mime": "image/png", "name": "last"}),
++            json!({"uri": lost, "mime": "image/png"}),
++        ];
++        let (plan, order) = media_read_plan(&files);
++        assert_eq!(order, [0, 1, 1, 0, 2]);
++        assert_eq!(plan[0].mime.as_deref(), Some("image/png"));
++        assert!(plan[1].mime.is_none());
++        let encoded = encode_media(plan[0].mime.as_deref(), b"png attachment");
++        let EncodedMedia::Uri(uri) = &encoded else { panic!("compatible types should have a URI") };
++        let address = uri.as_ptr();
++        let expected = uri.clone();
++        apply_media_files(&mut files, vec![Ok(encoded), Ok(encode_media(None, b"shared")), Err(())], order);
++        assert_eq!(files.len(), 5);
++        assert_eq!(files[0], json!({"uri": expected, "name": "first"}));
++        assert_eq!(files[1], json!({"uri": "data:image/jpeg;base64,c2hhcmVk"}));
++        assert_eq!(files[2]["mime"], "text/plain");
++        assert_eq!(files[3], json!({"uri": "data:application/octet-stream;base64,c2hhcmVk"}));
++        assert_eq!(files[4], json!({"uri": expected, "name": "last"}));
++        assert_eq!(files[4]["uri"].as_str().unwrap().as_ptr(), address);
++    }
++
++
++    #[test]
++    fn long_legacy_mime_is_applied_without_staging_its_metadata() {
++        let mime = format!("image/png;legacy={}", "u".repeat(1024));
++        let mut files = vec![json!({"uri": format!("media:{}", "1".repeat(64)), "mime": mime})];
++        let (plan, order) = media_read_plan(&files);
++        assert!(plan[0].mime.is_none());
++        apply_media_files(&mut files, vec![Ok::<_, ()>(encode_media(None, b"abc"))], order);
++        assert_eq!(files, [json!({"uri": format!("data:{mime};base64,YWJj")})]);
++    }
+ 
+     #[test]
+     fn read_back_bounds_in_flight_media_and_preserves_order() {
