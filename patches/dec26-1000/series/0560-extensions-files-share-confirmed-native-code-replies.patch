@@ -1,0 +1,385 @@
+diff --git a/packages/files/src/document.rs b/packages/files/src/document.rs
+index e893f82fba5afaa27e21744c4493187012b42526..7c89a9d747636c4d668c084cd5b2c2d1ed9605ab 100644
+--- a/packages/files/src/document.rs
++++ b/packages/files/src/document.rs
+@@ -13,6 +13,24 @@ use std::{
+ };
+ 
+ const SHARED_MARKDOWN_MIN: usize = 32 * 1024;
++const SHARED_CODE_MIN: usize = 64 * 1024;
++
++/// Only the exact compact Core record can outlive its HTTP cache. Older
++/// replies or records with unrelated data still retain just their widget.
++fn is_compact_code_reply(reply: &Value, path: &str, source: &str) -> bool {
++    source.len() >= SHARED_CODE_MIN
++        && reply.as_object().is_some_and(|fields| fields.len() == 4)
++        && reply.opt_str("kind") == Some("text")
++        && reply.opt_str("path") == Some(path)
++        && reply.get("size").and_then(Value::as_u64) == u64::try_from(source.len()).ok()
++        && paths::language(path) != "markdown"
++}
++
++pub(super) enum DocumentProjection {
++    Widgets,
++    MarkdownSource,
++    Code(&'static str),
++}
+ 
+ struct SavedDocument {
+     body: Arc<Value>,
+@@ -28,6 +46,9 @@ impl SavedDocument {
+             "code" => self.body.opt_str("text"),
+             "content" => self.body.opt_str("source"),
+             "diff" if allow_patch => self.body.opt_str("patch"),
++            // A compact code reply has no widget type. Its bytes are the same
++            // source used by the retained code projection.
++            "" if self.body.get("type").is_none() => self.body.opt_str("text"),
+             _ => None,
+         }
+     }
+@@ -359,7 +380,7 @@ impl Files {
+         host: &Host,
+         view: &str,
+         path: &str,
+-    ) -> Option<(Vec<Arc<Value>>, bool)> {
++    ) -> Option<(Vec<Arc<Value>>, DocumentProjection)> {
+         // A plain preview needs the change list for its toolbar even if the
+         // tree is closed. A diff already has its own endpoint and a back button.
+         // A diff tab can switch back to the file without remounting. It
+@@ -419,15 +440,21 @@ impl Files {
+             }
+             owner.shown = Some((Arc::downgrade(&body), toolbar));
+         }
+-        let shared_source = *mode == Mode::Source && body.str("type") == "content";
+-        Some((toolbar.with_body(path, body), shared_source))
++        let projection = if body.get("type").is_none() {
++            DocumentProjection::Code(paths::language(path))
++        } else if *mode == Mode::Source && body.str("type") == "content" {
++            DocumentProjection::MarkdownSource
++        } else {
++            DocumentProjection::Widgets
++        };
++        Some((toolbar.with_body(path, body), projection))
+     }
+ }
+ 
+ impl Documents {
+     // Revalidation still reads the server. Its one-second SDK cache owns the
+     // reply: compare source bytes there before copying a large unchanged file.
+-    fn store_reply(&mut self, path: &str, mode: &Mode, reply: &Value) -> Arc<Value> {
++    fn store_reply(&mut self, path: &str, mode: &Mode, reply: &Arc<Value>) -> Arc<Value> {
+         if let Some(other) = mode.alternate() {
+             self.remove(path, other);
+         }
+@@ -445,28 +472,37 @@ impl Documents {
+         } else {
+             mode
+         };
+-        let render = || preview_body(source, || reply.str("kind"), path, render_mode);
++        let render = || {
++            if *mode != Mode::Diff
++                && source.is_some_and(|text| is_compact_code_reply(reply, path, text))
++            {
++                // The deferred response and the publication can own the same
++                // file text. Do not allocate a second half-megabyte widget.
++                Arc::clone(reply)
++            } else {
++                Arc::new(preview_body(
++                    source,
++                    || reply.str("kind"),
++                    path,
++                    render_mode,
++                ))
++            }
++        };
+         let Some(saved) = self
+             .by_mode
+             .get_mut(mode.key())
+             .and_then(|paths| paths.get_mut(path))
+         else {
+-            return self.insert(
+-                path,
+-                mode.key(),
+-                Arc::new(render()),
+-                Instant::now(),
+-                self.generation,
+-            );
++            return self.insert(path, mode.key(), render(), Instant::now(), self.generation);
+         };
+         // One revalidation decision for both real sources and placeholders.
+         // Different replies may still map to the same visible notice.
+         let replacement = match saved.source(true).zip(source) {
+             Some((old, new)) => (old != new).then(render),
+-            None => Some(render()).filter(|body| body != saved.body.as_ref()),
++            None => Some(render()).filter(|body| *body != saved.body),
+         };
+         if let Some(body) = replacement {
+-            saved.body = Arc::new(body);
++            saved.body = body;
+         }
+         saved.checked = Instant::now();
+         saved.generation = self.generation;
+@@ -529,13 +565,56 @@ mod tests {
+         )
+     }
+ 
++    #[test]
++    fn wide_code_shares_only_the_current_compact_read_and_keeps_normal_revalidation() {
++        let mut docs = Documents::default();
++        let path = "wide.rs";
++        let source = "fn exact() {} // 雪 🌵\n".repeat(4096);
++        let payload = json!({"path": path, "size": source.len(), "kind": "text", "text": source});
++        let reply = Arc::new(payload.clone());
++        let current = docs.store_reply(path, &Mode::File, &reply);
++        assert!(Arc::ptr_eq(&current, &reply));
++        let twin = Arc::new(payload.clone());
++        docs.invalidate();
++        assert!(Arc::ptr_eq(
++            &docs.store_reply(path, &Mode::File, &twin),
++            &reply
++        ));
++        assert_eq!(docs.get(path, "file").unwrap().generation, docs.generation);
++
++        let mut changed = payload.clone();
++        changed["text"] = json!("small");
++        changed["size"] = json!(5);
++        let changed = docs.store_reply(path, &Mode::File, &Arc::new(changed));
++        assert_eq!(*changed, code("content", "small", "rust"));
++
++        // Legacy responses, mismatched paths or file sizes, and extra
++        // payloads never become the retained publication's owner.
++        for mutation in ["legacy", "other-path", "other-size", "extra-field"] {
++            let mut test = payload.clone();
++            match mutation {
++                "legacy" => {
++                    test.as_object_mut().unwrap().shift_remove("kind");
++                }
++                "other-path" => test["path"] = json!("not-this-file.rs"),
++                "other-size" => test["size"] = json!(1),
++                _ => test["metadata"] = json!({"ignored": ["a", "b"]}),
++            }
++            docs.clear();
++            let old = Arc::new(test);
++            let shown = docs.store_reply(path, &Mode::File, &old);
++            assert!(!Arc::ptr_eq(&shown, &old), "{mutation}");
++            assert_eq!(*shown, code("content", &source, "rust"), "{mutation}");
++        }
++    }
++
+     #[test]
+     fn large_markdown_modes_share_one_source_across_toggles_and_preserve_read_generation() {
+         let host = Host::default();
+         let path = "release-notes.md";
+         let notes = "# Обзор \nEscapes: \" α 🧪\n".repeat(2048);
+         let mut docs = Documents::default();
+-        let reply = json!({"kind":"text","text":notes});
++        let reply = Arc::new(json!({"kind":"text","text":notes}));
+         for mode in [Mode::File, Mode::Source] {
+             docs.clear();
+             let initial = docs.store_reply(path, &mode, &reply);
+@@ -605,7 +684,7 @@ mod tests {
+         let mut docs = Documents::default();
+         let mut host = Host::default();
+         let path = "readme.md";
+-        let reply = json!({"text": "# Notes"});
++        let reply = Arc::new(json!({"text": "# Notes"}));
+         docs.store_reply(path, &Mode::File, &reply);
+         let checked = docs.get(path, "file").unwrap().checked;
+         docs.invalidate();
+@@ -703,7 +782,7 @@ mod tests {
+         files.documents.store_reply(
+             path,
+             &Mode::parse(mode),
+-            &json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")}),
++            &Arc::new(json!({"text": format!("file: {path}"), "patch": format!("diff: {path}")})),
+         );
+     }
+ 
+diff --git a/packages/files/src/main.rs b/packages/files/src/main.rs
+index db80212c2ce4dcd54ca19d08be1b191ba86d9e03..39d76fd443198e1aea0fd774ad15c8f134778ece 100644
+--- a/packages/files/src/main.rs
++++ b/packages/files/src/main.rs
+@@ -210,13 +210,19 @@ impl Extension for Files {
+                 }
+             }
+             Surface::Document => {
+-                if let Some((children, shared_source)) =
++                if let Some((children, projection)) =
+                     self.document_children(host, view, argument.unwrap_or(""))
+                 {
+-                    if shared_source {
+-                        host.show_shared_markdown_source(view, children);
+-                    } else {
+-                        host.show_shared_fill(view, children);
++                    match projection {
++                        document::DocumentProjection::Widgets => {
++                            host.show_shared_fill(view, children)
++                        }
++                        document::DocumentProjection::MarkdownSource => {
++                            host.show_shared_markdown_source(view, children);
++                        }
++                        document::DocumentProjection::Code(language) => {
++                            host.show_shared_file_source(view, children, language);
++                        }
+                     }
+                 }
+             }
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index ab8b67fcd58c39aa2dc9504bd6fdc3e2b87a8910..52956f8a455fb653bfe6658dc3ba8da3c4090508 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -47,7 +47,7 @@ mod visual_preferences;
+ use scopes::{Scope, SessionContext};
+ use session_settings::PendingSettings;
+ use views::OnContent::{Release, Retain};
+-use views::{Fill, MarkdownSource, Publication, Shown};
++use views::{CodeSource, Fill, Publication, Shown};
+ 
+ /// Адрес и токен HTTP API сервера из `hello`.
+ #[derive(Clone, Debug)]
+@@ -615,7 +615,12 @@ impl Host {
+         if src {
+             self.show_root(
+                 view,
+-                Shown::MarkdownSource(MarkdownSource(children)),
++                Shown::CodeSource(CodeSource {
++                    children,
++                    field: "source",
++                    language: "markdown",
++                    wrap: Some(true),
++                }),
+                 Retain,
+                 None,
+                 Some(json!({})),
+@@ -625,6 +630,30 @@ impl Host {
+         }
+     }
+ 
++    /// Show ordinary file code from a confirmed workspace-file reply.
++    #[doc(hidden)]
++    pub fn show_shared_file_source(
++        &mut self,
++        view: &str,
++        children: Vec<Arc<Value>>,
++        language: &'static str,
++    ) {
++        // Even if a caller violates the known file-reply shape, the body is
++        // always projected to a code widget, never published as raw metadata.
++        self.show_root(
++            view,
++            Shown::CodeSource(CodeSource {
++                children,
++                field: "text",
++                language,
++                wrap: None,
++            }),
++            Retain,
++            None,
++            Some(json!({})),
++        );
++    }
++
+     /// Вид уже показан с открытия поверхности; новая поверхность — повод перечитать данные.
+     pub fn is_shown(&self, view: &str) -> bool {
+         self.routes.get(view).map_or_else(
+diff --git a/sdk/src/host/views.rs b/sdk/src/host/views.rs
+index 6eefe8a4d6c27ad054441da9330ac60244126d5b..4f00fd4189369e23cf25c628f0915441761104fe 100644
+--- a/sdk/src/host/views.rs
++++ b/sdk/src/host/views.rs
+@@ -29,7 +29,7 @@ pub(super) enum Shown {
+     Column(SharedColumn),
+     TabbedTree(Box<SharedTabbedTree>),
+     Fill(Fill<Vec<Arc<Value>>>),
+-    MarkdownSource(MarkdownSource),
++    CodeSource(CodeSource),
+     Diff(Fill<crate::ui::DiffChildren>),
+ }
+ 
+@@ -129,47 +129,76 @@ impl Serialize for StringTable<'_> {
+     }
+ }
+ 
+-/// Shares the existing Markdown content node; paints it with the original code widget.
+-pub(super) struct MarkdownSource(pub(super) Vec<Arc<Value>>);
++/// Render a code widget from the source already owned by its document.
++pub(super) struct CodeSource {
++    pub(super) children: Vec<Arc<Value>>,
++    pub(super) field: &'static str,
++    pub(super) language: &'static str,
++    pub(super) wrap: Option<bool>,
++}
+ 
+-impl Serialize for MarkdownSource {
++impl Serialize for CodeSource {
+     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+-        struct SourceChildren<'a>(&'a [Arc<Value>]);
++        struct SourceChildren<'a>(&'a CodeSource);
+         #[derive(Serialize)]
+         #[serde(tag = "type", rename = "code")]
+         struct Code<'a> {
+             id: &'static str,
+             text: &'a str,
+             language: &'static str,
+-            wrap: bool,
++            #[serde(skip_serializing_if = "Option::is_none")]
++            wrap: Option<bool>,
+         }
+         impl Serialize for SourceChildren<'_> {
+             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+-                let mut children = serializer.serialize_seq(Some(self.0.len()))?;
+-                if let Some((body, headers)) = self.0.split_last() {
++                let mut children = serializer.serialize_seq(Some(self.0.children.len()))?;
++                if let Some((body, headers)) = self.0.children.split_last() {
+                     for header in headers {
+                         children.serialize_element(header)?;
+                     }
+                     children.serialize_element(&Code {
+                         id: "content",
+                         text: body
+-                            .get("source")
++                            .get(self.0.field)
+                             .and_then(Value::as_str)
+                             .unwrap_or_default(),
+-                        language: "markdown",
+-                        wrap: true,
++                        language: self.0.language,
++                        wrap: self.0.wrap,
+                     })?;
+                 }
+                 children.end()
+             }
+         }
+         Fill {
+-            children: SourceChildren(&self.0),
++            children: SourceChildren(self),
+         }
+         .serialize(serializer)
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn retained_code_source_emits_the_original_widget_and_not_the_reply_envelope() {
++    use serde_json::json;
++    let code = "fn example() {} // хранение \u{1f9ea}";
++    let note = crate::ui::note("controls");
++    let record = Arc::new(json!({
++        "kind": "text", "size": code.len(), "path": "demo.rs", "text": code,
++        "not_a_widget_field": ["not rendered by the projection"],
++    }));
++    let projected = CodeSource {
++        children: vec![Arc::new(note.clone()), record],
++        field: "text",
++        language: "rust",
++        wrap: None,
++    };
++    let expected = crate::ui::fill(vec![note, crate::ui::code("content", code, "rust")]);
++    assert_eq!(
++        serde_json::to_vec(&projected).unwrap(),
++        serde_json::to_vec(&expected).unwrap()
++    );
++}
++
+ impl Host {
+     pub(super) fn render_matching_views(
+         &mut self,
