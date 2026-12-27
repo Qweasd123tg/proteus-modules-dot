@@ -1,0 +1,445 @@
+diff --git a/packages/markdown-render/src/fences.rs b/packages/markdown-render/src/fences.rs
+index 2cc11915841949827556b5bd9ebfe7dc2e4091ab..c351e715a36156098022d9d712c0f4a19a115667 100644
+--- a/packages/markdown-render/src/fences.rs
++++ b/packages/markdown-render/src/fences.rs
+@@ -39,6 +39,8 @@ pub(super) struct Parsed<'a> {
+     // One witness is sufficient to invalidate a prefix when splitting resumes.
+     pub deferred_cut: Option<usize>,
+     pub prose_at_start: bool,
++    // Only the shape-only route skipped the full document tokenizer.
++    pub certified_lf_sections: bool,
+ }
+ 
+ impl Parsed<'_> {
+@@ -568,6 +570,7 @@ fn large_closed_fence_after_rich_intro<'a>(
+         prose_breaks: shape.prose_breaks,
+         deferred_cut: shape.deferred_cut,
+         prose_at_start: shape.prose_at_start,
++        certified_lf_sections: false,
+     })
+ }
+ 
+@@ -1697,6 +1700,7 @@ fn separated_prose(text: &str, budget: usize, check_prose_start: bool) -> Option
+     }
+     Some(Parsed {
+         prose_at_start: check_prose_start,
++        certified_lf_sections: true,
+         retained_end: last_cut,
+         prose_breaks: offsets[..count]
+             .iter()
+diff --git a/packages/markdown-render/src/inlines.rs b/packages/markdown-render/src/inlines.rs
+index 9a96921093d3a2edf94deaf9e7c948ae3e43d9d7..6226ab95d17532f66f613c963dc38d03e385662d 100644
+--- a/packages/markdown-render/src/inlines.rs
++++ b/packages/markdown-render/src/inlines.rs
+@@ -8,6 +8,9 @@ use std::{borrow::Cow, collections::HashSet, fmt::Write as _, ops::Range, sync::
+ 
+ const MAX_INLINES: usize = 256;
+ const MAX_SOURCE: usize = 32 * 1024;
++// The document normally groups complete prose sections in ~1.5 KiB
++// widgets. Keep the proof below that size without routing tiny edits.
++const MIN_STYLED_SECTION_BYTES: usize = 512;
+ 
+ struct Math {
+     range: Range<usize>,
+@@ -50,7 +53,7 @@ fn literal_block(source: &str) -> Option<(&str, &'static str, &'static str)> {
+ 
+ // For LF-only input GFM keeps soft wraps, emits one LF between these
+ // blocks, and preserves one final LF when the source ends in it.
+-fn literal_lf_blocks(source: &str) -> Option<String> {
++fn literal_lf_blocks(source: &str, styled_sections: bool) -> Option<String> {
+     if !source.starts_with(|c: char| c == '#' || c.is_alphabetic())
+         || !source.contains("\n\n")
+         || source.as_bytes().contains(&b'\r')
+@@ -59,29 +62,62 @@ fn literal_lf_blocks(source: &str) -> Option<String> {
+     }
+     let body = source.trim_end_matches('\n');
+     let trailing = body.len() < source.len();
++    literal_lf_projection::<false>(body, trailing).or_else(|| {
++        // Small or purely literal responses keep their existing routes.
++        // Longer rich sections can share the already-proven inline atoms.
++        if styled_sections
++            && body.len() >= MIN_STYLED_SECTION_BYTES
++            && super::styled::may_project(body)
++        {
++            literal_lf_projection::<true>(body, trailing)
++        } else {
++            None
++        }
++    })
++}
++
++fn literal_lf_projection<const STYLED: bool>(body: &str, trailing: bool) -> Option<String> {
++    let size = |(bytes, escaped), part| {
++        let (text, opening, closing) = literal_block(part)?;
++        let extra = if STYLED {
++            text.split('\n').try_fold(0, |extra, line| {
++                let (line_bytes, _) = super::styled::measure_atoms(line, false)?;
++                Some(extra + line_bytes - line.len())
++            })?
++        } else {
++            literal_expansion(text)?
++        };
++        Some((
++            bytes + opening.len() + text.len() + extra + closing.len() + 1,
++            escaped || extra != 0,
++        ))
++    };
+     let parts = body
+         .split("\n\n")
+         .map(|part| part.trim_start_matches('\n'))
+         .filter(|part| !part.is_empty());
+-    let (bytes, escaped) = parts
+-        .clone()
+-        .try_fold((0, false), |(bytes, escaped), part| {
+-            let (text, opening, closing) = literal_block(part)?;
+-            let extra = literal_expansion(text)?;
+-            // Include a separator or trailing LF after each complete block.
+-            Some((
+-                bytes + opening.len() + text.len() + extra + closing.len() + 1,
+-                escaped || extra != 0,
+-            ))
+-        })?;
++    let (bytes, escaped) = if STYLED {
++        // Check the most recently edited block first. A new unmatched
++        // delimiter or other rich syntax falls back before scanning the
++        // already-written prefix.
++        body.rsplit("\n\n")
++            .map(|part| part.trim_end_matches('\n'))
++            .filter(|part| !part.is_empty())
++            .try_fold((0, false), size)?
++    } else {
++        parts.clone().try_fold((0, false), size)?
++    };
+     let mut html = String::with_capacity(bytes - usize::from(!trailing));
+     for (index, part) in parts.enumerate() {
+-        let (text, opening, closing) = literal_block(part)?;
+         if index != 0 {
+             html.push('\n');
+         }
++        let (text, opening, closing) = literal_block(part)?;
+         html.push_str(opening);
+-        if escaped {
++        if STYLED {
++            super::styled::append_proven_atoms(text, &mut html)?;
++            html.push_str(closing);
++        } else if escaped {
+             super::escape::push::<{ super::escape::TEXT }>(text, &mut html, closing);
+         } else {
+             html.push_str(text);
+@@ -91,10 +127,16 @@ fn literal_lf_blocks(source: &str) -> Option<String> {
+     if trailing {
+         html.push('\n');
+     }
++    debug_assert_eq!(html.len(), bytes - usize::from(!trailing));
+     Some(html)
+ }
+ 
+-pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<Option<Arc<Value>>> {
++pub(super) fn render(
++    id: &str,
++    source: &str,
++    language: Option<&str>,
++    styled_sections: bool,
++) -> Result<Option<Arc<Value>>> {
+     // Keep the source segment, but never build a widget for invisible prose.
+     // An empty slots array is distinct from not enabling inline rendering.
+     let visible = |html: String, slots: Option<Value>| {
+@@ -111,7 +153,7 @@ pub(super) fn render(id: &str, source: &str, language: Option<&str>) -> Result<O
+         }
+         return Ok(visible(html, None));
+     }
+-    if let Some(html) = literal_lf_blocks(source) {
++    if let Some(html) = literal_lf_blocks(source, styled_sections) {
+         return Ok(visible(html, None));
+     }
+     if let Some(tasks) = super::checklist::Checklist::new(source) {
+@@ -885,7 +927,9 @@ thread_local! {
+ mod tests {
+     use super::*;
+     fn math(source: &str) -> Arc<Value> {
+-        render("prose-0", source, Some("latex")).unwrap().unwrap()
++        render("prose-0", source, Some("latex"), true)
++            .unwrap()
++            .unwrap()
+     }
+ 
+     #[test]
+@@ -966,7 +1010,10 @@ mod tests {
+             }
+         }
+         let source = "Line with no markup.\n\n";
+-        assert_eq!(literal_lf_blocks(source), Some(compile(source).unwrap()));
++        assert_eq!(
++            literal_lf_blocks(source, true),
++            Some(compile(source).unwrap())
++        );
+     }
+ 
+     #[test]
+@@ -1013,7 +1060,7 @@ mod tests {
+             " Leading space",
+         ] {
+             let source = format!("{heading}\n\nA paragraph.");
+-            assert!(literal_lf_blocks(&source).is_none(), "{source:?}");
++            assert!(literal_lf_blocks(&source, true).is_none(), "{source:?}");
+             assert_eq!(
+                 math(&source)["html"],
+                 compile(&source).unwrap(),
+@@ -1022,6 +1069,95 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn isolated_styled_sections_emit_the_same_html_without_compiling_gfm() {
++        let paragraphs = [
++            "Review **results** at `src/lib.rs`.\nVerify 25.3 samples against & references.",
++            "Проверить *текст*, оставить ~~старое~~ как ``Vec<T>``.",
++            "Record **stable** checks and `p>=q`: update the result.",
++        ];
++        let mut cases = 0;
++        for level in 1..=6 {
++            for ending in ["", "\n", "\n\n", "\n\n\n"] {
++                for gap in ["\n\n", "\n\n\n", "\n\n\n\n", "\n\n\n\n\n"] {
++                    let heading = format!("{} Found **stable** evidence", "#".repeat(level));
++                    let section = [
++                        heading.as_str(),
++                        paragraphs[0],
++                        paragraphs[1],
++                        paragraphs[2],
++                    ]
++                    .join(gap);
++                    let source = format!("{}{ending}", vec![section.as_str(); 12].join(gap));
++                    let expected = compile(&source).unwrap();
++                    INLINE_COMPILES.set(0);
++                    let actual = math(&source);
++                    assert_eq!(actual["html"], expected, "{level} {ending:?} {gap:?}");
++                    assert!(actual.get("inlines").is_none());
++                    assert_eq!(INLINE_COMPILES.get(), 0);
++                    assert_eq!(
++                        literal_lf_blocks(&source, true).unwrap().capacity(),
++                        expected.len()
++                    );
++                    cases += 1;
++                }
++            }
++        }
++        assert_eq!(cases, 96);
++        let positive = format!(
++            "{}\n\nReview *last* line.",
++            vec![paragraphs[0]; 48].join("\n\n")
++        );
++        assert_eq!(
++            literal_lf_blocks(&positive, true),
++            Some(compile(&positive).unwrap())
++        );
++        for alternative in [
++            "## Heading with closed hashes ##",
++            "## No separator\nFollowing line.",
++            "Review **many words** together.",
++            "Review *unclosed",
++            "A [path](/here).",
++            "A $formula$ and [^note].",
++            "Review an &amp; entity.",
++            "Check <em>unsafe</em> markup.",
++            "- Multiple items.\n- Here.",
++            "A heading\n========",
++            "    Indented code.",
++            "Review.  \nA hard break.",
++            "Col A | Col B\n--- | ---\nOne | Two",
++        ] {
++            let source = format!("{positive}\n\n{alternative}");
++            assert!(
++                literal_lf_blocks(&source, true).is_none(),
++                "{alternative:?}"
++            );
++        }
++        assert!(literal_lf_blocks("Review **short** prose.\n\nLast.", true).is_none());
++        assert!(literal_lf_blocks(&positive.replace('\n', "\r\n"), true).is_none());
++    }
++
++    #[test]
++    fn regular_document_widgets_use_the_styled_section_proof() {
++        let unit = "## Confirm **verification** results\n\nCheck *each* path and compare.";
++        let source = format!("{}\n\nFinal paragraph.", vec![unit; 350].join("\n\n"));
++        let mut document = super::super::render::Document::default();
++        INLINE_COMPILES.set(0);
++        let root = document.render(&source, &[]).unwrap();
++        let children = root["children"].as_array().unwrap();
++        assert!(children.len() > 2);
++        assert!(
++            INLINE_COMPILES.get() <= 1,
++            "only the short tail may use GFM"
++        );
++        assert!(
++            children[0]["html"]
++                .as_str()
++                .unwrap()
++                .contains("<strong>verification</strong>")
++        );
++    }
++
+     #[test]
+     fn uncertain_paragraph_groups_keep_gfm_formatting() {
+         for source in [
+@@ -1038,7 +1174,7 @@ mod tests {
+             "Alpha.\n\nA **strong** conclusion",
+             "Alpha.\n\nA < 3 and $x$.",
+         ] {
+-            assert!(literal_lf_blocks(source).is_none(), "{source:?}");
++            assert!(literal_lf_blocks(source, true).is_none(), "{source:?}");
+             assert!(!math(source)["html"].is_null());
+         }
+         assert!(
+@@ -1426,10 +1562,12 @@ mod tests {
+ 
+     #[test]
+     fn disabled_provider_and_tex_registration_keep_generic_policy() {
+-        let fallback = render("a", "Энергия $E=mc^2$", None).unwrap().unwrap();
++        let fallback = render("a", "Энергия $E=mc^2$", None, true)
++            .unwrap()
++            .unwrap();
+         assert_eq!(fallback["html"], "<p>Энергия $E=mc^2$</p>");
+         assert!(fallback.get("inlines").is_none());
+-        let tex = render("a", "$x$", Some("tex")).unwrap().unwrap();
++        let tex = render("a", "$x$", Some("tex"), true).unwrap().unwrap();
+         assert_eq!(tex["inlines"][0]["language"], "tex");
+     }
+ 
+@@ -1480,7 +1618,7 @@ mod tests {
+ 
+     #[test]
+     fn only_unreferenced_math_keeps_compiled_html_without_visible_slots() {
+-        let hidden = render("a", "[^unused]: Hidden $z$", Some("latex")).unwrap();
++        let hidden = render("a", "[^unused]: Hidden $z$", Some("latex"), true).unwrap();
+         assert!(hidden.is_none());
+         let root = math("[^unused]: Hidden $z$\n\nBody paragraph.");
+         let html = root["html"].as_str().unwrap();
+@@ -1613,7 +1751,7 @@ mod tests {
+ mod link_regressions {
+     #[test]
+     fn gfm_links_keep_exact_destinations_and_code_stays_literal() {
+-        let node = super::render("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)", None).unwrap().unwrap();
++        let node = super::render("links", "https://example.com/a?q=1&b=2 and [**label**](https://example.org/path) and `https://code.example` and [file](/tmp/fixture.rs:12)", None, true).unwrap().unwrap();
+         let html = node["html"].as_str().unwrap();
+         assert!(html.contains("<a href=\"https://example.com/a?q=1&amp;b=2\">"));
+         assert!(html.contains("<a href=\"https://example.org/path\"><strong>label</strong></a>"));
+@@ -1642,7 +1780,7 @@ fn plain_paths_keep_the_literal_prose_projection() {
+     ];
+     INLINE_COMPILES.set(0);
+     for input in inputs {
+-        let root = render("fixture", input, None).unwrap().unwrap();
++        let root = render("fixture", input, None, true).unwrap().unwrap();
+         let expected = markdown::to_html_with_options(input, &markdown::Options::gfm()).unwrap();
+         assert_eq!(root["html"], expected);
+     }
+@@ -1661,7 +1799,7 @@ fn plain_paths_keep_the_literal_prose_projection() {
+         "Строка <test/>",
+         "Путь //server/share",
+     ] {
+-        let root = render("fixture", authored, None).unwrap().unwrap();
++        let root = render("fixture", authored, None, true).unwrap().unwrap();
+         let expected = markdown::to_html_with_options(authored, &markdown::Options::gfm()).unwrap();
+         assert_eq!(root["html"], expected, "{authored}");
+     }
+@@ -1819,7 +1957,9 @@ mod flat_list_tests {
+                     if let Some(actual) = actual {
+                         assert_eq!(actual, compile(&source).unwrap(), "{n} {gap:?} {ending:?}");
+                         let expected = compile(&source).unwrap();
+-                        let wrapper = render("flat", &source, Some("latex")).unwrap().unwrap();
++                        let wrapper = render("flat", &source, Some("latex"), true)
++                            .unwrap()
++                            .unwrap();
+                         assert_eq!(wrapper["html"], expected);
+                     }
+                 }
+@@ -1950,7 +2090,9 @@ mod link_paragraph_tests {
+                         compile(&input).unwrap(),
+                         "prefix={prefix} eol={eol:?}"
+                     );
+-                    let node = render("same", &input, Some("latex")).unwrap().unwrap();
++                    let node = render("same", &input, Some("latex"), true)
++                        .unwrap()
++                        .unwrap();
+                     assert_eq!(node["html"], html);
+                 }
+             }
+@@ -1978,7 +2120,9 @@ mod link_paragraph_tests {
+                     assert!(html.contains("<em>готова</em>"));
+                     assert!(html.contains("<code>a/b&lt;&amp;&gt;</code>"));
+                     assert!(html.contains("<del>earlier-ok</del>"));
+-                    let view = render("same", &input, Some("latex")).unwrap().unwrap();
++                    let view = render("same", &input, Some("latex"), true)
++                        .unwrap()
++                        .unwrap();
+                     assert_eq!(view["html"], html);
+                     assert!(view.get("inlines").is_none());
+                 }
+diff --git a/packages/markdown-render/src/render.rs b/packages/markdown-render/src/render.rs
+index 17bbdeedea1014210600feafd0b9ba07ce2fe74e..652f2c44bf8af17627873d94817d2b8ffee7e551 100644
+--- a/packages/markdown-render/src/render.rs
++++ b/packages/markdown-render/src/render.rs
+@@ -435,7 +435,7 @@ impl Document {
+             old.retain(|piece| piece.prose_source().is_some_and(|s| !reads_definitions(s)));
+             rebuild_reference_nodes(&mut pieces, &source[..boundary], |id, text| {
+                 let prose = definitions.for_prose(text);
+-                inlines::render(&id.widget_id(), prose, policy.math)
++                inlines::render(&id.widget_id(), prose, policy.math, false)
+             })?;
+         }
+         let mut old = old.into_iter();
+@@ -450,6 +450,7 @@ impl Document {
+         }
+         let mut inside_prose = prefix.inside_prose;
+         let next_prefix = boundary + parsed.retained_end;
++        let styled_sections = parsed.certified_lf_sections;
+         let mut render_prose = |blocks, start, end, inside_prose| {
+             let text = &source[start..end];
+             let verified = (end <= next_prefix && reads_definitions(text)).then_some(start..end);
+@@ -460,7 +461,7 @@ impl Document {
+                 input,
+                 verified,
+                 &mut definitions,
+-                policy.math,
++                |id, prose| inlines::render(id, prose, policy.math, styled_sections),
+             )
+         };
+         let mut pending = parsed.blocks.into_iter();
+@@ -623,7 +624,7 @@ fn segment(
+     input: &Arc<Content>,
+     verified: Option<Range<usize>>,
+     definitions: &mut Definitions,
+-    math_language: Option<&str>,
++    render: impl FnOnce(&str, &str) -> Result<Option<Arc<Value>>>,
+ ) -> Result<Segment> {
+     // Merge two ordered tails. Never scan past a future candidate: an edit
+     // may change the prose cuts but leave the next block untouched.
+@@ -643,7 +644,7 @@ fn segment(
+         old.next();
+     }
+     let prose = definitions.for_prose(source);
+-    let node = inlines::render(&id.widget_id(), prose, math_language)?;
++    let node = render(&id.widget_id(), prose)?;
+     let verbatim =
+         node.as_deref().and_then(paragraph_body) == Some(source) && !reads_definitions(source);
+     Ok(Segment::Prose {
+@@ -909,9 +910,9 @@ example
+         let (mut definitions, _) = Definitions::prepare(String::new(), 0, header.clone());
+         let source = "The shell builtin `[` is a command, not a reference.";
+         let full = format!("{header}\n{source}");
+-        let old = inlines::render("same", &full, None).unwrap();
++        let old = inlines::render("same", &full, None, false).unwrap();
+         let selected = definitions.for_prose(source);
+-        assert_eq!(inlines::render("same", selected, None).unwrap(), old);
++        assert_eq!(inlines::render("same", selected, None, false).unwrap(), old);
+         assert_eq!(
+             selected.len(),
+             source.len(),
+@@ -920,7 +921,7 @@ example
+         assert_eq!(selected.as_ptr(), source.as_ptr());
+ 
+         let link = definitions.for_prose("See [ref-42] for details.");
+-        let widget = inlines::render("same", link, None).unwrap().unwrap();
++        let widget = inlines::render("same", link, None, false).unwrap().unwrap();
+         assert!(
+             widget["html"]
+                 .as_str()
