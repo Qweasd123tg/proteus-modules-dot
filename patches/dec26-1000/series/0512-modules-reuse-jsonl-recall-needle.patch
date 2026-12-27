@@ -1,0 +1,277 @@
+diff --git a/context_provider/memory-pack/src/lib.rs b/context_provider/memory-pack/src/lib.rs
+index f7c268f9e5180807f338603eff510c4ab90b2dc7..a55aed73d478f8de245d1c9a5c7e5f108d427441 100644
+--- a/context_provider/memory-pack/src/lib.rs
++++ b/context_provider/memory-pack/src/lib.rs
+@@ -20,6 +20,7 @@ use serde::Deserialize;
+ use serde_json::Value;
+ 
+ mod recall_wire;
++use recall_wire::RecallMatcher;
+ 
+ #[derive(Debug, Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -225,10 +226,12 @@ fn recall_lines(
+     path: &Path,
+     query: &MemoryQuery,
+ ) -> Result<Vec<MemoryItem>> {
++    // The search text is fixed for the entire journal scan.
++    let matcher = RecallMatcher::new(&query.text);
+     let mut items = Vec::new();
+     let mut line = Vec::new();
+     for line_number in 1usize.. {
+-        match next_recall_line(&mut reader, &mut line, path, &query.text, line_number)? {
++        match next_recall_line(&mut reader, &mut line, path, &matcher, line_number)? {
+             RecallLine::End => break,
+             RecallLine::Skipped => {}
+             RecallLine::Matched(item) => items.push(item),
+@@ -256,7 +259,7 @@ fn next_recall_line(
+     reader: &mut impl BufRead,
+     scratch: &mut Vec<u8>,
+     path: &Path,
+-    query: &str,
++    matcher: &RecallMatcher<'_>,
+     line_number: usize,
+ ) -> Result<RecallLine> {
+     let read_context = || format!("failed to read JSONL memory line {line_number}");
+@@ -288,7 +291,7 @@ fn next_recall_line(
+         let row = parse_recall_row(
+             text.strip_suffix('\r').unwrap_or(text),
+             path,
+-            query,
++            matcher,
+             line_number,
+         );
+         reader.consume(end + 1);
+@@ -307,16 +310,16 @@ fn next_recall_line(
+         Some(text) => text.strip_suffix('\r').unwrap_or(text),
+         None => text,
+     };
+-    parse_recall_row(text, path, query, line_number)
++    parse_recall_row(text, path, matcher, line_number)
+ }
+ 
+ fn parse_recall_row(
+     text: &str,
+     path: &Path,
+-    query: &str,
++    matcher: &RecallMatcher<'_>,
+     line_number: usize,
+ ) -> Result<RecallLine> {
+-    let item = recall_line(text, query).with_context(|| {
++    let item = recall_line(text, matcher).with_context(|| {
+         format!(
+             "invalid MemoryItem JSON in {} line {line_number}",
+             path.display()
+@@ -325,11 +328,11 @@ fn parse_recall_row(
+     Ok(item.map_or(RecallLine::Skipped, RecallLine::Matched))
+ }
+ 
+-fn recall_line(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
+-    recall_wire::project(text, query).or_else(|_| {
++fn recall_line(text: &str, matcher: &RecallMatcher<'_>) -> serde_json::Result<Option<MemoryItem>> {
++    recall_wire::project(text, matcher).or_else(|_| {
+         // Preserve the canonical parser's alternate forms and exact errors.
+         serde_json::from_str::<MemoryItem>(text)
+-            .map(|item| (query.is_empty() || item.content.contains(query)).then_some(item))
++            .map(|item| matcher.matches(&item.content).then_some(item))
+     })
+ }
+ 
+@@ -470,7 +473,14 @@ mod tests {
+             exposed: 0,
+         };
+         let mut scratch = Vec::new();
+-        let found = next_recall_line(&mut reader, &mut scratch, path, "target", 1).unwrap();
++        let found = next_recall_line(
++            &mut reader,
++            &mut scratch,
++            path,
++            &RecallMatcher::new("target"),
++            1,
++        )
++        .unwrap();
+         assert!(matches!(found, RecallLine::Matched(found) if found == row));
+         eprintln!(
+             "bytes offered to the split-line scanners: {} (line {})",
+@@ -483,7 +493,13 @@ mod tests {
+         invalid[prefix] = 0xff;
+         scratch.clear();
+         let mut reader = BufReader::with_capacity(prefix, invalid.as_slice());
+-        let error = match next_recall_line(&mut reader, &mut scratch, path, "target", 3) {
++        let error = match next_recall_line(
++            &mut reader,
++            &mut scratch,
++            path,
++            &RecallMatcher::new("target"),
++            3,
++        ) {
+             Err(error) => error,
+             Ok(_) => panic!("invalid UTF-8 was accepted"),
+         };
+@@ -507,7 +523,7 @@ mod tests {
+                 &mut reader,
+                 &mut scratch,
+                 Path::new("fixture.jsonl"),
+-                "fixture",
++                &RecallMatcher::new("fixture"),
+                 index,
+             )
+             .unwrap();
+@@ -520,7 +536,7 @@ mod tests {
+                 &mut reader,
+                 &mut scratch,
+                 Path::new("fixture.jsonl"),
+-                "",
++                &RecallMatcher::new(""),
+                 65
+             )
+             .unwrap(),
+diff --git a/context_provider/memory-pack/src/recall_wire.rs b/context_provider/memory-pack/src/recall_wire.rs
+index 13952663308d2b658dc90bf217d5a0d8cc34939f..d769a0ce27a9b884c40af0f1a510094465e600b7 100644
+--- a/context_provider/memory-pack/src/recall_wire.rs
++++ b/context_provider/memory-pack/src/recall_wire.rs
+@@ -1,20 +1,55 @@
+ //! Borrow note text and avoid building metadata for notes that cannot match.
++use memchr::memmem::Finder;
+ use proteus_contracts::domain::MemoryItem;
+ use serde::{
+     Deserialize,
+     de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
+ };
+ use serde_json::Value;
+-use std::{borrow::Cow, fmt};
++use std::{borrow::Cow, cell::OnceCell, fmt};
+ 
+-pub(super) fn project(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
++/// Prepare the fixed byte needle only on the first row long enough to match.
++pub(super) struct RecallMatcher<'needle> {
++    query: &'needle str,
++    finder: OnceCell<Finder<'needle>>,
++}
++
++impl<'needle> RecallMatcher<'needle> {
++    pub(super) fn new(query: &'needle str) -> Self {
++        Self {
++            query,
++            finder: OnceCell::new(),
++        }
++    }
++
++    pub(super) fn matches(&self, content: &str) -> bool {
++        if self.query.is_empty() {
++            return true;
++        }
++        if content.len() < self.query.len() {
++            // A long prompt must not need matcher setup for an empty file
++            // or a journal containing only shorter notes.
++            return false;
++        }
++        // Two valid UTF-8 strings can only byte-match at scalar boundaries.
++        self.finder
++            .get_or_init(|| Finder::new(self.query.as_bytes()))
++            .find(content.as_bytes())
++            .is_some()
++    }
++}
++
++pub(super) fn project(
++    text: &str,
++    matcher: &RecallMatcher<'_>,
++) -> serde_json::Result<Option<MemoryItem>> {
+     let mut decoder = serde_json::Deserializer::from_str(text);
+-    let row = decoder.deserialize_map(Row(query))?;
++    let row = decoder.deserialize_map(Row(matcher))?;
+     decoder.end()?;
+     Ok(row)
+ }
+ 
+-struct Row<'a>(&'a str);
++struct Row<'a, 'needle>(&'a RecallMatcher<'needle>);
+ 
+ #[derive(Deserialize)]
+ #[serde(transparent)]
+@@ -30,7 +65,7 @@ enum Key {
+     Other,
+ }
+ 
+-impl<'de> Visitor<'de> for Row<'_> {
++impl<'de> Visitor<'de> for Row<'_, '_> {
+     type Value = Option<MemoryItem>;
+ 
+     fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+@@ -47,7 +82,7 @@ impl<'de> Visitor<'de> for Row<'_> {
+                 Key::Kind if kind.is_none() => kind = Some(map.next_value::<Text>()?.0),
+                 Key::Content if content.is_none() => {
+                     let text = map.next_value::<Text>()?.0;
+-                    matched = Some(self.0.is_empty() || text.contains(self.0));
++                    matched = Some(self.0.matches(&text));
+                     content = Some(text);
+                 }
+                 // Our writer puts content before metadata. Imported rows may
+@@ -171,9 +206,65 @@ mod tests {
+                 let expected = serde_json::from_str::<MemoryItem>(row)
+                     .map(|note| (query.is_empty() || note.content.contains(query)).then_some(note))
+                     .map_err(|error| error.to_string());
+-                let actual = recall_line(row, query).map_err(|error| error.to_string());
++                let actual =
++                    recall_line(row, &RecallMatcher::new(query)).map_err(|error| error.to_string());
+                 assert_eq!(actual, expected, "{row}, query={query:?}");
+             }
+         }
+     }
++
++    #[test]
++    fn long_query_is_not_prepared_until_it_could_fit() {
++        let query = "сохранить заметку ".repeat(4096);
++        let matcher = RecallMatcher::new(&query);
++        for content in ["", "save the note", "сохранить"] {
++            assert!(!matcher.matches(content));
++            assert!(matcher.finder.get().is_none());
++        }
++        assert!(matcher.matches(&format!("prefix {query} suffix")));
++        assert!(matcher.finder.get().is_some());
++        assert!(matcher.matches(&query));
++    }
++
++    #[test]
++    fn reused_needle_matches_decoded_text_and_positional_rows() {
++        for query in [
++            "", "x", "rollout", "🦀", "ёв", "\t", "x\\y", "\0", "<α", "e\u{301}",
++        ] {
++            let matcher = RecallMatcher::new(query);
++            for (index, text) in [
++                "",
++                "x",
++                "rollout status",
++                "X",
++                "привёв",
++                "🦀 α🚀",
++                "plain e\u{301}",
++                "é is a different byte sequence",
++                "newline\n\t\0 x\\y",
++                "🙂<α",
++            ]
++            .into_iter()
++            .enumerate()
++            {
++                let row = if index % 2 == 0 {
++                    serde_json::to_string(&MemoryItem::new(
++                        "fact",
++                        text,
++                        serde_json::json!({"index": index}),
++                    ))
++                    .unwrap()
++                } else {
++                    serde_json::to_string(&("fact", text, serde_json::json!({"index": index})))
++                        .unwrap()
++                };
++                let expected = serde_json::from_str::<MemoryItem>(&row).unwrap();
++                assert_eq!(
++                    recall_line(&row, &matcher).unwrap(),
++                    text.contains(query).then_some(expected),
++                    "note {index}, query {query:?}",
++                );
++            }
++        }
++    }
+ }
