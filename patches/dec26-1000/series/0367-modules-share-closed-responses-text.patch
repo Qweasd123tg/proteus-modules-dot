@@ -1,0 +1,376 @@
+diff --git a/model/model-pack/src/adapters/openai/stream.rs b/model/model-pack/src/adapters/openai/stream.rs
+index 6187ff6..9fcce14 100644
+--- a/model/model-pack/src/adapters/openai/stream.rs
++++ b/model/model-pack/src/adapters/openai/stream.rs
+@@ -35,10 +35,10 @@ pub(super) fn translate_tool_call_delta(
+ /// неполный `output` дополняется завершёнными output item-ами, затем уже
+ /// полученными text deltas. Provider-specific repair остаётся в adapter-е,
+ /// поэтому generic ModelService получает полный canonical Response.
+-pub(super) fn finalize_completed_event(
++pub(super) fn finalize_completed_event<I: Iterator<Item = Value>>(
+     mut parsed: Value,
+-    fallback_items: Vec<Value>,
+-    streamed_items: impl Iterator<Item = Value>,
++    mut fallback_items: Vec<Value>,
++    repair: impl FnOnce(Vec<Value>) -> I,
+     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
+ ) -> ModelStreamEvent {
+     let mut response_value = parsed
+@@ -50,13 +50,14 @@ pub(super) fn finalize_completed_event(
+         .and_then(Value::as_array_mut)
+         .map(std::mem::take)
+         .filter(|items| !items.is_empty())
+-        .unwrap_or(fallback_items);
++        .unwrap_or_else(|| std::mem::take(&mut fallback_items));
+     if !has_emittable_text_or_tool_call(&output) {
+         // Reconstruct deltas only when terminal output and completed items
+         // cannot supply emittable text or a tool call.
+-        merge_reconstructed(&mut output, streamed_items);
++        merge_reconstructed(&mut output, repair(fallback_items));
+     } else {
+-        drop(streamed_items);
++        drop(fallback_items);
++        drop(repair);
+     }
+     response_value["output"] = Value::Array(output);
+     terminal_response(response_value, ids)
+diff --git a/model/model-pack/src/adapters/openai/stream/tests.rs b/model/model-pack/src/adapters/openai/stream/tests.rs
+index 68d839f..53c00d6 100644
+--- a/model/model-pack/src/adapters/openai/stream/tests.rs
++++ b/model/model-pack/src/adapters/openai/stream/tests.rs
+@@ -69,9 +69,11 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
+             let events = finalize_completed_event(
+                 parsed,
+                 fallback,
+-                iter::from_fn(|| {
+-                    panic!("authoritative output must not reconstruct streamed items")
+-                }),
++                |_| {
++                    iter::from_fn(|| {
++                        panic!("authoritative output must not reconstruct streamed items")
++                    })
++                },
+                 &ids,
+             );
+             let response = response(&events);
+@@ -187,10 +189,12 @@ fn missing_or_nonemittable_output_builds_streamed_items_once() {
+         let events = finalize_completed_event(
+             parsed,
+             Vec::new(),
+-            iter::once_with(|| {
+-                calls += 1;
+-                recovered
+-            }),
++            |_| {
++                iter::once_with(|| {
++                    calls += 1;
++                    recovered
++                })
++            },
+             &ids,
+         );
+         assert_eq!(calls, 1);
+@@ -234,10 +238,12 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
+         let events = finalize_completed_event(
+             parsed,
+             fallback,
+-            [&first, &appended, &last, &no_id]
+-                .into_iter()
+-                .cloned()
+-                .inspect(|_| calls += 1),
++            |_| {
++                [&first, &appended, &last, &no_id]
++                    .into_iter()
++                    .cloned()
++                    .inspect(|_| calls += 1)
++            },
+             &HashMap::new(),
+         );
+         assert_eq!(calls, 4);
+@@ -277,7 +283,9 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
+         let events = finalize_completed_event(
+             parsed,
+             Vec::new(),
+-            iter::from_fn(|| panic!("the unchanged emittable guard wins before parsing errors")),
++            |_| {
++                iter::from_fn(|| panic!("the unchanged emittable guard wins before parsing errors"))
++            },
+             &HashMap::new(),
+         );
+         let ModelStreamEvent::Error { failure } = events else {
+@@ -295,10 +303,12 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
+     let events = finalize_completed_event(
+         parsed,
+         Vec::new(),
+-        iter::from_fn(|| {
+-            calls += 1;
+-            None
+-        }),
++        |_| {
++            iter::from_fn(|| {
++                calls += 1;
++                None
++            })
++        },
+         &HashMap::new(),
+     );
+     assert_eq!(calls, 1);
+diff --git a/model/model-pack/src/adapters/openai/stream_state.rs b/model/model-pack/src/adapters/openai/stream_state.rs
+index 955a131..db22a6b 100644
+--- a/model/model-pack/src/adapters/openai/stream_state.rs
++++ b/model/model-pack/src/adapters/openai/stream_state.rs
+@@ -42,6 +42,9 @@ pub(super) struct OpenAiStreamState {
+     text_positions: HashMap<MessageId, TextPosition>,
+     completed: Completed,
+     streamed_items: BTreeMap<usize, (Box<str>, BTreeMap<u64, (String, bool)>)>,
++    // Only closed, exactly matching plain-text parts use a completed-item
++    // ordinal. This keeps one buffer until a late delta forks the values.
++    closed_text: BTreeMap<(usize, u64), usize>,
+ }
+ 
+ impl OpenAiStreamState {
+@@ -79,8 +82,12 @@ impl OpenAiStreamState {
+             "response.output_item.added" | "response.output_item.done" => {
+                 let done = event_type == "response.output_item.done";
+                 let item = parsed.get_mut("item")?;
++                let mut ordinal = None;
+                 let item: &Value = match &mut self.completed {
+-                    Completed::Response(items) if done => items.push_mut(item.take()),
++                    Completed::Response(items) if done => {
++                        ordinal = Some(items.len());
++                        items.push_mut(item.take())
++                    }
+                     Completed::Compact(checkpoint)
+                         if done && super::compaction::is_checkpoint(item) =>
+                     {
+@@ -132,8 +139,22 @@ impl OpenAiStreamState {
+                     && let Some((streamed_key, parts)) = self.streamed_items.get_mut(&index)
+                     && streamed_key.as_ref() == key.as_ref()
+                 {
+-                    for (text, refusal) in parts.values_mut() {
+-                        if !*refusal {
++                    for (&part, (text, refusal)) in parts.iter_mut() {
++                        if *refusal {
++                            continue;
++                        }
++                        if let Some(ordinal) = ordinal
++                            && text.len() >= 64 * 1024
++                            && item["role"] == "assistant"
++                            && completed_text(item, part).is_some_and(|saved| saved == text.as_str())
++                            // A shared part would make completed fallback
++                            // output emittable, so terminal repair will need
++                            // the saved body only when it still owns this item.
++                            && !text.trim().is_empty()
++                        {
++                            *text = String::new();
++                            self.closed_text.insert((index, part), ordinal);
++                        } else {
+                             compact_closed_text(text);
+                         }
+                     }
+@@ -184,15 +205,25 @@ impl OpenAiStreamState {
+                     .entry(index)
+                     .or_insert_with(|| (key.into_boxed_str(), BTreeMap::new()));
+                 let (buffer, is_refusal) = parts.entry(part).or_default();
++                let closed = self.closed_text.remove(&(index, part)).map(|ordinal| {
++                    let Completed::Response(items) = &self.completed else {
++                        unreachable!("only ordinary response items own closed text")
++                    };
++                    completed_text(&items[ordinal], part).expect("completed text is immutable")
++                });
+                 *is_refusal = refusal;
+                 let emitted = if done {
+                     let suffix = text
+-                        .strip_prefix(buffer.as_str())
++                        .strip_prefix(closed.unwrap_or(buffer.as_str()))
+                         .unwrap_or(text.as_str())
+                         .to_owned();
+                     *buffer = text;
+                     suffix
+                 } else {
++                    if let Some(prior) = closed {
++                        buffer.reserve_exact(prior.len().saturating_add(text.len()));
++                        buffer.push_str(prior);
++                    }
+                     buffer.push_str(&text);
+                     text
+                 };
+@@ -250,14 +281,29 @@ impl OpenAiStreamState {
+                 // the lazy map rebuilds rows only when the terminal needs repair.
+                 self.call_ids = HashMap::new();
+                 let positions = std::mem::take(&mut self.text_positions);
+-                let rows = std::mem::take(&mut self.streamed_items);
++                let mut rows = std::mem::take(&mut self.streamed_items);
++                let closed = std::mem::take(&mut self.closed_text);
+                 let ids = &self.ids;
+-                let repairs = rows.into_values().map(move |(key, parts)| {
+-                    let phase = ids
+-                        .get(key.as_ref())
+-                        .and_then(|id| positions.get(id)?.phase);
+-                    reconstruct_item(key.into_string(), phase, parts.into_values())
+-                });
++                let repairs = move |mut fallback: Vec<Value>| {
++                    for ((index, part), ordinal) in closed {
++                        // A nonemittable terminal displaced the fallback.
++                        // Move text out of those now-disposable items.
++                        let Value::String(text) = completed_text_mut(&mut fallback[ordinal], part)
++                            .expect("completed text is immutable")
++                            .take()
++                        else {
++                            unreachable!("only string bodies are shared");
++                        };
++                        rows.get_mut(&index).unwrap().1.get_mut(&part).unwrap().0 = text;
++                    }
++                    drop(fallback);
++                    rows.into_values().map(move |(key, parts)| {
++                        let phase = ids
++                            .get(key.as_ref())
++                            .and_then(|id| positions.get(id)?.phase);
++                        reconstruct_item(key.into_string(), phase, parts.into_values())
++                    })
++                };
+                 Some(finalize_completed_event(parsed, completed, repairs, ids))
+             }
+             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+@@ -279,6 +325,23 @@ impl OpenAiStreamState {
+     }
+ }
+ 
++fn completed_text(item: &Value, part: u64) -> Option<&str> {
++    let part = item
++        .get("content")?
++        .as_array()?
++        .get(usize::try_from(part).ok()?)?;
++    (part["type"] == "output_text")
++        .then(|| part.get("text")?.as_str())
++        .flatten()
++}
++
++fn completed_text_mut(item: &mut Value, part: u64) -> Option<&mut Value> {
++    item.get_mut("content")?
++        .as_array_mut()?
++        .get_mut(usize::try_from(part).ok()?)?
++        .get_mut("text")
++}
++
+ fn compact_closed_text(text: &mut String) {
+     let slack = text.capacity() - text.len();
+     // Do not ask the allocator to repack short or already tight strings.
+diff --git a/model/model-pack/src/adapters/openai/stream_state/tests.rs b/model/model-pack/src/adapters/openai/stream_state/tests.rs
+index 27da4de..70d118b 100644
+--- a/model/model-pack/src/adapters/openai/stream_state/tests.rs
++++ b/model/model-pack/src/adapters/openai/stream_state/tests.rs
+@@ -543,3 +543,90 @@ fn long_text_closure_removes_slack_without_changing_terminal_repair() {
+         );
+     }
+ }
++
++#[test]
++fn identical_closed_text_has_one_owner_and_repairs_only_when_needed() {
++    let text = "ответ: параметры, 🧭\n".repeat(4_000);
++    let item = json!({
++        "id":"answer","type":"message","role":"assistant","phase":"final_answer",
++        "content":[{"type":"output_text","text":text,"annotations":[]}]
++    });
++    let delta = json!({"type":"response.output_text.delta","item_id":"answer",
++        "output_index":1,"content_index":0,"delta":text})
++    .to_string();
++    let done = json!({"type":"response.output_item.done","output_index":1,"item":item}).to_string();
++    for mode in ["complete", "missing", "repaired", "late", "refusal_done"] {
++        let mut state = OpenAiStreamState::default();
++        let Some(ModelStreamEvent::TextDelta { message_id, .. }) = state.translate(&delta) else {
++            panic!("missing visible delta");
++        };
++        assert!(matches!(state.translate(&done),
++            Some(ModelStreamEvent::MessageCompleted { message }) if message.id == message_id
++                && message.display_text() == text
++        ));
++        assert_eq!(state.closed_text.get(&(1, 0)), Some(&0));
++        assert_eq!(state.streamed_items[&1].1[&0].0.capacity(), 0);
++        let output = match mode {
++            "complete" => json!([item]),
++            "missing" => json!([]),
++            _ => json!([{"id":"answer","type":"message","role":"assistant","content":[]}]),
++        };
++        let mut expected = text.clone();
++        if matches!(mode, "late" | "refusal_done") {
++            let suffix = "late 🧭";
++            expected.push_str(suffix);
++            let event = if mode == "late" {
++                json!({"type":"response.output_text.delta","item_id":"answer",
++                    "output_index":1,"content_index":0,"delta":suffix})
++            } else {
++                json!({"type":"response.refusal.done","item_id":"answer",
++                    "output_index":1,"content_index":0,"refusal":expected})
++            };
++            assert!(matches!(state.translate(&event.to_string()),
++                Some(ModelStreamEvent::TextDelta { text, .. }) if text == suffix));
++            assert!(state.closed_text.is_empty());
++        }
++        let terminal = json!({"type":"response.completed","response":{"output":output}});
++        let Some(ModelStreamEvent::Response { response }) = state.translate(&terminal.to_string())
++        else {
++            panic!("missing terminal response in {mode}");
++        };
++        assert_eq!(response.messages[0].id, message_id);
++        assert!(response.messages[0].display_text() == expected, "{mode}");
++        if matches!(mode, "complete" | "missing") {
++            assert_eq!(
++                &response.provider_metadata["output"][0]["content"][0]["annotations"],
++                &json!([])
++            );
++        } else if mode == "refusal_done" {
++            assert_eq!(
++                response.messages[0].metadata["refusal_part_indices"],
++                json!([0])
++            );
++        } else {
++            assert!(response.provider_metadata["output"][0]["content"][0]["annotations"].is_null());
++        }
++        assert!(state.closed_text.is_empty());
++    }
++}
++
++#[test]
++fn closed_text_sharing_rejects_mismatches_sparse_parts_and_blank_text() {
++    let text = "内容 🍃".repeat(9_000);
++    let blank = " ".repeat(text.len());
++    let mut state = OpenAiStreamState::default();
++    for (part, delta) in [(0, &text), (1, &blank), (8, &text)] {
++        let frame = json!({"type":"response.output_text.delta","item_id":"answer",
++            "content_index":part,"delta":delta});
++        assert!(state.translate(&frame.to_string()).is_some());
++    }
++    let done = json!({"type":"response.output_item.done","item":{
++        "id":"answer", "type":"message", "role":"assistant",
++        "content":[{"type":"output_text","text":"different"},{"type":"output_text","text":blank}]
++    }});
++    assert!(state.translate(&done.to_string()).is_some());
++    assert!(state.closed_text.is_empty());
++    assert_eq!(state.streamed_items[&0].1[&0].0, text);
++    assert_eq!(state.streamed_items[&0].1[&1].0, blank);
++    assert_eq!(state.streamed_items[&0].1[&8].0, text);
++}
+diff --git a/model/model-pack/src/adapters/openai/tests.rs b/model/model-pack/src/adapters/openai/tests.rs
+index ca120af..3ceaad3 100644
+--- a/model/model-pack/src/adapters/openai/tests.rs
++++ b/model/model-pack/src/adapters/openai/tests.rs
+@@ -427,7 +427,8 @@ fn empty_completed_output_recovered_from_output_item_done() {
+             "usage": { "input_tokens": 5, "output_tokens": 3 } }
+     });
+ 
+-    let events = finalize_completed_event(completed, fallback, iter::empty(), &Default::default());
++    let events =
++        finalize_completed_event(completed, fallback, |_| iter::empty(), &Default::default());
+     let ModelStreamEvent::Response { response } = events else {
+         panic!("expected single Response event");
+     };
+@@ -462,7 +463,7 @@ fn nonempty_completed_output_ignores_fallback_items() {
+     let events = finalize_completed_event(
+         completed,
+         fallback,
+-        iter::from_fn(|| panic!("authoritative output must not reconstruct streamed items")),
++        |_| iter::from_fn(|| panic!("authoritative output must not reconstruct streamed items")),
+         &Default::default(),
+     );
+     let ModelStreamEvent::Response { response } = events else {
