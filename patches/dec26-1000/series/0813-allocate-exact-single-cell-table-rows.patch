@@ -1,0 +1,154 @@
+diff --git a/packages/json-render/src/inline_table.rs b/packages/json-render/src/inline_table.rs
+index a15fe16a45fbad29e0817a7c9a8983e3dda3d9a3..3b29b22450f6cb114588c163fa98b41e275881b3 100644
+--- a/packages/json-render/src/inline_table.rs
++++ b/packages/json-render/src/inline_table.rs
+@@ -130,7 +130,13 @@ enum Field {
+     Filterable,
+ }
+ 
+-struct SizedRows<const NAMED: bool>(usize);
++#[derive(Clone, Copy)]
++enum RowCapacity {
++    Reserve(usize),
++    TightSingle,
++}
++
++struct SizedRows<const NAMED: bool>(RowCapacity);
+ 
+ impl<'de, const NAMED: bool> DeserializeSeed<'de> for SizedRows<NAMED> {
+     type Value = Vec<Vec<TableText<'de>>>;
+@@ -149,14 +155,20 @@ impl<'de, const NAMED: bool> Visitor<'de> for SizedRows<NAMED> {
+ 
+     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+         let mut rows = Vec::new();
+-        while let Some(row) = seq.next_element_seed(SizedRow::<NAMED>(self.0))? {
++        let mut sizing = self.0;
++        while let Some(row) = seq.next_element_seed(SizedRow::<NAMED>(sizing))? {
++            // After any wider row, a valid rectangle cannot be one column.
++            // Keep the usual allocation path for the rest of the input.
++            if matches!(sizing, RowCapacity::TightSingle) && row.len() > 1 {
++                sizing = RowCapacity::Reserve(0);
++            }
+             rows.push(row);
+         }
+         Ok(rows)
+     }
+ }
+ 
+-struct SizedRow<const NAMED: bool>(usize);
++struct SizedRow<const NAMED: bool>(RowCapacity);
+ 
+ impl<'de, const NAMED: bool> DeserializeSeed<'de> for SizedRow<NAMED> {
+     type Value = Vec<TableText<'de>>;
+@@ -174,17 +186,35 @@ impl<'de, const NAMED: bool> Visitor<'de> for SizedRow<NAMED> {
+     }
+ 
+     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+-        // A bounded initial allocation, not a promise about input shape.
+-        // As before, every cell is decoded and rectangularity checked last.
+-        let mut row = Vec::with_capacity(self.0);
+-        if NAMED {
+-            while let Some(cell) = seq.next_element::<DisplayCell<'de>>()? {
+-                row.push(cell.0);
++        let mut next = || {
++            if NAMED {
++                seq.next_element::<DisplayCell<'de>>()
++                    .map(|cell| cell.map(|cell| cell.0))
++            } else {
++                seq.next_element::<TableText<'de>>()
+             }
+-        } else {
+-            while let Some(cell) = seq.next_element()? {
+-                row.push(cell);
++        };
++        let mut row = match self.0 {
++            RowCapacity::Reserve(width) => Vec::with_capacity(width),
++            RowCapacity::TightSingle => {
++                // The general Vec grows to four slots on the first cell.
++                // Use one exact slot only after seeing this row has ended.
++                let Some(first) = next()? else {
++                    return Ok(Vec::new());
++                };
++                let Some(second) = next()? else {
++                    return Ok(Vec::from([first]));
++                };
++                let mut row = Vec::with_capacity(4);
++                row.extend([first, second]);
++                row
+             }
++        };
++
++        // Wider and irregular rows are still read in full, in original order.
++        // Rectangularity remains a separate decision after the whole table.
++        while let Some(cell) = next()? {
++            row.push(cell);
+         }
+         Ok(row)
+     }
+@@ -293,14 +323,19 @@ impl<'de, const NAMED: bool> Deserialize<'de> for Table<'de, NAMED> {
+                             rows_index = Some(fields.len());
+                             // Cover the rows that otherwise grow from eight to
+                             // sixteen cells with substantial unused space.
+-                            // A late columns field or another width keeps the
+-                            // usual sizing and validation.
++                            // A late columns field can still benefit from
++                            // observing actual single-cell rows.
+                             let rows = if NAMED {
+-                                map.next_value_seed(SizedRows::<true>(
+-                                    width.filter(|n| *n <= 12).unwrap_or(0),
+-                                ))?
++                                let capacity = width.map_or(RowCapacity::TightSingle, |width| {
++                                    RowCapacity::Reserve(if width <= 12 { width } else { 0 })
++                                });
++                                map.next_value_seed(SizedRows::<true>(capacity))?
+                             } else if let Some(width) = width.filter(|n| (9..=12).contains(n)) {
+-                                map.next_value_seed(SizedRows::<false>(width))?
++                                map.next_value_seed(SizedRows::<false>(RowCapacity::Reserve(
++                                    width,
++                                )))?
++                            } else if matches!(width, None | Some(1)) {
++                                map.next_value_seed(SizedRows::<false>(RowCapacity::TightSingle))?
+                             } else {
+                                 map.next_value()?
+                             };
+@@ -341,6 +376,40 @@ mod tests {
+             .flatten()
+     }
+ 
++    #[test]
++    fn observed_single_cell_rows_use_only_their_actual_cell_and_keep_the_existing_decode() {
++        let source = r#"[[],["α"],["line\n"],["β","雪"],["nominal"],["one","two","three","four"],["A","B","C","D","E","F","G"]]"#;
++        let mut deserializer = serde_json::Deserializer::from_str(source);
++        let actual = SizedRows::<false>(RowCapacity::TightSingle)
++            .deserialize(&mut deserializer)
++            .unwrap();
++        deserializer.end().unwrap();
++        let original: Vec<Vec<TableText<'_>>> = serde_json::from_str(source).unwrap();
++        assert_eq!(
++            serde_json::to_vec(&actual).unwrap(),
++            serde_json::to_vec(&original).unwrap()
++        );
++        for row in &actual[..3] {
++            assert_eq!(row.len(), row.capacity());
++        }
++        assert!(matches!(actual[1][0].0, Cow::Borrowed("α")));
++        assert!(matches!(&actual[2][0].0, Cow::Owned(t) if t == "line\n"));
++        assert_eq!(actual[4].capacity(), 4);
++
++        // A wide first row must not reserve storage for empty or narrow
++        // later rows. Such a ragged input is still rejected by the catalog.
++        let irregular = r#"[["1","2","3","4","5","6","7","8"],[],["late"]]"#;
++        let mut deserializer = serde_json::Deserializer::from_str(irregular);
++        let rows = SizedRows::<false>(RowCapacity::TightSingle)
++            .deserialize(&mut deserializer)
++            .unwrap();
++        assert_eq!(rows[1].capacity(), 0);
++        assert_eq!(rows[2].capacity(), 4);
++        let document = format!(r#"{{"type":"table","rows":{irregular},"columns":["x"]}}"#);
++        assert!(project(&document, true).is_none());
++        assert!(crate::catalog::render_json(&document, true).is_err());
++    }
++
+     #[test]
+     fn named_cells_match_catalog_output_at_number_and_order_edges() {
+         use serde_json::Value;
