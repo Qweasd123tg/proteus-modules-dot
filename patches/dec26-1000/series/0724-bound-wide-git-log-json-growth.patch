@@ -1,0 +1,219 @@
+diff --git a/crates/proteus-core/src/app_server/http/workspace/git/history.rs b/crates/proteus-core/src/app_server/http/workspace/git/history.rs
+index 0405cc4a78d726ba6efa01a35f65f0392cd5debe..140596176eb3f2ab18404d9e4266e425f088173b 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/git/history.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/git/history.rs
+@@ -1,9 +1,11 @@
+-use std::{num::ParseIntError, path::Path};
++use std::{io::Write as _, num::ParseIntError, path::Path};
+ 
+ use anyhow::{Context, Result, ensure};
+ use bytes::Bytes;
+ use serde::{Serialize, Serializer, ser::SerializeSeq};
+ 
++use crate::json_wire::JsonWireBuffer;
++
+ use super::{super::MAX_ENTRIES, command::run, has_head, repository};
+ 
+ // The log row and detail card use the commit's author identity and committer
+@@ -154,6 +156,17 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
+     Ok(body.into())
+ }
+ 
++macro_rules! encode_rows {
++    ($body:ident, $rows:ident, $limit:ident, $parse:ident) => {{
++        let mut encoder = serde_json::Serializer::new(&mut $body);
++        let mut encoded = encoder.serialize_seq(None)?;
++        for row in $rows.by_ref().take($limit) {
++            encoded.serialize_element(&$parse(row)?)?;
++        }
++        encoded.end()?;
++    }};
++}
++
+ /// Encode only complete accepted rows; inspect at most one sentinel row,
+ /// without parsing it, to report whether the bounded display is incomplete.
+ pub(super) fn encode_window<Item, Row: Serialize>(
+@@ -168,15 +181,29 @@ pub(super) fn encode_window<Item, Row: Serialize>(
+     body.extend_from_slice(header);
+     serde_json::to_writer(&mut body, &selected)?;
+     body.extend_from_slice(rows_key);
+-    let mut encoder = serde_json::Serializer::new(&mut body);
+-    let mut encoded = encoder.serialize_seq(None)?;
+-    for row in rows.by_ref().take(limit) {
+-        encoded.serialize_element(&parse(row)?)?;
+-    }
+-    encoded.end()?;
++    encode_rows!(body, rows, limit, parse);
+     Ok((body, truncated || rows.next().is_some()))
+ }
+ 
++#[inline(never)]
++pub(super) fn encode_log_window<Item, Row: Serialize>(
++    (header, rows_key): (&[u8], &[u8]),
++    selected: Option<&str>,
++    mut rows: impl Iterator<Item = Item>,
++    limit: usize,
++    truncated: bool,
++    mut parse: impl FnMut(Item) -> Result<Row>,
++) -> Result<(Vec<u8>, bool)> {
++    // A wide commit subject is often followed by ordinary older rows. Leave
++    // room for that tail rather than just the shared writer's delimiters.
++    let mut body = JsonWireBuffer::<{ 32 * 1024 }>::with_dominant_suffix_reserve();
++    body.write_all(header)?;
++    serde_json::to_writer(&mut body, &selected)?;
++    body.write_all(rows_key)?;
++    encode_rows!(body, rows, limit, parse);
++    Ok((body.into_vec(), truncated || rows.next().is_some()))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/proteus-core/src/app_server/http/workspace/git/log.rs b/crates/proteus-core/src/app_server/http/workspace/git/log.rs
+index f004f7526aae15d3586c7d934f286e54d89ce598..67e7f0db8d19a948e90fed131fcb20b33dcce2f5 100644
+--- a/crates/proteus-core/src/app_server/http/workspace/git/log.rs
++++ b/crates/proteus-core/src/app_server/http/workspace/git/log.rs
+@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer, ser::SerializeSeq};
+ 
+ use super::{
+     command::run,
+-    history::{LOG_COMMIT_FORMAT, encode_window, parse_commit_time},
++    history::{LOG_COMMIT_FORMAT, encode_log_window, encode_window, parse_commit_time},
+     worktree_head,
+ };
+ 
+@@ -93,25 +93,27 @@ fn encode_log(
+         bytes.truncate(end);
+     }
+     let text = super::compact_display_text(bytes);
+-    let (mut body, more) = encode_window(
+-        (br#"{"head":"#, br#","entries":"#),
+-        head,
+-        log_records(&text),
+-        limit,
+-        truncated,
+-        |[hash, short, parents, author, email, time, refs, summary]| {
+-            Ok(LogEntry {
+-                hash,
+-                short,
+-                parents,
+-                summary,
+-                author,
+-                email,
+-                time: parse_commit_time(time).context("invalid Git commit time")?,
+-                refs,
+-            })
+-        },
+-    )?;
++    let keys = (br#"{"head":"#.as_slice(), br#","entries":"#.as_slice());
++    fn parse(
++        [hash, short, parents, author, email, time, refs, summary]: [&str; FIELDS],
++    ) -> Result<LogEntry<'_>> {
++        Ok(LogEntry {
++            hash,
++            short,
++            parents,
++            summary,
++            author,
++            email,
++            time: parse_commit_time(time).context("invalid Git commit time")?,
++            refs,
++        })
++    }
++    let rows = log_records(&text);
++    let (mut body, more) = if crate::json_wire::JsonWireBuffer::may_help_with_text(&text) {
++        encode_log_window(keys, head, rows, limit, truncated, parse)?
++    } else {
++        encode_window(keys, head, rows, limit, truncated, parse)?
++    };
+     let footer = if more {
+         br#","has_more":true}"#.as_slice()
+     } else {
+@@ -171,6 +173,26 @@ fn head() -> Ref<'static> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn large_plain_subject_keeps_small_slack_through_older_commits() {
++        let wide = "wide subject 🧪 ".repeat(65_536);
++        let head = format!("wide\0wide\0\0author\0a@b\x001\0\0{wide}\0");
++        let older = "old\0old\0\0author\0a@b\x000\0\0one ordinary subject\0";
++        let body = encode_log(
++            Some("wide"),
++            (head + &older.repeat(72)).into_bytes(),
++            100,
++            false,
++        )
++        .unwrap();
++        let wire: serde_json::Value = serde_json::from_slice(&body).unwrap();
++        assert_eq!(wire["entries"][0]["summary"], wide);
++        assert_eq!(wire["entries"].as_array().unwrap().len(), 73);
++        assert_eq!(wire["has_more"], false);
++        let buffer = body.try_into_mut().unwrap();
++        assert!(buffer.capacity() - buffer.len() <= 32 * 1024);
++    }
++
+     #[test]
+     fn capped_log_only_emits_terminated_rows_including_empty_subjects() {
+         let first = "a\0a\0\0Author\0a@b\x001\0\0\0";
+diff --git a/crates/proteus-core/src/json_wire.rs b/crates/proteus-core/src/json_wire.rs
+index 5d33fa5ed439cb96acaa275123033e7b690d6957..ecb52b0965a1f3382d1010161b5e480b604f350e 100644
+--- a/crates/proteus-core/src/json_wire.rs
++++ b/crates/proteus-core/src/json_wire.rs
+@@ -2,11 +2,11 @@ pub(crate) const MIN_DOMINANT_WRITE_BYTES: usize = 64 * 1024;
+ 
+ /// Preserve ordinary amortized growth. A single very large JSON string can
+ /// instead fill a new Vec exactly, so even its closing quote doubles it.
+-pub(crate) struct JsonWireBuffer(Vec<u8>);
++pub(crate) struct JsonWireBuffer<const DOMINANT_SUFFIX_BYTES: usize = 4096>(Vec<u8>);
+ 
+ impl JsonWireBuffer {
+     pub(crate) fn new() -> Self {
+-        Self(Vec::with_capacity(128))
++        Self::with_dominant_suffix_reserve()
+     }
+ 
+     // Dense escapes are emitted as many small writes. The writer only helps
+@@ -21,6 +21,12 @@ impl JsonWireBuffer {
+             .iter()
+             .any(|&b| b < b' ' || b == b'"' || b == b'\\')
+     }
++}
++
++impl<const DOMINANT_SUFFIX_BYTES: usize> JsonWireBuffer<DOMINANT_SUFFIX_BYTES> {
++    pub(crate) fn with_dominant_suffix_reserve() -> Self {
++        Self(Vec::with_capacity(128))
++    }
+ 
+     pub(crate) fn into_vec(self) -> Vec<u8> {
+         self.0
+@@ -35,7 +41,7 @@ impl JsonWireBuffer {
+     }
+ }
+ 
+-impl std::io::Write for JsonWireBuffer {
++impl<const DOMINANT_SUFFIX_BYTES: usize> std::io::Write for JsonWireBuffer<DOMINANT_SUFFIX_BYTES> {
+     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+         self.write_all(bytes)?;
+         Ok(bytes.len())
+@@ -43,17 +49,16 @@ impl std::io::Write for JsonWireBuffer {
+ 
+     #[inline(always)]
+     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+-        const SUFFIX_RESERVE_BYTES: usize = 4 * 1024;
+         if bytes.len() >= MIN_DOMINANT_WRITE_BYTES && bytes.len() >= self.0.capacity() {
+             // This write already has to grow the allocation. Leave modest
+             // space for delimiters and trailing fields. Don't reserve exact
+             // when a sequence of smaller writes needs geometric growth.
+             #[cold]
+             #[inline(never)]
+-            fn reserve(buffer: &mut Vec<u8>, len: usize) {
+-                let _ = buffer.try_reserve_exact(len.saturating_add(SUFFIX_RESERVE_BYTES));
++            fn reserve(buffer: &mut Vec<u8>, len: usize, suffix: usize) {
++                let _ = buffer.try_reserve_exact(len.saturating_add(suffix));
+             }
+-            reserve(&mut self.0, bytes.len());
++            reserve(&mut self.0, bytes.len(), DOMINANT_SUFFIX_BYTES);
+         }
+         self.0.extend_from_slice(bytes);
+         Ok(())
