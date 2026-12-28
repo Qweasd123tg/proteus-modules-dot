@@ -1,0 +1,146 @@
+diff --git a/crates/proteus-core/src/core/session_store/remote/plain_history.rs b/crates/proteus-core/src/core/session_store/remote/plain_history.rs
+index 7057dac1abec5345ac7839a456559d784cc10608..15166c8fe4f4a5de30a1735f2663eec2aa99fd20 100644
+--- a/crates/proteus-core/src/core/session_store/remote/plain_history.rs
++++ b/crates/proteus-core/src/core/session_store/remote/plain_history.rs
+@@ -146,6 +146,31 @@ impl PlainHistoryMessage {
+         }
+     }
+ 
++    /// Startup publication owns this canonical row. Give the value its wide
++    /// text buffer when no display row still shares it. Keep the ordinary
++    /// Serde path for small strings, slack or a genuinely shared body.
++    pub(super) fn into_cache_value(mut self) -> Option<serde_json::Value> {
++        const MIN_MOVED_BYTES: usize = 128 * 1024;
++        let Payload::Text { text } = &mut self.parts[0].payload;
++        let eligible =
++            |text: &String| text.len() >= MIN_MOVED_BYTES && text.len() == text.capacity();
++        let donor = match text {
++            TextBody::Owned(text) if eligible(text) => Some(text),
++            TextBody::Shared(text) if eligible(text) => Arc::get_mut(text),
++            _ => None,
++        };
++        let Some(donor) = donor else {
++            return serde_json::to_value(self).ok();
++        };
++
++        let text = std::mem::take(donor);
++        let mut value = serde_json::to_value(self).ok()?;
++        let part = value.get_mut("parts")?.as_array_mut()?.first_mut()?;
++        *part.get_mut("payload")?.get_mut("Text")?.get_mut("text")? =
++            serde_json::Value::String(text);
++        Some(value)
++    }
++
+     pub(super) fn identities(&self) -> (MessageId, PartId) {
+         (self.id, self.parts[0].part_id)
+     }
+@@ -291,6 +316,56 @@ mod tests {
+         assert_eq!(display.into_full().text.as_ptr(), ptr);
+     }
+ 
++    #[test]
++    fn owned_cache_row_transfers_only_a_tight_wide_unshared_text() {
++        use crate::core::CompactTextRow;
++        for (length, slack, share, should_move) in [
++            (131_072, 0, 0, true),
++            (131_073, 0, 1, true),
++            (131_073, 0, 2, false),
++            (131_073, 260_000, 0, false),
++            (131_071, 0, 0, false),
++        ] {
++            let prefix = "é🦀\t\\\"\n\r\0";
++            let mut content = String::with_capacity(length + slack);
++            for _ in 0..length / prefix.len() {
++                content.push_str(prefix);
++            }
++            content.extend(std::iter::repeat_n('a', length % prefix.len()));
++            let mut donor = CanonicalMessage::text(MessageRole::Assistant, content)
++                .with_phase(MessagePhase::FinalAnswer);
++            let mut row = PlainHistoryMessage::take_from(&mut donor);
++            let display = if share == 0 {
++                None
++            } else {
++                let mut display = CompactTextRow {
++                    message_id: donor.id,
++                    role: donor.role,
++                    timestamp_ms: 912,
++                    phase: donor.phase,
++                    text: row.role_and_text().1.to_owned().into(),
++                };
++                row.share_matching_text(&mut display);
++                (share == 2).then_some(display)
++            };
++            let expected = serde_json::to_value(&row).unwrap();
++            let ptr = row.role_and_text().1.as_ptr();
++            let result = row.into_cache_value().unwrap();
++            assert_eq!(
++                serde_json::to_vec(&result).unwrap(),
++                serde_json::to_vec(&expected).unwrap()
++            );
++            let saved = result["parts"][0]["payload"]["Text"]["text"]
++                .as_str()
++                .unwrap();
++            assert_eq!(saved.as_ptr() == ptr, should_move);
++            if let Some(display) = display {
++                assert_eq!(display.text.as_str(), saved);
++                assert_eq!(display.text.as_str().as_ptr(), ptr);
++            }
++        }
++    }
++
+     #[test]
+     fn exact_wire_fingerprint_and_pointer_sharing_with_only_typed_scratch() {
+         for (index, role) in [
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache.rs b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+index 3b5ebf959f48e08b8cc8d0959bc4e64a1f5afc4e..b8a3717e8550ce25cd7892ef76081ff6f9a594e0 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache.rs
+@@ -1203,7 +1203,7 @@ impl<'a> CacheConversation<'a> {
+                         write_transcript_iter(store, source, rows.into_iter())
+                     }
+                     StartupHistory::Plain { rows, .. } => {
+-                        write_transcript_iter(store, source, rows.into_iter())
++                        pages::write_plain_history(store, source, rows)
+                     }
+                 }?;
+                 (section, SavedContextSummary::Computed(summary))
+diff --git a/crates/proteus-core/src/core/session_store/remote/view/cache/pages.rs b/crates/proteus-core/src/core/session_store/remote/view/cache/pages.rs
+index da516949566bccfeb0984c680341c752d87639d7..b4bf547c4493fdc6757bf78c77aaf3ebc903ba47 100644
+--- a/crates/proteus-core/src/core/session_store/remote/view/cache/pages.rs
++++ b/crates/proteus-core/src/core/session_store/remote/view/cache/pages.rs
+@@ -3,7 +3,9 @@ use proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES;
+ use serde::{Deserialize, Serialize, de::DeserializeOwned};
+ 
+ use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore, read_content};
+-use crate::json_size::encoded_len;
++use crate::{
++    core::session_store::remote::plain_history::PlainHistoryMessage, json_size::encoded_len,
++};
+ 
+ mod packs;
+ pub(super) use packs::decode_singleton;
+@@ -218,6 +220,24 @@ pub(super) fn write_transcript_iter<T: Serialize>(
+     Some(section)
+ }
+ 
++pub(super) fn write_plain_history(
++    store: &RemoteSessionStore,
++    source: &RemoteCacheSource,
++    rows: Vec<PlainHistoryMessage>,
++) -> Option<Section> {
++    let pack_before = rows.len().saturating_sub(PAGE_ROWS);
++    let mut section = Section::default();
++    write_measured_pages(
++        store,
++        source,
++        rows.into_iter().map(measure),
++        &mut section,
++        pack_before,
++        PlainHistoryMessage::into_cache_value,
++    )?;
++    Some(section)
++}
++
+ pub(super) fn write_staged(
+     store: &RemoteSessionStore,
+     source: &RemoteCacheSource,
