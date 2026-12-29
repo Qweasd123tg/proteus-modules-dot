@@ -1,0 +1,176 @@
+diff --git a/src/ui/render_image/decode.rs b/src/ui/render_image/decode.rs
+index a9cb248cda6869e10d956597d315e0497117b1ff..90670b205f54953233be6ce2f7f7dad480f4854e 100644
+--- a/src/ui/render_image/decode.rs
++++ b/src/ui/render_image/decode.rs
+@@ -326,6 +326,13 @@ fn still(mut decoder: impl ImageDecoder, edge: u32, format: ImageFormat) -> Resu
+     {
+         return Ok(vec![Frame::new(preview)]);
+     }
++    if format == ImageFormat::Png
++        && orientation == Orientation::NoTransforms
++        && let Some(preview) = row_resize::try_downfit_native(&image, edge)
++    {
++        drop(image);
++        return Ok(vec![Frame::new(dynamic_bgra(preview))]);
++    }
+     Ok(vec![Frame::new(oriented_thumbnail(
+         image,
+         orientation,
+diff --git a/src/ui/render_image/decode/row_resize.rs b/src/ui/render_image/decode/row_resize.rs
+index e70ba8ef6fd6ef480fc1d8e7d8e7472a0ee1fb22..41aa9e567c14d344b0f884741eb23a01e9f601cc 100644
+--- a/src/ui/render_image/decode/row_resize.rs
++++ b/src/ui/render_image/decode/row_resize.rs
+@@ -185,14 +185,87 @@ fn sum_taps<'a, const N: usize>(
+     acc
+ }
+ 
+-fn add_row<'a, const N: usize>(
++fn add_row<'a, S: Copy, const N: usize>(
+     row: impl Iterator<Item = &'a mut [f32; N]>,
+-    raw: &[[u8; N]],
++    raw: &[[S; N]],
+     weight: f32,
+-) {
++)
++where
++    f32: From<S>,
++{
+     for (acc, &src) in row.zip(raw) {
+         for i in 0..N {
+             acc[i] += f32::from(src[i]) * weight;
+         }
+     }
+ }
++
++// Keep reduced native samples for grayscale and 16-bit PNGs. Their final
++// CICP-aware conversion remains in the existing display path.
++pub(super) fn try_downfit_native(image: &DynamicImage, edge: u32) -> Option<DynamicImage> {
++    let (sw, sh) = image.dimensions();
++    if sw == 0 || sh == 0 || image.color_space() != Cicp::SRGB {
++        return None;
++    }
++    let (tw, th) = super::fit(sw, sh, edge);
++    if (tw, th) == (sw, sh) || u64::from(sw) * u64::from(th) * 16 < BIG_SCRATCH {
++        return None;
++    }
++    let from = (sw as usize, sh as usize);
++    let to = (tw as usize, th as usize);
++    macro_rules! native {
++        ($input:expr, $variant:ident, $sample:ty, $channels:expr) => {{
++            let bytes = banded_native::<$sample, $channels>(
++                $input.as_raw(),
++                from,
++                to,
++                |v| v.clamp(0., <$sample>::MAX as f32).round() as $sample,
++            );
++            image::ImageBuffer::from_raw(tw, th, bytes).map(DynamicImage::$variant)
++        }};
++    }
++    match image {
++        DynamicImage::ImageLuma8(source) => native!(source, ImageLuma8, u8, 1),
++        DynamicImage::ImageLumaA8(source) => native!(source, ImageLumaA8, u8, 2),
++        DynamicImage::ImageLuma16(source) => native!(source, ImageLuma16, u16, 1),
++        DynamicImage::ImageLumaA16(source) => native!(source, ImageLumaA16, u16, 2),
++        DynamicImage::ImageRgb16(source) => native!(source, ImageRgb16, u16, 3),
++        DynamicImage::ImageRgba16(source) => native!(source, ImageRgba16, u16, 4),
++        _ => None,
++    }
++}
++
++fn banded_native<S: Copy, const N: usize>(
++    pixels: &[S],
++    (sw, sh): (usize, usize),
++    (tw, th): (usize, usize),
++    quantize: impl Fn(f32) -> S,
++) -> Vec<S>
++where
++    f32: From<S>,
++{
++    let horizontal = Axis::new(sw, tw);
++    let vertical = Axis::new(sh, th);
++    let mut output = Vec::<[S; N]>::with_capacity(tw * th);
++    let mut row = vec![[0.0_f32; N]; sw];
++    for y in 0..th {
++        row.fill([0.; N]);
++        let (first, taps) = vertical.weights(y);
++        for (iy, &weight) in taps.iter().enumerate() {
++            let start = (first + iy) * sw * N;
++            let raw = pixels[start..start + sw * N].as_chunks::<N>().0;
++            add_row(row.iter_mut(), raw, weight);
++        }
++        for x in 0..tw {
++            let (first, taps) = horizontal.weights(x);
++            let mut acc = [0.0_f32; N];
++            for (&src, &weight) in row[first..first + taps.len()].iter().zip(taps) {
++                for i in 0..N {
++                    acc[i] += src[i] * weight;
++                }
++            }
++            output.push(acc.map(&quantize));
++        }
++    }
++    output.into_flattened()
++}
+diff --git a/src/ui/render_image/decode/tests.rs b/src/ui/render_image/decode/tests.rs
+index 25ae28509f06e69375e4840f9fa2e0ffd0e8c5e0..d366af69006a0f59f3d552b1d57a05170b674778 100644
+--- a/src/ui/render_image/decode/tests.rs
++++ b/src/ui/render_image/decode/tests.rs
+@@ -414,3 +414,58 @@ fn shrinking_a_previous_gif_frame_keeps_display_channels_and_exact_dimensions()
+     pixels.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+     assert!(row_resize::try_reshrink_bgra(&pixels, w, h).is_none());
+ }
++
++#[::core::prelude::v1::test]
++fn native_depth_resize_keeps_samples_color_and_display_bytes() {
++    use image::{ImageBuffer, Luma, LumaA, Rgb};
++    let (w, h, edge) = (1537, 959, 1151);
++    let (tw, th) = fit(w, h, edge);
++    let value = |x: u32, y: u32, c: u32| {
++        ((x * 131 + y * 47 + c * 977) ^ (x * 19 + y * 5 + c * 71)) as u16
++    };
++    let check = |img: DynamicImage| {
++        let fast = row_resize::try_downfit_native(&img, edge).unwrap();
++        let reference = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
++        assert_eq!(fast.color(), reference.color());
++        assert_eq!(fast.dimensions(), reference.dimensions());
++        assert_eq!(fast.color_space(), reference.color_space());
++        assert!(fast.as_bytes() == reference.as_bytes());
++        let fast = dynamic_bgra(fast);
++        let reference = dynamic_bgra(reference);
++        assert_eq!(fast.color_space(), reference.color_space());
++        assert!(fast.as_raw() == reference.as_raw());
++        let mut wrong_color = img;
++        wrong_color
++            .set_color_space(image::metadata::Cicp::DISPLAY_P3)
++            .unwrap();
++        assert!(row_resize::try_downfit_native(&wrong_color, edge).is_none());
++    };
++    check(DynamicImage::ImageLuma8(ImageBuffer::from_fn(w, h, |x, y| {
++        Luma([value(x, y, 0) as u8])
++    })));
++    check(DynamicImage::ImageLumaA8(ImageBuffer::from_fn(w, h, |x, y| {
++        LumaA([value(x, y, 0) as u8, value(x, y, 1) as u8])
++    })));
++    check(DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
++        Luma([value(x, y, 0)])
++    })));
++    check(DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
++        LumaA([value(x, y, 0), value(x, y, 1)])
++    })));
++    check(DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
++        Rgb([value(x, y, 0), value(x, y, 1), value(x, y, 2)])
++    })));
++    check(DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
++        Rgba([
++            value(x, y, 0),
++            value(x, y, 1),
++            value(x, y, 2),
++            value(x, y, 3),
++        ])
++    })));
++    let small = DynamicImage::ImageLuma8(image::GrayImage::new(800, 600));
++    assert!(row_resize::try_downfit_native(&small, 384).is_none());
++    assert!(row_resize::try_downfit_native(&small, 4096).is_none());
++    let empty = DynamicImage::ImageLuma8(image::GrayImage::new(0, 1));
++    assert!(row_resize::try_downfit_native(&empty, 384).is_none());
++}
