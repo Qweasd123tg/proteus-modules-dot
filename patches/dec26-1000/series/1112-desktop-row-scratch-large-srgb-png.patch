@@ -1,0 +1,211 @@
+diff --git a/src/ui/render_image/decode.rs b/src/ui/render_image/decode.rs
+index c1472338c8a4629128ea869ff97de0b9e2d75ef0..b344ba8135b67c28e8c4c1c0d6a6c1abd7ffe435 100644
+--- a/src/ui/render_image/decode.rs
++++ b/src/ui/render_image/decode.rs
+@@ -13,6 +13,8 @@ use image::{
+     ImageReader, Limits,
+ };
+ 
++mod row_resize;
++
+ const MAX_SOURCE_PIXELS: u64 = 32 * 1024 * 1024;
+ const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+ const MAX_FRAMES: usize = 256;
+@@ -273,7 +275,7 @@ fn decode(bytes: Cow<'_, [u8]>, edge: u32) -> Result<Preview> {
+                 decoder.set_background_color(image::Rgba([0, 0, 0, 0]))?;
+                 animation(decoder, edge, "WebP")?
+             } else {
+-                still(decoder, edge)?
++                still(decoder, edge, format)?
+             }
+         }
+         ImageFormat::Jpeg if matches!(bytes, Cow::Owned(_)) && bytes.len() >= 64 * 1024 => {
+@@ -281,14 +283,14 @@ fn decode(bytes: Cow<'_, [u8]>, edge: u32) -> Result<Preview> {
+             let mut reader =
+                 ImageReader::with_format(OwnedJpeg(Cursor::new(bytes.into_owned())), format);
+             reader.limits(limits());
+-            still(reader.into_decoder()?, edge)?
++            still(reader.into_decoder()?, edge, format)?
+         }
+         _ => {
+             // Drafts lend the bytes they need for send/view. Owned inputs can
+             // be released as soon as decoding finishes, before resizing.
+             let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+             reader.limits(limits());
+-            still(reader.into_decoder()?, edge)?
++            still(reader.into_decoder()?, edge, format)?
+         }
+     };
+     let pixels = frames
+@@ -310,12 +312,18 @@ fn animation_edge(current: u32, count: u64) -> u32 {
+     (current / 2).max(1).min(allowed)
+ }
+ 
+-fn still(mut decoder: impl ImageDecoder, edge: u32) -> Result<Vec<Frame>> {
++fn still(mut decoder: impl ImageDecoder, edge: u32, format: ImageFormat) -> Result<Vec<Frame>> {
+     let (width, height) = decoder.dimensions();
+     check_dimensions(width, height, decoder.total_bytes())?;
+     decoder.set_limits(limits())?;
+     let orientation = decoder.orientation()?;
+     let image = DynamicImage::from_decoder(decoder)?;
++    if format == ImageFormat::Png
++        && orientation == Orientation::NoTransforms
++        && let Some(preview) = row_resize::try_downfit(&image, edge)
++    {
++        return Ok(vec![Frame::new(preview)]);
++    }
+     Ok(vec![Frame::new(oriented_thumbnail(
+         image,
+         orientation,
+diff --git a/src/ui/render_image/decode/row_resize.rs b/src/ui/render_image/decode/row_resize.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5aa35713d5c23c61b428693a1f7a99bc6511c5e
+--- /dev/null
++++ b/src/ui/render_image/decode/row_resize.rs
+@@ -0,0 +1,106 @@
++//! One scratch row for the wide sRGB PNG path. Keep the same Triangle
++//! sampling as image 0.25.10's imageops/sample.rs: first vertical in f32,
++//! then horizontal, then round once. No decoder, color or orientation changes.
++
++use image::{DynamicImage, GenericImageView as _, RgbaImage, metadata::Cicp};
++
++// Stock vertical_sample stores 16 bytes for every source column in every
++// output row. Small resizes keep the library path.
++const BIG_SCRATCH: u64 = 16 * 1024 * 1024;
++
++pub(super) fn try_downfit(image: &DynamicImage, edge: u32) -> Option<RgbaImage> {
++    let (sw, sh) = image.dimensions();
++    let (tw, th) = super::fit(sw, sh, edge);
++    if (tw, th) == (sw, sh)
++        || u64::from(sw) * u64::from(th) * 16 < BIG_SCRATCH
++        || image.color_space() != Cicp::SRGB
++    {
++        return None;
++    }
++    let from = (sw as usize, sh as usize);
++    let to = (tw as usize, th as usize);
++    let bytes = match image {
++        DynamicImage::ImageRgb8(rgb) => banded::<3>(rgb.as_raw(), from, to),
++        DynamicImage::ImageRgba8(rgba) => banded::<4>(rgba.as_raw(), from, to),
++        _ => return None,
++    };
++    Some(RgbaImage::from_raw(tw, th, bytes).expect("one BGRA pixel per output coordinate"))
++}
++
++struct Axis {
++    spans: Vec<(usize, std::ops::Range<usize>)>,
++    taps: Vec<f32>,
++}
++
++impl Axis {
++    // Match image 0.25.10 imageops/sample.rs's Triangle centers, edge handling,
++    // normalization, and contribution order. Use global source/target coordinates.
++    fn new(src: usize, dst: usize) -> Self {
++        let ratio = src as f32 / dst as f32;
++        let radius = if ratio < 1.0 { 1.0 } else { ratio };
++        let mut spans = Vec::with_capacity(dst);
++        let mut taps = Vec::new();
++        for out in 0..dst {
++            let center = (out as f32 + 0.5) * ratio;
++            let first = ((center - radius).floor() as i64).clamp(0, src as i64 - 1) as usize;
++            let end = ((center + radius).ceil() as i64).clamp(first as i64 + 1, src as i64) as usize;
++            let center = center - 0.5;
++            let start = taps.len();
++            let mut sum = 0.0;
++            for source in first..end {
++                let distance = ((source as f32 - center) / radius).abs();
++                let tap = if distance < 1.0 { 1.0 - distance } else { 0.0 };
++                taps.push(tap);
++                sum += tap;
++            }
++            for tap in &mut taps[start..] {
++                *tap /= sum;
++            }
++            spans.push((first, start..taps.len()));
++        }
++        Self { spans, taps }
++    }
++
++    fn weights(&self, out: usize) -> (usize, &[f32]) {
++        let (first, range) = &self.spans[out];
++        (*first, &self.taps[range.clone()])
++    }
++}
++
++#[inline(never)]
++fn banded<const N: usize>(
++    pixels: &[u8],
++    (sw, sh): (usize, usize),
++    (tw, th): (usize, usize),
++) -> Vec<u8> {
++    let horizontal = Axis::new(sw, tw);
++    let vertical = Axis::new(sh, th);
++    let mut output = Vec::<[u8; 4]>::with_capacity(tw * th);
++    let mut row = vec![[0.0_f32; N]; sw];
++    for y in 0..th {
++        row.fill([0.0; N]);
++        let (first, taps) = vertical.weights(y);
++        for (iy, &weight) in taps.iter().enumerate() {
++            let start = (first + iy) * sw * N;
++            let raw = pixels[start..start + sw * N].as_chunks::<N>().0;
++            for (acc, &src) in row.iter_mut().zip(raw) {
++                for i in 0..N {
++                    acc[i] += f32::from(src[i]) * weight;
++                }
++            }
++        }
++        for x in 0..tw {
++            let (first, taps) = horizontal.weights(x);
++            let mut acc = [0.0_f32; N];
++            for (&src, &weight) in row[first..first + taps.len()].iter().zip(taps) {
++                for i in 0..N {
++                    acc[i] += src[i] * weight;
++                }
++            }
++            let at = |i: usize| acc[i].clamp(0., 255.).round() as u8;
++            let alpha = if N == 4 { at(3) } else { 255 };
++            output.push([at(2), at(1), at(0), alpha]);
++        }
++    }
++    output.into_flattened()
++}
+diff --git a/src/ui/render_image/decode/tests.rs b/src/ui/render_image/decode/tests.rs
+index 1bc8777e477b9877fa69f3b0a7d16bae9b8728e1..35ea333cbc437d317ca42c31474c46fa20aacc9d 100644
+--- a/src/ui/render_image/decode/tests.rs
++++ b/src/ui/render_image/decode/tests.rs
+@@ -36,6 +36,35 @@ fn gif(count: usize, width: u32, height: u32) -> Vec<u8> {
+     bytes
+ }
+ 
++#[::core::prelude::v1::test]
++fn row_resize_matches_large_srgb_buffers_and_keeps_other_paths() {
++    let (w, h, edge) = (1537, 959, 1151);
++    let rgba = RgbaImage::from_fn(w, h, |x, y| {
++        Rgba([
++            ((x * 13 + y * 11) % 251) as u8,
++            ((x * 19 + y) % 239) as u8,
++            ((x + y * 31) % 241) as u8,
++            ((x * 17 + y * 7) % 251) as u8,
++        ])
++    });
++    let rgb = DynamicImage::ImageRgba8(rgba.clone()).into_rgb8();
++    for img in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageRgba8(rgba)] {
++        let fast = row_resize::try_downfit(&img, edge).expect("wide scratch is on the new path");
++        let reference = thumbnail(img.clone(), edge);
++        assert_eq!(fast.dimensions(), reference.dimensions());
++        assert_eq!(fast.color_space(), reference.color_space());
++        assert!(fast.as_raw() == reference.as_raw(), "pixels differ");
++        let mut outside = img;
++        outside.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
++        assert!(row_resize::try_downfit(&outside, edge).is_none());
++    }
++    let small = DynamicImage::ImageRgb8(image::RgbImage::new(800, 600));
++    assert!(row_resize::try_downfit(&small, 384).is_none());
++    assert!(row_resize::try_downfit(&small, 4096).is_none());
++    let grayscale = DynamicImage::ImageLuma8(image::GrayImage::new(w, h));
++    assert!(row_resize::try_downfit(&grayscale, edge).is_none());
++}
++
+ #[::core::prelude::v1::test]
+ fn scale_has_a_hard_device_pixel_cap() {
+     assert_eq!(edge(1.), 288);
