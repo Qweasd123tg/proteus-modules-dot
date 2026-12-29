@@ -1,0 +1,290 @@
+diff --git a/src/declarative/svg.rs b/src/declarative/svg.rs
+index a672e670660de00464504cb187668f4d0047173e..f5fc1a6ef247edd66889d2e1694a647a4205a04f 100644
+--- a/src/declarative/svg.rs
++++ b/src/declarative/svg.rs
+@@ -3,7 +3,21 @@
+ 
+ use anyhow::{Result, bail};
+ 
++const ASPECT_CACHE_MIN_BYTES: usize = 32 * 1024;
++
+ pub fn validate(source: &str) -> Result<()> {
++    validated_document(source).map(|_| ())
++}
++
++pub(super) fn validate_and_record_aspect(source: &super::widget::SvgSource) -> Result<()> {
++    let document = validated_document(source.as_str())?;
++    if source.len() >= ASPECT_CACHE_MIN_BYTES {
++        source.remember_intrinsic_aspect(|| root_aspect(document.root_element()));
++    }
++    Ok(())
++}
++
++fn validated_document(source: &str) -> Result<roxmltree::Document<'_>> {
+     if source.len() > 1024 * 1024 {
+         bail!("svg source exceeds 1 MiB");
+     }
+@@ -22,13 +36,102 @@ pub fn validate(source: &str) -> Result<()> {
+             }
+         }
+     }
+-    Ok(())
++    Ok(document)
++}
++
++pub(crate) fn intrinsic_aspect(source: &str) -> Option<f64> {
++    let document = roxmltree::Document::parse(source).ok()?;
++    root_aspect(document.root_element())
++}
++
++fn root_aspect(root: roxmltree::Node<'_, '_>) -> Option<f64> {
++    if let (Some(width), Some(height)) = (
++        root.attribute("width").and_then(physical_length),
++        root.attribute("height").and_then(physical_length),
++    ) {
++        return Some(width / height);
++    }
++    let values: Vec<_> = root
++        .attribute("viewBox")?
++        .split(|ch: char| ch.is_whitespace() || ch == ',')
++        .filter(|part| !part.is_empty())
++        .map(str::parse::<f64>)
++        .collect::<Result<_, _>>()
++        .ok()?;
++    if values.len() == 4
++        && values.iter().all(|value| value.is_finite())
++        && values[2] > 0.
++        && values[3] > 0.
++    {
++        Some(values[2] / values[3])
++    } else {
++        None
++    }
++}
++
++fn physical_length(value: &str) -> Option<f64> {
++    let value = value.trim();
++    let units = [
++        ("px", 1.),
++        ("in", 96.),
++        ("cm", 96. / 2.54),
++        ("mm", 96. / 25.4),
++        ("pt", 96. / 72.),
++        ("pc", 16.),
++        ("Q", 96. / 101.6),
++    ];
++    let (number, factor) = units
++        .iter()
++        .find_map(|(unit, factor)| value.strip_suffix(unit).map(|number| (number, *factor)))
++        .unwrap_or((value, 1.));
++    let length = number.trim().parse::<f64>().ok()? * factor;
++    (length.is_finite() && length > 0.).then_some(length)
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn physical_lengths_convert_absolute_units_and_reject_relative_lengths() {
++        for value in [
++            "96", "96px", "1in", "2.54cm", "25.4mm", "72pt", "6pc", "101.6Q",
++        ] {
++            let pixels = physical_length(value).unwrap();
++            assert!((pixels - 96.).abs() < 1e-10, "{value}: {pixels}");
++        }
++        for value in ["", "0", "-1px", "NaN", "inf", "100%", "1em", "1rem"] {
++            assert_eq!(physical_length(value), None, "{value}");
++        }
++    }
++
++    #[test]
++    fn aspect_memo_is_not_a_validation_result_or_part_of_the_source_key() {
++        use super::super::widget::SvgSource;
++        use std::collections::HashMap;
++
++        let xml = format!(
++            r#"<svg width="100%" viewBox="0,0,20,10">{}</svg>"#,
++            "<g/>".repeat(9_000)
++        );
++        let source = SvgSource::from(xml.clone());
++        let independent = SvgSource::from(xml.clone());
++        validate_and_record_aspect(&source).unwrap();
++        assert_eq!(source.intrinsic_aspect(), Some(2.));
++        assert_eq!(source, independent);
++        let mut sources = HashMap::new();
++        sources.insert(source, 1);
++        assert_eq!(sources.get(xml.as_str()), Some(&1));
++
++        let rejected = SvgSource::from("<svg><foreignObject/></svg>".to_owned());
++        // Even pre-populated metadata must never replace document validation.
++        rejected.remember_intrinsic_aspect(|| Some(2.));
++        assert_eq!(
++            validate_and_record_aspect(&rejected).unwrap_err().to_string(),
++            validate(rejected.as_str()).unwrap_err().to_string(),
++        );
++    }
++
+     #[test]
+     fn accepts_local_paint_references_but_never_opens_href_files() {
+         validate(r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><path id="p" d="M0 0"/></defs><use href="#p"/></svg>"##).unwrap();
+diff --git a/src/declarative/widget.rs b/src/declarative/widget.rs
+index 31e4c90e5d5e6bc85a88f2a5ff0d43ac224e5f67..362621dea0e39d9e6c4be8e17a1fc5de0cf339fb 100644
+--- a/src/declarative/widget.rs
++++ b/src/declarative/widget.rs
+@@ -18,13 +18,32 @@ const MAX_NODES: usize = 5_000;
+ 
+ /// Owned wire text shared with the native image keys. Constructing the handle
+ /// moves the decoded String, so preparing an SVG need not copy its contents.
+-#[derive(Clone, Deserialize, PartialEq, Eq, Hash)]
++#[derive(Clone, Deserialize)]
+ #[serde(from = "String")]
+-pub struct SvgSource(std::sync::Arc<String>);
++pub struct SvgSource(Arc<SvgData>);
++
++struct SvgData {
++    text: String,
++    intrinsic_aspect: std::sync::OnceLock<Option<f64>>,
++}
++
++impl PartialEq for SvgSource {
++    fn eq(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.0, &other.0) || self.as_str() == other.as_str()
++    }
++}
++
++impl Eq for SvgSource {}
++
++impl Hash for SvgSource {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        self.as_str().hash(state);
++    }
++}
+ 
+ impl From<String> for SvgSource {
+     fn from(source: String) -> Self {
+-        Self(std::sync::Arc::new(source))
++        Self(Arc::new(SvgData { text: source, intrinsic_aspect: Default::default() }))
+     }
+ }
+ 
+@@ -37,7 +56,15 @@ impl From<&str> for SvgSource {
+ 
+ impl SvgSource {
+     pub fn as_str(&self) -> &str {
+-        self.0.as_str()
++        self.0.text.as_str()
++    }
++
++    pub(super) fn remember_intrinsic_aspect(&self, aspect: impl FnOnce() -> Option<f64>) {
++        self.0.intrinsic_aspect.get_or_init(aspect);
++    }
++
++    pub(crate) fn intrinsic_aspect(&self) -> Option<f64> {
++        self.0.intrinsic_aspect.get().copied().unwrap_or_else(|| super::svg::intrinsic_aspect(self.as_str()))
+     }
+ }
+ 
+@@ -768,7 +795,7 @@ impl Node {
+                 {
+                     bail!("svg dimensions must be finite and within 1..=4096");
+                 }
+-                super::svg::validate(source)?;
++                super::svg::validate_and_record_aspect(source)?;
+             }
+             Node::Code {
+                 height: Some(height),
+diff --git a/src/ui/extensions/declarative/images.rs b/src/ui/extensions/declarative/images.rs
+index 01c8a289d658e5cb03541405399126e574bbf557..6b1a3e36862263987a5fedb5d889856933885192 100644
+--- a/src/ui/extensions/declarative/images.rs
++++ b/src/ui/extensions/declarative/images.rs
+@@ -62,7 +62,7 @@ impl Images {
+                                 source.clone(),
+                                 Asset {
+                                     svg: Arc::new(svg),
+-                                    aspect: budget::intrinsic_aspect(source),
++                                    aspect: source.intrinsic_aspect(),
+                                 },
+                             );
+                         }
+diff --git a/src/ui/extensions/declarative/images/budget.rs b/src/ui/extensions/declarative/images/budget.rs
+index c85dea52988efd7ebe1b7c346b0290434cfa2fd6..43c23b79c13606459e45daef8342dc5e427ec33f 100644
+--- a/src/ui/extensions/declarative/images/budget.rs
++++ b/src/ui/extensions/declarative/images/budget.rs
+@@ -51,55 +51,10 @@ pub(super) fn raster_size(
+     Some(RasterSize { width, height })
+ }
+ 
+-pub(super) fn intrinsic_aspect(source: &str) -> Option<f64> {
+-    let document = roxmltree::Document::parse(source).ok()?;
+-    let root = document.root_element();
+-    if let (Some(width), Some(height)) = (
+-        root.attribute("width").and_then(physical_length),
+-        root.attribute("height").and_then(physical_length),
+-    ) {
+-        return Some(width / height);
+-    }
+-    let values: Vec<_> = root
+-        .attribute("viewBox")?
+-        .split(|ch: char| ch.is_whitespace() || ch == ',')
+-        .filter(|part| !part.is_empty())
+-        .map(str::parse::<f64>)
+-        .collect::<Result<_, _>>()
+-        .ok()?;
+-    if values.len() == 4
+-        && values.iter().all(|value| value.is_finite())
+-        && values[2] > 0.
+-        && values[3] > 0.
+-    {
+-        Some(values[2] / values[3])
+-    } else {
+-        None
+-    }
+-}
+-
+-fn physical_length(value: &str) -> Option<f64> {
+-    let value = value.trim();
+-    let units = [
+-        ("px", 1.),
+-        ("in", 96.),
+-        ("cm", 96. / 2.54),
+-        ("mm", 96. / 25.4),
+-        ("pt", 96. / 72.),
+-        ("pc", 16.),
+-        ("Q", 96. / 101.6),
+-    ];
+-    let (number, factor) = units
+-        .iter()
+-        .find_map(|(unit, factor)| value.strip_suffix(unit).map(|number| (number, *factor)))
+-        .unwrap_or((value, 1.));
+-    let length = number.trim().parse::<f64>().ok()? * factor;
+-    (length.is_finite() && length > 0.).then_some(length)
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::declarative::svg::intrinsic_aspect;
+ 
+     #[test]
+     fn square_and_tall_sources_fit_the_authored_box() {
+@@ -140,19 +95,6 @@ mod tests {
+         assert!(raster_size(640., 360., 0., None).is_none());
+     }
+ 
+-    #[test]
+-    fn physical_lengths_convert_absolute_units_and_reject_relative_lengths() {
+-        for value in [
+-            "96", "96px", "1in", "2.54cm", "25.4mm", "72pt", "6pc", "101.6Q",
+-        ] {
+-            let pixels = physical_length(value).unwrap();
+-            assert!((pixels - 96.).abs() < 1e-10, "{value}: {pixels}");
+-        }
+-        for value in ["", "0", "-1px", "NaN", "inf", "100%", "1em", "1rem"] {
+-            assert_eq!(physical_length(value), None, "{value}");
+-        }
+-    }
+-
+     #[test]
+     fn root_physical_size_then_viewbox_then_authored_ratio() {
+         assert_eq!(
