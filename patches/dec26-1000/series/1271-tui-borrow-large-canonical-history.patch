@@ -1,0 +1,188 @@
+diff --git a/packages/cli-rs/crates/local/src/jsonl.rs b/packages/cli-rs/crates/local/src/jsonl.rs
+index 701f5144137c34c4c55fd8ea37eeda125c9bf39a..7d1fe0018c8d64594453e7737687aa6c89803929 100644
+--- a/packages/cli-rs/crates/local/src/jsonl.rs
++++ b/packages/cli-rs/crates/local/src/jsonl.rs
+@@ -1,6 +1,7 @@
+ //! Prompt history, stash and frecency files have other writers that do not take our locks. Append on save, trim only
+ //! on load and base rewrites on the current file, never a cached copy. Keep unknown prompt fields.
+ 
++use std::borrow::Cow;
+ use std::fs;
+ use std::io::{self, Read, Seek, SeekFrom, Write};
+ use std::path::{Path, PathBuf};
+@@ -172,6 +173,64 @@ fn healed_body(text: &str, entries: &[Value]) -> Option<String> {
+     }
+ }
+ 
++/// A bounded proof that serde_json emits the same compact bytes as jsonc.
++fn integer_json(value: &Value, remaining: &mut usize) -> bool {
++    let Some(next) = remaining.checked_sub(1) else { return false };
++    *remaining = next;
++    match value {
++        Value::Number(number) => {
++            // Keep floats (including -0.0) on the JS canonical writer. Verify
++            // integers too so the proof does not depend on serde feature unification.
++            (number.as_i64().is_some() || number.as_u64().is_some())
++                && serde_json::to_string(number).is_ok_and(|text| text == jsonc::stringify(value))
++        }
++        Value::Array(values) => values.iter().all(|value| integer_json(value, remaining)),
++        Value::Object(values) => values.values().all(|value| integer_json(value, remaining)),
++        _ => true,
++    }
++}
++
++/// Compare serialized chunks directly; a mismatch is local to this proof.
++struct MatchBytes<'a>(&'a [u8]);
++
++impl Write for MatchBytes<'_> {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.0 = self.0.strip_prefix(bytes).ok_or(io::ErrorKind::InvalidData)?;
++        Ok(bytes.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++/// A canonical final large record already lives in the exact read snapshot.
++/// Borrow it through the existing atomic rewrite instead of serializing a
++/// second large string. Any uncertain shape or bytes use the original writer.
++fn healed_view<'a>(text: &'a str, entries: &[Value], valid_utf8: bool) -> Option<Cow<'a, str>> {
++    if !valid_utf8 || text.len() <= MAX_HISTORY_BYTES {
++        return healed_body(text, entries).map(Cow::Owned);
++    }
++    healed_view_wide(text, entries)
++}
++
++#[cold]
++fn healed_view_wide<'a>(text: &'a str, entries: &[Value]) -> Option<Cow<'a, str>> {
++    if let [entry] = entries
++        && let Some(without_lf) = text.strip_suffix('\n')
++    {
++        let line = without_lf.rsplit_once('\n').map_or(without_lf, |(_, line)| line);
++        if line.len() >= MAX_HISTORY_BYTES && integer_json(entry, &mut 256) {
++            let mut matched = MatchBytes(line.as_bytes());
++            if serde_json::to_writer(&mut matched, entry).is_ok() && matched.0.is_empty() {
++                let start = text.len() - line.len() - 1;
++                return (start != 0).then(|| Cow::Borrowed(&text[start..]));
++            }
++        }
++    }
++    healed_body(text, entries).map(Cow::Owned)
++}
++
+ fn append_text(file: &Path, text: &str) -> io::Result<()> {
+     if let Some(dir) = file.parent() {
+         fs::create_dir_all(dir)?;
+@@ -345,9 +404,9 @@ pub fn save_history(state: &Path, entry: &Value) -> Result<(), lock::Error> {
+ fn load_healed(state: &Path, file: &Path, parse: impl Fn(&str) -> Vec<Value>) -> Option<Vec<Value>> {
+     let mut kept = None;
+     let healed = with_lock(state, file, || {
+-        rewrite(file, |text| {
++        rewrite(file, |text, valid_utf8| {
+             let entries = parse(text);
+-            let healed = healed_body(text, &entries);
++            let healed = healed_view(text, &entries, valid_utf8);
+             kept = Some(entries);
+             healed
+         })
+@@ -373,7 +432,7 @@ const REWRITE_ATTEMPTS: usize = 5;
+ // Rewrites atomically from the current bytes, retrying if they changed during the edit. An unlocked writer can
+ // preserve both size and timestamp. Sync before renaming; a concurrent append through the old inode can still be
+ // lost between the final check and rename.
+-fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::Result<()> {
++fn rewrite(file: &Path, mut change: impl for<'a> FnMut(&'a str, bool) -> Option<Cow<'a, str>>) -> io::Result<()> {
+     for _ in 0..REWRITE_ATTEMPTS {
+         let mut old = match fs::File::open(file) {
+             Ok(old) => Some(old),
+@@ -384,7 +443,13 @@ fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::R
+         if let Some(old) = old.as_mut() {
+             old.read_to_end(&mut bytes)?;
+         }
+-        let Some(next) = change(&String::from_utf8_lossy(&bytes)) else { return Ok(()) };
++        let next = match String::from_utf8_lossy(&bytes) {
++            Cow::Borrowed(text) => change(text, true),
++            // The lossy temporary has the old lifetime: drop it before any
++            // write. No borrowed view of non-UTF8 input reaches the file.
++            Cow::Owned(text) => change(&text, false).map(|next| Cow::Owned(next.into_owned())),
++        };
++        let Some(next) = next else { return Ok(()) };
+         let temp = PathBuf::from(format!("{}.{}.{}.tmp", file.display(), std::process::id(), crate::id::v4()));
+         let replaced = write_synced(&temp, &next).and_then(|()| {
+             if !unchanged(file, old.is_some().then_some(bytes.as_slice()))? {
+@@ -532,11 +597,11 @@ pub fn save_stash(state: &Path, entry: &Value) -> Result<(), lock::Error> {
+ pub fn delete_stash(state: &Path, entry: &Value) -> Result<(), lock::Error> {
+     let file = stash_file(state);
+     with_lock(state, &file, || {
+-        rewrite(&file, |text| {
++        rewrite(&file, |text, _| {
+             let mut entries = parse_stash(text);
+             let index = entries.iter().rposition(|line| jsonc::same(line, entry))?;
+             entries.remove(index);
+-            Some(body(entries.iter()))
++            Some(Cow::Owned(body(entries.iter())))
+         })
+     })
+ }
+@@ -758,6 +823,42 @@ mod tests {
+         json!({"text": text, "pasted": [], "extra": 1})
+     }
+ 
++    #[test]
++    fn healing_borrows_only_the_exact_large_canonical_suffix() {
++        let entry = json!({"text": "emoji 雪\n\t", "pasted": [], "files":[{
++            "uri": format!("data:application/pdf;base64,{}", "A".repeat(MAX_HISTORY_BYTES)),
++            "mention":{"start":0,"end":7}, "name":"r.pdf"
++        }], "integer": u64::MAX, "negative": i64::MIN});
++        let entries = [entry];
++        let line = body(entries.iter());
++        let text = format!("broken\n{line}");
++        let healed = healed_view(&text, &entries, true).unwrap();
++        assert!(matches!(healed, Cow::Borrowed(_)));
++        assert_eq!(healed.as_ptr(), text.as_bytes()[7..].as_ptr());
++        assert_eq!(healed.as_ref(), line);
++        assert!(healed_view(&line, &entries, true).is_none());
++        assert!(matches!(healed_view(&text, &entries, false), Some(Cow::Owned(_))));
++        for text in [
++            text.trim_end_matches('\n').to_owned(),
++            text.replace('\n', "\r\n"),
++            format!("{text}bad\n"),
++            format!("broken\n{line}unexpected"),
++        ] {
++            let expected = healed_body(&text, &entries);
++            let actual = healed_view(&text, &entries, true);
++            assert_eq!(actual.as_deref(), expected.as_deref());
++            assert!(!matches!(actual, Some(Cow::Borrowed(_))));
++        }
++        let mut float = entries[0].clone();
++        float["fraction"] = json!(-0.0);
++        let entries = [float];
++        let canonical = body(entries.iter());
++        let text = format!("broken\n{canonical}");
++        let actual = healed_view(&text, &entries, true);
++        assert_eq!(actual.as_deref(), Some(canonical.as_str()));
++        assert!(matches!(actual, Some(Cow::Owned(_))));
++    }
++
+     #[test]
+     fn healing_single_entry_reuses_its_exact_canonical_line() {
+         let first = json!({"text": "雪\n\t", "pasted": [], "custom": [1e-7, -0.0, true]});
+@@ -1101,7 +1202,7 @@ mod tests {
+         ts_stash(&file, "b", 2);
+         let ts = fs::read_to_string(&file).unwrap().replace("\"b\"", "\"c\"").replace(":2}", ":3}");
+         let mut reads = Vec::new();
+-        rewrite(&file, |text| {
++        rewrite(&file, |text, _| {
+             reads.push(text.to_owned());
+             if reads.len() == 1 {
+                 // TS pops `b` and stashes `c`: `writeText` truncates and writes its list.
+@@ -1109,7 +1210,7 @@ mod tests {
+             }
+             let mut entries = parse_stash(text);
+             entries.retain(|entry| entry["prompt"]["text"] != "a");
+-            Some(body(entries.iter()))
++            Some(Cow::Owned(body(entries.iter())))
+         })
+         .unwrap();
+         assert_eq!(reads.len(), 2);
