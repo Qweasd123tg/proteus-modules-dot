@@ -1,0 +1,3 @@
+# #1209 — actual native Store completion
+
+1/1 pinned release Store State test. Actual generated authoritative text/reasoning events replace obsolete 4MiB text buffers, preserve exact UTF8 and timestamps, capacity<1024. Test copied into actual messages.rs tests module, including durable metadata. Source TUI `54df77824138052a7e426c74bdc9114b2049848a` cumulative test copy; full file c80a163d81f8567a7eb6299cb85359c57352c552→4d5493595f8132ba637c26c5467f51185177aa5a after strict #1209 hunks. `CARGO_BUILD_JOBS=1 cargo test --release --locked --offline -p opencode-store --lib final_text_and_reasoning_correct_long_streams_without_retaining_old_capacity -- --test-threads=1`. Not full suite or whole-app RAM; product branches untouched.
