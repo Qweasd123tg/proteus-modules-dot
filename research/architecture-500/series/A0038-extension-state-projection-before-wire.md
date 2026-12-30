@@ -22,3 +22,7 @@ serialize(&selected); // absent/null and ordered keys unchanged
 Protocol/manifest+SDK owner approval. Preserve authorization, window/session routes, optimistic config/command_result, ordered keys, absent/null, legacy full. 1/6/12 state-only packages, 1000 activity ticks, byte-exact postprojection, wire bytes/CPU/PSS.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Model6 packages×1000 state ticks, old64KiB/new useful512B per package:375→2,93 МиБ payload cumulative before headers. Illustrative ratio only; appropriate fields/auth exact, actual payload variation unknown.

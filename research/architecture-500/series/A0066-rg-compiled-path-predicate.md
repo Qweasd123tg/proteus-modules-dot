@@ -22,3 +22,7 @@ fn matches(&self,p:&str)->bool { self.prefix.matches(p) && self.reversed_suffix.
 Shared rg provider path approval. Inspect pinned contract normalization; empty lists/literals wildcard/duplicate, slash/backslash, Unicode, overlaps. 0/1/8/100/1000 filters × distinct files and same-file, rg output exact, CPU/allocation. HOLD if not literal equivalent.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1000 disjoint normalized prefixes ×1000 distinct paths matching final prefix:1M full predicate evaluations→≤11k binary-search key comparisons after sort (not equivalent CPU cycles). Same-file cached runs and <8 ordinary path unchanged; pinned literal matcher semantics verified, equivalence required.

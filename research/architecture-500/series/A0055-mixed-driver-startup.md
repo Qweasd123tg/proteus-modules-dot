@@ -22,3 +22,7 @@ adopt_only_current_generation(event);
 No API change. Never advertise unready lease or skip required restore. Mixed split 10ms/1000ms model/read delays both orders, first usable/all-ready, requests/CPU/PSS; single driver/fresh profile, errors/owner/close/cancel/order and choices.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Synthetic mixed restore Core10ms, unrelated Codex catalog1000ms current serial barrier≥1010ms→first usable Core10ms + common setup if no dependency. Up to1000ms fixture barrier removed, not native startup benchmark; all-ready/total CPU unchanged.

@@ -22,3 +22,7 @@ apply_exact_per_view(request);
 No freshness cache/forced convergence. Preserve foreground/expanded rules, raw escape and strip semantics, per-view limits, final drain, ID/location. Same shell row+dialog,20 simultaneous and staggered windows, exit/out-of-order; RPC bytes and copy/screen parity.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** **Коррекция / HOLD:** ordinary shell row limit1 048 576 UTF16 units vs dialog65 536, exact keys differ =>2→2 requests. Only identical overlapping aliases (unproven reachability) 20 rounds40→20 and64KiB ASCII response2,5→1,25 МиБ cumulative. Do not merge different contract to force win.

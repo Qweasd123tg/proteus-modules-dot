@@ -24,3 +24,7 @@ No generated/API/IPC change. Compare real fraction of qualifying fragments first
 
 ## Уровень доказательства
 Narrow low-level parse architecture; no performance claim.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 200k валидных unescaped Hot JSON по256B: 400k→200k полных serde View parse (102,4→51,2 MB номинального input). Raw queue остаётся, для 3 ranges на 64bit ~48 B/event + ordinal; escaped/listened/malformed unchanged.

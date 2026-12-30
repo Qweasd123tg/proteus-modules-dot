@@ -22,3 +22,7 @@ let bounds = ticket.bounds(); atlas.get_or_insert_with(key, || ticket.take_or_re
 Vendor approval; possibly platform.rs trait change requires extra coordination. Cross-window/concurrent bounds, atlas hit/miss, no duplicate render, mutation/generation/errors. Actual scroll/resize/scale switching, pixel parity, bytes after idle; HOLD absent retained growth.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** If actual trace proves1024 unconsumed64² BGRA pending glyphs:16MiB retained pixel payload→0 after request scope. If no orphans,0→0. Atlas/raster failure semantics still unchanged.

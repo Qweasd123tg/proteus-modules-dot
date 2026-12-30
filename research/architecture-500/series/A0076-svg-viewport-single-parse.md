@@ -22,3 +22,7 @@ let viewport = validated_svg_metadata.preferred_viewport();
 Desktop/SDK widget contract approval if needed. First verify actual host parser and cost, HOLD if cheap/different. Preserve units/viewBox/default/error precedence, empty/256KiB, namespace/fragments/security/assets/no external paths, layout zoom/preview, 16–256KiB SVG+malformed, pixel and size parity.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 non-default128KiB SVGs under256KiB:100 Extension roxmltree full parses over12,5MiB→0 conditionally if host metadata certified. Native actual parse remains; if both really parse twice 200→100 hypothetical. Current guaranteed-default no-DOM path unchanged; HOLD until profiled.

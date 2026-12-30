@@ -21,3 +21,7 @@ if opening_definitively_invalid { drain_validate_exactly(reader)?; return same_f
 Scope allowed. Preserve UTF8/overflow/EOF precedence and warnings, malformed prefixes, CRLF, missing marker, long line; no two-read mutation ambiguity. Malformed peak and valid catalog controls. Research only.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 256KiB valid UTF8 file with provably invalid opening marker: retained raw262 144→≈8192+3 B chunk/carry (+marker), ~248 КиБ nominal reduction. All bytes still read; huge/missing closing marker unresolved; healthy unchanged.

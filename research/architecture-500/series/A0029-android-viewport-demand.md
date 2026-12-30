@@ -21,3 +21,7 @@ if demand != pending_demand { pending_demand = demand; schedule_fill(demand); }
 Never suppress actual manual scroll, IME resize, page completion, retry/failure/stale cursor, resumed tail or changed height. Small folded groups, auto-fill, stalled RPC and resized viewport; scheduled wakes/request order exact, CPU/latency.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Same fill demand persists30 prepaints before progress: duplicate defer callbacks30→1 (−29). Existing scheduler may already reject duplicate RPC; no network savings claimed.

@@ -26,3 +26,7 @@ Native GPU owner/vendor change requires coordination; first use external read-on
 BamboUI benchmark: https://bamboui.art/docs/benchmarks/vs/gpui/gpui/ — PSS 121.9→26.8 MiB in that project's own test; not a Proteus measurement.
 
 [Диагностика и скрипт](../fixtures/A0001/README.md) — проверен синтаксис, GPU не измерялся.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Внешний A/B BamboUI, тот же их сценарий: PSS 121,9→26,8 МиБ (−95,1 МиБ, −78%), анонимная 28,5→10,4 МиБ, вход в render 126,6→35,5 мс. **Не Proteus**; современный Intel/NVIDIA уже частично покрыты, возможный профит на нашем железе 0 до сопоставимого A/B.

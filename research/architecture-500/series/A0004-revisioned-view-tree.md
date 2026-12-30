@@ -23,3 +23,7 @@ Protocol/SDK owner approval required. Preserve duplicate identity, focus/selecti
 
 ## Уровень доказательства
 Related A0003 source transport, independent output-tree cost. No measured win yet.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Модель 10 000 nodes по 64 B, уже принята база, 100 однолистовых изменений: 64 000 000→6 400 B node payload (+IDs/ops/resync), 1 000 000→100 записей листьев. Начальная 640 000 B snapshot одинакова. Layout/ancestors и стоимость дерева остаются.

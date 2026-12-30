@@ -22,3 +22,7 @@ fn view(&self, row:usize) -> ChoiceView<'_> { self.rows[row].resolve(&self.strin
 No duplicate raw representation/public wire. Exact UTF8/escaped/empty/duplicates/order, description comparison, selected first match, revision fencing. 8/256/4096 options, Unicode, open/closed picker; allocations/PSS/decode/first layout and action/query latency.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4096 choices ×4 Strings (assumed 64bit24B owner)384KiB→160KiB at proposed40B descriptors, −224KiB. Labels avg24B/16 unique98 304→384 B, another~95,6KiB; optimistic ~319,6KiB nominal, excludes arena growth/index and temporary decode. Small8 old path.

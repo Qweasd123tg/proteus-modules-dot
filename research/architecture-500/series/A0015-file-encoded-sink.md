@@ -24,3 +24,7 @@ Allowed file-tools scope; preserve whole-line behavior, footer, UTF8, CRLF, inva
 
 ## Уровень доказательства
 Hypothesis pending source-exact fixture.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 800 КиБ допустимого literal output: separate decoded collected body819 200 B→bounded row scratch, одна условная дополнительная whole-body scan/encoding pass исчезает. Final wire unchanged, escaped/ordinary fallback; no PSS claim.

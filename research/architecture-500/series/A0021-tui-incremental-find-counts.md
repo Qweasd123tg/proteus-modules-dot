@@ -22,3 +22,7 @@ let total = counts.prefix_sum();
 Keep query/theme/link/shape/claim/loaded range fallback, linked title, dynamic claims, current focus and offsets. 50k searchable parts and 2MiB changed active part; exact matches/navigation and CPU; no search changes outside mounted relevance.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 50k searchable loaded parts (200×250) and100 single-part deltas: digest visits5 000 000→100; unchanged 128B source bytes hashed≈610 МиБ→0, changed 2MiB part recount remains; ~16 tree nodes/update. /find closed no gain.

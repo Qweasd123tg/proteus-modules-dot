@@ -21,3 +21,7 @@ fn resolve(p: Path) { let trail = missing_ancestors_until_known(p); remember_onl
 Shared provider scope approval. Preserve dot coverage/order/duplicate/symlink/permissions/normalization and races in mutable workspace; do not weaken postfilter/containment. Missing sibling and changing filesystem fixtures, stat count and exact command/output. HOLD if memo masks source mutation.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1000 roots src/missing/uniqueNNNN, src exists lower two missing:3000 logical is_dir→1002 with proven per-invocation memo (−1998/66,6%). Syscalls may differ; mutable workspace and symlink proof or HOLD.

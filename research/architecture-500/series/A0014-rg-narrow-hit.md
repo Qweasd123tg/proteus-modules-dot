@@ -24,3 +24,7 @@ Physical path context_provider/rg-search crosses ambiguity of authorized tool-on
 
 ## Уровень доказательства
 Source evidence only. Public contracts and duplicated externally visible fields unchanged.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 10k accepted rg matches: 10k source 'rg' + 10k metadata 'line' keys/map construction→0 промежуточных;70 000 B (68,36 КиБ) буквальных owned строк + backing неизвестно. 20k tiny allocations conditionally removed; default20 лишь140 B, public JSON identical.

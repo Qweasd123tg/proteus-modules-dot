@@ -22,3 +22,7 @@ first_use.join_or_poll();
 No duplicate scanner or mtime shortcut, retain precedence/canonical path/generation/install rescan serialization, lazy if never needed, precise errors. Stock14/100 legacy packages, slow metadata, cold/warm and simultaneous install; UI thread blocking, first visible real message, total CPU/PSS; overlap only not overall CPU savings.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** One validated scan1→1 overall. GUI-thread synchronous scan1→0 if worker completes before demand; startup phase saving ≤min(scan duration, overlap). If registry mandatory same critical path no benefit. No CPU saving claim.

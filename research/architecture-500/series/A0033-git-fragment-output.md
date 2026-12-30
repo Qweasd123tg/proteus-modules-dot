@@ -21,3 +21,7 @@ wire.output(|out| { out.escape(stdout_lossy); if needs_separator {out.escape("\n
 Scope allowed. Invalid/truncated UTF8 across streams must not merge decoder state. Exact field ordering, empty success, errors/output caps/exit/timeouts, 2×200KiB dense escapes and small controls; allocator/PSS/CPU. Max intermediate bounded; no app-wide claim.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 200 КиБ stdout+200 КиБ stderr capture409 600 B stays. Separate encoding removes 204 800 B stderr append+LF copy/reallocation/intermediate combined buffer; no guaranteed PSS reduction because raw and final still live.

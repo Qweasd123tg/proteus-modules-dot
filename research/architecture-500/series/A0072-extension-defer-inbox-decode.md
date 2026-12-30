@@ -22,3 +22,7 @@ let event=decode(&incoming.frame)?; drop(incoming.frame); handle(event, incoming
 SDK internal, no wire change. Preserve malformed log/error order/EOF, admission, processing and no accidental disconnect. 2/8/128 frames many short keys +16MiB, stalled HTTP handler and idle one-frame control (extra copy may regress), compare queued/drained PSS and p95.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 8×4MiB admitted frames (one active) under32MiB permits:7 queued expanded DOMs→0, replaced with28MiB raw encoded. One active DOM and ≤16MiB raw read-ahead remain, parse count unchanged; memory difference requires decoded DOM measurement, raw copy idle control.

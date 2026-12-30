@@ -21,3 +21,7 @@ if projection.structure_rev == transcript.structure_rev && local_deps_match { re
 Preserve detach, row/queue/status/permissions/group toggles, anchors and unknown/replay broad fallback. Test continuous append +100 backward/forward moves, exact row/group order/anchors, complete projection count and CPU. Related A0008 but independent reproject trigger.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4097-part stable answer, 100 actual window moves after fine content flush: full projections 100→0 при certified structural/local unchanged; ≥409700 part visits + shape visits in those moves vanish. Mounting/visible updates remain; no moves no gain.

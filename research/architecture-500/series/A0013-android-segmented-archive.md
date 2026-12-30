@@ -23,3 +23,7 @@ Must preserve ListState measurements, seam merge, prior row identity, anchor, pa
 
 ## Уровень доказательства
 Distinct segmented proposal, earlier global offset regression retained as negative evidence.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 50k singleton rows с initial/page100: 100×Σ(1..499)=12 475 000 старых index writes→≈0 (49 900 новых rows требуются); 5k:122 500→0. При 40B row ~476 МиБ aggregate logical writes в stress, не PSS. Page descriptors/lookup extra; small live flat.

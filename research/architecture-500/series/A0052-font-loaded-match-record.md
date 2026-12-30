@@ -22,3 +22,7 @@ let attrs = font.match_record().attrs_for(id, current_style, requested_features)
 Vendor approval. add_fonts generation, variable weights/features, fallback, synthetic twins, cache/log error precedence. Native fonts and repeated highlighted code style spans, exact glyphs, lock time, shape CPU/PSS; reject if merely Arc clone savings or extra resident data.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 50k runs/8 stable FontIds: db-face+family materializations50k→8, per-line attrs remain. If24B family bytes ~1,2MB cumulative transient copies→192B; not retained memory or measured time.

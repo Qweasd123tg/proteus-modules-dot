@@ -23,3 +23,7 @@ Requires protocol/SDK/vendor owner approval. Preserve styled text, math, links, 
 
 ## Уровень доказательства
 Eliminates intermediate HTML work only where equivalence established, not a universal HTML removal claim.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 10 000 простых параграфов по100B: HTML source 1 070 000 B (с тегами)→1 000 000 B semantic text + описатели. При 100 параграфах/блок 100 минификаций/DOM→0 на доказанном подмножестве. Описатели могут быть дороже сэкономленных70KB; CPU/RAM надо измерить.

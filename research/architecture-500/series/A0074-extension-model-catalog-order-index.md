@@ -22,3 +22,7 @@ serialize(rows.iter().map(|row| row.with_selected(selection)));
 Model extension scope. Preserve first duplicate/provider collisions/custom/numeric ordering, hidden/selected effort, cross-window prefs, malformed entries. No stale action acceptance; preview/legacy route unchanged. 10/1k/10k routes,1–6 windows×100 selection ticks, exact option bytes/actions and PSS/CPU.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1000 routes×6 windows×100 selection-only renders same catalog/prefs:600000 grouping/filter/dedup visits→6000 once (100× for grouping), options serialization600k still; retained index and invalidations cost.

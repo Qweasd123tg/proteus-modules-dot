@@ -22,3 +22,7 @@ let pixels = in_flight.join_or_start(key); upload_weak_reuse(pixels);
 Do not share mutable files or unverified lazy refs; preserve semaphore, cancel/error, zoom full-view separate, resize/generation. 32 duplicate 8MP refs vs unique and corrupt/changed/resize/cancel; pixel hashes, reads/decode/uploads, peak encoded+decoded.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 32 concurrent identical encoded4MiB +4096×2048 RGBA source, target256×128: read128→4MiB, decode32→1, cumulative source pixel work1024→32MiB. Existing decoder cap2 means nominal simultaneous64→32MiB full decode buffers only, target payload4MiB→128KiB if weak share proven. Different target unchanged.

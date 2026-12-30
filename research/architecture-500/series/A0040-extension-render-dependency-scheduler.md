@@ -22,3 +22,7 @@ if mask.intersects(changed) { render_pure(); }
 SDK API owner approval; legacy all callbacks unchanged, explicit render/action/error/rehost/hidden, IO completion wakes same subscribers, preferred-first context order and callbacks with effects. 6 surfaces mixed events; callbacks/HTTP churn/wire/CPU and exact visible results.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 6 visible callbacks×1000 admitted ticks with one real dependent:6000→1000 attempts (−83,3%). Existing render-key early exits reduce actual baseline; only actual side-effect churn removed.

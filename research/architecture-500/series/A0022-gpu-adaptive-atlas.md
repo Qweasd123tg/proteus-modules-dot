@@ -22,3 +22,7 @@ allocate_sheet(side); // exact existing fallback
 Vendor approval required. Cold Latin/Cyrillic/emoji and dense font scenes on real GPU, track texture capacity/occupancy/binds and frame CPU, pixel parity. Per RGBA sheet capacity 4→1MiB theoretical only, not PSS/VRAM result; watch extra pages.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** RGBA 1024² sheet logical capacity4→1 МиБ at512² (R8:1→0,25 МиБ). Not physical VRAM/PSS; may need more sheets/binds, dense controls.

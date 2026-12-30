@@ -22,3 +22,7 @@ let picked = rank(&candidates); materialize_selected(picked);
 Preserve full-menu padding width, file priorities/recent/history/queueability, exact action/value and Unicode. 20k skills/references/commands and20 keystrokes; JSON objects/CPU/alloc/PSS and native menu/small controls.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 20k local candidates×20 nonempty queries with≥10 winners: 400 000 owned Item/JSON constructions→200 (actual ROWS10). Ranking visits remain400k; empty full list unchanged, command-only lacks JSON.

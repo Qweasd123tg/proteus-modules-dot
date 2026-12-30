@@ -23,3 +23,7 @@ Protocol/SDK boundary needs user approval before implementation. Preserve exact 
 
 ## Уровень доказательства
 Source-proven full prefix flow, theoretical O(sum(prefixes))→O(new bytes) after verified base, no measured app factor.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Финальный источник 1 МиБ, 32 реально допущенных равных render-записи: ∑prefix 16,5→1 МиБ; 256 записей 128,5→1 МиБ (1,496 МиБ при одном full resync вместо append #128). 32 КиБ/64 записи: 1 064 960→32 768 B. Один write не выигрывает. Это суммарные raw source bytes, не wire/PSS/CPU; Arc::clone не глубокая копия.

@@ -22,3 +22,7 @@ serialize_after_full_validation(projected);
 JSON-render scope, SDK public change approval if needed. Preserve node/depth/reachability/cycles, field diagnostics order, refs/duplicates/escapes/catalog order/filter behavior, no partial wire on error. 250KiB 1/4/20 nested wide tables, singleton/small/malformed, exact compact tree and native filter, CPU/PSS.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4 nested100×32 tables =12800 ordinary5B borrowable cell strings, 64 000B decoded payload/~102400B raw + framing under256KiB:12800 per-cell Value+owned strings→0, replaced by borrowed field descriptors. Output same, escaped owned; no assumed Value size.

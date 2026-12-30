@@ -23,3 +23,7 @@ if invalid { output.truncate(before); }
 Scope allowed. Preserve numbered legacy initially, headers/metadata/exact budgets, cancellation, empty/duplicate paths, UTF8 split vs interior invalidity, stale size grow/shrink. 1/2/20 files and ordinary small growth controls; allocator peaks/PSS/CPU and exact wire. Distinct from #1039 single-file donation.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 2×90 КиБ files under200 КиБ output: prior peak separate scratch92 160 B→0 separate raw scratch; removes184 320 B body append copies. Existing single-file donation excluded; max per-file100 КиБ; allocator capacity/PSS unknown.

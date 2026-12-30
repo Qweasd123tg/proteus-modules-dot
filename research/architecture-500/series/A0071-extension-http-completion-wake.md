@@ -22,3 +22,7 @@ enum Wakeup { Input(Incoming), ReadReady(ReadGeneration), CapacityAvailable }
 SDK internal research, approval if public API changes. Preserve stdin FIFO/frame permits, retired results, subscriber order, strict budget/error/retry/TTL/fairness. 4 blocked reads ×1/6 sessions,10s latency, zero-read control; idle wakeups/syscalls/CPU/p95 and exact event/cancel ordering.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 10s stalled GET,40ms poll with no input/deadlines:~250 poll rounds→0 before completion, ≤4 completion notifications + needed capacity wakes; up to1000 pending probes avoided model. Actual CPU/wakes unknown.

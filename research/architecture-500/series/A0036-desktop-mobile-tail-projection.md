@@ -22,3 +22,7 @@ publish(StateView { metadata, tail: tail.clone() });
 No Android/contract wire change; public type/API change requires review. Preserve viewer/session permissions, queue/context/history cursor, details, tool registrations, budget, latest-value watch; revoke/reset retire. 100 rows near text budget, quota/title changes, live/settle controls; exact wire, duplicate retention, allocations.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 rows near96KiB text budget,60 metadata-only publications:6000 row projections and up to5,625 МиБ regenerated semantic text→0 extra after baseline; full wire unchanged, current cache lifetime/peak trade.

@@ -22,3 +22,7 @@ retry_deadlines.replace_exact(key, deadline); cancel_if_obsolete(key);
 Vendor approval. Preserve first/error retry, no stall occluded, input/ordinary class, no busy spin and callback generation identity. Trace registered/ignored/orphan counts then deterministic races + actual Wayland60–144Hz, native present/input p95, wakeups/CPU. HOLD if negligible.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 60 timer registers,20 obsolete before deadline:60→40 firings,20 ignored callback invocations removed, not necessarily20 distinct OS wakeups. Relevant accepted deadlines unchanged, no current frequency evidence.

@@ -22,3 +22,7 @@ render_visible(topo, local_view_state);
 App-level scope. Preserve collapsed/active root, archived splits, shortcut/manual order, query ancestry, reveal/anchor/UUID/path identity, retire obsolete catalog. 5k/50k catalog, 60 fold frames and hover/title updates; visits/scratch/frame p95, 10-row control.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 50k unchanged catalog entries ×60 paints: 3 000 000 entry-visits per topology pass→50 000 once, 60× fewer repeated visits; visible geometry/slots still needed, extra index owner.

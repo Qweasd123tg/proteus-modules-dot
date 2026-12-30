@@ -22,3 +22,7 @@ let next = Lifecycle::transition(state, event, &operation_policy);
 rg-capture out of authorized path: approval for edits. rg early cap/kill, exit1=no matches, stderr8KiB; git drains exact lengths/timeout/cancel priority. Preserve child reaped exactly once, descendant-held pipe and launch/thread failures, portability. Wakeups/helper stack PSS, status/error parity; consolidation not guaranteed speed.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Current rg/git use2 reader threads/invocation; shared pure state machine remains2→2 with same I/O, no immediate speed/RAM claim. Separately authorized event-driven FD target2→0 requires platform/security/lifecycle proof. Code/lifecycle simplification first.

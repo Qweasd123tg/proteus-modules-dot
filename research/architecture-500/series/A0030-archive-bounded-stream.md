@@ -22,3 +22,7 @@ if valid_full_admitted_input { chunks.extend(staged); }
 Shared physical provider scope approval. First hit per line, exact 50-hit bounds, invalid incomplete scalar only at cap, CRLF/bareCR/UTF8, every split, malformed tail after hit, budget/cancel/dirfd policy/error precedence. 32MiB fixture, PSS/CPU/read bytes. No early validity shortcut.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Admitted2MiB archive block main scratch2 097 152→65 536 B (−1,9375 МиБ, −96,875%) + UTF8/query/ring + ≤50 excerpts (≤29 100 B payload under proposed bound). All up to32MiB still consumed/validated; output retention unchanged.

@@ -23,3 +23,7 @@ Allowed app-level research; no vendor/editor edit. Preserve raw selection, histo
 
 ## Уровень доказательства
 Existing window bounded; no promise proportional to all chat history.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 20 mounted rows×100 unrelated Chat events: ≤2000→0 обновлений непричастных строк (100 если одна реально зависима), только на доказанном источнике invalidations; tail fast route уже исключён.

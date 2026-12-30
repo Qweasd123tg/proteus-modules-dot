@@ -23,3 +23,7 @@ No new protocol. Keep sticky headers, pending states, find/selection/copy, discl
 
 ## Уровень доказательства
 Distinct conditional UI architecture, not accepted yet.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Раскрытая группа 4096 child widgets, viewport40+120 overdraw: 4096→≤160 (−96,1% mount/refresh count), excludes sticky/pending exceptions. При 20 детях профит≈0; байты/CPU только native.
