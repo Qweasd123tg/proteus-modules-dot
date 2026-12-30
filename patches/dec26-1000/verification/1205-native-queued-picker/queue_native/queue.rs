@@ -1,0 +1,442 @@
+//! Interact with queued prompts through the dock and message dialogs.
+
+use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+use opencode_tui::Deps;
+use opencode_tui::features::links::testing;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+const LOCATION: &str = "/project";
+
+fn fake(messages: Vec<Value>, inbox: Vec<Value>, fail: bool) -> Fake {
+    Fake::new(move |seen| {
+        let base = "/api/session/ses_a";
+        let path = seen.path.as_str();
+        let in_inbox = path.starts_with(&format!("{base}/inbox/"));
+        match (seen.method.as_str(), path) {
+            ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+            ("GET", p) if p == base => (200, json!({ "data": session("ses_a") })),
+            ("GET", p) if p == format!("{base}/message") => {
+                let page: Vec<_> = messages.iter().rev().cloned().collect();
+                (200, json!({ "data": page, "cursor": {} }))
+            }
+            ("GET", p) if p == format!("{base}/inbox") => (200, json!({ "data": inbox })),
+            ("GET", p) if p.starts_with("/api/session/ses_") => {
+                let other = p.trim_start_matches("/api/session/");
+                match other.split_once('/') {
+                    Some((_, "message")) => (200, json!({ "data": [], "cursor": {} })),
+                    Some(_) => (200, json!({ "data": [] })),
+                    None => (200, json!({ "data": session(other) })),
+                }
+            }
+            ("PATCH" | "DELETE", _) if in_inbox && fail => {
+                (409, json!({ "_tag": "SessionInboxConflict", "message": "already delivered" }))
+            }
+            ("PATCH" | "DELETE", _) if in_inbox => (204, Value::Null),
+            ("GET", _) => support::base(seen, LOCATION),
+            _ => support::not_found(),
+        }
+    })
+}
+
+/// Delays acknowledgments independently of the dialog, like a busy Core bridge.
+struct HeldInbox {
+    fake: Fake,
+    replies: Semaphore,
+}
+
+impl Transport for HeldInbox {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        let held = matches!(request.method, "PATCH" | "DELETE") && request.url.path().contains("/inbox/");
+        let response = self.fake.send(request);
+        Box::pin(async move {
+            if held {
+                self.replies.acquire().await.unwrap().forget();
+            }
+            response.await
+        })
+    }
+}
+
+fn session(id: &str) -> Value {
+    json!({
+        "id": id, "title": "Fix the parser", "projectID": "project", "cost": 0, "agent": "build",
+        "model": { "providerID": "p", "id": "m" },
+        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        "time": { "created": 1_772_539_200_000_u64, "updated": 1_772_542_800_000_u64 },
+        "location": { "directory": LOCATION },
+    })
+}
+
+fn turns() -> Vec<Value> {
+    vec![
+        user("msg_01", 1_772_539_200_000, "Read the parser"),
+        json!({
+            "id": "msg_02", "type": "assistant", "agent": "build", "model": { "providerID": "p", "id": "m" },
+            "time": { "created": 1_772_539_201_000_u64, "completed": 1_772_539_202_000_u64 }, "finish": "stop",
+            "content": [{ "type": "text", "id": "t1", "text": "Fixed it." }],
+        }),
+    ]
+}
+
+fn pending(id: &str, text: &str, delivery: &str) -> Value {
+    json!({
+        "id": id, "sessionID": "ses_a", "time": { "created": 1_772_539_300_000_u64 }, "type": "user",
+        "payload": { "text": text }, "delivery": delivery,
+    })
+}
+
+fn queued() -> Vec<Value> {
+    vec![pending("msg_05", "First queued\nquestion", "queue"), pending("msg_06", "Second queued", "queue")]
+}
+
+struct Kit {
+    harness: Harness,
+    seen: Log,
+}
+
+deref_harness!(Kit);
+
+impl Kit {
+    fn new(inbox: Vec<Value>) -> Self {
+        Self::with(inbox, false)
+    }
+
+    fn with(inbox: Vec<Value>, fail: bool) -> Self {
+        // The inbox is its own read: a key that needs the queue does nothing before the dock shows it.
+        let queued = inbox.iter().filter(|item| item["delivery"] == "queue").count();
+        let fake = fake(turns(), inbox, fail);
+        let seen = fake.log();
+        Self::mount(Arc::new(fake), seen, queued)
+    }
+
+    fn mount(transport: Arc<dyn Transport>, seen: Log, queued: usize) -> Self {
+        let deps = Deps { config: support::config(support::still()), ..support::deps(transport) };
+        let kit = Self { harness: support::mount(100, 30, deps), seen };
+        kit.wait_for("Fixed it.");
+        kit.wait_for("Model M");
+        if queued > 0 {
+            kit.wait_for(&format!("{queued} queued"));
+        }
+        kit
+    }
+
+    /// A single click where `text` starts: the clock moves past the double-click window first, which would
+    /// select a word. Hit testing uses the last frame, so the click waits for a frame that nothing changed
+    /// after (a late response can rebuild the widget under `text`).
+    fn click(&self, text: &str) {
+        self.app.advance(Duration::from_secs(1));
+        let mut at = None;
+        let settled = self.app.wait_until(WAIT, || {
+            at = support::at(&self.app.text(), text);
+            self.app.advance(Duration::ZERO);
+            at.is_some() && !self.app.needs_frame()
+        });
+        let (x, y) = at.unwrap_or_else(|| panic!("{text:?} never showed:\n{}", self.app.text()));
+        assert!(settled, "the screen never settled:\n{}", self.app.text());
+        self.app.click(x, y);
+    }
+
+    fn writes(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.method != "GET" && !(seen.path.starts_with("/api/rpc/") && seen.path.ends_with("/get")))
+            .map(|seen| format!("{} {} {}", seen.method, seen.path, seen.body))
+            .collect()
+    }
+
+    fn wait_writes(&self, count: usize) -> Vec<String> {
+        let found = self.app.wait_until(WAIT, || self.writes().len() >= count);
+        assert!(found, "expected {count} writes: {:?}", self.writes());
+        self.app.advance(Duration::from_millis(20));
+        self.writes()
+    }
+
+    fn prompt_text(&self) -> String {
+        self.tui.textarea.borrow().as_ref().map(|textarea| textarea.text()).unwrap_or_default()
+    }
+}
+
+#[test]
+fn the_dock_shows_the_queue_and_the_transcript_hides_it() {
+    let kit = Kit::new(queued());
+    let screen = kit.wait_for("2 queued · First queued question");
+    assert!(!screen.contains("Second queued"), "{screen}");
+    // The dock sits above the prompt, and nothing else shows the queued prompts.
+    let dock = screen.lines().position(|line| line.contains("2 queued")).unwrap();
+    let prompt = screen.lines().position(|line| line.contains("╹▀")).unwrap();
+    assert!(dock < prompt, "{screen}");
+    assert_eq!(screen.matches("First queued").count(), 1, "{screen}");
+
+    let kit = Kit::new(vec![]);
+    let screen = kit.app.text();
+    assert!(!screen.contains("queued"), "{screen}");
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.app.advance(Duration::from_millis(20));
+    assert!(!kit.app.text().contains("Search queued prompts"), "{}", kit.app.text());
+}
+
+#[test]
+fn a_click_on_the_dock_opens_the_dialog_and_delete_closes_after_the_last() {
+    let kit = Kit::new(queued());
+    kit.click("2 queued");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+d");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    // Not the last prompt: the dialog stays.
+    assert!(kit.app.text().contains("Search queued prompts"), "{}", kit.app.text());
+
+    let kit = Kit::new(vec![pending("msg_05", "Only one", "queue")]);
+    kit.click("1 queued");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+d");
+    kit.wait_writes(1);
+    kit.wait_gone("Search queued prompts");
+}
+
+#[test]
+fn undo_takes_a_queued_prompt_back_into_the_composer() {
+    let kit = Kit::new(queued());
+    kit.app.type_text("draft");
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+u");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    kit.wait_gone("Search queued prompts");
+    assert_eq!(kit.prompt_text(), "draft\n\nFirst queued\nquestion");
+}
+
+fn open_queue(kit: &Kit) {
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+}
+
+fn held_queue() -> (Kit, Arc<HeldInbox>) {
+    let fake = fake(turns(), vec![pending("msg_05", "Only queued prompt", "queue")], false);
+    let seen = fake.log();
+    let server = Arc::new(HeldInbox { fake, replies: Semaphore::new(0) });
+    (Kit::mount(server.clone(), seen, 1), server)
+}
+
+fn action_does_not_close_reopened_queue(key: &str, method: &str) {
+    let (kit, server) = held_queue();
+    open_queue(&kit);
+    kit.app.press(key);
+    assert!(kit.wait_writes(1)[0].starts_with(method));
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    open_queue(&kit);
+
+    server.replies.add_permits(1);
+    // The reopened dialog receives a second request only once the first response has released the item's
+    // single-flight lock. Hold that second response so only the first one could have dismissed this dialog.
+    let completed = kit.app.wait_until(WAIT, || {
+        if kit.writes().len() > 1 || !kit.tui.dialogs.is_open() {
+            return true;
+        }
+        kit.app.press(key);
+        false
+    });
+    assert!(completed, "the first request never completed");
+    assert!(kit.tui.dialogs.is_open(), "{method} from an obsolete queue picker dismissed its replacement");
+    let writes = kit.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0], writes[1]);
+}
+
+#[test]
+fn a_late_steer_does_not_close_a_new_queue_picker() {
+    action_does_not_close_reopened_queue("enter", "PATCH");
+}
+
+#[test]
+fn a_late_delete_does_not_close_a_new_queue_picker() {
+    action_does_not_close_reopened_queue("ctrl+d", "DELETE");
+}
+
+#[test]
+fn a_late_undo_restores_the_draft_without_closing_a_new_dialog() {
+    let (kit, server) = held_queue();
+    kit.app.type_text("draft");
+    open_queue(&kit);
+    kit.app.press("ctrl+u");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    kit.app.press("ctrl+p");
+    kit.wait_for("Search commands");
+
+    server.replies.add_permits(1);
+    assert!(kit.app.wait_until(WAIT, || kit.prompt_text() == "draft\n\nOnly queued prompt"));
+    assert!(kit.app.text().contains("Search commands"), "undo dismissed a different dialog");
+    assert_eq!(kit.writes().len(), 1);
+}
+
+#[test]
+fn undo_waits_for_a_restored_shell_draft_to_return_to_normal_mode() {
+    let kit = Kit::new(queued());
+    crate::prompt::restore_legacy_shell(&kit, "ls");
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+u");
+    kit.wait_for("Leave shell mode before undoing a queued prompt");
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    assert_eq!(kit.prompt_text(), "ls");
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    kit.app.press("escape");
+    kit.wait_gone("Shell");
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+u");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    kit.wait_gone("Search queued prompts");
+    assert_eq!(kit.prompt_text(), "ls\n\nFirst queued\nquestion");
+}
+
+#[test]
+fn a_failed_steer_keeps_the_dialog_and_toasts() {
+    let kit = Kit::with(queued(), true);
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("enter");
+    kit.wait_for("Failed to steer pending prompt");
+    assert!(kit.app.text().contains("Search queued prompts"), "{}", kit.app.text());
+}
+
+#[test]
+fn a_pending_steer_moves_to_the_queue_or_is_deleted() {
+    let kit = Kit::new(vec![pending("msg_05", "Steer this", "steer")]);
+    let screen = kit.wait_for("Steer this");
+    assert!(!screen.contains("queued"), "{screen}");
+    kit.click("Steer this");
+    let screen = kit.wait_for("Pending steer");
+    assert!(screen.contains("Move to queue"), "{screen}");
+    assert!(screen.contains("Delete"), "{screen}");
+    kit.app.press("enter");
+    assert_eq!(kit.wait_writes(1), [r#"PATCH /api/session/ses_a/inbox/msg_05 {"delivery":"queue"}"#]);
+    kit.wait_gone("Pending steer");
+
+    let kit = Kit::new(vec![pending("msg_05", "Steer this", "steer")]);
+    kit.click("Steer this");
+    kit.wait_for("Pending steer");
+    kit.app.press("down");
+    kit.app.press("enter");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+}
+
+#[test]
+fn message_actions_jump_and_copy_without_reverting_or_forking() {
+    let clipboard = testing::capture();
+    let kit = Kit::new(vec![]);
+    kit.app.type_text("keep draft");
+    kit.click("Read the parser");
+    let screen = kit.wait_for("Search actions");
+    for option in ["Jump to", "Copy"] {
+        assert!(screen.contains(option), "{option}: {screen}");
+    }
+    for unavailable in ["Revert", "Fork"] {
+        assert!(!screen.contains(unavailable), "{unavailable}: {screen}");
+    }
+    kit.app.press("enter");
+    kit.wait_gone("Search actions");
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    assert!(clipboard.0.copied.borrow().is_empty());
+
+    kit.click("Read the parser");
+    kit.wait_for("Search actions");
+    // Search cannot recover a filtered server action.
+    kit.app.type_text("fork");
+    kit.wait_for("No results found");
+    kit.app.press("enter");
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    kit.app.press("escape");
+    kit.wait_gone("Search actions");
+
+    kit.click("Read the parser");
+    kit.wait_for("Search actions");
+    // Typing filters the actions in the title row's search box (#65903).
+    kit.app.type_text("copy");
+    kit.wait_gone("Jump to");
+    kit.app.press("enter");
+    kit.wait_gone("Search actions");
+    assert_eq!(*clipboard.0.copied.borrow(), ["Read the parser"]);
+    assert_eq!(kit.prompt_text(), "keep draft");
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+}
+
+#[test]
+fn the_timeline_opens_the_message_actions() {
+    let kit = Kit::new(vec![]);
+    kit.app.press("ctrl+x");
+    kit.app.press("g");
+    kit.wait_for("Search timeline");
+    kit.app.press("enter");
+    kit.wait_for("Search actions");
+}
+
+#[test]
+fn large_queue_shared_search_reuses_live_titles_and_steers_correct_id() {
+    let first = format!("First unique needle {}", "alpha ".repeat(25000));
+    let second = format!("Second unique zebra {}", "beta ".repeat(30000));
+    let kit = Kit::new(vec![pending("msg_05", &first, "queue"), pending("msg_06", &second, "queue")]);
+    open_queue(&kit);
+    kit.app.type_text("nevermatcheszz");
+    kit.wait_for("No results found");
+    for _ in 0.."nevermatcheszz".len() { kit.app.press("backspace"); }
+    kit.app.type_text("zebra");
+    kit.wait_for("Second unique zebra");
+    kit.app.press("enter");
+    assert_eq!(kit.wait_writes(1), [r#"PATCH /api/session/ses_a/inbox/msg_06 {"delivery":"steer"}"#]);
+}
+#[test]
+fn large_queued_picker_keeps_the_live_filter_and_steers_only_the_new_match() {
+    let first = format!("first-card {}", "x".repeat(150_000));
+    let second = format!("second-card needleq {}", "y".repeat(150_000));
+    let kit = Kit::new(vec![
+        pending("msg_05", &first, "queue"),
+        pending("msg_06", &second, "queue"),
+    ]);
+    open_queue(&kit);
+    kit.app.type_text("needleq");
+    kit.wait_for("second-card");
+    let apply = |event: Value| {
+        let event: opencode_api::generated::V2Event = serde_json::from_value(event).unwrap();
+        kit.tui.data.apply([event]);
+    };
+    // Delivery can change while the old title is the selected search result.
+    apply(json!({
+        "id": "evt_move_queued", "type": "session.inbox.delivery.changed", "created": 1772539301000_u64,
+        "durable": { "aggregateID": "ses_a", "seq": 1, "version": 1 },
+        "data": { "sessionID": "ses_a", "inboxID": "msg_06", "delivery": "steer" }
+    }));
+    kit.wait_for("No results found");
+    kit.app.press("enter");
+    assert!(kit.writes().is_empty(), "stale selected prompt was sent");
+    // Another queued item arrives while the same query is still active.
+    let replacement = format!("replacement-card needleq {}", "z".repeat(150_000));
+    apply(json!({
+        "id": "evt_new_queued", "type": "session.inbox.enqueued", "created": 1772539302000_u64,
+        "durable": { "aggregateID": "ses_a", "seq": 2, "version": 1 },
+        "data": {
+            "sessionID": "ses_a", "inboxID": "msg_07",
+            "item": { "type": "user", "delivery": "queue", "payload": { "text": replacement } }
+        }
+    }));
+    kit.wait_for("replacement-card");
+    kit.app.press("enter");
+    assert_eq!(kit.wait_writes(1), [r#"PATCH /api/session/ses_a/inbox/msg_07 {"delivery":"steer"}"#]);
+}
