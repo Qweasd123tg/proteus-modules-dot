@@ -4,7 +4,7 @@ Goal: make Proteus lighter, faster and simpler by removing whole unnecessary sta
 
 Independent A-series; not counted as accepted DOT production patches. Every sketch includes actual source revision, paths, current cause, minimum work, design/pseudocode, equivalence and A/B proposal, permission boundary. Status changes to tested only with actual evidence. Cross-owner contract/vendor/Forge changes require explicit prior agreement. No product app branch pushes.
 
-Published sketches: A0001–A0043. Next research cycle starts A0044. The diagnostic companion for A0001 is a smoke-tested measurement helper, not GPU evidence.
+Published sketches: A0001–A0076. Next research cycle starts A0077. The diagnostic companion for A0001 is a smoke-tested measurement helper, not GPU evidence.
 
 Primary sources: [BamboUI benchmark](https://bamboui.art/docs/benchmarks/vs/gpui/gpui/), [retained updates](https://bamboui.art/docs/guides/retained-updates/), [FTLC](https://rysana.com/ftlc), [FTLC differences](https://github.com/rysana-os/ftlc/blob/master/docs/differences.md), [FTLC command line](https://github.com/rysana-os/ftlc/blob/master/docs/command-line.md).
 
@@ -53,3 +53,36 @@ Primary sources: [BamboUI benchmark](https://bamboui.art/docs/benchmarks/vs/gpui
 | A0041 | [Одна Git-операция для совпадающих параллельных запросов](series/A0041-concurrent-git-observation.md) |
 | A0042 | [Инкрементальный фронтир графа Git с диапазонами рёбер](series/A0042-git-persistent-frontier.md) |
 | A0043 | [Разделить перечитывание директорий и построение видимого дерева](series/A0043-files-retained-visible-layout.md) |
+| A0044 | [Принимать последовательность PTY-данных одним обновлением](series/A0044-tui-pty-batch-admission.md) |
+| A0045 | [Один запрос списка терминалов на поколение сессии](series/A0045-tui-terminal-list-admission.md) |
+| A0046 | [Ранжировать автодополнение до создания тяжёлых действий](series/A0046-tui-rank-borrowed-actions.md) |
+| A0047 | [Разделить статическую регистрацию команд и живые условия](series/A0047-tui-keymap-static-descriptors.md) |
+| A0048 | [Не декодировать одинаковые неизменяемые миниатюры параллельно](series/A0048-tui-inflight-thumbnail-sharing.md) |
+| A0049 | [Объединять идентичные незавершённые запросы вывода shell](series/A0049-tui-shell-poll-broker.md) |
+| A0050 | [Обход шрифтовых диапазонов одним монотонным курсором](series/A0050-font-run-cursor.md) |
+| A0051 | [Единая классификация grapheme для fallback и emoji](series/A0051-font-grapheme-classification.md) |
+| A0052 | [Стабильные параметры шрифта хранить рядом с LoadedFont](series/A0052-font-loaded-match-record.md) |
+| A0053 | [Ограничить временное владение растровым глифом точным запросом](series/A0053-glyph-raster-lifetime-ticket.md) |
+| A0054 | [Отменять устаревшие таймеры повторного кадра](series/A0054-wayland-retry-deadlines.md) |
+| A0055 | [Развязать готовность драйверов и первого доступного окна](series/A0055-mixed-driver-startup.md) |
+| A0056 | [Один приём каталога Core для окон общей связи](series/A0056-desktop-shared-catalog-admission.md) |
+| A0057 | [Топология вкладок отдельно от временной геометрии перетаскивания](series/A0057-retained-split-geometry.md) |
+| A0058 | [Вывести единственную проверенную регистрацию пакетов из первого кадра](series/A0058-validated-extension-prewarm.md) |
+| A0059 | [Не создавать SessionChanged для нулевого числа законных получателей](series/A0059-subscriber-aware-projection.md) |
+| A0060 | [Принять уже начатую подгрузку истории вместо повторного запроса](series/A0060-android-prefetch-promotion.md) |
+| A0061 | [Не декодировать неизменную целую страницу просмотрщика дочерних чатов](series/A0061-android-unchanged-child-page.md) |
+| A0062 | [Вложенный просмотрщик не должен создавать полноценный корневой Chat](series/A0062-android-child-reader-surface.md) |
+| A0063 | [Компактное владение каталогом моделей и вариантов](series/A0063-android-columnar-choice-catalog.md) |
+| A0064 | [Счётчик статуса папки вместо обхода её участников в кадре](series/A0064-android-folder-busy-summary.md) |
+| A0065 | [Асинхронное владение потоками вместо блокирующих цепочек обёрток](series/A0065-android-async-stream-owner.md) |
+| A0066 | [Компилировать буквальные пути один раз на запрос](series/A0066-rg-compiled-path-predicate.md) |
+| A0067 | [Не проверять общих предков отсутствующих каталогов повторно](series/A0067-rg-root-ancestry-plan.md) |
+| A0068 | [Выбранный навык без удержания всех метаданных каталога](series/A0068-skill-selected-projection.md) |
+| A0069 | [Валидировать неиспользуемые YAML поля без материализации значений](series/A0069-skill-yaml-validation-only.md) |
+| A0070 | [Общий проверяемый жизненный цикл дочерних процессов](series/A0070-bounded-child-lifecycle.md) |
+| A0071 | [Будить SDK по завершении HTTP, а не каждые 40 мс](series/A0071-extension-http-completion-wake.md) |
+| A0072 | [Не удерживать очередь распарсенных JSON DOM](series/A0072-extension-defer-inbox-decode.md) |
+| A0073 | [Не читать latest_tool_state, когда полнота последнего Plan уже доказана](series/A0073-plan-authoritative-head-certificate.md) |
+| A0074 | [Стабильный индекс порядка каталога моделей при смене выбора](series/A0074-extension-model-catalog-order-index.md) |
+| A0075 | [Распространить заимствованную проекцию таблиц на вложенное дерево](series/A0075-nested-borrowed-json-tables.md) |
+| A0076 | [Вычислить viewport сложного SVG при единственном авторитетном разборе](series/A0076-svg-viewport-single-parse.md) |
