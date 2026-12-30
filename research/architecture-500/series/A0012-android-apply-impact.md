@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Android 11f74d3392d860ec3059b56e142a620bb7694d55  
-**Пути:** `session.rs::Thread::replace_and_measure (571–753); ui/link.rs:547–579; ui/transcript.rs:803–829,951–973`
+**Пути:** `gpui-lab/src/session.rs::Thread::replace_and_measure (571–753); gpui-lab/src/ui/link.rs:547–579; gpui-lab/src/ui/transcript.rs:803–829,951–973`
 
 ## Причина
 Snapshot handling always calls replacement, projection and finish work; already existing stable_rows and Activity separation give a proof path when transcript geometry/actions are unchanged.
