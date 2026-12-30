@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Desktop 640c101dd84a7333fa5d7c69e92f236d7501d243; Extensions 3c7dc2ac7e807c42d93db4c94d3239df0113e9bb  
-**Пути:** `Desktop src/ui/extensions/declarative/{view.rs,runtime.rs,render.rs}; Extensions SDK widget_primitives.rs; src/declarative/protocol.rs`
+**Пути:** `Desktop src/ui/extensions/declarative/{view.rs,runtime.rs,render.rs}; Extensions sdk/src/widget_primitives.rs; Desktop src/declarative/protocol.rs`
 
 ## Причина
 SharedColumn serializes full children despite retained prefix; Desktop decodes root Node, installs frame, prepares/prunes field/image ownership, then traverses the node tree even when one subtree changed. RenderDone is completion, not acceptance.

@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Android 11f74d3392d860ec3059b56e142a620bb7694d55  
-**Пути:** `session.rs:~1950–2010 archive prepend and projected Row raw indices`
+**Пути:** `gpui-lab/src/session.rs:~1950–2010 archive prepend and projected Row raw indices`
 
 ## Причина
 Prepending a page shifts existing indices and Vec splice; prior stable-origin+VecDeque approach HOLD due per-lookup/ordinary-stream overhead, so don't repeat.

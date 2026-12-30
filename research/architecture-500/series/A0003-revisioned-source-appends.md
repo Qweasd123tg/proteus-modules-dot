@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Desktop 640c101dd84a7333fa5d7c69e92f236d7501d243; Extensions 3c7dc2ac7e807c42d93db4c94d3239df0113e9bb  
-**Пути:** `Desktop src/transcript/text_run.rs; src/ui/chat/replies.rs; src/ui/extensions/declarative/{content.rs,view.rs,runtime.rs}; Extensions src/declarative/protocol.rs`
+**Пути:** `Desktop src/transcript/text_run.rs; src/ui/chat/replies.rs; src/ui/extensions/declarative/{content.rs,view.rs,runtime.rs}; Desktop src/declarative/protocol.rs; Extensions sdk/src/host.rs`
 
 ## Причина
 Current live delta run grows contiguous Arc<str>; render queue already detects append by comparing full prefix and sends complete RenderContent.source. One accepted append can copy, compare and serialize old text three times.

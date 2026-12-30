@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Modules 1e0ffcfcfccfdf8a30d082943f7e9eadff38e38c  
-**Пути:** `context_provider/rg-search/src/lib.rs::build_rg_match; tool.rs::encode_workspace_reply`
+**Пути:** `context_provider/rg-search/src/lib.rs::build_rg_match; context_provider/rg-search/src/tool.rs::encode_workspace_reply`
 
 ## Причина
 One rg match becomes full ContextChunk with source string, PathBuf, content, JSON metadata line; tool serializes these exact fields immediately. Provider needs actual ContextChunk, tool reply can consume smaller internal type.

@@ -2,7 +2,7 @@
 
 **Статус:** исследовательский эскиз (не готовый продуктовый патч).  
 **База:** Android 11f74d3392d860ec3059b56e142a620bb7694d55  
-**Пути:** `ui/transcript.rs:1013,1400–1538 tools,1707–1826 answer/rich_answer; session.rs archive spans; markup.rs Cache`
+**Пути:** `gpui-lab/src/ui/transcript.rs:1013,1400–1538 tools,1707–1826 answer/rich_answer; gpui-lab/src/session.rs archive spans; gpui-lab/src/markup.rs Cache`
 
 ## Причина
 Android windowing per row/chain; one expanded chain or long rich answer builds every child/table cell/block, even invisible. Large answers >128KiB intentionally not kept in markup cache.
