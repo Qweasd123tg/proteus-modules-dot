@@ -1,0 +1,144 @@
+diff --git a/packages/cli-rs/crates/tui/src/prompt/editor.rs b/packages/cli-rs/crates/tui/src/prompt/editor.rs
+index f7bb1e48a99cded1a2f21c4d70429919867d4513..354e3d50581d2a9c7490b13f0c3b57fb125e84df 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/editor.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/editor.rs
+@@ -16,7 +16,8 @@ use opencode_store::location::Location;
+ use opencode_ui::motion::{ScannerOptions, ScannerStyle, Spinner, SpinnerColor, scanner_colors, scanner_frames};
+ use opentui::input::Keymap;
+ use std::cell::OnceCell;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+ 
+ use super::autocomplete::{self, Autocomplete, parts};
+ use super::draft::{Draft, Drafts};
+@@ -103,12 +104,58 @@ pub struct Shared {
+ 
+ type Interrupt = futures_util::future::Shared<BoxFuture<'static, ()>>;
+ 
++/// Startup loads both journals on their independent workers. Only the worker
++/// that finishes second prunes shared media. Standalone loads still prune;
++/// if a startup worker cannot finish, leave this best-effort cleanup to the
++/// next launch rather than pruning against an incomplete load.
++#[derive(Clone, Default)]
++pub(super) struct StartupPrune(Option<Arc<AtomicBool>>);
++
++impl StartupPrune {
++    fn paired() -> Self {
++        Self(Some(Arc::new(AtomicBool::new(false))))
++    }
++
++    pub(super) fn loaded(&self, state: &Path) {
++        if self.second() {
++            super::media::prune_prompt_media(state, std::time::SystemTime::now());
++        }
++    }
++
++    fn second(&self) -> bool {
++        self.0.as_ref().is_none_or(|other| other.swap(true, Ordering::AcqRel))
++    }
++}
++
++#[cfg(test)]
++mod startup_prune_tests {
++    use super::*;
++
++    #[test]
++    fn the_second_startup_worker_alone_prunes_and_standalone_still_prunes() {
++        assert!(StartupPrune::default().second());
++        for _ in 0..32 {
++            let first = StartupPrune::paired();
++            let second = first.clone();
++            let (a, b) = std::thread::scope(|scope| {
++                let a = scope.spawn(move || first.second());
++                let b = scope.spawn(move || second.second());
++                (a.join().unwrap(), b.join().unwrap())
++            });
++            assert_ne!(a, b);
++        }
++        let incomplete = StartupPrune::paired();
++        assert!(!incomplete.second());
++    }
++}
++
+ impl Shared {
+     pub fn new(app: &App, state: Option<PathBuf>) -> Self {
++        let prune = StartupPrune::paired();
+         Self {
+-            history: History::load(app, state.clone()),
++            history: History::load_with_prune(app, state.clone(), prune.clone()),
+             drafts: Drafts::default(),
+-            stash: super::stash::Stash::load(app, state),
++            stash: super::stash::Stash::load_with_prune(app, state, prune),
+             current: RefCell::new(Weak::new()),
+             complete: autocomplete::Shared::default(),
+             editor: editor_context::Context::default(),
+diff --git a/packages/cli-rs/crates/tui/src/prompt/history.rs b/packages/cli-rs/crates/tui/src/prompt/history.rs
+index 9730da7d9d4cfb5d7beffdbc654b51ffc3aa87d3..9e2ef9ebb6ecfb202c29c4be5be4f19df5ad7318 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/history.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/history.rs
+@@ -11,7 +11,7 @@ use opentui::prelude::*;
+ use serde_json::Value;
+ use std::cell::{Cell, RefCell};
+ 
+-use super::editor::Inner;
++use super::editor::{Inner, StartupPrune};
+ 
+ /// The app's prompt history. Without a state directory it lives in memory only.
+ #[derive(Clone, Default)]
+@@ -22,7 +22,11 @@ pub struct History {
+ 
+ impl History {
+     /// Load history on the worker and preserve entries added during the read.
+-    pub fn load(_app: &App, state: Option<PathBuf>) -> Self {
++    pub fn load(app: &App, state: Option<PathBuf>) -> Self {
++        Self::load_with_prune(app, state, StartupPrune::default())
++    }
++
++    pub(super) fn load_with_prune(_app: &App, state: Option<PathBuf>, prune: StartupPrune) -> Self {
+         let Some(state) = state else { return Self::default() };
+         let memory = Arc::new(Mutex::new(jsonl::History::default()));
+         let writer = Serial::new("prompt-history.jsonl");
+@@ -30,8 +34,7 @@ impl History {
+         let file = state.clone();
+         writer.run(move || {
+             let history = jsonl::History::load(&file);
+-            // The kept videos no entry names go once both files are read and rewritten.
+-            super::media::prune_prompt_media(&file, std::time::SystemTime::now());
++            prune.loaded(&file);
+             let Ok(mut memory) = slot.lock() else { return };
+             memory.finish_load(history);
+         });
+diff --git a/packages/cli-rs/crates/tui/src/prompt/stash.rs b/packages/cli-rs/crates/tui/src/prompt/stash.rs
+index 3210151697a458a35e799b59b6b72f4c4c2b80c8..5a14e7ae2bfb51015e01a98db3d80da907583e87 100644
+--- a/packages/cli-rs/crates/tui/src/prompt/stash.rs
++++ b/packages/cli-rs/crates/tui/src/prompt/stash.rs
+@@ -10,7 +10,7 @@ use opencode_local::serial::Serial;
+ use opencode_ui::dialog::FocusId;
+ use tokio::sync::oneshot;
+ 
+-use super::editor::{Inner, Mode, has_text};
++use super::editor::{Inner, Mode, StartupPrune, has_text};
+ 
+ use crate::prelude::*;
+ 
+@@ -56,14 +56,17 @@ impl Entry {
+ impl Stash {
+     /// Load the stash on a worker. Keep entries added during the read after the entries from disk.
+     pub fn load(app: &App, state: Option<PathBuf>) -> Self {
++        Self::load_with_prune(app, state, StartupPrune::default())
++    }
++
++    pub(super) fn load_with_prune(app: &App, state: Option<PathBuf>, prune: StartupPrune) -> Self {
+         let Some(state) = state else { return Self::default() };
+         let writer = Serial::new("prompt-stash.jsonl");
+         let (send, receive) = oneshot::channel();
+         let file = state.clone();
+         writer.run(move || {
+             let entries = jsonl::Stash::load(&file).into_entries();
+-            // The kept videos no entry names go once both files are read and rewritten.
+-            super::media::prune_prompt_media(&file, std::time::SystemTime::now());
++            prune.loaded(&file);
+             let _ = send.send(entries);
+         });
+         let stash = Self { entries: Rc::default(), file: Some((state, writer)) };
