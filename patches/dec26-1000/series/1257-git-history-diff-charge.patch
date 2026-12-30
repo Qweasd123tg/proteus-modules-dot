@@ -1,0 +1,203 @@
+diff --git a/packages/git/src/cache.rs b/packages/git/src/cache.rs
+index 0b2c0f7e3be28c01d91ef7c8ecb5530ac953f40c..ffa9b91163811da0f8687949a7e8dd5541c359f4 100644
+--- a/packages/git/src/cache.rs
++++ b/packages/git/src/cache.rs
+@@ -220,6 +220,41 @@ pub(crate) fn encoded_bytes(value: &impl serde::Serialize, limit: usize) -> Opti
+     Some(counter.bytes())
+ }
+ 
++fn encoded_patch_response_bytes(
++    value: &Value,
++    limit: usize,
++    cached_patch: &mut Option<usize>,
++) -> Option<usize> {
++    let fields = value.as_object();
++    let Some(fields) = fields.filter(|fields| fields.get("patch").is_some_and(Value::is_string))
++    else {
++        return encoded_bytes(value, limit);
++    };
++    // Account for compact object punctuation, then encode each member once.
++    // The patch charge also serves the page budget: quotes, escapes and
++    // UTF-8 bytes are identical to the same string in a widget.
++    let mut budget = EncodedByteBudget::new(0, limit, "JSON size limit exceeded");
++    budget
++        .charge(2 + fields.len() + fields.len().saturating_sub(1))
++        .ok()?;
++    let mut measured = *cached_patch;
++    for (key, value) in fields {
++        serde_json::to_writer(&mut budget, key).ok()?;
++        if key == "patch" {
++            let bytes = match measured {
++                Some(bytes) => bytes,
++                None => encoded_patch_string(value.as_str()?, limit - budget.bytes())?,
++            };
++            budget.charge(bytes).ok()?;
++            measured = Some(bytes);
++        } else {
++            serde_json::to_writer(&mut budget, value).ok()?;
++        }
++    }
++    *cached_patch = measured;
++    Some(budget.bytes())
++}
++
+ /// Share the immutable SDK response and measure its escaped patch size once.
+ pub(super) struct WorkingDiff {
+     value: Arc<Value>,
+@@ -257,35 +292,10 @@ impl WorkingDiff {
+     }
+ 
+     fn encoded_response_bytes(&self, limit: usize) -> Option<usize> {
+-        let fields = self.value.as_object();
+-        let Some(fields) =
+-            fields.filter(|fields| fields.get("patch").is_some_and(Value::is_string))
+-        else {
+-            return encoded_bytes(self.data(), limit);
+-        };
+-        // Account for compact object punctuation, then encode each member once.
+-        // The patch charge also serves the page budget: quotes, escapes and
+-        // UTF-8 bytes are identical to the same string in a widget.
+-        let mut budget = EncodedByteBudget::new(0, limit, "JSON size limit exceeded");
+-        budget
+-            .charge(2 + fields.len() + fields.len().saturating_sub(1))
+-            .ok()?;
+         let mut measured = self.patch_bytes.get();
+-        for (key, value) in fields {
+-            serde_json::to_writer(&mut budget, key).ok()?;
+-            if key == "patch" {
+-                let bytes = match measured {
+-                    Some(bytes) => bytes,
+-                    None => encoded_patch_string(value.as_str()?, limit - budget.bytes())?,
+-                };
+-                budget.charge(bytes).ok()?;
+-                measured = Some(bytes);
+-            } else {
+-                serde_json::to_writer(&mut budget, value).ok()?;
+-            }
+-        }
++        let bytes = encoded_patch_response_bytes(self.data(), limit, &mut measured)?;
+         self.patch_bytes.set(measured);
+-        Some(budget.bytes())
++        Some(bytes)
+     }
+ 
+     pub(super) fn encoded_patch_bytes(&self, limit: usize) -> Option<usize> {
+@@ -476,7 +486,13 @@ impl HistoryCache {
+             .map(|entry| Arc::clone(&entry.value))
+     }
+ 
+-    fn weight(&self, kind: &Kind, aliases: &Aliases, raw: &Value) -> Option<usize> {
++    fn weight(
++        &self,
++        kind: &Kind,
++        aliases: &Aliases,
++        raw: &Value,
++        patch: Option<&str>,
++    ) -> Option<usize> {
+         if aliases.is_empty() {
+             return None;
+         }
+@@ -487,7 +503,12 @@ impl HistoryCache {
+             .try_fold(limit.checked_sub(path)?, |left, alias| {
+                 left.checked_sub(alias.len())
+             })?;
+-        Some(limit - available + encoded_bytes(raw, available)?)
++        let bytes = if patch.is_some_and(|patch| patch.len() >= 128 * 1024) {
++            encoded_patch_response_bytes(raw, available, &mut None)?
++        } else {
++            encoded_bytes(raw, available)?
++        };
++        Some(limit - available + bytes)
+     }
+ 
+     fn shared_text(&self, kind: &Kind, aliases: &Aliases, text: &str) -> Option<Arc<String>> {
+@@ -517,12 +538,10 @@ impl HistoryCache {
+         raw: Cow<'_, Value>,
+     ) -> Arc<HistorySnapshot> {
+         // Each record is still charged its full original wire size, shared or not.
+-        let bytes = self.weight(&kind, &aliases, &raw);
++        let patch = raw.get("patch").and_then(Value::as_str);
++        let bytes = self.weight(&kind, &aliases, &raw, patch);
+         let mut text = bytes.and_then(|_| {
+-            let patch = raw
+-                .get("patch")?
+-                .as_str()
+-                .filter(|patch| !patch.is_empty())?;
++            let patch = patch.filter(|patch| !patch.is_empty())?;
+             self.shared_text(&kind, &aliases, patch)
+         });
+         let mut fields = match raw {
+@@ -663,6 +682,73 @@ mod tests {
+     use proteus_extension::json;
+     use std::io::Write as _;
+ 
++    #[test]
++    fn history_patch_charge_preserves_exact_writer_and_cache_admission() {
++        for size in [
++            0,
++            128 * 1024 - 1,
++            128 * 1024,
++            128 * 1024 + 1,
++            512 * 1024,
++            2 * 1024 * 1024,
++        ] {
++            let line = "+let data = \"a\\b\"; // проверка\n-previous\r\n";
++            let mut patch = line.repeat(size / line.len() + 1);
++            patch.truncate(patch.floor_char_boundary(size));
++            patch.extend(std::iter::repeat_n('x', size - patch.len()));
++            let raw = json!({"hash":"abcdef1234", "short":"abcdef1", "patch":patch,
++                "fi\nles":[{"path":"a\\b","status":"M","added":42}],"nested":{"a":true,"b":null}});
++            let exact = serde_json::to_vec(&raw).unwrap().len();
++            for limit in [exact - 1, exact, exact + 1, usize::MAX] {
++                let mut measured = None;
++                assert_eq!(
++                    encoded_patch_response_bytes(&raw, limit, &mut measured),
++                    encoded_bytes(&raw, limit)
++                );
++                if limit < exact {
++                    assert!(measured.is_none());
++                }
++            }
++            let aliases: Rc<Aliases> =
++                Rc::from([Box::<str>::from("abcdef1234"), Box::<str>::from("abcdef1")]);
++            let kind = Kind::Diff("a/b".to_owned());
++            let cost = exact + aliases.iter().map(|s| s.len()).sum::<usize>() + 3;
++            for limit in [cost - 1, cost, cost + 1] {
++                let cache = HistoryCache::with_limits(2, limit);
++                assert_eq!(
++                    cache.weight(
++                        &kind,
++                        &aliases,
++                        &raw,
++                        raw.get("patch").and_then(Value::as_str)
++                    ),
++                    (limit >= cost).then_some(cost)
++                );
++                let mut cache = HistoryCache::with_limits(2, limit);
++                let snapshot = cache.insert(
++                    Kind::Diff("a/b".into()),
++                    aliases.clone(),
++                    Cow::Borrowed(&raw),
++                );
++                assert_eq!(snapshot.patch(), raw["patch"].as_str().unwrap());
++                assert_eq!(cache.diff("abcdef1", "a/b").is_some(), limit >= cost);
++            }
++        }
++        for raw in [
++            json!({"patch":false}),
++            json!({"patch":null}),
++            json!({"other":"abc"}),
++            json!([null, 42]),
++            Value::Null,
++        ] {
++            let exact = serde_json::to_vec(&raw).unwrap().len();
++            assert_eq!(
++                encoded_patch_response_bytes(&raw, exact, &mut None),
++                Some(exact)
++            );
++        }
++    }
++
+     #[test]
+     fn document_text_survives_eviction_without_pinning_history_metadata() {
+         let mut cache = HistoryCache::with_limits(1, 1024 * 1024);
