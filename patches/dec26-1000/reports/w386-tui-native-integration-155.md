@@ -1,0 +1,11 @@
+# W386 — TUI native integration 155/155 (selected exact cumulative stack)
+
+Base Proteus-TUI branch proteus SHA 54df77824138052a7e426c74bdc9114b2049848a, selected cumulative client.rs #1147(client only)/#1191/#1232/#1234 (ca97e610f04aefe01402e33cfed5e46772fa987b), panel.rs #1235 (167a57820420ea0782060ae1f53421d1d6ba7214), test-only #1235 integration fixture diffs.rs post7c10e3c3c169ff6ede76f63c36a08b8877c5a21c (SHA256 dd4e4b658a80faf718e66605743dfac88673710faafc03e2eaf6c63c73c77926). Other source files at base, no claims for entire 1241 series. The newer upstream HEAD 4803a720... appeared while compilation ran; exact client/panel/diffs pre-blobs unchanged there, same fixture and #1241 can be applied independently for next run.
+
+Toolchain: actual Rust 1.100.1, pinned OpenTUI v0.9.15 static host retrieved via repository script, official pinned Cargo.lock fetched and built with CARGO_BUILD_JOBS=1 / CARGO_INCREMENTAL=0 / debug0 / extracted correct Debian sysroot headers in scratch; no pin changes. Actual native binary built using cargo test --offline --locked -p opencode-tui --test all --no-run (30m13s). Exact executable all-18bb3e768445bcff, 1083 listed tests. No user sessions, synthetic hermetic fixtures only.
+
+- `--exact diffs::a_plugin_image_preview_is_bounded_and_keyed --test-threads=1 --nocapture`: **1 passed, 0 failed in 0.12s**. Native valid 8×4 PNG with oversized encoded payload exceeds test-local 48 KiB decoded-byte budget: bounded rejection before decode/open; subsequent ordinary PNG preview opens/closes, huge dimensions still rejected.
+- `plugin_limits:: plugin_surface:: plugin_claim:: plugin_behave:: --test-threads=1`: **154 passed, 0 failed, 0 ignored, 0 measured, 929 filtered out; finished in 121.87s**.
+- Earlier actual opencode-plugin --lib 88/88 recorded in PR3047.
+
+This is actual TUI integration test executable, unlike prior source-extracted microbenches; not full suite (928 other cases not run), not real GPU or whole app RAM/CPU, not current fresh HEAD. Report-only, no numbered patch.
