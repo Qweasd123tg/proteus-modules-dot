@@ -26,3 +26,7 @@ In-scope TUI changes only. Keep broad fallback for blank→visible, starts/ends,
 #1302 only removed Store ID scans; this removes UI shape stage. Prototype pending.
 
 [Нативный исследовательский diff](../fixtures/A0008/candidate.draft.patch) и [план проверки](../fixtures/A0008/README.md). Зависит от #1302; не скомпилирован и не принят.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4096 tool parts+text, 1000 изолированных append в wide cache: shape visits 4 097 000→0; при единственной mounted text также ordinal resolution 4 097 000→1000 прямых lookup. Multiple mounted siblings fallback сохраняет их обновление; короткие <256 не меняются.

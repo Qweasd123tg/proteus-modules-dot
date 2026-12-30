@@ -22,3 +22,7 @@ for range in paragraph_segments(text) { shape_segment_exact(text, range.clone(),
 Vendor owner approval. Preserve half-open UTF8 bytes, zero/straddling runs, Bidi, exact glyph/font/advance/baseline. Native mixed direction/separator tests, 10–10k runs and paragraphs, ordinary single/no-emoji controls. Verify actual multi-run producer frequency.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1000 monotonic segments×10 runs, 10k source runs: from-start clip≈5 005 000 visits→~10–11k cursor visits (~500× fewer this loop). Actual one-paragraph/default unchanged; glyph parity and runtime profile required.

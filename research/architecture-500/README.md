@@ -86,3 +86,5 @@ Primary sources: [BamboUI benchmark](https://bamboui.art/docs/benchmarks/vs/gpui
 | A0074 | [Стабильный индекс порядка каталога моделей при смене выбора](series/A0074-extension-model-catalog-order-index.md) |
 | A0075 | [Распространить заимствованную проекцию таблиц на вложенное дерево](series/A0075-nested-borrowed-json-tables.md) |
 | A0076 | [Вычислить viewport сложного SVG при единственном авторитетном разборе](series/A0076-svg-viewport-single-parse.md) |
+
+[Численный потенциал A0001–A0076](potential.md) — расчётные оценки отдельно от измеренных патчей; значения добавлены также к каждому эскизу. Последнее направление: реальные проверенные Rust .patch, этот A-реестр только очередь исследования.

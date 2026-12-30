@@ -22,3 +22,7 @@ project_exact(observation, request_kind);
 Core outside zone: approval before any edits. No TTL/freshness guesses or combining different authorization. Exact branch/cap/truncation/pathspec/HEAD/rebase/rename/errors/generation controls; if different scanning semantics cannot match use old path. Measure real overlapping requests, spawn/read/CPU.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 overlapping compatible paths+full status pairs:200→100 git status processes (−50%). With summary third compatible caller 300→100; separate non-overlapping no gain; preserve read semantics.

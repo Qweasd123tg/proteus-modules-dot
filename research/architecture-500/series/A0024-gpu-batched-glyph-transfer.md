@@ -21,3 +21,7 @@ if tiles.len() >= threshold { stage_bounded(tiles); copy_regions(); } else { ori
 Vendor approval. Preserve row alignment, color/padding/generation, cancellation, order and GPU fences. Cold glyph-heavy scroll, small/warm controls: bytes/padding/write/submit CPU/pixels, watch backend existing coalescing.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 256 glyph tiles16² R8 =64 КиБ useful: 256 queue.write_texture calls→1 staging write+256 copy regions. 256B padded row pitch may increase staging64 КиБ→1 МиБ; HOLD if extra bytes negate calls.

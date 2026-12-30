@@ -21,3 +21,7 @@ for (offset, cluster) in run.grapheme_indices(true) { let slot = next_fallback(c
 Vendor approval. UAX29 context-sensitive boundaries may differ when splitting; fallback old when not proven. VS15/16, ZWJ, flags, combining, typography features, miss/order/log; exact glyphs and source spans, Cyrillic/Arabic/CJK/emoji+ordinary controls; count visits/CPU.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1M non-ASCII graphemes with custom fallback and all eligible emoji spans:2M→1M grapheme enumerations. ASCII/no fallback optimized already, no gain; UAX boundaries fallback.

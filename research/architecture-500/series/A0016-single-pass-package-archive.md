@@ -24,3 +24,7 @@ Approval for repo-root packaging script before changes; not Forge/pins. Preserve
 
 ## Уровень доказательства
 FTLC-inspired removal of intermediate stage, not a production patch.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 МиБ artifact: copy+staged hash+ZIP=300 МиБ logical reads+100 МиБ stage writes→100 МиБ reads+0 stage writes, −200/−100 МиБ и −100 МиБ temp disk. Receipt verification and ZIP output unchanged; cache not physical IO.

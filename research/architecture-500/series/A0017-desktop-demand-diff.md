@@ -23,3 +23,7 @@ App-level in scope, no vendor/editor/protocol. Preserve progress aliases, nested
 
 ## Уровень доказательства
 Source-backed path; actual large workload measurement pending.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 stale expanded patches, 5 mounted+overdraw: DiffView::new/set_patch 100→5 (−95% initial calls). Если позже посетить все, 100→100 cumulative. Реальная частота stale/offscreen требует профиля.

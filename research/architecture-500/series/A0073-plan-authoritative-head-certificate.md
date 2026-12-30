@@ -21,3 +21,7 @@ match coverage.exact_candidate(entries) { Some(tool)=>project(tool), None=>defer
 Core/IPC/contract owner approval. Preserve active vs last run, drafts/accepted args/older archive/409 readiness, failed concurrent updates, session/user-turn visibility/stale generation/errors/retry. 50k/125k history inside/outside tail, exact badges/popup and request count/latency. Related sparse entries not same mechanism.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 relevant Plan invalidations, assume80 authoritative exact head/absence certs:100 potential fresh deferred GET→20 (−80%). If tail insufficient100→100. Certificate needs Core authority approval, no invented response bytes.

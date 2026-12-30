@@ -22,3 +22,7 @@ if retired_scene && scratch.capacity() > retained_budget { scratch = Vec::new();
 Vendor approval. Separate two alternatives in experiment, not simultaneous magic. Preserve stable primitive draw order/ties and pixel parity, dense/sparse/sorted scenes, peak and settled PSS_Anon/CPU; no per-frame shrinking or unsafe reorder.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100k primitives×112–168 B second scratch copy10,68–16,02 МиБ→0 extra primitive buffer in safe in-place outlier path; index ~0,38 МиБ stays. Retire-only alternative lowers idle scratch, measure CPU locality/PSS.

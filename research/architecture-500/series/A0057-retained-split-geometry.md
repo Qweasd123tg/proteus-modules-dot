@@ -22,3 +22,7 @@ let geometry = display.rects(size, active_split_override);
 App-only. No extra deep owner/store duplication. Preserve focus/selection/activity/available target, unavailable docs mid-drag, close/reopen/cross-pane, sidebar width distinct calculations, final persistence. 4/8 panes and20/500 tabs 120Hz, input/layout p95 and scratch; small controls.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 120 drag events+120 renders with stable500 tabs:240→1 clone/filter topology passes (120k→500 visits cold, warm0 extra). Rect/actual geometry and final persistence unchanged.

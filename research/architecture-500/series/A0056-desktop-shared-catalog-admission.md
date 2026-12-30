@@ -22,3 +22,7 @@ if current_epoch { broadcast_current(Arc::new(receipt)); }
 No protocol changes; same connection/authorization only. Preserve newest activity, omission vs deletion, stale responses, window closure last owner, new event during read. 1/2/4 windows,5k/50k catalogue, delayed/reordered responses; exact rows, requests/wire/decode/PSS.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4 windows sharing exact concurrent catalogue invalidation,50k rows:4→1 GET and200k→50k decoded rows (−75%). Per-window local overlays remain; one-window control unchanged.

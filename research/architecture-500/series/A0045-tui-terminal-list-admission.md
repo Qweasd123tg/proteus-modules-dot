@@ -22,3 +22,7 @@ mark_dirty_or_start(); on_complete_then_follow_up();
 No dropping causally needed reads. 100 title changes with delayed response and add/remove after first request, selection/toast/error/reconnect/callback order; exact final list and RPC count, ordinary one event latency.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 list invalidations same already-listed session during first request, one trailing: HTTP starts100→2; 100 entries×128B assumed ->1,28 MB→25,6 KB response payload excl headers. Sequential quiet100→100.

@@ -22,3 +22,7 @@ struct RootController { surface:ChatSurface, composer:RootOnlyState }
 Preserve stack/history/Back, selection, root IME/resume, parent reconnect, child authority/cancel isolation. 1/4/16 reader layers and5k pages, PSS/init latency/root one startup controls. No protocol changes.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Depth16:17 full Chat constructors→1 root+16 narrow; font enumeration17→1 if immutable share proved,16 duplicate root-only handle/state groups avoided. Many fields empty so exact PSS unknown; lone root unchanged.

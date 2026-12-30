@@ -25,3 +25,7 @@ Keep busy/run_id, thinking, queue controls, cursor/clipped, details/disclosures,
 Research draft; first limited projection-only skip, not blanket cx.notify suppression.
 
 [Узкий вариант draft patch](../fixtures/A0012/projection.draft.patch), [источник модели](../fixtures/A0012/model.rs). 120032 сравнения модели, извлечённой из Rust, без расхождений; нативная сборка/замеры Android не проводились. Ожидаемый выигрыш обычного варианта скромный; более сильная проверка геометрии требует устройства.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 точных стабильных non-Activity snapshots: narrow draft projection calls 100→0, Thread/effects/finish measuring остаются. Old already often reprojects только хвост; no 50k→0 claim. 120032 model parity, device ListState/CPU ещё не проверены.

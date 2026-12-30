@@ -23,3 +23,7 @@ on_reopen(id) => closing.remove(id);
 Preserve existing authorization and reconciliation, view visit/reset, changing snapshots, late replies, reduced motion/final frame, eviction; many open tool details vs ordinary small. Count sweep visits and CPU; payoff conditional.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 80 retained opened details ×60fps×60s: ≥288 000 map entry inspections→0 idle steady-state, per-close transition work retained. Empty typical path no gain.

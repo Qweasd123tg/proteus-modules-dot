@@ -21,3 +21,7 @@ for item in drained { match item { Binary(bytes)=>queue_bounded(bytes), marker=>
 Preserve UTF8/escape split, resize/checkpoint/ready/control order, >64KiB frames and backpressure. Compare 64×1KiB burst and 4MiB resize backlog, parser/screen/scrollback and control order, calls/CPU/paint latency.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 64 consecutive Binary×1KiB, one admitted receive before markers: write/FFI calls64→1 at64KiB cap, bytes unchanged64KiB, coalescing copies up to63KiB extra. One frame/resize-control boundaries unaffected.

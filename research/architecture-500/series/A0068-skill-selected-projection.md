@@ -22,3 +22,7 @@ observe_every_valid_or_error(doc);
 Scope allowed. Full validation and fatal malformed unrelated user/project document/error order, plugin cap, canonical first/tie/duplicate, disabled override. 128 near-max descriptions, all duplicate combinations, exact selected reply/warnings semantics, allocations/PSS/sorts; no large app claim.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 128 valid skills,127 unselected descriptions1024 four-byte scalars:520192 B (~508KiB) retained decoded description bytes→0 beyond selected + one-doc transient. IDs/precedence/count and all validation/reads remain; normal small lower.

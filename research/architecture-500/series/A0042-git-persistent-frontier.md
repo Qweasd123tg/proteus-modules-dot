@@ -22,3 +22,7 @@ snapshot(closed_spans, frontier.provisional_overlay());
 Extension-only first; viewport protocol later needs approval. Naïve append wrong because parent appearance changes earlier edge/lanes. Exact reference layout each page incl missing parents, ≥64 lane clipping, ties/colors/order, malformed duplicate IDs/branch fallback. 3.2k/50k commits pages100; cumulative routing CPU and held PSS; native UI separately.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** PAGE100, 32 appends to3200: Σ100×1..32=52 800 geometry commit visits→3200 frontier additions (16,5× fewer before geometry updates). Stress500 pages/50k:12 525 000→50 000 updates if permitted; reserialize old rows and provisional edge fixes excluded.

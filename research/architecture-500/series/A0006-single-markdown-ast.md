@@ -24,3 +24,7 @@ Don't change markdown dependency pins or implement incomplete GFM. Source-level 
 
 ## Уровень доказательства
 A separate parser-stage hypothesis; no benchmark or implementation claimed.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1 МиБ complex Markdown: при двух доказанных полных parse passes счётчик input-pass 2→1 МиБ; при отдельном доказанном math проходе 3→1. Канонический AST может быть тяжелее, existing fast+fallback неизменны.

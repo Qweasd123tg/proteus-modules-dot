@@ -23,3 +23,7 @@ Vendor owner approval before edits. Measure actual upload bytes, command count, 
 
 ## Уровень доказательства
 BamboUI retained damage guide https://bamboui.art/docs/guides/retained-updates/; hypothesis from current source.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Модель 20 000 instances×128 B/кадр=2,44 МиБ → 200 изменившихся×128 B=25 КиБ, −99% загрузки при доказанных неизменившихся spans. Все dirty 2,44→2,44 МиБ. Удержание GPU spans и метаданных измерять отдельно.

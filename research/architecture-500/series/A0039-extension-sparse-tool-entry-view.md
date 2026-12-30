@@ -22,3 +22,7 @@ splice_logical(start, removed, inserted_len, rows);
 SDK/contract owner approval. Preserve user/tool boundaries, duplicate/latest IDs, draft status, original epochs and truncation/splice, no fabricated markers. 50k/125k rows with 100/1000 relevant rows, exact dense oracle at each event; wire/CPU/RAM.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 50k rows/100 relevant:49 900 null placeholders (~5B incl comma)=249 500B eliminated before sparse index overhead, scans50k→100 interesting. 125k/1k≈620k B placeholders,125k→1k visits. Value size/PSS unknown.

@@ -22,3 +22,7 @@ let page = decode_checked(raw)?;
 Trade retained raw bytes vs repeated decode; no hash-only identity or stale auth, polling cadence unchanged. Duplicate tags/malformed/changed/older/clipped, late deny/error, root changes; 100 large repeat pages vs small/stream/discard, PSS+CPU.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 identical unpaged child polls of1MiB:100→1 full decode,100→1MiB parsed. Still100MiB transferred and exact compare~99MiB; +1MiB previous raw retention. Changing every poll no win and compare overhead.

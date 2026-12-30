@@ -23,3 +23,7 @@ Device ListState proof required before product change; start completed historica
 
 ## Уровень доказательства
 Source-proven conditional work, not a measured saving.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1 открытая 5000-tool chain, 30 видимых+overscan display units: build/layout 5000→30 (−99,4% unit visits). При 1000→30 (−97%). Не удаляет raw history; условные 40B/unit добавляют≈195 КиБ plan 5k.

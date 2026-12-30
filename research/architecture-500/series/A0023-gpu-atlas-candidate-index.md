@@ -22,3 +22,7 @@ for sheet in candidates.with_exact_fallback() { try_allocate(sheet); }
 Vendor approval. No false negatives; preserve eviction/growth/color format/placement generation and exact draw correctness. Test 1/8/64 sheets with mixed sizes/churn; attempts, allocations, GPU pages, CPU; small ordinary overhead.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 64 matching atlas sheets,63 proven unfit: ≤64 allocator attempts→1. Extra index maintenance and exact placement fallback remain, no CPU estimate from comparison count alone.

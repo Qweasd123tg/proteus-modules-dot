@@ -22,3 +22,7 @@ let visible = evaluate_live(descriptors, current_context);
 No cached authorization or mode. Preserve layer/hold/builtin order, disabled/reserved /clear, /model special args, dynamic plugin conditions, focus. 2k commands/100 layers,100 queries; projection construction and CPU/PSS, exact menu+dispatch.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 2k stable registrations×100 key queries: static rank-build/insert visits200 000→2000, order construction100→1. Dynamic enabled/reachability/shadow reevaluated, context-dependent ordering may remain.

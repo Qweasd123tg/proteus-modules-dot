@@ -22,3 +22,7 @@ for slot in slots { slot.sync(changes.get_or_init(|| project_abi(&dirty))); }
 No plugin ABI change. Preserve callback order, reentrant new revisions, scope/authorization, dynamic dependencies and no stale shared projection. Ten mounted slots, 200 session changes, callback payload/order exact; allocations/CPU and zero consumers control.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 4 visible plugin sync consumers ×200 distinct changes: ABI build4→1, lookup/copy pairs800→200; callbacks and emitted content unchanged. One consumer no gain; no-consumer already zero where proven.

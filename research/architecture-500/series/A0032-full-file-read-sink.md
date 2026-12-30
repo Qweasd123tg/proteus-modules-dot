@@ -23,3 +23,7 @@ sink.lf += chunk.iter().filter(|&&b| b == b'\n').count();
 Scope allowed. No early invalid UTF8 error if overflow/I/O/cancel should win. 63/64KiB chunks, 2MiB/+1, CRLF/no final LF, UTF8/control errors, exact metadata/wire. Phase CPU/read/PSS; stronger encoded sink separate later.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** Valid2MiB file separate LF traversal2 097 152 B→0 separate pass if counted while reading; counts still performed. Stronger streaming JSON sink 2MiB raw+final→64KiB scratch+final =−1,9375 МиБ intermediate conditional, exact EOF/error/metadata fallback.

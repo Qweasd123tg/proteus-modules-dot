@@ -22,3 +22,7 @@ let media = index.for_ordinal(part);
 First mention wins even missing, result ID order, gallery/path permission, stale existence and changes. rich_media=false unchanged. 1k text rows with duplicate/missing/remote video mentions, gallery parity; count visits, CPU/PSS, ordinary few rows controls.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 100 text parts each16KiB,40 mounted rich_media rows: reply-wide scans 4000→100 parts, 62,5→1,5625 МиБ nominal scanned input. Repeated unchanged generation 100→0 extraction. Async existence/dedup remain, off/default unchanged.

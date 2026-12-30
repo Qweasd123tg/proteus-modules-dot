@@ -23,3 +23,7 @@ rows.with_selection(id);
 Extensions only; no server/watcher change. Exact fold/lookahead/expand limits, open ancestor priority, read/error/pending/truncated behavior, local mutation/reveal/aliases and action ordering. 8192 rows,32 dirs,100 unchanged polls vs subtree mutation; rows visited/HTTP sequence/CPU/PSS exact. Avoid double retention.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения всего приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 8192 visible rows ×100 unchanged polls:819 200 projection visits→0 subsequent rebuilds (8192 initial same). Directory revalidation/effects unchanged; projection/index memory trade.

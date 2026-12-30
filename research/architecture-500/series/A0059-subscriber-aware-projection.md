@@ -21,3 +21,7 @@ if interests.has_legal_recipient(session_key, update_class) { emit(build_existin
 App internal no wire change. Preserve manifest tool positional splice placeholders; bootstrap/read ordering, scoped identity/permission, rebind/removal atomic, inactive/dynamic scope fallback. 0/1/20 scopes and200 rows, snapshots and stale IDs; per-recipient exact captured updates, projection/callback/Arc counts.
 
 **Уровень доказательства:** аудит актуальных исходников. Нет измеренного ускорения приложения или принятого изменения.
+
+## Численный потенциал
+
+**Расчётный сценарий, не замер Proteus:** 1000 eligible events,20 scopes but zero legal recipients:1000→0 Update materializations, up to20k callbacks→0 only if existing broad subscription emits them. If no scopes old callbacks already0; verify unmatched frequency and positional placeholder behavior.
