@@ -1,0 +1,15 @@
+# W389 — official package staging: isolated native result, integration pending
+
+Desktop current base 150435574d3dc78e06b0a552823ee1462e97cb47. Four relevant preimages identical to 6331eed…: packages.rs 0ee78f1832fc7b47336d0550093f50dd0eab8503; install.rs 294f079b0c832692f966f4bfe22664b1ddd19377; prebuilt.rs 496107a142457a9292de413997b3ecc10b89aaad; install/component.rs a1ab6777c531434d82155a781491c38ef846597d. Root AGENTS identical. No application edit published.
+
+Hypothesis: official large selected executable can be streamed to a private same-filesystem temporary file rather than retained as a full heap Vec between archive reading and installation. Preserve limits, path admission, file duplicate/symlink checks, manifest/mode/digest verification, cleanup and atomic install. Generic Contents path remains available and exact; small/unavailable temporary root uses memory.
+
+Actual isolated package source, Rust 1.100.1 release, all 66 dependencies exact upstream lock; candidate has 6/6 normal tests passed in 0.53s + ignored fixture; baseline 1/1. Initial candidate command accidentally reused baseline artifact due identical package fingerprint, so discarded; explicit actual candidate rebuild after source mtime touch verified exact candidate blob and test names. Candidate executable SHA256 3e9a932c9a17019987f4b4e179301aefc773ce645928e40765f5bfac6453037c. Log SHA d27c5c7f24ae7e5969241e3ff1cc2585ae155439c776dda147dbd71c0e13ae4f.
+
+63 independent process runs, 7 balanced A/A+B triples per 4 KiB, 9,807,824 B and 17,149,344 B, same synthetic compressed repeated-byte executable fixtures. Exact archive, manifest and executable digests identical within each pair. CPU6. Median by route (paired % computed relative to geometric mean of two old controls):
+- 9,807,824 B: retained anonymous PSS 10,160→580 KiB, paired −94.29%, 7/7. HWM after read 12,064→2,456 KiB; total read+install CPU 42.080→32.147 ms, paired −23.86%, 5/7, AA−29.51%; wall40.609→34.708ms.
+- 17,149,344 B: retained anonymous PSS 17,352→604 KiB, paired −96.52% 7/7. HWM after read 19,236→2,496 KiB. Total CPU 64.739→59.869ms, paired −35.95% 5/7, AA+5.48%; wall66.339→59.662ms.
+- 4 KiB: fallback PssAnon492→492 KiB, no stable timing regression; CPU often below counter resolution.
+- Bytes written exactly move from install phase to read phase; total payload bytes unchanged. Disk actual counters can be zero because temporary FS/cache; no claim real disk throughput.
+
+Log SHA256 ba38350077a6da495bed865f5de9acac4f3d5e4d67e0481c05d09b0283b455aa. Results support target memory reduction; timing noisy rather than proof whole app acceleration. Synthetic binary contents, real package parsing/installation, not actual official binary from internet. Component/prebuilt caller integration still being verified, not a numbered accepted patch. Production-only source patch SHA8387636b45cf29155e52b96f712ccd6f1c84aea6398ee2d7921398d156ac91b8; caller patch SHA042976fbd0111f380315c810fd5d6d21dc067e0bd7c9fabc36a7be0a78824b79. No product branch changes.
