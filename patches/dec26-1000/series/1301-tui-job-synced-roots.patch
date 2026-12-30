@@ -1,0 +1,173 @@
+diff --git a/packages/cli-rs/crates/store/src/jobs.rs b/packages/cli-rs/crates/store/src/jobs.rs
+index b92a735ee195e1da5eb1607f4dd41b1dcb3d8792..ddea12d7ab0600b054f13ea97de9560ec1fc3943 100644
+--- a/packages/cli-rs/crates/store/src/jobs.rs
++++ b/packages/cli-rs/crates/store/src/jobs.rs
+@@ -117,19 +117,34 @@
+         // Only in-flight reads share this immutable event. Keep the live map inline
+         // for the frequent job scans, and allocate no shared value without a read.
+         let mut shared = None;
+-        for read in self.sessions.iter_mut().filter_map(|session| session.job_read.as_mut()) {
+-            let info = shared.get_or_insert_with(|| Arc::new(info.clone()));
+-            read.record(info.id(), Some(Arc::clone(info)));
++        // The overlay loop already visits the sessions. Retain only a few
++        // synced root keys on the stack; a wide store uses the known ancestry.
++        const SMALL_ROOTS: usize = 16;
++        let mut small_roots = [None; SMALL_ROOTS];
++        let mut root_count = 0;
++        for (key, session) in self.sessions.entries_mut() {
++            if session.job_tree.is_some() && root_count <= SMALL_ROOTS {
++                if root_count < SMALL_ROOTS {
++                    small_roots[root_count] = Some(key);
++                }
++                root_count += 1;
++            }
++            if let Some(read) = session.job_read.as_mut() {
++                let info = shared.get_or_insert_with(|| Arc::new(info.clone()));
++                read.record(info.id(), Some(Arc::clone(info)));
++            }
+         }
+         self.jobs.insert(info.id().to_owned(), info.clone());
+-        let roots: Vec<SessionKey> = self
+-            .sessions
+-            .iter()
+-            .filter(|session| session.job_tree.is_some() && self.job_within(info, &session.id))
+-            .filter_map(|session| self.sessions.key(&session.id))
+-            .collect();
+-        for root in roots {
+-            self.sessions[root].job_tree.get_or_insert_default().insert(info.id().to_owned());
++        if root_count > SMALL_ROOTS {
++            for root in self.job_roots(info) {
++                self.sessions[root].job_tree.get_or_insert_default().insert(info.id().to_owned());
++            }
++        } else {
++            for root in small_roots[..root_count].iter().flatten().copied() {
++                if self.job_within(info, &self.sessions[root].id) {
++                    self.sessions[root].job_tree.get_or_insert_default().insert(info.id().to_owned());
++                }
++            }
+         }
+         self.log_job(info);
+     }
+@@ -208,6 +223,33 @@
+         }
+     }
+ 
++    /// Only synced roots on either known ancestry can contain this live event.
++    /// Walk each known parent record at most once, without a parent walk
++    /// per unrelated session.
++    fn job_roots(&self, job: &JobInfo) -> Vec<SessionKey> {
++        let child = match job {
++            JobInfo::Subagent(job) => Some(job.child_session_id.as_str()),
++            _ => None,
++        };
++        let mut visited = std::collections::HashSet::new();
++        let mut roots = Vec::new();
++        for origin in [Some(job.session_id()), child].into_iter().flatten() {
++            let mut current = Some(origin);
++            while let Some(id) = current {
++                let Some(key) = self.sessions.key(id) else { break };
++                if !visited.insert(key) {
++                    break;
++                }
++                let Some(session) = self.sessions.live(key) else { break };
++                if session.job_tree.is_some() {
++                    roots.push(key);
++                }
++                current = session.info.as_ref().and_then(|info| info.parent_id.as_ref()).map(SessionID::as_str);
++            }
++        }
++        roots
++    }
++
+     /// A subagent job's session is the parent of the child it runs, so either places it in a tree.
+     fn job_within(&self, job: &JobInfo, ancestor: &SessionID) -> bool {
+         let ancestor = ancestor.as_str();
+@@ -277,12 +319,87 @@
+     }
+ }
+ 
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+     #[test]
++    fn roots_for_a_job_match_every_synced_tree_even_with_incomplete_or_cyclic_parents() {
++        let mut state = State::default();
++        for (id, parent) in [
++            ("root", None),
++            ("a", Some("root")),
++            ("b", Some("a")),
++            ("unread_child", Some("unread")),
++            ("x", Some("y")),
++            ("y", Some("z")),
++            ("z", Some("x")),
++        ] {
++            let info: SessionInfo = serde_json::from_value(serde_json::json!({
++                "id": id, "parentID": parent, "projectID": "project", "cost": 0,
++                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
++                "time": { "created": 0, "updated": 0 }, "location": { "directory": "/project" },
++            }))
++            .unwrap();
++            let key = state.sessions.entry(id);
++            state.sessions[key].info = Some(info);
++        }
++        let unread = state.sessions.entry("unread");
++        state.sessions[unread].job_tree = Some(Default::default());
++        for index in 0..16 {
++            state.sessions.entry(&format!("unrelated_{index}"));
++        }
++        for id in ["root", "a", "b", "x", "z"] {
++            let key = state.sessions.key(id).unwrap();
++            state.sessions[key].job_tree = Some(Default::default());
++        }
++        for wide in [false, true] {
++            if wide {
++                for index in 0..16 {
++                    let key = state.sessions.key(&format!("unrelated_{index}")).unwrap();
++                    state.sessions[key].job_tree = Some(Default::default());
++                }
++            }
++            for owner in ["root", "a", "b", "unread_child", "unread", "missing", "x", "y", "z"] {
++                for child in [None, Some("b"), Some("y"), Some("unread_child"), Some("missing"), Some(owner)] {
++                    let job: JobInfo = serde_json::from_value(if let Some(child) = child {
++                    serde_json::json!({
++                        "kind": "subagent", "id": "job", "sessionID": owner, "childSessionID": child,
++                        "agent": "general", "description": "task", "status": "running", "time": { "started": 1 }
++                    })
++                } else {
++                    serde_json::json!({
++                        "kind": "codemode", "id": "job", "sessionID": owner, "status": "running", "time": { "started": 1 }
++                    })
++                }).unwrap();
++                    let expected: std::collections::HashSet<_> = state
++                        .sessions
++                        .iter()
++                        .filter(|session| session.job_tree.is_some() && state.job_within(&job, &session.id))
++                        .filter_map(|session| state.sessions.key(&session.id))
++                        .collect();
++                    let roots = state.job_roots(&job);
++                    assert_eq!(roots.len(), expected.len(), "{owner} {child:?}");
++                    assert_eq!(roots.into_iter().collect::<std::collections::HashSet<_>>(), expected);
++                    for session in state.sessions.iter_mut() {
++                        if let Some(members) = session.job_tree.as_mut() {
++                            members.clear();
++                        }
++                    }
++                    state.on_job_updated(&job);
++                    let actual: std::collections::HashSet<_> = state
++                        .sessions
++                        .iter()
++                        .filter(|session| session.job_tree.as_ref().is_some_and(|members| members.contains("job")))
++                        .filter_map(|session| state.sessions.key(&session.id))
++                        .collect();
++                    assert_eq!(actual, expected);
++                }
++            }
++        }
++    }
++
++    #[test]
+     fn pending_job_reads_share_each_immutable_running_update() {
+         let mut state = State::default();
+         let roots = (0..8).map(|index| state.sessions.entry(&format!("ses_{index}"))).collect::<Vec<_>>();
