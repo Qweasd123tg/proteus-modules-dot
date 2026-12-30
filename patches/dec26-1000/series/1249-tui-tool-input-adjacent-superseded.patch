@@ -1,0 +1,149 @@
+diff --git a/packages/cli-rs/crates/store/src/core.rs b/packages/cli-rs/crates/store/src/core.rs
+index 8796660e889e64e1659d9f28415260b230ab5a39..ced82ee70ce3b495b62507f5450f7d08d23ad154 100644
+--- a/packages/cli-rs/crates/store/src/core.rs
++++ b/packages/cli-rs/crates/store/src/core.rs
+@@ -378,6 +378,14 @@ impl State {
+ }
+ 
+ impl State {
++    /// Applies the final tool input whose complete replacement follows immediately in the same locked batch.
++    pub(crate) fn apply_superseded_tool_input(&mut self, event: &V2Event) {
++        let V2Event::SessionToolInputEnded(ended) = event else { unreachable!("expected final tool input") };
++        self.event_seq = event.durable_seq();
++        let data = &ended.data;
++        self.edit_assistant(&data.session_id, &data.assistant_message_id, |_| {});
++    }
++
+     /// Applies one event (newly captured by the driver, or replayed from a completed head read).
+     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
+         if let V2Event::Unknown(raw) = event
+diff --git a/packages/cli-rs/crates/store/src/driver/mod.rs b/packages/cli-rs/crates/store/src/driver/mod.rs
+index 3f41a7c4d3a2fa624617ed9a0007d0fbf699a0ba..2190d34633904a186488b4adb6fa5dd450b4a0a5 100644
+--- a/packages/cli-rs/crates/store/src/driver/mod.rs
++++ b/packages/cli-rs/crates/store/src/driver/mod.rs
+@@ -26,6 +26,36 @@ use crate::payload::{Kind, Payload, Wanted};
+ use crate::reads::{Read, Start};
+ use crate::state::{Error, MESSAGE_PAGE, Options, State, is_tag, session_not_found};
+ 
++/// An adjacent call in this same locked batch replaces the whole Streaming
++/// tool state, so its final input text does not need a transient owned copy.
++fn supersedes_tool_input(batch: &[Payload], at: usize) -> bool {
++    // Decoded JSON text cannot exceed its source byte length; zero means an in-process event.
++    let bytes = batch[at].1;
++    if bytes != 0 && bytes < 64 * 1024 {
++        return false;
++    }
++    let Kind::Event(V2Event::SessionToolInputEnded(ended)) = &batch[at].0 else { return false };
++    if ended.data.text.len() < 64 * 1024 {
++        return false;
++    }
++    let Some(Payload(Kind::Event(V2Event::SessionToolCalled(called)), _)) = batch.get(at + 1) else { return false };
++    ended.data.session_id == called.data.session_id
++        && ended.data.assistant_message_id == called.data.assistant_message_id
++        && ended.data.id == called.data.id
++}
++
++#[cold]
++fn apply_superseded_tool_input(state: &mut State, payload: &mut Payload) {
++    let event = payload.event().expect("known decoded tool input");
++    if let Some(edits) = state.edit_log(event) {
++        let event = payload.share_edit();
++        edits.push(Arc::clone(event));
++        state.apply_superseded_tool_input(event);
++    } else {
++        state.apply_superseded_tool_input(event);
++    }
++}
++
+ mod requests;
+ 
+ use requests::Fetch;
+@@ -495,6 +525,11 @@ impl Data {
+                     at = end;
+                     continue;
+                 }
++                if supersedes_tool_input(batch, at) {
++                    apply_superseded_tool_input(&mut store.state, &mut batch[at]);
++                    at += 1;
++                    continue;
++                }
+                 let payload = &mut batch[at];
+                 if let Some(event) = payload.event() {
+                     if let Some(edits) = store.state.edit_log(event) {
+@@ -903,6 +938,76 @@ mod tests {
+         (runtime, data)
+     }
+ 
++    #[test]
++    fn raw_tool_input_size_gate_preserves_decoded_threshold() {
++        use serde_json::json;
++        let wanted = Wanted::default();
++        let called = json!({"id":"evt_call","created":4,"type":"session.tool.called",
++            "durable":{"aggregateID":"ses_one","seq":4,"version":1},
++            "data":{"sessionID":"ses_one","assistantMessageID":"msg_one","id":"call_one",
++                "input":{},"executed":true}}).to_string();
++        for (piece, escaped) in [("x", false), ("\n", false), ("é", false), ("😀", false), ("😀", true), ("\u{0000}", false)] {
++            for n in [1, 8192, 16384, 32768, 65535, 65536] {
++                let text = piece.repeat(n);
++                let raw = json!({"id":"evt_end","created":3,"type":"session.tool.input.ended",
++                    "durable":{"aggregateID":"ses_one","seq":3,"version":1},
++                    "data":{"sessionID":"ses_one","assistantMessageID":"msg_one","id":"call_one","text":text}}).to_string();
++                let raw = if escaped { raw.replace('😀', "\\ud83d\\ude00") } else { raw };
++                assert!(text.len() <= raw.len());
++                let len = raw.len();
++                let batch = [Payload::read(raw, &wanted).unwrap(), Payload::read(called.clone(), &wanted).unwrap()];
++                assert_eq!(batch[0].1, len);
++                let Kind::Event(V2Event::SessionToolInputEnded(ended)) = &batch[0].0 else { panic!("decoded tool") };
++                assert_eq!(ended.data.text, text);
++                assert_eq!(supersedes_tool_input(&batch, 0), text.len() >= 64 * 1024);
++            }
++        }
++    }
++
++    #[test]
++    fn adjacent_large_final_tool_inputs_preserve_state_and_original_signals() {
++        use opencode_api::generated::{SessionID, SessionInfo, SessionMessageInfo, SessionMessageAssistantContentItem,
++            SessionMessageAssistantToolState};
++        use serde_json::{Value, json};
++        let (_runtime, paired) = data();
++        let (_runtime2, split) = data();
++        let session = SessionID("ses_one".into());
++        let payload = |kind: &str, seq: i64, extra: Value| {
++            let mut part = json!({"sessionID":"ses_one","assistantMessageID":"msg_one"});
++            part.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
++            serde_json::from_value::<V2Event>(json!({"id":format!("evt_{seq}"),"created":seq,"type":kind,
++                "durable":{"aggregateID":"ses_one","seq":seq,"version":1},"data":part})).unwrap()
++        };
++        for data in [&paired,&split] {
++            data.remember(SessionInfo {id:session.clone(),..Default::default()});
++            data.apply([
++                payload("session.step.started",1,json!({"agent":"build","model":{"providerID":"p","id":"m"},"started":1})),
++                payload("session.tool.input.started",2,json!({"id":"call_one","name":"write_file"})),
++            ]);
++        }
++        let _paired=paired.listen([EventKind::SessionToolInputEnded,EventKind::SessionToolCalled]);
++        let _split=split.listen([EventKind::SessionToolInputEnded,EventKind::SessionToolCalled]);
++        let wide="x".repeat(1024*1024);
++        let end=payload("session.tool.input.ended",3,json!({"id":"call_one","text":wide}));
++        let called=payload("session.tool.called",4,json!({"id":"call_one","input":{"text":wide},"executed":true}));
++        paired.apply([end.clone(),called.clone()]);
++        split.apply([end.clone()]);
++        split.read(|state| {
++            let SessionMessageInfo::Assistant(msg)=&state.messages(&session)[0] else {panic!("assistant")};
++            let SessionMessageAssistantContentItem::Tool(tool)=&msg.content[0] else {panic!("tool")};
++            let SessionMessageAssistantToolState::Streaming(input)=&tool.state else {panic!("streaming")};
++            assert_eq!(input.input,wide);
++        });
++        split.apply([called.clone()]);
++        assert_eq!(paired.read(|state|state.messages(&session).to_vec()),split.read(|state|state.messages(&session).to_vec()));
++        let expected=vec![end,called];
++        for data in [&paired,&split] {
++            let mut signals=Vec::new();
++            data.take_signals(&mut signals);
++            assert_eq!(signals,expected);
++        }
++    }
++
+     #[test]
+     fn dropping_the_last_delta_listener_releases_backlog_without_replaying_it() {
+         let (_runtime, data) = data();
