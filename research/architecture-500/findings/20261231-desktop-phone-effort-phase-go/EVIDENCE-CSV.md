@@ -1,0 +1,3 @@
+# Published phase measurements
+
+`phase-evidence-metrics.csv` contains all 702 timed rows from the four original verified suites, in their original order. CPU/mode/n/repeats and A/B labels preserve the argument semantics; only the absolute local invocation paths and per-run local file paths are omitted. Each row retains the original run-log SHA256, exact counters, result, exit and resource observations. CSV SHA256 `c06afe7e9c2740773c5a3c4b68894ed163e6e5346f0b27bbd4306445b062d33f`. The original JSONL, manifest, summary and parity digests are recorded in PHASE-EVIDENCE.md. No data samples were discarded. The phase fixture uses the same pinned typed inputs described in the report; native Desktop test and paired-phone smoke are not executed.
