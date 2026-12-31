@@ -1,0 +1,481 @@
+diff --git a/tool/file-tools/src/list.rs b/tool/file-tools/src/list.rs
+index 8eb0e8a0777033b197e311ef63b53dcb22b264f1..763c8530c0cb3077d5372a013bbb281284107bd6 100644
+--- a/tool/file-tools/src/list.rs
++++ b/tool/file-tools/src/list.rs
+@@ -19,6 +19,7 @@
+ thread_local! {
+     static RENDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     static ENTRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++    static LITERAL_LISTING_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ }
+ 
+ pub struct ListDirTool;
+@@ -153,7 +154,7 @@
+                 rows
+             }
+         };
+-        let Some((output, returned, encoded_bytes)) =
++        let Some((output, returned, encoded_bytes, literal_ascii)) =
+             render_listing(rows, count, || host.is_cancelled())?
+         else {
+             return canceled();
+@@ -165,11 +166,21 @@
+             "path": target_path.display().to_string(),
+             "entry_count": count,
+         });
+-        if returned < count {
++        let truncated = returned < count;
++        if truncated {
+             result_metadata["returned_entries"] = json!(returned);
+             result_metadata["truncated"] = json!(true);
+         }
+-        encode_listing(&call.id, &call.name, output, encoded_bytes, result_metadata)
++        encode_listing(
++            &call.id,
++            &call.name,
++            output,
++            encoded_bytes,
++            returned,
++            truncated,
++            literal_ascii,
++            result_metadata,
++        )
+     }
+ }
+ 
+@@ -252,12 +263,22 @@
+     count.0 - 2
+ }
+ 
++// A literal ASCII name is already its compact JSON string body. Combine
++// escape admission and ASCII certification in one byte reduction, replacing
++// the stock counting pass only while a literal prefix is still possible.
++fn literal_ascii_name(name: &str) -> bool {
++    !name.as_bytes().iter().copied().fold(false, |bad, byte| {
++        bad | (byte < b' ') | (byte >= 0x80) | (byte == b'"') | (byte == b'\\')
++    })
++}
++
+ fn render_listing(
+     mut rows: Vec<Row>,
+     entry_count: usize,
+     mut is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
+-) -> Result<Option<(String, usize, usize)>, ProcessModuleError> {
++) -> Result<Option<(String, usize, usize, bool)>, ProcessModuleError> {
+     let note = json_body_bytes(TRUNCATION);
++    let mut literal_prefix = 0;
+     let mut encoded = 2; // JSON string quotes
+     let mut raw = 0;
+     let mut prefix = (0, 0, 2);
+@@ -271,8 +292,16 @@
+         #[cfg(test)]
+         RENDER_VISITS.with(|count| count.set(count.get() + 1));
+         let new_line = usize::from(index != 0);
++        let name_bytes = if literal_prefix == index && literal_ascii_name(name) {
++            literal_prefix += 1;
++            name.len()
++        } else {
++            // After the first exceptional name, count all remaining names
++            // exactly as before. Keep the proven prefix for footer rollback.
++            json_body_bytes(name)
++        };
+         // Tab and LF are two bytes each in a JSON string.
+-        encoded += kind.len() + 2 + json_body_bytes(name) + 2 * new_line;
++        encoded += kind.len() + 2 + name_bytes + 2 * new_line;
+         if encoded > MAX_JSON_OUTPUT_BYTES {
+             break;
+         }
+@@ -285,6 +314,10 @@
+     }
+     let truncated = prefix.0 < entry_count;
+     let (returned, bytes, encoded_bytes) = if truncated { with_note } else { prefix };
++    // Omitted rows may have ended the proof; only the retained prefix and
++    // an included literal footer determine the final body's certificate.
++    let literal_ascii = returned <= literal_prefix
++        && (!truncated || (TRUNCATION.is_ascii() && note == TRUNCATION.len()));
+     // Do not retain the omitted filenames alongside the rendered prefix.
+     rows.truncate(returned);
+     let mut output = String::with_capacity(
+@@ -309,7 +342,7 @@
+         }
+         output.push_str(TRUNCATION);
+     }
+-    Ok(Some((output, returned, encoded_bytes)))
++    Ok(Some((output, returned, encoded_bytes, literal_ascii)))
+ }
+ 
+ fn encode_listing(
+@@ -317,6 +350,9 @@
+     tool: &str,
+     output: String,
+     encoded_bytes: usize,
++    returned: usize,
++    truncated: bool,
++    literal_ascii: bool,
+     metadata: Value,
+ ) -> Result<String, ProcessModuleError> {
+     if encoded_bytes < 64 * 1024 {
+@@ -334,12 +370,62 @@
+     // Listing metadata is flat, so the literal is the outer field. Quotes
+     // inside the call ID, tool name and path are escaped by the SDK.
+     let quote = key + SLOT.len() - 2;
++    // Each retained row contributes one tab and each adjacent row one LF.
++    // The footer adds an LF only after a nonempty prefix. Their JSON escapes
++    // add exactly one byte each. JSON encoding never contracts a UTF-8
++    // literal, so equality with the proven size excludes all other escapes.
++    // The renderer also certified the retained names as literal ASCII, so
++    // do not re-read the complete body or validate a large multibyte body.
++    if literal_ascii
++        && output.len() >= 128 * 1024
++        && encoded_bytes
++            == output.len()
++                + 2
++                + returned
++                + returned.saturating_sub(1)
++                + usize::from(truncated && returned != 0)
++    {
++        return Ok(encode_literal_listing(output, encoded_bytes, &shell, quote));
++    }
+     let mut reply = String::with_capacity(shell.len() - 2 + encoded_bytes);
+     reply.push_str(&shell[..quote]);
+     write!(&mut reply, "{}", Value::String(output)).expect("JSON output to a String");
+     reply.push_str(&shell[quote + 2..]);
+     debug_assert_eq!(reply.len(), shell.len() - 2 + encoded_bytes);
+     Ok(reply)
++}
++
++// The caller proved the only JSON escapes are row separators. Move literal
++// byte spans backward into the final reply, expanding each separator once.
++// The destination always starts to the right of the unread source prefix.
++fn encode_literal_listing(output: String, encoded_bytes: usize, shell: &str, quote: usize) -> String {
++    #[cfg(test)]
++    LITERAL_LISTING_WRITES.with(|count| count.set(count.get() + 1));
++    let raw = output.len();
++    let total = shell.len() - 2 + encoded_bytes;
++    let mut bytes = output.into_bytes();
++    bytes.reserve_exact(total - raw);
++    bytes.resize(total, 0);
++    let body_end = quote + encoded_bytes - 1;
++    let mut read = raw;
++    let mut write = body_end;
++    while let Some(separator) = memchr::memrchr2(b'\t', b'\n', &bytes[..read]) {
++        let escape = if bytes[separator] == b'\t' { b't' } else { b'n' };
++        let start = separator + 1;
++        write -= read - start;
++        bytes.copy_within(start..read, write);
++        write -= 2;
++        bytes[write] = b'\\';
++        bytes[write + 1] = escape;
++        read = separator;
++    }
++    write -= read;
++    bytes.copy_within(..read, write);
++    debug_assert_eq!(write, quote + 1);
++    bytes[..quote + 1].copy_from_slice(shell[..quote + 1].as_bytes());
++    bytes[body_end..].copy_from_slice(shell[quote + 1..].as_bytes());
++    bytes.shrink_to_fit();
++    String::from_utf8(bytes).expect("valid UTF-8 spans and JSON separators")
+ }
+ 
+ #[cfg(test)]
+@@ -440,10 +526,10 @@
+             .map(|n| ("file", format!("{n:04}: {}", "\"🦀".repeat(44))))
+             .collect();
+         let expected = rows.clone();
+-        let (output, returned, encoded_bytes) = render_listing(rows, MAX_ENTRIES, || Ok(false))
+-            .unwrap()
+-            .unwrap();
++        let (output, returned, encoded_bytes, literal_ascii) =
++            render_listing(rows, MAX_ENTRIES, || Ok(false)).unwrap().unwrap();
+         assert!(returned > 0 && returned < MAX_ENTRIES);
++        assert!(!literal_ascii);
+         let encoded = serde_json::to_string(&output).unwrap();
+         assert_eq!(encoded.len(), encoded_bytes);
+         assert!(encoded.len() <= MAX_JSON_OUTPUT_BYTES);
+@@ -469,18 +555,283 @@
+                 MAX_ENTRIES + 1,
+             ),
+         ] {
+-            let (output, returned, encoded_bytes) =
++            let (output, returned, encoded_bytes, literal_ascii) =
+                 render_listing(rows, count, || Ok(false)).unwrap().unwrap();
+             assert_eq!(serde_json::to_vec(&output).unwrap().len(), encoded_bytes);
+             let id = "\\\"output\\\":\\\"\\\"";
+             let tool = "list_dir";
+             let metadata = json!({"entry_count": count, "returned_entries": returned, "path": "é蟹\"output\":\"\""});
+             let expected = ok_result(id, tool, output.clone(), metadata.clone()).unwrap();
+-            let actual = encode_listing(id, tool, output, encoded_bytes, metadata).unwrap();
++            let actual = encode_listing(
++                id,
++                tool,
++                output,
++                encoded_bytes,
++                returned,
++                returned < count,
++                literal_ascii,
++                metadata,
++            )
++            .unwrap();
+             assert!(actual == expected);
+             if encoded_bytes >= 64 * 1024 {
+                 assert_eq!(actual.capacity(), actual.len());
+             }
+         }
+     }
+-}
++
++    #[test]
++    fn literal_separator_witness_matches_stock_at_boundaries_and_for_every_escape() {
++        let check = |rows: Vec<Row>, count: usize, direct: bool| {
++            let (output, returned, encoded_bytes, literal_ascii) =
++                render_listing(rows, count, || Ok(false)).unwrap().unwrap();
++            assert_eq!(serde_json::to_string(&output).unwrap().len(), encoded_bytes);
++            assert!(encoded_bytes <= MAX_JSON_OUTPUT_BYTES);
++            assert_eq!(
++                literal_ascii,
++                output.is_ascii()
++                    && encoded_bytes
++                        == output.len()
++                            + 2
++                            + returned
++                            + returned.saturating_sub(1)
++                            + usize::from(returned < count && returned != 0)
++            );
++            let id = "list\\\"output\\\":\\\"\\\"🦀";
++            for ambiguous in [false, true] {
++                let mut metadata = json!({"path":"目录\"output\":\"\"", "entry_count":count});
++                if returned < count {
++                    metadata["returned_entries"] = json!(returned);
++                    metadata["truncated"] = json!(true);
++                }
++                if ambiguous {
++                    metadata["nested"] = json!({"output":""});
++                }
++                let expected = ok_result(id, "list_dir", output.clone(), metadata.clone()).unwrap();
++                LITERAL_LISTING_WRITES.set(0);
++                let actual = encode_listing(
++                    id,
++                    "list_dir",
++                    output.clone(),
++                    encoded_bytes,
++                    returned,
++                    returned < count,
++                    literal_ascii,
++                    metadata,
++                )
++                .unwrap();
++                assert!(actual == expected);
++                assert_eq!(LITERAL_LISTING_WRITES.get(), usize::from(direct && !ambiguous));
++                if encoded_bytes >= 64 * 1024 && !ambiguous {
++                    assert_eq!(actual.capacity(), actual.len());
++                }
++            }
++            output.len()
++        };
++
++        // The exact threshold can be reached with legal, distinct component
++        // lengths, rather than a synthetic output string with no separators.
++        const N: usize = 1024;
++        for raw in [128 * 1024 - 1, 128 * 1024, 128 * 1024 + 1] {
++            let names = raw - (6 * N - 1);
++            let rows = (0..N)
++                .map(|n| {
++                    let prefix = format!("{n:04}");
++                    let width = names / N + usize::from(n < names % N);
++                    ("file", prefix.clone() + &"x".repeat(width - prefix.len()))
++                })
++                .collect::<Vec<Row>>();
++            assert_eq!(check(rows, N, raw >= 128 * 1024), raw);
++        }
++
++        let names = |exception: Option<(usize, char)>| {
++            (0..N)
++                .map(|n| {
++                    let mut name = format!("{n:04}{}", "x".repeat(128));
++                    if let Some((index, character)) = exception
++                        && n == index
++                    {
++                        name.push(character);
++                    }
++                    ("file", name)
++                })
++                .collect::<Vec<Row>>()
++        };
++        // JSON has a nonnegative escape expansion. Even one extra escape,
++        // whether at the very first or last retained name, invalidates the
++        // separator-only certificate. NUL is a synthetic parser case.
++        for character in (0u8..=31).map(char::from).chain(['"', '\\']) {
++            check(names(Some((0, character))), N, false);
++            check(names(Some((N - 1, character))), N, false);
++        }
++        check(names(None), N, true);
++
++        let mut unicode = (0..N)
++            .map(|n| {
++                let kind = ["file", "dir", "symlink", "unknown"][n % 4];
++                (kind, format!("{n:04} é🦀\u{2028}\u{0085}{}", "x".repeat(128)))
++            })
++            .collect::<Vec<Row>>();
++        unicode.sort_unstable();
++        check(unicode, N, false);
++
++        let rows = (0..MAX_ENTRIES)
++            .map(|n| ("file", format!("{n:04}{}", "x".repeat(236))))
++            .collect::<Vec<Row>>();
++        check(rows, MAX_ENTRIES + 1, true);
++        let dense = (0..MAX_ENTRIES)
++            .map(|n| ("file", format!("{n:04}{}", "\"\\\t\r\n\u{0001}".repeat(38))))
++            .collect::<Vec<Row>>();
++        check(dense, MAX_ENTRIES, false);
++
++        check(vec![], 0, false);
++        check(vec![], 1, false);
++    }
++
++    #[test]
++    fn literal_ascii_prefix_survives_footer_rollback() {
++        let rows = |last: &str| {
++            (0..MAX_ENTRIES)
++                .map(|n| {
++                    let tail = if n + 1 == MAX_ENTRIES { last } else { "" };
++                    ("file", format!("{n:04}{}{tail}", "x".repeat(244 - tail.len())))
++                })
++                .collect::<Vec<Row>>()
++        };
++        // A 248-byte literal name plus kind and JSON separators occupies
++        // exactly 256 bytes. The last non-ASCII or escaped name is omitted
++        // on budget overflow or footer rollback, restoring the ASCII proof.
++        for tail in ["é", "\""] {
++            let count = MAX_ENTRIES + 1;
++            let (output, returned, encoded, literal_ascii) =
++                render_listing(rows(tail), count, || Ok(false)).unwrap().unwrap();
++            assert_eq!(returned, MAX_ENTRIES - 1);
++            assert!(literal_ascii);
++            assert!(output.is_ascii());
++            assert!(output.ends_with(TRUNCATION));
++            assert_eq!(encoded, MAX_JSON_OUTPUT_BYTES - 256 + 2 + TRUNCATION.len());
++            assert_eq!(serde_json::to_string(&output).unwrap().len(), encoded);
++            let metadata = json!({"path":".", "entry_count":count,
++                "returned_entries":returned, "truncated":true});
++            let expected = ok_result("list", "list_dir", output.clone(), metadata.clone()).unwrap();
++            LITERAL_LISTING_WRITES.set(0);
++            assert_eq!(
++                encode_listing("list", "list_dir", output, encoded, returned, true,
++                    literal_ascii, metadata).unwrap(),
++                expected
++            );
++            assert_eq!(LITERAL_LISTING_WRITES.get(), 1);
++        }
++        let (output, returned, encoded, literal_ascii) =
++            render_listing(rows("é"), MAX_ENTRIES, || Ok(false)).unwrap().unwrap();
++        assert_eq!(returned, MAX_ENTRIES);
++        assert_eq!(encoded, MAX_JSON_OUTPUT_BYTES);
++        assert!(!literal_ascii);
++        assert!(!output.is_ascii());
++        assert!(!output.ends_with(TRUNCATION));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn real_literal_listing_reuses_ascii_and_preserves_unicode_and_stop_fallback() {
++        use proteus_contracts::{
++            contracts::ExecutionAttribution,
++            domain::new_execution_id,
++            process_module::{ToolModuleHost, ToolModuleInvocationContext},
++        };
++        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++        struct Host {
++            checks: AtomicUsize,
++            cancel_at: Option<usize>,
++        }
++        impl ToolModuleHost for Host {
++            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
++                let checks = self.checks.fetch_add(1, Relaxed) + 1;
++                Ok(self.cancel_at.is_some_and(|at| checks >= at))
++            }
++        }
++
++        let dir = tempfile::tempdir().unwrap();
++        let name = |n: usize, unicode: bool| {
++            if unicode && n == MAX_ENTRIES - 1 {
++                format!("artifact-{n:05}-{}é.bin", "x".repeat(219))
++            } else {
++                format!("artifact-{n:05}-{}.bin", "x".repeat(221))
++            }
++        };
++        for n in (0..=MAX_ENTRIES).rev() {
++            let filename = name(n, false);
++            assert_eq!(filename.len(), 240);
++            std::fs::File::create(dir.path().join(filename)).unwrap();
++        }
++        let id = "wide-list\\\"🦀";
++        let canonical = dir.path().canonicalize().unwrap();
++        let call = json!({"id":id, "name":"list_dir", "args":{"path":"."}});
++        let context = ToolModuleInvocationContext {
++            cwd: dir.path().to_path_buf(),
++            attribution: ExecutionAttribution::detached(new_execution_id()),
++            config: json!({}),
++            skills: Default::default(),
++        };
++        let invoke = |cancel_at| {
++            LITERAL_LISTING_WRITES.set(0);
++            let mut host = Host {
++                checks: AtomicUsize::new(0),
++                cancel_at,
++            };
++            let reply = ListDirTool
++                .invoke_json(
++                    call.to_string(),
++                    serde_json::to_string(&context).unwrap(),
++                    &mut host,
++                )
++                .unwrap();
++            (reply, host.checks.load(Relaxed), LITERAL_LISTING_WRITES.get())
++        };
++        let expected = |unicode| {
++            let mut output = String::new();
++            for n in 0..MAX_ENTRIES {
++                if n != 0 {
++                    output.push('\n');
++                }
++                output.push_str("file\t");
++                output.push_str(&name(n, unicode));
++            }
++            output.push('\n');
++            output.push_str(TRUNCATION);
++            assert_eq!(output.len(), 1_007_616 + TRUNCATION.len());
++            assert_eq!(serde_json::to_string(&output).unwrap().len(), 1_015_810 + TRUNCATION.len());
++            let mut metadata = json!({"path":canonical.display().to_string(), "entry_count":MAX_ENTRIES+1});
++            metadata["returned_entries"] = json!(MAX_ENTRIES);
++            metadata["truncated"] = json!(true);
++            ok_result(id, "list_dir", output, metadata).unwrap()
++        };
++        let (reply, checks, writes) = invoke(None);
++        assert!(reply == expected(false));
++        assert_eq!(writes, 1);
++
++        // Stop at the final existing checkpoint, before any reply encoding.
++        let (stopped, stopped_checks, writes) = invoke(Some(checks));
++        let stopped: Value = serde_json::from_str(&stopped).unwrap();
++        assert_eq!(stopped_checks, checks);
++        assert_eq!(writes, 0);
++        assert_eq!(stopped["ok"], false);
++        assert_eq!(stopped["output"], "");
++        assert!(stopped["error"].as_str().unwrap().contains("list_dir canceled"));
++
++        // A literal UTF-8 filename keeps the same byte budget and sorted
++        // position, but returns to the original serializer without a final scan.
++        let renamed = name(MAX_ENTRIES - 1, true);
++        assert_eq!(renamed.len(), 240);
++        std::fs::rename(
++            dir.path().join(name(MAX_ENTRIES - 1, false)),
++            dir.path().join(renamed),
++        )
++        .unwrap();
++        let (reply, _, writes) = invoke(None);
++        assert!(reply == expected(true));
++        assert_eq!(writes, 0);
++    }
++
++}
