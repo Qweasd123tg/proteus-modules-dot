@@ -1,0 +1,194 @@
+diff --git a/packages/cli-rs/crates/store/src/inbox.rs b/packages/cli-rs/crates/store/src/inbox.rs
+index e292c9d348edee8c0cd9fa96622c937949545c07..491374d86932282e98d99eb83f51d1c1a592d95a 100644
+--- a/packages/cli-rs/crates/store/src/inbox.rs
++++ b/packages/cli-rs/crates/store/src/inbox.rs
+@@ -112,14 +112,23 @@
+         }
+         let key = self.sessions.entry(item.session_id());
+         // Pending takes the original; only the transcript projection needs a copy.
+-        let projected = projected_row(self, &item);
++        // An existing transcript is already followed. Reuse only a
++        // precisely sized plain-text row; any other payload still projects.
++        let reused = match &item {
++            SessionInboxInfo::User(user) if user.payload.text.len() >= 64 * 1024 => self.sessions[key].transcript.as_mut()
++                .and_then(|transcript| transcript.refresh_plain_inbox(user)),
++            _ => None,
++        };
++        let projected = if reused.is_some() { None } else { projected_row(self, &item) };
+         let pending = &mut self.sessions[key].pending;
+         match pending.iter().position(|entry| entry.id() == item.id()) {
+             Some(at) => pending[at] = item,
+             None => pending.push(item),
+         }
+         self.touch_key(key, Touched::PENDING);
+-        if let Some((session, row)) = projected {
++        if let Some(message) = reused {
++            self.touch_message(key, message);
++        } else if let Some((session, row)) = projected {
+             self.upsert_message_allowed(&session, row);
+         }
+     }
+@@ -492,6 +501,18 @@
+         }
+         self.touch(session, Touched::PENDING);
+         for index in 0..self.sessions[key].pending.len() {
++            let record = &mut self.sessions[key];
++            let item = &record.pending[index];
++            // Keep the old cross-session fallback for a malformed reply.
++            if let SessionInboxInfo::User(user) = item
++                && user.payload.text.len() >= 64 * 1024
++                && item.session_id() == session.as_str()
++                && let Some(message) = record.transcript.as_mut()
++                    .and_then(|transcript| transcript.refresh_plain_inbox(user))
++            {
++                self.touch_message(key, message);
++                continue;
++            }
+             if let Some((session, row)) = projected_row(self, &self.sessions[key].pending[index]) {
+                 self.upsert_message_allowed(&session, row);
+             }
+@@ -701,6 +722,70 @@
+         assert_eq!(serde_json::to_value(&merged).unwrap()[0]["delivery"], "queue");
+     }
+ 
++    #[test]
++    fn large_plain_echo_and_pending_read_reuse_only_the_exact_owned_buffer() {
++        use super::{State, SessionID, SessionMessageInfo, Ticket};
++        use crate::{changes::Dirty, reads::{ReadKey, SessionRead}};
++        let session = SessionID::from("ses_remote");
++        let body = "x".repeat(128 * 1024);
++        let initial = listed_item("large", &body);
++        let mut reuse = State::default();
++        let mut fallback = State::default();
++        for state in [&mut reuse, &mut fallback] {
++            state.admit_local(initial.clone());
++            state.take(&mut Dirty::default());
++        }
++        let pointer = |state: &State| {
++            let SessionMessageInfo::User(row) = state.transcript(&session).unwrap().get("large").unwrap() else {
++                panic!("expected user row");
++            };
++            row.text.as_ptr()
++        };
++        let start = pointer(&reuse);
++        let mut changed = body;
++        changed.pop();
++        changed.push('z');
++        let next = listed_item("large", &changed);
++        // Force the unmodified projection route on the control, without
++        // changing the visible value or the stable message key.
++        let reserve = |state: &mut State| {
++            let Some(SessionMessageInfo::User(row)) = state.transcript_mut(&session).get_mut("large") else {
++                panic!("expected user row");
++            };
++            row.text.reserve_exact(1);
++        };
++        reserve(&mut fallback);
++        for state in [&mut reuse, &mut fallback] {
++            state.admit_local(next.clone());
++        }
++        assert_eq!(pointer(&reuse), start);
++        assert_eq!(reuse.messages(&session), fallback.messages(&session));
++        assert_eq!(reuse.pending(&session), fallback.pending(&session));
++        let mut a = Dirty::default();
++        let mut b = Dirty::default();
++        reuse.take(&mut a);
++        fallback.take(&mut b);
++        assert!(!a.is_empty());
++        assert_eq!(format!("{a:?}"), format!("{b:?}"));
++
++        reserve(&mut fallback);
++        for state in [&mut reuse, &mut fallback] {
++            let key = state.sessions.key(&session).unwrap();
++            let ticket = Ticket { key: ReadKey::Session(key, SessionRead::Pending), token: 99 };
++            let read = state.begin_pending(ticket);
++            state.complete_pending(read, Ok(vec![next.clone()]), &mut Vec::new());
++        }
++        assert_eq!(pointer(&reuse), start);
++        assert_eq!(reuse.messages(&session), fallback.messages(&session));
++        assert_eq!(reuse.pending(&session), fallback.pending(&session));
++        let mut a = Dirty::default();
++        let mut b = Dirty::default();
++        reuse.take(&mut a);
++        fallback.take(&mut b);
++        assert!(!a.is_empty());
++        assert_eq!(format!("{a:?}"), format!("{b:?}"));
++    }
++
+     /// Queued prompts and optimistic sessions take their time from the sim's fixed clock (`OPENCODE_DRIVE_NOW`). A
+     /// process reads that once, so a child of this test binary sets it.
+     #[test]
+diff --git a/packages/cli-rs/crates/store/src/messages.rs b/packages/cli-rs/crates/store/src/messages.rs
+index 3d746735e429343b3c5f830e840e43104b6c3e80..a8e8fc938baa8742bbeeb0eeb7e9588ea32302b0 100644
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -508,6 +508,35 @@
+                 self.append(item);
+             }
+         }
++    }
++
++    /// A text-only pending user can update an existing, exactly sized
++    /// transcript buffer without materializing another owned message.
++    #[inline(never)]
++    pub(crate) fn refresh_plain_inbox(&mut self, user: &SessionInboxUser) -> Option<MessageKey> {
++        let payload = &user.payload;
++        if payload.text.len() < 64 * 1024 || payload.files.is_some() || payload.agents.is_some()
++            || payload.skills.is_some() || payload.metadata.is_some()
++        {
++            return None;
++        }
++        let position = self.id_position(user.id.as_str())?;
++        let SessionMessageInfo::User(current) = &mut self.items[position] else { return None };
++        if current.id != user.id || current.id.0.capacity() != user.id.0.len()
++            || current.text.capacity() != payload.text.len() || current.files.is_some()
++            || current.agents.is_some() || current.skills.is_some() || current.metadata.is_some()
++        {
++            return None;
++        }
++        current.time.created = user.time.created;
++        current.text.clone_from(&payload.text);
++        let key = self.keys[position];
++        // The same invalidation as upsert, even when only text/time changed.
++        if self.parts.as_ref().is_some_and(|index| index.message == key) {
++            self.parts = None;
++        }
++        self.streaming.retain(|(stream, _)| *stream != key);
++        Some(key)
+     }
+ 
+     /// Removes `id` and returns its former position, if present.
+@@ -2655,6 +2684,33 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn plain_inbox_refresh_keeps_key_and_invalidates_earlier_part_state() {
++        let mut item: SessionInboxInfo = serde_json::from_value(serde_json::json!({
++            "id":"user", "sessionID":"ses", "type":"user", "delivery":"queue",
++            "time":{"created":1}, "payload":{"text":"x".repeat(65536)},
++        })).unwrap();
++        let mut transcript = Transcript::default();
++        transcript.append(crate::inbox::row(&item).unwrap());
++        let key = transcript.key("user").unwrap();
++        transcript.parts = Some(Box::new(PartIndex::new(key)));
++        transcript.streaming.insert((key, StreamPart::Text(0)));
++        let SessionInboxInfo::User(user) = &mut item else { panic!("user fixture") };
++        user.time.created = -0.0;
++        user.payload.text.pop();
++        user.payload.text.push('z');
++        assert_eq!(transcript.refresh_plain_inbox(user), Some(key));
++        assert!(transcript.parts.is_none());
++        assert!(!transcript.streaming.contains(&(key, StreamPart::Text(0))));
++        let Some(SessionMessageInfo::User(current)) = transcript.get("user") else { panic!("user row") };
++        assert_eq!(current.time.created.to_bits(), (-0.0f64).to_bits());
++        assert_eq!(current.text, user.payload.text);
++        // Explicit empty optional fields are not equivalent to absent fields.
++        user.payload.metadata = Some(Default::default());
++        assert_eq!(transcript.refresh_plain_inbox(user), None);
++        assert!(matches!(transcript.get("user"), Some(SessionMessageInfo::User(row)) if row.metadata.is_none()));
++    }
++
+     use super::*;
+ 
+     #[test]
