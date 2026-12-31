@@ -1,0 +1,313 @@
+diff --git a/tool/file-tools/src/edit.rs b/tool/file-tools/src/edit.rs
+index 9f49f5b55ad22d0a9917437bfda4e24a9ac42912..d1fddb452e19c5c71c380a5c876a6f40d1c9b069 100644
+--- a/tool/file-tools/src/edit.rs
++++ b/tool/file-tools/src/edit.rs
+@@ -67,7 +67,7 @@ impl ToolModule for EditFileTool {
+         &self,
+         call_json: String,
+         context_json: String,
+-        _host: &mut ToolModuleHostMut<'_>,
++        host: &mut ToolModuleHostMut<'_>,
+     ) -> Result<String, ProcessModuleError> {
+         let (call, context) = parse_invocation(call_json, context_json)?;
+ 
+@@ -104,6 +104,9 @@ impl ToolModule for EditFileTool {
+             );
+         }
+ 
++        if host.is_cancelled()? {
++            return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
++        }
+         let cwd_path = context.cwd.as_path();
+         let target_path = match workspace_path(cwd_path, Path::new(path_str)) {
+             Ok(p) => p,
+@@ -168,8 +171,11 @@ impl ToolModule for EditFileTool {
+             if replacements == 0 {
+                 return missing();
+             }
++            if host.is_cancelled()? {
++                return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
++            }
+             let mut target = match workspace_file_for_atomic_write(cwd_path, &target_path) {
+-                Ok(file) => file,
++                Ok(file) => CheckedEditWriter::new(file, || host.is_cancelled()),
+                 Err(error) => return err_result(&call.id, &call.name, error),
+             };
+             let bytes_written = bytes.len();
+@@ -246,8 +252,11 @@ impl ToolModule for EditFileTool {
+             );
+         };
+ 
++        if host.is_cancelled()? {
++            return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
++        }
+         let mut target = match workspace_file_for_atomic_write(cwd_path, &target_path) {
+-            Ok(file) => file,
++            Ok(file) => CheckedEditWriter::new(file, || host.is_cancelled()),
+             Err(error) => return err_result(&call.id, &call.name, error),
+         };
+         // Sparse edits in large documents can write borrowed spans directly.
+@@ -477,15 +486,167 @@ fn bounded_edit_keeps_existing_utf8_io_and_exact_size_results() {
+     );
+ }
+ 
++const EDIT_CANCEL_INTERVAL: usize = 64 * 1024;
++
++enum EditStop {
++    Canceled,
++    Host(ProcessModuleError),
++}
++
++struct CheckedEditWriter<W, F> {
++    inner: W,
++    is_cancelled: F,
++    remaining: usize,
++    stop: Option<EditStop>,
++}
++
++impl<W, F: FnMut() -> Result<bool, ProcessModuleError>> CheckedEditWriter<W, F> {
++    fn new(inner: W, is_cancelled: F) -> Self {
++        Self {
++            inner,
++            is_cancelled,
++            remaining: EDIT_CANCEL_INTERVAL,
++            stop: None,
++        }
++    }
++
++    fn check_stop(&mut self) -> io::Result<()> {
++        if self.stop.is_none() {
++            self.stop = match (self.is_cancelled)() {
++                Ok(false) => None,
++                Ok(true) => Some(EditStop::Canceled),
++                Err(error) => Some(EditStop::Host(error)),
++            };
++        }
++        if self.stop.is_some() {
++            // Latch at the next write boundary, including BufWriter drop.
++            self.remaining = 0;
++            // Do not use Interrupted: write_all would retry cancellation.
++            Err(io::Error::other("edit_file stopped"))
++        } else {
++            Ok(())
++        }
++    }
++}
++
++impl<W: Write, F: FnMut() -> Result<bool, ProcessModuleError>> Write for CheckedEditWriter<W, F> {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        if self.remaining == 0 {
++            self.check_stop()?;
++            self.remaining = EDIT_CANCEL_INTERVAL;
++        }
++        let limit = bytes.len().min(self.remaining);
++        let written = self.inner.write(&bytes[..limit])?;
++        self.remaining -= written;
++        Ok(written)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        if self.stop.is_some() {
++            self.check_stop()?;
++        }
++        self.inner.flush()
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn growing_edit_observes_stop_after_a_bounded_physical_prefix() {
++    #[derive(Default)]
++    struct CountingWriter {
++        bytes: usize,
++        maximum: usize,
++    }
++    impl Write for CountingWriter {
++        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++            self.maximum = self.maximum.max(bytes.len());
++            let count = bytes.len().min(4096);
++            self.bytes += count;
++            Ok(count)
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++    let source = "a".repeat(MAX_EDIT_FILE_BYTES as usize);
++    let replacement = "z".repeat(4096);
++    let planned = source.len() as u64 * replacement.len() as u64;
++    assert_eq!(planned, 8 * 1024 * 1024 * 1024);
++    let mut writer = CheckedEditWriter::new(CountingWriter::default(), || Ok(true));
++    let error = write_replacements(
++        &mut writer,
++        &source,
++        source.match_indices("a"),
++        &replacement,
++    )
++    .unwrap_err();
++    assert_eq!(error.kind(), io::ErrorKind::Other);
++    assert!(matches!(writer.stop, Some(EditStop::Canceled)));
++    assert_eq!(writer.inner.bytes, EDIT_CANCEL_INTERVAL);
++    assert!(writer.inner.maximum <= EDIT_CANCEL_INTERVAL);
++    assert!(writer.write_all(b"later").is_err());
++    assert_eq!(writer.inner.bytes, EDIT_CANCEL_INTERVAL);
++}
++
++#[cfg(test)]
++#[test]
++fn checked_edit_writer_keeps_output_and_bounds_large_physical_writes() {
++    #[derive(Default)]
++    struct RecordingWriter {
++        bytes: Vec<u8>,
++        maximum: usize,
++    }
++    impl Write for RecordingWriter {
++        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++            self.maximum = self.maximum.max(bytes.len());
++            let count = bytes.len().min(17_003);
++            self.bytes.extend_from_slice(&bytes[..count]);
++            Ok(count)
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++    let input = "я🦀
++"
++    .repeat(40_000);
++    let mut probes = 0;
++    let mut writer = CheckedEditWriter::new(RecordingWriter::default(), || {
++        probes += 1;
++        Ok(false)
++    });
++    writer.write_all(input.as_bytes()).unwrap();
++    writer.flush().unwrap();
++    writer.check_stop().unwrap();
++    assert_eq!(writer.inner.bytes, input.as_bytes());
++    assert!(writer.inner.maximum <= EDIT_CANCEL_INTERVAL);
++    assert!(writer.stop.is_none());
++    drop(writer);
++    assert_eq!(probes, (input.len() - 1) / EDIT_CANCEL_INTERVAL + 1);
++}
++
++fn stopped_edit(id: &str, name: &str, stop: EditStop) -> Result<String, ProcessModuleError> {
++    match stop {
++        EditStop::Canceled => err_result(id, name, "edit_file canceled".to_owned()),
++        EditStop::Host(error) => Err(error),
++    }
++}
++
+ fn finish_edit(
+     id: &str,
+     name: &str,
+     target_path: &Path,
+-    target: WorkspaceAtomicFile,
++    mut target: CheckedEditWriter<
++        WorkspaceAtomicFile,
++        impl FnMut() -> Result<bool, ProcessModuleError>,
++    >,
+     written: io::Result<()>,
+     replacements: usize,
+     bytes_written: usize,
+ ) -> Result<String, ProcessModuleError> {
++    if let Some(stop) = target.stop.take() {
++        return stopped_edit(id, name, stop);
++    }
+     if let Err(e) = written {
+         return err_result(
+             id,
+@@ -493,7 +654,12 @@ fn finish_edit(
+             format!("failed to write {}: {e}", target_path.display()),
+         );
+     }
+-    if let Err(error) = target.commit() {
++    // An abandoned stage is removed by WorkspaceAtomicFile::drop. This
++    // check is before publication, not a promise to undo a started commit.
++    if target.check_stop().is_err() {
++        return stopped_edit(id, name, target.stop.take().expect("stopped edit"));
++    }
++    if let Err(error) = target.inner.commit() {
+         return err_result(id, name, error);
+     }
+ 
+diff --git a/tool/file-tools/src/tests/edit_stream.rs b/tool/file-tools/src/tests/edit_stream.rs
+index 01aa8ee7a854e70ef86f407829018e995e5f89db..d3053cc2a44bddf998670d2236835981fc646248 100644
+--- a/tool/file-tools/src/tests/edit_stream.rs
++++ b/tool/file-tools/src/tests/edit_stream.rs
+@@ -300,3 +300,76 @@ fn equal_width_replace_all_keeps_missing_and_ambiguous_edits_unpublished() {
+     assert_eq!(result["metadata"]["bytes_written"], original.len());
+     assert_eq!(std::fs::read_to_string(&path).unwrap(), "🌲babaa\r\n");
+ }
++#[test]
++fn canceled_edit_does_not_publish_stage_or_keep_temporary_file() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    struct StopOnProbe {
++        probes: AtomicUsize,
++        stop_on: usize,
++        fail: bool,
++    }
++    impl ToolModuleHost for StopOnProbe {
++        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
++            let probe = self.probes.fetch_add(1, Ordering::Relaxed) + 1;
++            if probe >= self.stop_on && self.fail {
++                return Err(ProcessModuleError::new("fixture cancellation probe failed"));
++            }
++            Ok(probe >= self.stop_on)
++        }
++    }
++
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("edit.txt");
++    let context = ToolModuleInvocationContext {
++        skills: Default::default(),
++        cwd: dir.path().to_path_buf(),
++        attribution: ExecutionAttribution::detached(new_execution_id()),
++        config: json!({}),
++    };
++    for (original, old, replacement, stop_on, fail) in [
++        ("a".repeat(1024), "a", "z".repeat(4096), 1, false),
++        ("a".repeat(1024), "a", "z".repeat(4096), 2, false),
++        ("a".repeat(1024), "a", "z".repeat(4096), 3, false),
++        ("a".repeat(1024), "a", "z".repeat(4096), 3, true),
++        ("abc".to_owned(), "b", "z".to_owned(), 3, false),
++        ("ab".repeat(70_000), "ab", "cd".to_owned(), 3, false),
++    ] {
++        std::fs::write(&path, &original).unwrap();
++        let call = json!({
++            "id":"edit-stop", "name":"edit_file",
++            "args":{"path":"edit.txt","old_string":old,"new_string":replacement,"replace_all":true}
++        });
++        let mut host = StopOnProbe {
++            probes: AtomicUsize::new(0),
++            stop_on,
++            fail,
++        };
++        let result = EditFileTool.invoke_json(
++            call.to_string(),
++            serde_json::to_string(&context).unwrap(),
++            &mut host,
++        );
++        if fail {
++            assert_eq!(
++                result.unwrap_err().message,
++                "fixture cancellation probe failed"
++            );
++        } else {
++            let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
++            assert_eq!(result["ok"], false, "{result}");
++            assert_eq!(result["error"], "edit_file canceled");
++        }
++        assert!(host.probes.load(Ordering::Relaxed) >= stop_on);
++        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
++        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
++    }
++    std::fs::write(&path, "abc").unwrap();
++    let next = invoke(
++        &EditFileTool,
++        dir.path(),
++        json!({"path":"edit.txt","old_string":"b","new_string":"z"}),
++    );
++    assert_eq!(next["ok"], true, "{next}");
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), "azc");
++}
