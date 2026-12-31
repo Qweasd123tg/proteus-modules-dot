@@ -1,0 +1,34 @@
+# Remote Undo: take the selected user prompt from its owned history page (V2 source GO)
+
+Base TUI ce0fb189766649bf7780018b6e11c98e517b1fb9 plus current cumulative including export projection; exact history.rs dfd52800e12758e070272965e5b54e5b7110419f→6af1d1300a65a17455611a79e67c044632f1bdfd, actions.rs b5a6ba6611f26ff4aa19e09bebe38a0f2119ef00→d45dab36aed91558edfad6ab80055a7e94833a32. V2 patch SHA256 4a520cae0cbfc3404799097ec31aad32b45676cb219359570172edf334041272, patch-id 6a14aef9970483c71c16758ad935cfd6d848cce9. Exact cumulative root apply --check passes. No shared edit/publication. No wire, pins or public API change.
+
+## Route and invariant
+
+Undo starts with Scan::of and borrowed prompt selector on loaded state/inbox. For older pages history::older_with_kind owns Vec<SessionMessageInfo>, but old Scan::finish still passes &page into borrowed prompt, cloning selected SessionMessageUser including text, attachments/metadata only to hand it to take_back's existing projected_owned. Minimum is picking the user in the owned page; no second copy required. New crate-private answer_owned selects PagePick::Owned, uses exclusive mutable page and mem::take only on eligible user with same nonblank condition. All other rows (rejected, tool/system, boundary, older) are still traversed in place. No mutable store rows involved. Loaded/inbox path unchanged; public Latest::feed, Scan::finish, answer signatures preserved with shared boundary logic. Copy-last remains original borrowed reply path; no other action switches.
+
+Latest.feed_with uses same ordering, first match, staged boundary, held fallback and discard semantics, with borrowed or mutable page row. Mutation is only after testing original ID and eligibility, and only past/selected row being retired from detached page; cursor was already derived. Same filtered type only after boundary, same empty/repeated cursor handling, error/cancellation/early stop, same user projection and read-back limits. Blank/invalid message types yield None exactly; actual server parsing unchanged. No new persistent state.
+
+V1 owned iterator moved every rejected enum and showed 200-row late/no-match ~1.30x wall ratio; rejected. V2 uses mem::take on the accepted user in mutable page, no moving unselected rows. V1 evidence kept, not publishable.
+
+## Real generated type/source phase
+
+CPU8 optimized Rust1.100.1, exact Latest/Scan::finish/page/older_with_kind/production prompt/owned projection with actual generated API types and scripted Pages returning ready real MessageListOutput. No real network or full app. Seven adjacent old/new/old fresh processes per synthetic fixture, plus same-process CPU control. Wall selection+owned page lifecycle only, source setup outside timing; VmHWM includes page owner. Remote actual client generally asks media refs, so 8MiB text+4 refs is representative shape stress; inline case deliberately stresses legal payload, not typical remote response.
+
+| Fixture | Old→V2 wall | VmHWM KiB old→V2 |
+|---|---:|---:|
+| one 64B text plus ref |968.5→653ns|1288→1268|
+| 200 rows, eligible last |21.641→18.550µs|1442→1440|
+| 200 rows, none eligible (fresh noisy) |19.102→27.280µs|1474→1476|
+| 8MiB text + 4 refs, 200 rows, one run |7.756ms→120.114µs|17744→9556|
+| same, three repeats |6.990ms→54.057µs|25976→17812|
+| 1MiB text + 4×4MiB inline, one run |14.979ms→110.095µs|36146→18732|
+| same three repeats |25.278ms→55.297µs|39292→22940|
+
+One-run peak reduction ~8.0MiB/17.0MiB. No clipboard/render/network or full app speed claim, no typical 8MiB prompt claim. Ordinary first/late paired ratios .732/.881. Fresh no-match wall noisy paired1.156, so actual same-process double bracket control using scheduler exec runtime /proc/thread-self/schedstat, 7 pairs ×768 pages with identical setup excluded; late CPU ratio1.016 (A/A .908), none1.000 (A/A .992), wall ratios .969/.882. No consistent ordinary CPU regression on V2. Large source timing synthetic phase only.
+
+## Equivalence and native gate
+
+Exact actual generated types and source page loop compare 1,920 combinations of page split, staged boundary (including missing/duplicate), ascending/descending order, blank vs eligible rows. Selected complete user values and actual input cursor/type logs match. Actual selected text and attachment allocation pointers verified unchanged in V2. New native unit remote_undo_moves_the_selected_prompt_and_its_attachments uses one detached page, staged boundary after discarded fallback, blank and older rows, checks actual returned value and pointers. Existing exhaustive a_partly_loaded_session_reads_as_the_whole now exercises actual owned Undo vs full loaded borrowed baseline while copy remains borrowed. Native not run by subagent. Root: CARGO_BUILD_JOBS=1 cargo test -p opencode-tui --lib remote_undo_moves_the_selected_prompt_and_its_attachments ; --lib a_partly_loaded_session_reads_as_the_whole ; --test all actions::undo (and existing repeated-cursor/history tests). Source fixture parity-v2.txt, bench-v2.txt, ordinary-cpu.txt. No independent copy-last patch yet.
+
+## Native gate and reachability outcome: HOLD, do not count
+Root ran history unit gate 5/5 passing candidate, including exact remote selected pointer identity and partially loaded history. Actual `actions::undo` integration gate: 0/4, each old fixture sent Ctrl+X,u but **zero writes**; expected 1 DELETE inbox or 3 interrupt/wait/stage writes. Failing tests: undo_cancels_a_prompt_still_in_the_inbox, undo_moves_a_web_mention_from_string_indexes_to_cells, undo_puts_the_attachments_back_after_the_composer_parts, undo_reverts_to_the_last_prompt_and_puts_it_back_in_the_prompt. Exact cause is current product policy, not candidate: `crates/tui/src/features/commands.rs::supported` explicitly excludes session.undo (line 50), and test at line 236 asserts it unsupported. `app.rs:576` supplies policy to filtered DialogKeymap; `crates/ui/src/keymap/mod.rs:518` filters commands, bindings, keys *before* registering engine layer. `Kit::leader("u")` only sends Ctrl+X,u and cannot reach absent command; direct dispatch likewise isn't valid. Server slash /undo, if advertised, goes independently through prompt/submit.rs:228 SessionCommandInput to client.session_command, not Inner::undo. Interrupt take-back itself is gated by supported("session.undo") in prompt/editor.rs:1169. Queued prompt delete/undo is separate and not this history-owned route. Therefore no honest current user integration can exercise this candidate without changing policy. Existing tests are stale relative to disabled commands, not to be weakened or used to re-enable. Root canceled redundant exact baseline full rebuild after positive source proof, restored source preimage. Preserve candidate as negative/deferred research for future explicit re-enable; no accepted patch or performance claim.
