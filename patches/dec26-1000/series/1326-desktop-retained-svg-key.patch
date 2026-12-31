@@ -1,0 +1,316 @@
+diff --git a/src/declarative/widget.rs b/src/declarative/widget.rs
+index 857ab2232ab3609e4d2f1a747b8c61e9c15e5017..3288ef7645435175871b662262490bd9c7709cdd 100644
+--- a/src/declarative/widget.rs
++++ b/src/declarative/widget.rs
+@@ -25,6 +25,7 @@ pub struct SvgSource(Arc<SvgData>);
+ struct SvgData {
+     text: String,
+     intrinsic_aspect: std::sync::OnceLock<Option<f64>>,
++    raster_hash: std::sync::OnceLock<u64>,
+ }
+ 
+ impl PartialEq for SvgSource {
+@@ -43,7 +44,11 @@ impl Hash for SvgSource {
+ 
+ impl From<String> for SvgSource {
+     fn from(source: String) -> Self {
+-        Self(Arc::new(SvgData { text: source, intrinsic_aspect: Default::default() }))
++        Self(Arc::new(SvgData {
++            text: source,
++            intrinsic_aspect: Default::default(),
++            raster_hash: Default::default(),
++        }))
+     }
+ }
+ 
+@@ -59,6 +64,16 @@ impl SvgSource {
+         self.0.text.as_str()
+     }
+ 
++    /// Process-local content hash for retained renderer keys. Equality still
++    /// compares source bytes; the ordinary Hash/Borrow<str> contract is unchanged.
++    pub(crate) fn raster_cache_hash(&self) -> u64 {
++        use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::OnceLock};
++        static HASHER: OnceLock<RandomState> = OnceLock::new();
++        *self.0.raster_hash.get_or_init(|| {
++            HASHER.get_or_init(RandomState::new).hash_one(self.as_str())
++        })
++    }
++
+     pub(super) fn remember_intrinsic_aspect(&self, aspect: impl FnOnce() -> Option<f64>) {
+         self.0.intrinsic_aspect.get_or_init(aspect);
+     }
+diff --git a/src/ui/extensions/declarative/images.rs b/src/ui/extensions/declarative/images.rs
+index 6b1a3e36862263987a5fedb5d889856933885192..3dbc1cfa43f15e3006f57f126ed6496947245790 100644
+--- a/src/ui/extensions/declarative/images.rs
++++ b/src/ui/extensions/declarative/images.rs
+@@ -8,6 +8,7 @@ mod raster;
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
++use std::hash::{Hash, Hasher};
+ use std::rc::Rc;
+ use std::sync::Arc;
+ 
+@@ -16,9 +17,31 @@ use gpui_kit::*;
+ use crate::declarative::widget::{Node, SvgSource};
+ use crate::ui::render_image::Bitmap;
+ 
++// SvgSource also implements Borrow<str>, so its public Hash cannot be
++// memoized. Renderer keys never borrow raw str: hash long immutable source
++// bytes once, and keep exact content equality on a digest collision.
++#[derive(Clone, PartialEq, Eq)]
++struct SourceKey(SvgSource);
++
++impl Hash for SourceKey {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        if self.0.len() >= 32 * 1024 {
++            state.write_u64(self.0.raster_cache_hash());
++        } else {
++            self.0.hash(state);
++        }
++    }
++}
++
++impl SourceKey {
++    fn len(&self) -> usize {
++        self.0.len()
++    }
++}
++
+ #[derive(Clone, PartialEq, Eq, Hash)]
+ struct Key {
+-    source: SvgSource,
++    source: SourceKey,
+     size: budget::RasterSize,
+ }
+ 
+@@ -35,7 +58,7 @@ type Failures = RefCell<HashMap<Key, String>>;
+ 
+ #[derive(Default)]
+ pub(super) struct Images {
+-    parsed: HashMap<SvgSource, Asset>,
++    parsed: HashMap<SourceKey, Asset>,
+     // A key's owner expires on source/DPI replacement, even if an old Canvas
+     // survives until the next frame. Such a Canvas cannot revive stale work.
+     owners: RefCell<HashMap<Key, Arc<()>>>,
+@@ -54,12 +77,13 @@ impl Images {
+         let mut used = HashSet::new();
+         root.visit(&mut |node| {
+             if let Node::Svg { source, .. } = node {
+-                used.insert(source.clone());
+-                if !self.parsed.contains_key(source.as_str()) {
++                let key = SourceKey(source.clone());
++                used.insert(key.clone());
++                if !self.parsed.contains_key(&key) {
+                     match renderer.parse_svg(source.as_bytes()) {
+                         Ok(svg) => {
+                             self.parsed.insert(
+-                                source.clone(),
++                                key,
+                                 Asset {
+                                     svg: Arc::new(svg),
+                                     aspect: source.intrinsic_aspect(),
+@@ -71,14 +95,13 @@ impl Images {
+                 }
+             }
+         });
+-        self.parsed
+-            .retain(|source, _| used.contains(source.as_str()));
++        self.parsed.retain(|source, _| used.contains(source));
+         self.owners
+             .get_mut()
+-            .retain(|key, _| used.contains(key.source.as_str()));
++            .retain(|key, _| used.contains(&key.source));
+         self.failures
+             .borrow_mut()
+-            .retain(|key, _| used.contains(key.source.as_str()));
++            .retain(|key, _| used.contains(&key.source));
+         RASTERS.with(|cache| cache.borrow_mut().prune());
+     }
+ 
+@@ -99,7 +122,7 @@ impl Images {
+                     ..
+                 } = node
+                 {
+-                    if let Some(key) = self.key(source, *width, *height) {
++                    if let Some((key, _)) = self.key(source, *width, *height) {
+                         used.insert(key);
+                     }
+                 }
+@@ -114,8 +137,8 @@ impl Images {
+     }
+ 
+     /// Returns metadata only. Offscreen/layout-only elements allocate no raster.
+-    pub(super) fn get(&self, source: &str, width: f32, height: f32) -> Option<raster::Raster> {
+-        let key = self.key(source, width, height)?;
++    pub(super) fn get(&self, source: &SvgSource, width: f32, height: f32) -> Option<raster::Raster> {
++        let (key, asset) = self.key(source, width, height)?;
+         if self.failures.borrow().contains_key(&key) {
+             return None;
+         }
+@@ -127,7 +150,7 @@ impl Images {
+             .clone();
+         Some(raster::Raster::new(
+             key,
+-            self.parsed.get(source)?.svg.clone(),
++            asset.svg.clone(),
+             Arc::downgrade(&owner),
+             Rc::downgrade(&self.failures),
+         ))
+@@ -139,12 +162,15 @@ impl Images {
+             .or_else(|| self.failures.borrow().values().next().cloned())
+     }
+ 
+-    fn key(&self, source: &str, width: f32, height: f32) -> Option<Key> {
+-        let (source, asset) = self.parsed.get_key_value(source)?;
+-        Some(Key {
+-            source: source.clone(),
+-            size: budget::raster_size(width, height, self.scale, asset.aspect)?,
+-        })
++    fn key(&self, source: &SvgSource, width: f32, height: f32) -> Option<(Key, &Asset)> {
++        let (source, asset) = self.parsed.get_key_value(&SourceKey(source.clone()))?;
++        Some((
++            Key {
++                source: source.clone(),
++                size: budget::raster_size(width, height, self.scale, asset.aspect)?,
++            },
++            asset,
++        ))
+     }
+ 
+     #[cfg(test)]
+@@ -156,7 +182,7 @@ impl Images {
+         renderer: &SvgRenderer,
+         cx: Option<&App>,
+     ) -> Option<Arc<Bitmap>> {
+-        self.get(source, width, height)?.resolve(renderer, cx)
++        self.get(&SvgSource::from(source), width, height)?.resolve(renderer, cx)
+     }
+ }
+ 
+@@ -175,6 +201,26 @@ impl Drop for Images {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[::core::prelude::v1::test]
++    fn retained_source_key_reuses_digest_without_changing_text_identity() {
++        for length in [16, 32 * 1024 - 1, 32 * 1024, 1024 * 1024] {
++            let text = "a".repeat(length);
++            let first = SvgSource::from(text.clone());
++            let independent = SvgSource::from(text.clone());
++            let mut different = text.clone();
++            different.replace_range(length - 1.., "b");
++            let key = SourceKey(first.clone());
++            let mut retained = HashMap::new();
++            retained.insert(key, 7);
++            assert_eq!(retained.get(&SourceKey(first.clone())), Some(&7));
++            assert_eq!(retained.get(&SourceKey(independent)), Some(&7));
++            assert_eq!(retained.get(&SourceKey(SvgSource::from(different))), None);
++            // Non-renderer maps still support borrowing the raw source text.
++            let mut ordinary = HashMap::new();
++            ordinary.insert(first, 3);
++            assert_eq!(ordinary.get(text.as_str()), Some(&3));
++        }
++    }
+ 
+     #[::core::prelude::v1::test]
+     fn svg_raster_preserves_color_instead_of_using_an_icon_mask() {
+@@ -266,7 +312,7 @@ mod tests {
+         let old = Arc::downgrade(&image);
+         let old_frame = image.image();
+         drop(image);
+-        let other = images.key(source, 10., 10.).unwrap();
++        let other = images.key(&SvgSource::from(source), 10., 10.).unwrap().0;
+         RASTERS.with(|cache| {
+             assert!(
+                 cache
+@@ -320,7 +366,7 @@ mod tests {
+             images.sync_raster_owners(&node(red), 1.);
+         }
+         let bitmap = first.get_with(red, 20., 20., &renderer, None).unwrap();
+-        let old_canvas = first.get(red, 20., 20.).unwrap();
++        let old_canvas = first.get(&SvgSource::from(red), 20., 20.).unwrap();
+         let old = Arc::downgrade(&bitmap);
+         let old_frame = bitmap.image();
+         assert!(Arc::ptr_eq(
+@@ -336,7 +382,7 @@ mod tests {
+         );
+         assert!(crate::ui::render_image::load(&old).is_some());
+         let high_dpi = first.get_with(red, 20., 20., &renderer, None).unwrap();
+-        let high_canvas = first.get(red, 20., 20.).unwrap();
++        let high_canvas = first.get(&SvgSource::from(red), 20., 20.).unwrap();
+         let high_loader = Arc::downgrade(&high_dpi);
+         let high_frame = high_dpi.image();
+         assert_eq!(high_frame.size(0), size(DevicePixels(40), DevicePixels(40)));
+diff --git a/src/ui/extensions/declarative/images/raster.rs b/src/ui/extensions/declarative/images/raster.rs
+index 4d1a35d98a163f793c55f049c2e95dd85cab447c..ae1b7d9f880ed787b26131f34d27167d8e235a47 100644
+--- a/src/ui/extensions/declarative/images/raster.rs
++++ b/src/ui/extensions/declarative/images/raster.rs
+@@ -151,6 +151,8 @@ impl Raster {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use super::super::SourceKey;
++    use crate::declarative::widget::SvgSource;
+     use crate::ui::render_image::visible;
+     use gpui_kit::base::ElementExt as _;
+     use std::cell::Cell;
+@@ -165,8 +167,9 @@ mod tests {
+         // The raster is portrait, but the extension authored a landscape box.
+         // A source-height aspect must not grow its canvas behind that box's clip.
+         let source = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 720"><rect width="640" height="12" fill="#ff0000"/><rect y="708" width="640" height="12" fill="#00ff00"/></svg>"##;
++        let source = SvgSource::from(source);
+         let node = crate::declarative::widget::Node::Svg {
+-            source: source.into(),
++            source: source.clone(),
+             width: 640.,
+             height: 360.,
+             baseline: None,
+@@ -184,7 +187,7 @@ mod tests {
+                 let actual_flow = flow_bounds.clone();
+                 let actual_sibling = sibling_bounds.clone();
+                 let element = images
+-                    .get(source, 640., 360.)
++                    .get(&source, 640., 360.)
+                     .unwrap()
+                     .element_in_box("explicit-box-svg", view, size(640., 360.))
+                     .w(px(640.))
+@@ -266,8 +269,9 @@ mod tests {
+         let view = window.update(|window, _| window.root::<Empty>().flatten().unwrap().entity_id());
+         let renderer = SvgRenderer::new(Arc::new(()));
+         let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 280"><rect width="1280" height="280" fill="red"/></svg>"#;
++        let source = SvgSource::from(source);
+         let node = crate::declarative::widget::Node::Svg {
+-            source: source.into(),
++            source: source.clone(),
+             width: 1280.,
+             height: 280.,
+             baseline: None,
+@@ -307,7 +311,7 @@ mod tests {
+             images.sync_raster_owners(&node, dpi);
+             let old = renderer
+                 .render_parsed(
+-                    &images.parsed.get(source).unwrap().svg,
++                    &images.parsed.get(&SourceKey(source.clone())).unwrap().svg,
+                     SvgSize::ExactSize(size(
+                         DevicePixels((1280. * dpi) as i32),
+                         DevicePixels((280. * dpi) as i32),
+@@ -329,7 +333,7 @@ mod tests {
+                     window,
+                     width,
+                     images
+-                        .get(source, 1280., 280.)
++                        .get(&source, 1280., 280.)
+                         .unwrap()
+                         .element("layout-svg", view)
+                         .w(px(1280.))
+@@ -357,7 +361,7 @@ mod tests {
+                     window,
+                     width,
+                     images
+-                        .get(source, 1280., 280.)
++                        .get(&source, 1280., 280.)
+                         .unwrap()
+                         .element("auto-height-svg", view)
+                         .w(px(width))
