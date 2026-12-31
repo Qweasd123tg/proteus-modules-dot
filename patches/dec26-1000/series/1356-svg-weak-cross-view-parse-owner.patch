@@ -1,0 +1,368 @@
+diff --git a/src/declarative/widget.rs b/src/declarative/widget.rs
+index 3288ef7645435175871b662262490bd9c7709cdd..4cba89cb63ee165899cd08b8172cf18ee5aa1d94 100644
+--- a/src/declarative/widget.rs
++++ b/src/declarative/widget.rs
+@@ -59,7 +59,20 @@ impl From<&str> for SvgSource {
+     }
+ }
+ 
++/// A content-identity witness without retaining encoded SVG bytes.
++pub(crate) struct WeakSvgSource(std::sync::Weak<SvgData>);
++
++impl WeakSvgSource {
++    pub(crate) fn upgrade(&self) -> Option<SvgSource> {
++        self.0.upgrade().map(SvgSource)
++    }
++}
++
+ impl SvgSource {
++    pub(crate) fn downgrade(&self) -> WeakSvgSource {
++        WeakSvgSource(Arc::downgrade(&self.0))
++    }
++
+     pub fn as_str(&self) -> &str {
+         self.0.text.as_str()
+     }
+diff --git a/src/ui/extensions/declarative/images.rs b/src/ui/extensions/declarative/images.rs
+index 3dbc1cfa43f15e3006f57f126ed6496947245790..3c992d4c46a23d318d0b8b6c905b641870709076 100644
+--- a/src/ui/extensions/declarative/images.rs
++++ b/src/ui/extensions/declarative/images.rs
+@@ -10,11 +10,11 @@ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+ use std::hash::{Hash, Hasher};
+ use std::rc::Rc;
+-use std::sync::Arc;
++use std::sync::{Arc, Weak};
+ 
+ use gpui_kit::*;
+ 
+-use crate::declarative::widget::{Node, SvgSource};
++use crate::declarative::widget::{Node, SvgSource, WeakSvgSource};
+ use crate::ui::render_image::Bitmap;
+ 
+ // SvgSource also implements Borrow<str>, so its public Hash cannot be
+@@ -50,6 +50,90 @@ struct Asset {
+     aspect: Option<f64>,
+ }
+ 
++impl Asset {
++    fn parse(source: &SourceKey, renderer: &SvgRenderer) -> Result<Self, String> {
++        let svg = renderer
++            .parse_svg(source.0.as_bytes())
++            .map_err(|error| format!("SVG: {error}"))?;
++        Ok(Self {
++            svg: Arc::new(svg),
++            aspect: source.0.intrinsic_aspect(),
++        })
++    }
++}
++
++struct ParsedEntry {
++    // Neither the parse tree nor a duplicate source String is kept by the
++    // shared memo after its last ordinary owner disappears.
++    source: WeakSvgSource,
++    svg: Weak<ParsedSvg>,
++    aspect: Option<f64>,
++}
++
++// Concurrent views can show identical accepted SVGs. Keep just weak metadata
++// for live parsed owners, scoped to this App's renderer and asset source.
++#[derive(Default)]
++struct ParsedMemo {
++    assets: Option<Weak<dyn AssetSource>>,
++    entries: HashMap<u64, ParsedEntry>,
++}
++
++impl ParsedMemo {
++    fn parse(
++        &mut self,
++        source: &SourceKey,
++        renderer: &SvgRenderer,
++        assets: &Arc<dyn AssetSource>,
++    ) -> Result<Asset, String> {
++        const CAP: usize = 128;
++        let assets = Arc::downgrade(assets);
++        if !self.assets.as_ref().is_some_and(|old| old.ptr_eq(&assets)) {
++            self.entries.clear();
++            self.assets = Some(assets);
++        }
++
++        let hash = source.0.raster_cache_hash();
++        if let Some(entry) = self.entries.get_mut(&hash)
++            && entry.source.upgrade().is_some_and(|old| old == source.0)
++            && let Some(svg) = entry.svg.upgrade()
++        {
++            // Witness the current view, which may have independently decoded
++            // the same bytes. Expired witnesses safely miss rather than pinning
++            // an old view's entire source for a later comparison.
++            entry.source = source.0.downgrade();
++            return Ok(Asset {
++                svg,
++                aspect: entry.aspect,
++            });
++        }
++
++        // A digest is only an index: never conflate different SVG source bytes.
++        // Parse failures are view-local and never installed here.
++        let asset = Asset::parse(source, renderer)?;
++        if self.entries.len() >= CAP {
++            self.entries.retain(|_, entry| {
++                entry.svg.strong_count() != 0 && entry.source.upgrade().is_some()
++            });
++        }
++        if self.entries.len() < CAP || self.entries.contains_key(&hash) {
++            self.entries.insert(
++                hash,
++                ParsedEntry {
++                    source: source.0.downgrade(),
++                    svg: Arc::downgrade(&asset.svg),
++                    aspect: asset.aspect,
++                },
++            );
++        }
++        Ok(asset)
++    }
++}
++
++#[derive(Default)]
++struct SharedParsed(RefCell<ParsedMemo>);
++
++impl Global for SharedParsed {}
++
+ thread_local! {
+     static RASTERS: RefCell<cache::Cache<Key, Arc<Bitmap>>> = RefCell::default();
+ }
+@@ -68,11 +152,33 @@ pub(super) struct Images {
+ }
+ 
+ impl Images {
+-    pub(super) fn prepare(&mut self, root: &Node, cx: &App) {
+-        self.prepare_with(root, &cx.svg_renderer());
++    pub(super) fn prepare(&mut self, root: &Node, cx: &mut App) {
++        let renderer = cx.svg_renderer();
++        self.prepare_using(root, |source| {
++            // Small icons already parse cheaply. This is for large documents.
++            if source.len() < 32 * 1024 {
++                return Asset::parse(source, &renderer);
++            }
++            if cx.try_global::<SharedParsed>().is_none() {
++                cx.set_global(SharedParsed::default());
++            }
++            cx.global::<SharedParsed>()
++                .0
++                .borrow_mut()
++                .parse(source, &renderer, cx.asset_source())
++        });
+     }
+ 
++    #[cfg(test)]
+     fn prepare_with(&mut self, root: &Node, renderer: &SvgRenderer) {
++        self.prepare_using(root, |source| Asset::parse(source, renderer));
++    }
++
++    fn prepare_using(
++        &mut self,
++        root: &Node,
++        mut parse: impl FnMut(&SourceKey) -> Result<Asset, String>,
++    ) {
+         self.error = None;
+         let mut used = HashSet::new();
+         root.visit(&mut |node| {
+@@ -80,17 +186,11 @@ impl Images {
+                 let key = SourceKey(source.clone());
+                 used.insert(key.clone());
+                 if !self.parsed.contains_key(&key) {
+-                    match renderer.parse_svg(source.as_bytes()) {
+-                        Ok(svg) => {
+-                            self.parsed.insert(
+-                                key,
+-                                Asset {
+-                                    svg: Arc::new(svg),
+-                                    aspect: source.intrinsic_aspect(),
+-                                },
+-                            );
++                    match parse(&key) {
++                        Ok(asset) => {
++                            self.parsed.insert(key, asset);
+                         }
+-                        Err(error) => self.error = Some(format!("SVG: {error}")),
++                        Err(error) => self.error = Some(error),
+                     }
+                 }
+             }
+@@ -137,7 +237,12 @@ impl Images {
+     }
+ 
+     /// Returns metadata only. Offscreen/layout-only elements allocate no raster.
+-    pub(super) fn get(&self, source: &SvgSource, width: f32, height: f32) -> Option<raster::Raster> {
++    pub(super) fn get(
++        &self,
++        source: &SvgSource,
++        width: f32,
++        height: f32,
++    ) -> Option<raster::Raster> {
+         let (key, asset) = self.key(source, width, height)?;
+         if self.failures.borrow().contains_key(&key) {
+             return None;
+@@ -182,7 +287,8 @@ impl Images {
+         renderer: &SvgRenderer,
+         cx: Option<&App>,
+     ) -> Option<Arc<Bitmap>> {
+-        self.get(&SvgSource::from(source), width, height)?.resolve(renderer, cx)
++        self.get(&SvgSource::from(source), width, height)?
++            .resolve(renderer, cx)
+     }
+ }
+ 
+@@ -222,6 +328,151 @@ mod tests {
+         }
+     }
+ 
++    #[::core::prelude::v1::test]
++    fn shared_parsed_svg_keeps_independent_dpi_and_source_owners() {
++        let padding = " ".repeat(32 * 1024);
++        let red = format!(
++            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{padding}<rect width="10" height="10" fill="red"/></svg>"#
++        );
++        let blue = red.replace("red", "blue");
++        let node = |source: &str| Node::Svg {
++            source: source.into(),
++            width: 20.,
++            height: 20.,
++            baseline: None,
++            em_size: None,
++        };
++        let red_key = SourceKey(SvgSource::from(red.as_str()));
++        let blue_key = SourceKey(SvgSource::from(blue.as_str()));
++        let mut app = ::gpui::TestAppContext::single();
++        let (mut first, mut second) = (Images::default(), Images::default());
++        app.update(|cx| {
++            first.prepare(&node(&red), cx);
++            second.prepare(&node(&red), cx);
++        });
++        assert!(Arc::ptr_eq(
++            &first.parsed[&red_key].svg,
++            &second.parsed[&red_key].svg
++        ));
++        let parsed = Arc::downgrade(&first.parsed[&red_key].svg);
++        let renderer = app.update(|cx| cx.svg_renderer());
++        first.sync_raster_owners(&node(&red), 1.);
++        second.sync_raster_owners(&node(&red), 1.);
++        let stale = first.get(&red_key.0, 20., 20.).unwrap();
++        let other = second.get(&red_key.0, 20., 20.).unwrap();
++        let bitmap = stale.resolve(&renderer, None).unwrap();
++        assert!(Arc::ptr_eq(
++            &bitmap,
++            &other.resolve(&renderer, None).unwrap()
++        ));
++
++        first.sync_raster_owners(&node(&red), 2.);
++        assert!(stale.resolve(&renderer, None).is_none());
++        assert!(Arc::ptr_eq(
++            &bitmap,
++            &other.resolve(&renderer, None).unwrap()
++        ));
++        let high = first.get(&red_key.0, 20., 20.).unwrap();
++        assert_eq!(
++            high.resolve(&renderer, None).unwrap().image().size(0),
++            size(DevicePixels(40), DevicePixels(40))
++        );
++
++        app.update(|cx| first.prepare(&node(&blue), cx));
++        assert!(high.resolve(&renderer, None).is_none());
++        assert!(!Arc::ptr_eq(
++            &first.parsed[&blue_key].svg,
++            &second.parsed[&red_key].svg
++        ));
++        assert!(Arc::ptr_eq(
++            &bitmap,
++            &other.resolve(&renderer, None).unwrap()
++        ));
++        let blue = first
++            .get(&blue_key.0, 20., 20.)
++            .unwrap()
++            .resolve(&renderer, None)
++            .unwrap();
++        assert_eq!(&blue.image().as_bytes(0).unwrap()[..4], &[255, 0, 0, 255]);
++
++        drop((stale, high, other, second));
++        assert!(parsed.upgrade().is_none(), "the application memo is weak");
++    }
++
++    #[::core::prelude::v1::test]
++    fn shared_parsed_memo_checks_source_scope_and_capacity() {
++        let assets: Arc<dyn AssetSource> = Arc::new(());
++        let renderer = SvgRenderer::new(assets.clone());
++        let source = |id: usize| {
++            SourceKey(SvgSource::from(format!(
++                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>{id}</title><rect width="10" height="10"/></svg>"#
++            )))
++        };
++        let mut memo = ParsedMemo::default();
++        let first = source(0);
++        let first_witness = first.0.downgrade();
++        let red = memo.parse(&first, &renderer, &assets).unwrap();
++        let second = source(0);
++        let repeated = memo.parse(&second, &renderer, &assets).unwrap();
++        assert!(Arc::ptr_eq(&red.svg, &repeated.svg));
++        drop(first);
++        assert!(
++            first_witness.upgrade().is_none(),
++            "another view must not pin duplicate wire text"
++        );
++
++        let collision = source(1);
++        memo.entries.insert(
++            collision.0.raster_cache_hash(),
++            ParsedEntry {
++                source: second.0.downgrade(),
++                svg: Arc::downgrade(&repeated.svg),
++                aspect: repeated.aspect,
++            },
++        );
++        let different = memo.parse(&collision, &renderer, &assets).unwrap();
++        assert!(!Arc::ptr_eq(&repeated.svg, &different.svg));
++
++        let replacement_assets: Arc<dyn AssetSource> = Arc::new(());
++        let replacement_renderer = SvgRenderer::new(replacement_assets.clone());
++        let replacement = source(0);
++        let new = memo
++            .parse(&replacement, &replacement_renderer, &replacement_assets)
++            .unwrap();
++        assert!(!Arc::ptr_eq(&red.svg, &new.svg));
++        assert_eq!(memo.entries.len(), 1);
++        let dead_witness = source(149);
++        let live_parse = memo
++            .parse(&dead_witness, &replacement_renderer, &replacement_assets)
++            .unwrap();
++        drop(dead_witness);
++        let reloaded = memo
++            .parse(&source(149), &replacement_renderer, &replacement_assets)
++            .unwrap();
++        assert!(!Arc::ptr_eq(&live_parse.svg, &reloaded.svg));
++        let malformed = SourceKey(SvgSource::from("<svg>"));
++        assert!(
++            memo.parse(&malformed, &replacement_renderer, &replacement_assets)
++                .is_err()
++        );
++        assert_eq!(memo.entries.len(), 2);
++        let owners: Vec<_> = (1..140)
++            .map(|id| {
++                let source = source(id);
++                let asset = memo
++                    .parse(&source, &replacement_renderer, &replacement_assets)
++                    .unwrap();
++                (source, asset)
++            })
++            .collect();
++        assert_eq!(memo.entries.len(), 128);
++        drop((owners, replacement, new, live_parse, reloaded));
++        let _ = memo
++            .parse(&source(150), &replacement_renderer, &replacement_assets)
++            .unwrap();
++        assert_eq!(memo.entries.len(), 1);
++    }
++
+     #[::core::prelude::v1::test]
+     fn svg_raster_preserves_color_instead_of_using_an_icon_mask() {
+         let renderer = SvgRenderer::new(Arc::new(()));
