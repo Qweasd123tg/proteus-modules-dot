@@ -1,0 +1,332 @@
+diff --git a/packages/git/src/history_data.rs b/packages/git/src/history_data.rs
+index f2ff4adf1432e11521182d7e1df806cd60f45453..a2406f3dd3c1d2ebcbfba9b3d97ab9670360e451 100644
+--- a/packages/git/src/history_data.rs
++++ b/packages/git/src/history_data.rs
+@@ -1,6 +1,7 @@
+ //! Decoded Git history pages and records, shared by state and presentation.
+ 
+ use std::borrow::Cow;
++use std::rc::Rc;
+ 
+ use proteus_extension::{Value, ValueExt};
+ 
+@@ -45,9 +46,7 @@ pub(super) struct GraphToolbarMemo {
+ pub struct LogEntry {
+     hash: Box<str>,
+     short: ShortHash,
+-    pub author: Box<str>,
+-    pub email: Box<str>,
+-    pub github_user_id: Option<std::num::NonZeroU64>,
++    identity: AuthorIdentity,
+     summary: Box<str>,
+     pub(super) parents: Parents,
+     pub(super) refs: Box<[LogRef]>,
+@@ -148,20 +147,112 @@ pub(super) fn github_id(email: &str) -> Option<std::num::NonZeroU64> {
+     number.parse().ok()
+ }
+ 
++// Preserve the exact author/email boundary while using one retained text
++// allocation. Ordinary unique identities and branch history stay owned.
++#[derive(Debug)]
++struct AuthorIdentity {
++    text: AuthorText,
++    author_end: usize,
++    github_user_id: Option<std::num::NonZeroU64>,
++}
++
++#[derive(Debug)]
++enum AuthorText {
++    Owned(Box<str>),
++    Shared(Rc<str>),
++}
++
++impl AuthorText {
++    fn as_str(&self) -> &str {
++        match self {
++            Self::Owned(text) => text,
++            Self::Shared(text) => text,
++        }
++    }
++}
++
++impl AuthorIdentity {
++    fn new(author: &str, email: &str, graph: bool) -> Self {
++        let text = if graph && !email.is_empty() {
++            let mut text = String::with_capacity(author.len() + email.len());
++            text.push_str(author);
++            text.push_str(email);
++            text.into_boxed_str()
++        } else {
++            author.into()
++        };
++        Self {
++            text: AuthorText::Owned(text),
++            author_end: author.len(),
++            github_user_id: github_id(email),
++        }
++    }
++
++    // Only a repeated identity promotes the earlier row's owned text.
++    // Empty identities need no allocation even when they repeat.
++    fn share(&mut self) -> Self {
++        if let AuthorText::Owned(text) = &mut self.text {
++            if text.is_empty() {
++                return Self {
++                    text: AuthorText::Owned(Box::<str>::default()),
++                    author_end: self.author_end,
++                    github_user_id: self.github_user_id,
++                };
++            }
++            self.text = AuthorText::Shared(Rc::from(std::mem::take(text)));
++        }
++        let AuthorText::Shared(text) = &self.text else {
++            unreachable!()
++        };
++        Self {
++            text: AuthorText::Shared(Rc::clone(text)),
++            author_end: self.author_end,
++            github_user_id: self.github_user_id,
++        }
++    }
++}
++
++// A page-local two-entry lookup borrows wire names only while decoding.
++// These indices address already appended records in this page; neither
++// the lookup nor an index crosses a page append, graph layout or redraw.
++#[derive(Default)]
++struct RecentIdentities<'a> {
++    recent: [Option<((&'a str, &'a str), usize)>; 2],
++}
++
++impl<'a> RecentIdentities<'a> {
++    fn read(&mut self, author: &'a str, email: &'a str, entries: &mut [LogEntry]) -> AuthorIdentity {
++        let key = (author, email);
++        if self.recent[0].is_some_and(|(saved, _)| saved == key) {
++            return entries[self.recent[0].unwrap().1].identity.share();
++        }
++        if self.recent[1].is_some_and(|(saved, _)| saved == key) {
++            self.recent.swap(0, 1);
++            return entries[self.recent[0].unwrap().1].identity.share();
++        }
++        self.recent = [Some((key, entries.len())), self.recent[0]];
++        AuthorIdentity::new(author, email, true)
++    }
++}
++
+ impl LogEntry {
++    #[cfg(test)]
+     fn decode(entry: &Value, graph: bool) -> Self {
++        Self::decode_with_identity(
++            entry, graph, AuthorIdentity::new(entry.str("author"), entry.str("email"), graph),
++        )
++    }
++
++    fn decode_with_identity(entry: &Value, graph: bool, identity: AuthorIdentity) -> Self {
+         let hash: Box<str> = entry.str("hash").into();
+         let short = match entry.opt_str("short") {
+             Some(label) if hash.starts_with(label) => ShortHash::Prefix(label.len()),
+             label => ShortHash::Label(label.unwrap_or_default().into()),
+         };
+-        let email = entry.str("email");
+         Self {
+             hash,
+             short,
+-            github_user_id: github_id(email),
+-            author: entry.str("author").into(),
+-            email: if graph { email } else { "" }.into(),
++            identity,
+             summary: entry.str("summary").into(),
+             parents: Parents::from_values(entry.list("parents"), graph),
+             refs: entry
+@@ -194,6 +285,17 @@ impl From<Value> for LogEntry {
+ }
+ 
+ impl LogEntry {
++    pub fn author(&self) -> &str {
++        &self.identity.text.as_str()[..self.identity.author_end]
++    }
++
++    pub fn email(&self) -> &str {
++        &self.identity.text.as_str()[self.identity.author_end..]
++    }
++
++    pub fn github_user_id(&self) -> Option<std::num::NonZeroU64> {
++        self.identity.github_user_id
++    }
+     pub fn hash(&self) -> &str {
+         &self.hash
+     }
+@@ -241,11 +343,20 @@ impl Log {
+             .opt_str("head")
+             .filter(|oid| is_full_oid(oid))
+             .map(str::to_owned);
+-        let entries = page
+-            .list("entries")
+-            .iter()
+-            .map(|entry| LogEntry::decode(entry, graph))
+-            .collect();
++        let rows = page.list("entries");
++        let mut entries = Vec::with_capacity(rows.len());
++        if graph {
++            let mut identities = RecentIdentities::default();
++            for entry in rows {
++                let identity = identities.read(entry.str("author"), entry.str("email"), &mut entries);
++                entries.push(LogEntry::decode_with_identity(entry, true, identity));
++            }
++        } else {
++            entries.extend(rows.iter().map(|entry| {
++                let identity = AuthorIdentity::new(entry.str("author"), entry.str("email"), false);
++                LogEntry::decode_with_identity(entry, false, identity)
++            }));
++        }
+         Self {
+             entries,
+             search_index: None,
+@@ -420,14 +531,14 @@ mod tests {
+                 "refs":[{"kind":"head","name":"HEAD"},{"kind":"tag","name":"b"},{"kind":"tag","name":"a"},{"kind":"custom","name":"other"}]});
+             let full = LogEntry::decode(&row, true);
+             let branch = LogEntry::decode(&row, false);
+-            assert_eq!(&*full.email, "find-in-graph");
++            assert_eq!(full.email(), "find-in-graph");
+             assert_eq!(full.refs.len(), 4);
+             assert_eq!(full.parents.has_any(), present);
+-            assert!(branch.email.is_empty() && branch.parents.ids().next().is_none());
++            assert!(branch.email().is_empty() && branch.parents.ids().next().is_none());
+             assert_eq!(branch.parents.has_any(), present);
+             assert_eq!(
+-                (branch.hash(), branch.short(), &branch.author, branch.time),
+-                (full.hash(), full.short(), &full.author, full.time)
++                (branch.hash(), branch.short(), branch.author(), branch.time),
++                (full.hash(), full.short(), full.author(), full.time)
+             );
+             assert!(
+                 branch
+@@ -493,3 +604,34 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn graph_page_shares_only_exact_repeated_author_identity_and_branch_stays_owned() {
++    use proteus_extension::json;
++    let page=json!({"entries":[
++        {"author":"αβ","email":"γ"}, {"author":"α","email":"βγ"},
++        {"author":"αβ","email":"γ"}, {"author":"α","email":"βγ"},
++        {"author":"same","email":"123+owner@users.noreply.github.com"},
++        {"author":"same","email":"456+owner@users.noreply.github.com"},
++        {"author":"same","email":"123+owner@users.noreply.github.com"},
++        {"author":null,"email":false}, {"author":7,"email":null},
++        {"author":"unique","email":"one@example.test"}
++    ]});
++    let graph=Log::decode_page(&page,true);
++    let branch=Log::decode_page(&page,false);
++    let shared=|entry:&LogEntry| match &entry.identity.text {AuthorText::Shared(text)=>Rc::as_ptr(text), _=>panic!("expected shared identity")};
++    assert!(std::ptr::addr_eq(shared(&graph.entries[0]),shared(&graph.entries[2])));
++    assert!(std::ptr::addr_eq(shared(&graph.entries[1]),shared(&graph.entries[3])));
++    assert!(!std::ptr::addr_eq(shared(&graph.entries[0]),shared(&graph.entries[1])));
++    assert_eq!((graph.entries[0].author(),graph.entries[0].email()),("αβ","γ"));
++    assert_eq!((graph.entries[1].author(),graph.entries[1].email()),("α","βγ"));
++    assert_eq!(graph.entries[4].github_user_id().unwrap().get(),123);
++    assert_eq!(graph.entries[5].github_user_id().unwrap().get(),456);
++    assert!(matches!(graph.entries[7].identity.text,AuthorText::Owned(_)));
++    assert!(matches!(graph.entries[9].identity.text,AuthorText::Owned(_)));
++    for (g,b) in graph.entries.iter().zip(&branch.entries){
++        assert_eq!(g.author(),b.author());assert_eq!(g.github_user_id(),b.github_user_id());
++        assert!(b.email().is_empty());assert!(matches!(b.identity.text,AuthorText::Owned(_)));
++    }
++}
+diff --git a/packages/git/src/history.rs b/packages/git/src/history.rs
+index 29309072883ff65f611bc8a10cc7d89d58e069aa..23b444220d671e50f7c562ca77dea99851f8f5f7 100644
+--- a/packages/git/src/history.rs
++++ b/packages/git/src/history.rs
+@@ -339,7 +339,7 @@ fn graph_row(entry: &LogEntry, lane: &Row, selected: Option<&str>) -> Value {
+         .map(|chip| json!({"label": chip.name.as_ref(), "tone": tone(chip.kind)}))
+         .collect();
+     let time = crate::history_data::commit_time(entry.time);
+-    let github_user_id = entry.github_user_id.map(|id| id.get());
++    let github_user_id = entry.github_user_id().map(|id| id.get());
+     // Build the native lane_row and its populated fields in one map.
+     // An optional avatar sits before selected/menu, as in the wire format.
+     let mut row =
+@@ -359,7 +359,7 @@ fn graph_row(entry: &LogEntry, lane: &Row, selected: Option<&str>) -> Value {
+                     "".into(),
+                     entry.summary().into(),
+                     time.into(),
+-                    entry.author.as_ref().into(),
++                    entry.author().into(),
+                     entry.short().into(),
+                 ]),
+             ),
+@@ -448,13 +448,13 @@ fn panel_rows_with(
+                 ("avatar", true.into()),
+             ];
+             let avatar = entry
+-                .github_user_id
++                .github_user_id()
+                 .map(|id| ("github_user_id", id.get().into()));
+             let tail = [
+                 (
+                     "meta",
+                     Value::Array(vec![
+-                        entry.author.as_ref().into(),
++                        entry.author().into(),
+                         time.into(),
+                         short.into(),
+                     ]),
+@@ -947,7 +947,7 @@ mod tests {
+             }]});
+             let branch = Log::decode_page(&page, false);
+             let graph = Log::decode_page(&page, true);
+-            assert!(branch.entries[0].email.is_empty());
++            assert!(branch.entries[0].email().is_empty());
+             for row in [panel_rows(&branch.entries, 0.), rows(&graph.entries, None)] {
+                 assert_eq!(row[0]["github_user_id"].as_u64(), expected);
+                 assert!(!row[0].to_string().contains(email));
+@@ -1047,11 +1047,11 @@ mod tests {
+                         Value::from(""),
+                         entry.summary().into(),
+                         crate::history_data::commit_time(entry.time).into(),
+-                        entry.author.as_ref().into(),
++                        entry.author().into(),
+                         entry.short().into(),
+                     ],
+                 )
+-                .maybe("github_user_id", entry.github_user_id.map(|id| id.get()))
++                .maybe("github_user_id", entry.github_user_id().map(|id| id.get()))
+                 .with("selected", Some(hash) == selected)
+                 .with("menu", commit_menu(hash));
+             assert_eq!(
+@@ -1157,7 +1157,7 @@ mod tests {
+         assert_eq!(first.time, Some(2.5));
+         for entry in &page.entries[1..] {
+             assert_eq!(
+-                (entry.hash(), entry.short(), &*entry.author, &*entry.email),
++                (entry.hash(), entry.short(), entry.author(), entry.email()),
+                 ("", "", "", "")
+             );
+             assert_eq!(entry.summary(), "(без описания)");
+diff --git a/packages/git/src/details.rs b/packages/git/src/details.rs
+index 46e4ffa6a9c784c4731264991c13ed895eb14409..3ec08bede457c571065b42afbaa61f28f1455075 100644
+--- a/packages/git/src/details.rs
++++ b/packages/git/src/details.rs
+@@ -610,7 +610,7 @@ impl GraphQuery {
+             .filter(move |(_, e)| {
+                 #[cfg(test)]
+                 self.examined.set(self.examined.get() + 1);
+-                let fields = [e.hash(), e.summary(), e.author.as_ref(), e.email.as_ref()];
++                let fields = [e.hash(), e.summary(), e.author(), e.email()];
+                 if separate_fields {
+                     return fields.iter().any(|field| field.contains(query));
+                 }
+@@ -1580,8 +1580,8 @@ mod tests {
+                             "{} {} {} {}",
+                             entry.hash(),
+                             entry.summary(),
+-                            entry.author,
+-                            entry.email
++                            entry.author(),
++                            entry.email()
+                         );
+                         let text = if exact { joined } else { joined.to_lowercase() };
+                         !term.is_empty() && text.contains(&folded)
