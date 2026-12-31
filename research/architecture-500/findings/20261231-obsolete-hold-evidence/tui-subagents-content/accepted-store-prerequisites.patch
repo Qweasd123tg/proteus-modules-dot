@@ -1,0 +1,1590 @@
+diff --git a/packages/cli-rs/crates/store/src/asks.rs b/packages/cli-rs/crates/store/src/asks.rs
+index 219a80d..330ecf9 100644
+--- a/packages/cli-rs/crates/store/src/asks.rs
++++ b/packages/cli-rs/crates/store/src/asks.rs
+@@ -99,6 +99,37 @@ impl<T: Ask> Pending<T> {
+         self.list.iter().filter(move |item| item.info.owner() == owner)
+     }
+ 
++    /// Whether an actual pending owner belongs to this exact family. The
++    /// question side uses None for the global location, so its global forms
++    /// never qualify. No result rows or persistent owner index are needed.
++    pub(crate) fn any_member(&self, root: &str, family: &[SessionID], exclude_global: bool) -> bool {
++        let mut owners = self
++            .list
++            .iter()
++            .map(|item| item.info.owner())
++            .filter(|owner| !exclude_global || *owner != GLOBAL);
++        let contains = |owner: &str| owner == root || family.iter().any(|id| id.as_str() == owner);
++        if self.list.len() < 64 || family.len() < 64 {
++            return owners.any(contains);
++        }
++        // Keep immediate matches cheap. For two large unrelated sets, do not
++        // compare every waiting owner against every family member.
++        if owners.by_ref().take(4).any(contains) {
++            return true;
++        }
++        let Some(next) = owners.next() else { return false };
++        if contains(next) {
++            return true;
++        }
++        if family.len() <= self.list.len() {
++            let members: std::collections::HashSet<&str> = family.iter().map(SessionID::as_str).collect();
++            owners.any(|owner| owner == root || members.contains(owner))
++        } else {
++            let waiting: std::collections::HashSet<&str> = owners.collect();
++            waiting.contains(root) || family.iter().any(|member| waiting.contains(member.as_str()))
++        }
++    }
++
+     /// The sessions that wait.
+     pub(crate) fn sessions(&self) -> IndexSet<&str> {
+         self.list.iter().map(|item| item.info.owner()).filter(|owner| *owner != GLOBAL).collect()
+@@ -262,6 +293,53 @@ impl State {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn family_waiting_members_match_old_owner_queries() {
++        let where_at = Location::new("/project");
++        for size in [0, 1, 5, 63, 64, 65, 256] {
++            for count in [0usize, 1, 5, 63, 64, 65, 256] {
++                let members: Vec<_> = (0..size).map(|i| SessionID(format!("ses_{i}"))).collect();
++                let root = "root";
++                for location in [None, Some(0), Some(count / 2), Some(count.saturating_sub(1))] {
++                    let mut pending = Pending::<FormInfo>::default();
++                    pending.list = (0..count)
++                        .map(|i| {
++                            let owner = if Some(i) == location {
++                                if size == 0 { root.to_owned() } else { members[size - 1].0.clone() }
++                            } else if i % 7 == 0 {
++                                GLOBAL.to_owned()
++                            } else {
++                                format!("foreign_{i}")
++                            };
++                            Waiting {
++                                info: FormInfo {
++                                    id: FormID(format!("form_{i}")),
++                                    session_id: owner,
++                                    ..Default::default()
++                                },
++                                location: where_at.clone(),
++                            }
++                        })
++                        .collect();
++                    // Include duplicates in the actual stored family and a root that may
++                    // be an odd sentinel. Compare against the former Vec existence path.
++                    let mut family = members.clone();
++                    if size > 0 {
++                        family.extend([members[0].clone(), SessionID(root.to_owned()), SessionID(GLOBAL.to_owned())]);
++                    }
++                    for exclude_global in [false, true] {
++                        let expected = std::iter::once(root).chain(family.iter().map(SessionID::as_str).filter(|id| *id != root))
++                            .any(|id| !pending.of(id).filter(|_| !exclude_global || id != GLOBAL).collect::<Vec<_>>().is_empty());
++                        assert_eq!(pending.any_member(root, &family, exclude_global), expected);
++                        let expected_global = std::iter::once(GLOBAL).chain(family.iter().map(SessionID::as_str).filter(|id| *id != GLOBAL))
++                            .any(|id| !pending.of(id).filter(|_| !exclude_global || id != GLOBAL).collect::<Vec<_>>().is_empty());
++                        assert_eq!(pending.any_member(GLOBAL, &family, exclude_global), expected_global);
++                    }
++                }
++            }
++        }
++    }
++
+     /// Worktrees may hold requests under one ID: answering one keeps the other, and a moved session drops its own.
+     #[test]
+     fn requests_are_known_by_location_and_id() {
+diff --git a/packages/cli-rs/crates/store/src/changes.rs b/packages/cli-rs/crates/store/src/changes.rs
+index d9739e6..bc4edf3 100644
+--- a/packages/cli-rs/crates/store/src/changes.rs
++++ b/packages/cli-rs/crates/store/src/changes.rs
+@@ -26,7 +26,12 @@ const MESSAGE_INDEX_AT: usize = 192;
+ pub struct Touched(u16);
+ 
+ impl Touched {
+-    pub const INFO: Self = Self(1);
++    /// Either usage or another session-info change. Existing consumers of
++    /// INFO continue to see both, including root family totals and retries.
++    pub const INFO: Self = Self(Self::USAGE.0 | Self::OTHER_INFO.0);
++    /// A session-info change not certified to update only cost and tokens.
++    const OTHER_INFO: Self = Self(1 << 9);
++    pub(crate) const USAGE: Self = Self(1);
+     pub const STATUS: Self = Self(1 << 1);
+     /// The message list changed shape: insert, remove, reorder, reload, page.
+     pub const SHAPE: Self = Self(1 << 2);
+@@ -92,6 +97,8 @@ pub struct Dirty {
+     messages: Vec<(SessionKey, MessageKey)>,
+     /// The log ceased to be one session's increasing sequence of message keys.
+     unordered_messages: bool,
++    /// A batch containing only appends to the same already visible live text part.
++    text_append: Option<(SessionKey, MessageKey, usize, usize)>,
+     /// Each agent or model selection, in order: a batch can hold this client's acknowledgment and then another
+     /// client's switch.
+     selected: Vec<(SessionKey, Selected)>,
+@@ -112,6 +119,7 @@ impl Dirty {
+             touched: Vec::new(),
+             messages: Vec::new(),
+             unordered_messages: false,
++            text_append: None,
+             selected: Vec::new(),
+             locations: Vec::new(),
+         }
+@@ -133,10 +141,25 @@ impl Dirty {
+         self.touched.clear();
+         self.messages.clear();
+         self.unordered_messages = false;
++        self.text_append = None;
+         self.selected.clear();
+         self.locations.clear();
+     }
+ 
++    /// A complete handoff containing only cost/token updates, including
++    /// family roots touched by a child's usage. All other writes defeat it.
++    fn usage_only(&self, key: impl FnOnce() -> Option<SessionKey>) -> bool {
++        !self.all
++            && !self.projects
++            && !self.global_forms
++            && self.locations.is_empty()
++            && self.selected.is_empty()
++            && self.messages.is_empty()
++            && !self.touched.is_empty()
++            && self.touched.iter().all(|(_, bits)| *bits == Touched::USAGE)
++            && key().is_some_and(|key| self.touched.iter().any(|(touched, _)| *touched == key))
++    }
++
+     fn touched(&self, key: Option<SessionKey>) -> Touched {
+         let Some(key) = key else { return Touched::default() };
+         self.touched.iter().find(|(touched, _)| *touched == key).map_or(Touched::default(), |(_, bits)| *bits)
+@@ -198,6 +221,7 @@ impl Log {
+     /// Records message `message` of the session `key` as changed in place; the session must be touched.
+     pub(crate) fn message(&mut self, key: SessionKey, message: MessageKey) {
+         let dirty = &mut self.dirty;
++        dirty.text_append = None;
+         if dirty.all {
+             return;
+         }
+@@ -235,6 +259,15 @@ impl Log {
+     }
+ 
+ 
++    fn appended(&mut self, key: SessionKey, message: MessageKey, index: usize, ordinal: usize) {
++        let address = (key, message, index, ordinal);
++        let only_append = self.dirty.messages.is_empty() || self.dirty.text_append == Some(address);
++        self.message(key, message);
++        if only_append && !self.dirty.all {
++            self.dirty.text_append = Some(address);
++        }
++    }
++
+     #[cold]
+     #[inline(never)]
+     fn index_message(&mut self, key: SessionKey, message: MessageKey) {
+@@ -278,6 +311,106 @@ mod message_order_tests {
+     use super::*;
+     use crate::sessions::Sessions;
+ 
++    #[test]
++    fn usage_only_handoff_preserves_coarse_info_for_root_and_child_and_rejects_other_changes() {
++        use opencode_api::generated::{SessionID, SessionInfo, SessionUsageUpdatedData};
++        let mut state = State::default();
++        let root = SessionID("ses_usage_root".into());
++        let child = SessionID("ses_usage_child".into());
++        state.remember(SessionInfo { id: root.clone(), ..Default::default() });
++        state.remember(SessionInfo { id: child.clone(), parent_id: Some(root.clone()), ..Default::default() });
++        let root_key = state.sessions.key(&root);
++        let child_key = state.sessions.key(&child);
++        let mut taken = Dirty::default();
++        state.log.take(&mut state.sessions, &mut taken);
++        assert!(!taken.usage_only(|| root_key));
++
++        let update: SessionUsageUpdatedData = serde_json::from_value(serde_json::json!({
++            "sessionID": child, "cost": 0.25,
++            "tokens": { "input": 2, "output": 3, "reasoning": 4, "cache": { "read": 0, "write": 0 } }
++        })).unwrap();
++        state.on_usage_updated(&update);
++        state.log.take(&mut state.sessions, &mut taken);
++        assert!(taken.sessions);
++        assert!(taken.touched(root_key).any(Touched::INFO) && taken.touched(child_key).any(Touched::INFO));
++        assert!(taken.usage_only(|| root_key) && taken.usage_only(|| child_key));
++        assert_eq!(state.session(&child).unwrap().cost, 0.25);
++        assert_eq!(state.session(&child).unwrap().tokens.output, 3.0);
++        assert!(!taken.usage_only(|| None));
++
++        // OR coalescing, including a change on the other family member,
++        // must never promote a projection on a mixed handoff.
++        for bits in [Touched::INFO, Touched::STATUS, Touched::SHAPE, Touched::CONTENT,
++            Touched::PENDING, Touched::PERMISSIONS, Touched::FORMS, Touched::JOBS, Touched::SELECTED] {
++            for first in [false, true] {
++                if first { state.touch(&root, bits); }
++                state.on_usage_updated(&update);
++                if !first { state.touch(&root, bits); }
++                state.log.take(&mut state.sessions, &mut taken);
++                assert!(!taken.usage_only(|| root_key) && !taken.usage_only(|| child_key));
++            }
++        }
++        state.on_usage_updated(&update);
++        state.log.everything();
++        state.log.take(&mut state.sessions, &mut taken);
++        assert!(!taken.usage_only(|| root_key));
++        state.on_usage_updated(&update);
++        state.log.take(&mut state.sessions, &mut taken);
++        assert!(taken.usage_only(|| root_key));
++        state.log.take(&mut state.sessions, &mut taken);
++        assert!(!taken.usage_only(|| root_key));
++    }
++
++    #[test]
++    fn text_append_is_only_evidence_for_one_unchanged_address_per_batch() {
++        let mut sessions = Sessions::default();
++        let a = sessions.entry("ses_append_a");
++        let b = sessions.entry("ses_append_b");
++        let message = MessageKey(7);
++        let address = Some((a, message, 301, 2));
++        let mut log = Log::default();
++        let mut taken = Dirty::default();
++
++        log.appended(a, message, 301, 2);
++        log.appended(a, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, address);
++        assert_eq!(taken.messages, [(a, message)]);
++
++        // A full edit must poison evidence even when it names the same message.
++        log.appended(a, message, 301, 2);
++        log.message(a, message);
++        log.appended(a, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, None);
++        assert_eq!(taken.messages, [(a, message)]);
++
++        log.message(a, message);
++        log.appended(a, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, None);
++
++        // Same message, different part, or different session/address, takes the broad path.
++        log.appended(a, message, 301, 2);
++        log.appended(a, message, 302, 3);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, None);
++        log.appended(a, message, 301, 2);
++        log.appended(b, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, None);
++
++        // Reusing the handoff buffer starts a new batch without old evidence.
++        log.appended(a, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert_eq!(taken.text_append, address);
++        log.everything();
++        log.appended(a, message, 301, 2);
++        log.take(&mut sessions, &mut taken);
++        assert!(taken.all);
++        assert_eq!(taken.text_append, None);
++    }
++
+     #[test]
+     fn unordered_index_keeps_order_and_releases_members_at_handoff() {
+         let mut sessions = Sessions::default();
+@@ -378,6 +511,12 @@ impl<'a> Changes<'a> {
+         self.dirty.all || self.data.read(|state| self.dirty.touched(state.sessions.key(id)).any(bits))
+     }
+ 
++    /// Only cost/token totals changed in this complete handoff, and this
++    /// session (or one of its children) was among those updates.
++    pub fn usage_only(&self, id: &(impl AsRef<str> + ?Sized)) -> bool {
++        self.dirty.usage_only(|| self.data.read(|state| state.sessions.key(id)))
++    }
++
+     /// Some session has any of `bits`.
+     pub fn any(&self, bits: Touched) -> bool {
+         self.dirty.all || self.dirty.touched.iter().any(|(_, touched)| touched.any(bits))
+@@ -444,6 +583,13 @@ impl<'a> Changes<'a> {
+         self.dirty.messages.iter().filter(move |(touched, _)| Some(*touched) == key).map(|(_, message)| *message)
+     }
+ 
++    /// Exact physical and logical address when every in-place change was an append to this visible text.
++    /// Consumers must still honor structural, session, settings and other invalidations.
++    pub fn text_append(&self, state: &State, session: &SessionID) -> Option<(MessageKey, usize, usize)> {
++        let (key, message, index, ordinal) = self.dirty.text_append?;
++        (!self.dirty.all && state.sessions.key(session) == Some(key)).then_some((message, index, ordinal))
++    }
++
+     /// The agent and model selections of `id`, in order.
+     pub fn selected<'s>(&self, state: &'s State, id: &SessionID) -> impl Iterator<Item = &'a Selected> + use<'s, 'a> {
+         let key = state.sessions.key(id);
+@@ -484,6 +630,11 @@ impl State {
+         self.log.message(key, message);
+     }
+ 
++    pub(crate) fn touch_text_append(&mut self, key: SessionKey, message: MessageKey, index: usize, ordinal: usize) {
++        self.touch_key(key, Touched::CONTENT);
++        self.log.appended(key, message, index, ordinal);
++    }
++
+     /// Records `id`'s agent and model as selected.
+     pub(crate) fn touch_selected(&mut self, id: &SessionID) {
+         let Some(info) = self.session(id) else { return };
+diff --git a/packages/cli-rs/crates/store/src/connection.rs b/packages/cli-rs/crates/store/src/connection.rs
+index 13ec1e9..680cbed 100644
+--- a/packages/cli-rs/crates/store/src/connection.rs
++++ b/packages/cli-rs/crates/store/src/connection.rs
+@@ -1,6 +1,7 @@
+ //! Sends a connection's event batches, with its status, to the store's owner.
+ 
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
++use std::hash::BuildHasher;
+ 
+ use futures_util::StreamExt;
+ use futures_util::stream::BoxStream;
+@@ -11,8 +12,9 @@ use opencode_api::transport::BoxFuture;
+ use tokio::sync::{mpsc, watch};
+ use tokio::task::JoinHandle;
+ 
++use crate::core::Delta;
+ use crate::driver::{Data, Mail, Remote};
+-use crate::payload::{Payload, Wanted};
++use crate::payload::{Kind, Payload, Wanted};
+ 
+ /// The most events [`run`] holds while the store's mailbox is full. Past that, or past [`HELD_BYTES`] of their JSON, it
+ /// stops reading the connection, whose own queue then fills, and the connection drops the stream. The batches queued
+@@ -80,6 +82,62 @@ struct Held {
+     mail: VecDeque<Mail>,
+     events: usize,
+     bytes: usize,
++    // Only present for the current last batch, after the original search has fully
++    // decoded its trailing delta run. No unseen Hot payload is skipped.
++    tail_index: Option<TailIndex>,
++}
++
++/// Addresses of the latest possible merge target in one already-decoded suffix.
++/// A hash match is only a hint: the event's normal merge checks the actual identity.
++/// A collision with another address falls back to the original reverse search.
++#[derive(Default)]
++struct TailIndex {
++    latest: HashMap<u64, usize>,
++}
++
++impl TailIndex {
++    fn key(&self, delta: Delta<'_>) -> Option<u64> {
++        let hash = self.latest.hasher();
++        match delta {
++            Delta::Fragment { session, message, part, .. } => Some(hash.hash_one((0u8, session, message, part))),
++            Delta::ToolInput { session, message, tool, .. } => Some(hash.hash_one((1u8, session, message, tool))),
++            Delta::Compaction { .. } => None,
++        }
++    }
++
++    fn remember(&mut self, event: &V2Event, at: usize) {
++        if let Some(key) = Delta::of(event).and_then(|delta| self.key(delta)) {
++            self.latest.insert(key, at);
++        }
++    }
++
++    fn from_decoded(tail: &[Payload], searched: usize) -> Option<Self> {
++        let mut index = Self::default();
++        let start = tail.len().checked_sub(searched)?;
++        for (at, payload) in tail.iter().enumerate().skip(start) {
++            let Kind::Event(event) = &payload.0 else { return None };
++            if Delta::of(event).is_none() {
++                return None;
++            }
++            index.remember(event, at);
++        }
++        Some(index)
++    }
++}
++
++/// Avoid allocating an index for ordinary short runs. A failed linear search of
++/// at least this many deltas proves the whole trailing run already decoded.
++const INDEX_AFTER: usize = 64;
++
++fn merge_tail(tail: &mut [Payload], event: &V2Event, searched: &mut usize) -> Option<usize> {
++    for (at, payload) in tail.iter_mut().enumerate().rev() {
++        let Some(last) = payload.delta() else { break };
++        *searched += 1;
++        if last.merge(event) {
++            return Some(at);
++        }
++    }
++    None
+ }
+ 
+ impl Held {
+@@ -104,6 +162,7 @@ impl Held {
+             }
+             (Some(Mail::Online(last)), Mail::Online(online)) if *last == online => return,
+             (_, mail) => {
++                self.tail_index = None;
+                 self.events += mail.events();
+                 self.bytes += mail.bytes();
+                 self.mail.push_back(mail);
+@@ -115,11 +174,35 @@ impl Held {
+             self.bytes += bytes;
+             // Text deltas match by ordinal, as the connection's own merge does: a message has one open text part.
+             let merged = match payload.delta() {
+-                Some(event) => (0..tail.len())
+-                    .rev()
+-                    .map_while(|at| tail[at].delta().map(|last| (at, last.merge(event))))
+-                    .find_map(|(at, merged)| merged.then_some(at)),
+-                None => None,
++                Some(event) => {
++                    let mut searched = 0;
++                    let merged = match self.tail_index.as_ref() {
++                        Some(index) => match Delta::of(event).and_then(|delta| index.key(delta)) {
++                            Some(key) => match index.latest.get(&key).copied() {
++                                Some(at) if tail[at].delta().is_some_and(|last| last.merge(event)) => Some(at),
++                                // A same-hash different address cannot rule out an earlier match.
++                                Some(_) => merge_tail(tail, event, &mut searched),
++                                None => None,
++                            },
++                            // A compaction delta will never merge.
++                            None => None,
++                        },
++                        None => merge_tail(tail, event, &mut searched),
++                    };
++                    if merged.is_none() {
++                        if self.tail_index.is_none() && searched >= INDEX_AFTER {
++                            self.tail_index = TailIndex::from_decoded(tail, searched);
++                        }
++                        if let Some(index) = &mut self.tail_index {
++                            index.remember(event, tail.len());
++                        }
++                    }
++                    merged
++                }
++                None => {
++                    self.tail_index = None;
++                    None
++                }
+             };
+             match merged {
+                 Some(at) => tail[at].1 += bytes,
+@@ -142,7 +225,12 @@ impl Held {
+         while let Some(mail) = self.mail.pop_front() {
+             let (events, bytes) = (mail.events(), mail.bytes());
+             match remote.try_send(mail) {
+-                Ok(()) => (self.events, self.bytes) = (self.events - events, self.bytes - bytes),
++                Ok(()) => {
++                    (self.events, self.bytes) = (self.events - events, self.bytes - bytes);
++                    if self.mail.is_empty() {
++                        self.tail_index = None;
++                    }
++                }
+                 Err(Some(mail)) => {
+                     self.mail.push_front(mail);
+                     return true;
+@@ -269,6 +357,59 @@ mod tests {
+         assert_eq!(held.mail[0].bytes(), wire_bytes + next_bytes);
+     }
+ 
++    #[test]
++    fn long_held_runs_keep_nearest_merges_receipts_and_barriers() {
++        use serde_json::json;
++        let wanted = Wanted::default();
++        let tool = |id: usize, delta: &str| Payload::read(json!({
++            "id":"evt_tool","created":1,"type":"session.tool.input.delta",
++            "durable":{"aggregateID":"ses_one","seq":1,"version":1},
++            "data":{"sessionID":"ses_one","assistantMessageID":"msg_one",
++                "id":format!("call_{id}"),"delta":delta},
++        }).to_string(), &wanted).unwrap();
++        let marker = || Payload::read(json!({
++            "id":"evt_marker","created":1,"type":"tui.prompt.append",
++            "data":{"text":"separator"},
++        }).to_string(), &wanted).unwrap();
++        let initial: Vec<_> = (0..INDEX_AFTER).map(|i| tool(i,"x")).collect();
++        let original_first = initial[0].1;
++        let initial_bytes = initial.iter().map(|p| p.1).sum::<usize>();
++        let mut held = Held::default();
++        held.push(Mail::Batch(initial,Some(true)));
++        let miss = tool(INDEX_AFTER,"y");
++        let miss_bytes = miss.1;
++        held.push(Mail::Batch(vec![miss],Some(true)));
++        assert!(held.tail_index.is_some());
++        let next = tool(0,"a");
++        let next_bytes = next.1;
++        // Simulate a same-hash candidate with a different actual address.
++        let index = held.tail_index.as_mut().unwrap();
++        let mut probe = tool(0, "a");
++        let key = index.key(Delta::of(probe.event().unwrap()).unwrap()).unwrap();
++        index.latest.insert(key, INDEX_AFTER);
++        held.push(Mail::Batch(vec![next], Some(true)));
++        assert_eq!(held.events, INDEX_AFTER + 1);
++        assert_eq!(held.bytes, initial_bytes + miss_bytes + next_bytes);
++        let Some(Mail::Batch(tail,_)) = held.mail.back() else { panic!("missing held batch") };
++        let Kind::Event(V2Event::SessionToolInputDelta(first)) = &tail[0].0 else { panic!("first event is not decoded") };
++        assert_eq!(first.data.delta,"xa");
++        assert_eq!(tail[0].1,original_first + next_bytes);
++        let Kind::Event(V2Event::SessionToolInputDelta(last)) = &tail[INDEX_AFTER].0 else {panic!("last event is not decoded")};
++        assert_eq!(last.data.delta,"y");
++        let separator = marker();
++        let more = tool(0,"b");
++        let extra_bytes = separator.1 + more.1;
++        held.push(Mail::Batch(vec![separator,more], Some(true)));
++        assert!(held.tail_index.is_none());
++        assert_eq!(held.events, INDEX_AFTER + 3);
++        assert_eq!(held.bytes, initial_bytes + miss_bytes + next_bytes + extra_bytes);
++        let Some(Mail::Batch(tail,_)) = held.mail.back() else { panic!("missing held batch") };
++        let Kind::Event(V2Event::SessionToolInputDelta(last)) = &tail[INDEX_AFTER+2].0 else {panic!("last event is not decoded")};
++        assert_eq!(last.data.delta,"b");
++        held.push(Mail::Online(false));
++        assert!(held.tail_index.is_none());
++    }
++
+     /// A stall while a large result streams stops the reading past [`HELD_BYTES`], as past [`HELD`] events.
+     #[test]
+     fn the_hold_is_bounded_by_bytes() {
+diff --git a/packages/cli-rs/crates/store/src/forms.rs b/packages/cli-rs/crates/store/src/forms.rs
+index 8912220..8948f8c 100644
+--- a/packages/cli-rs/crates/store/src/forms.rs
++++ b/packages/cli-rs/crates/store/src/forms.rs
+@@ -21,6 +21,12 @@ impl State {
+         self.forms.of(owner).filter(|form| owner != GLOBAL || Some(&form.location) == location).collect()
+     }
+ 
++    /// Does this family have a pending session form? Like forms(owner, None),
++    /// this excludes global elicitations which require a matching location.
++    pub fn family_has_form(&self, root: &str, members: &[SessionID]) -> bool {
++        self.forms.any_member(root, members, true)
++    }
++
+     /// Sessions with pending forms.
+     pub fn form_sessions(&self) -> impl Iterator<Item = &str> {
+         self.forms.sessions().into_iter()
+diff --git a/packages/cli-rs/crates/store/src/inbox.rs b/packages/cli-rs/crates/store/src/inbox.rs
+index e292c9d..491374d 100644
+--- a/packages/cli-rs/crates/store/src/inbox.rs
++++ b/packages/cli-rs/crates/store/src/inbox.rs
+@@ -112,14 +112,23 @@ impl State {
+         }
+         let key = self.sessions.entry(item.session_id());
+         // Pending takes the original; only the transcript projection needs a copy.
+-        let projected = projected_row(self, &item);
++        // An existing transcript is already followed. Reuse only a
++        // precisely sized plain-text row; any other payload still projects.
++        let reused = match &item {
++            SessionInboxInfo::User(user) if user.payload.text.len() >= 64 * 1024 => self.sessions[key].transcript.as_mut()
++                .and_then(|transcript| transcript.refresh_plain_inbox(user)),
++            _ => None,
++        };
++        let projected = if reused.is_some() { None } else { projected_row(self, &item) };
+         let pending = &mut self.sessions[key].pending;
+         match pending.iter().position(|entry| entry.id() == item.id()) {
+             Some(at) => pending[at] = item,
+             None => pending.push(item),
+         }
+         self.touch_key(key, Touched::PENDING);
+-        if let Some((session, row)) = projected {
++        if let Some(message) = reused {
++            self.touch_message(key, message);
++        } else if let Some((session, row)) = projected {
+             self.upsert_message_allowed(&session, row);
+         }
+     }
+@@ -492,6 +501,18 @@ impl State {
+         }
+         self.touch(session, Touched::PENDING);
+         for index in 0..self.sessions[key].pending.len() {
++            let record = &mut self.sessions[key];
++            let item = &record.pending[index];
++            // Keep the old cross-session fallback for a malformed reply.
++            if let SessionInboxInfo::User(user) = item
++                && user.payload.text.len() >= 64 * 1024
++                && item.session_id() == session.as_str()
++                && let Some(message) = record.transcript.as_mut()
++                    .and_then(|transcript| transcript.refresh_plain_inbox(user))
++            {
++                self.touch_message(key, message);
++                continue;
++            }
+             if let Some((session, row)) = projected_row(self, &self.sessions[key].pending[index]) {
+                 self.upsert_message_allowed(&session, row);
+             }
+@@ -701,6 +722,70 @@ mod tests {
+         assert_eq!(serde_json::to_value(&merged).unwrap()[0]["delivery"], "queue");
+     }
+ 
++    #[test]
++    fn large_plain_echo_and_pending_read_reuse_only_the_exact_owned_buffer() {
++        use super::{State, SessionID, SessionMessageInfo, Ticket};
++        use crate::{changes::Dirty, reads::{ReadKey, SessionRead}};
++        let session = SessionID::from("ses_remote");
++        let body = "x".repeat(128 * 1024);
++        let initial = listed_item("large", &body);
++        let mut reuse = State::default();
++        let mut fallback = State::default();
++        for state in [&mut reuse, &mut fallback] {
++            state.admit_local(initial.clone());
++            state.take(&mut Dirty::default());
++        }
++        let pointer = |state: &State| {
++            let SessionMessageInfo::User(row) = state.transcript(&session).unwrap().get("large").unwrap() else {
++                panic!("expected user row");
++            };
++            row.text.as_ptr()
++        };
++        let start = pointer(&reuse);
++        let mut changed = body;
++        changed.pop();
++        changed.push('z');
++        let next = listed_item("large", &changed);
++        // Force the unmodified projection route on the control, without
++        // changing the visible value or the stable message key.
++        let reserve = |state: &mut State| {
++            let Some(SessionMessageInfo::User(row)) = state.transcript_mut(&session).get_mut("large") else {
++                panic!("expected user row");
++            };
++            row.text.reserve_exact(1);
++        };
++        reserve(&mut fallback);
++        for state in [&mut reuse, &mut fallback] {
++            state.admit_local(next.clone());
++        }
++        assert_eq!(pointer(&reuse), start);
++        assert_eq!(reuse.messages(&session), fallback.messages(&session));
++        assert_eq!(reuse.pending(&session), fallback.pending(&session));
++        let mut a = Dirty::default();
++        let mut b = Dirty::default();
++        reuse.take(&mut a);
++        fallback.take(&mut b);
++        assert!(!a.is_empty());
++        assert_eq!(format!("{a:?}"), format!("{b:?}"));
++
++        reserve(&mut fallback);
++        for state in [&mut reuse, &mut fallback] {
++            let key = state.sessions.key(&session).unwrap();
++            let ticket = Ticket { key: ReadKey::Session(key, SessionRead::Pending), token: 99 };
++            let read = state.begin_pending(ticket);
++            state.complete_pending(read, Ok(vec![next.clone()]), &mut Vec::new());
++        }
++        assert_eq!(pointer(&reuse), start);
++        assert_eq!(reuse.messages(&session), fallback.messages(&session));
++        assert_eq!(reuse.pending(&session), fallback.pending(&session));
++        let mut a = Dirty::default();
++        let mut b = Dirty::default();
++        reuse.take(&mut a);
++        fallback.take(&mut b);
++        assert!(!a.is_empty());
++        assert_eq!(format!("{a:?}"), format!("{b:?}"));
++    }
++
+     /// Queued prompts and optimistic sessions take their time from the sim's fixed clock (`OPENCODE_DRIVE_NOW`). A
+     /// process reads that once, so a child of this test binary sets it.
+     #[test]
+diff --git a/packages/cli-rs/crates/store/src/messages.rs b/packages/cli-rs/crates/store/src/messages.rs
+index 1cad904..a8e8fc9 100644
+--- a/packages/cli-rs/crates/store/src/messages.rs
++++ b/packages/cli-rs/crates/store/src/messages.rs
+@@ -236,6 +236,77 @@ pub struct Transcript {
+     index: HashMap<String, MessageKey>,
+     /// Parts whose start we saw while their assistant was loaded.
+     streaming: HashSet<(MessageKey, StreamPart)>,
++    /// An index for one wide live assistant, never for historical rows.
++    parts: Option<Box<PartIndex>>,
++}
++
++const INDEX_PARTS: usize = 256;
++
++#[derive(Debug, Clone)]
++struct PartIndex {
++    message: MessageKey,
++    covered: usize,
++    text: usize,
++    reasoning: usize,
++    tools: HashMap<String, usize>,
++}
++
++impl PartIndex {
++    fn new(message: MessageKey) -> Self {
++        Self { message, covered: 0, text: 0, reasoning: 0, tools: HashMap::new() }
++    }
++
++    /// Live edits change a part in place or append a part; message replacement clears the index.
++    #[inline]
++    fn current<'a>(
++        cached: &'a mut Option<Box<Self>>,
++        message: MessageKey,
++        assistant: &SessionMessageAssistant,
++    ) -> Option<&'a Self> {
++        if assistant.content.len() < INDEX_PARTS || assistant.time.completed.is_some() {
++            return None;
++        }
++        Some(Self::wide(cached, message, &assistant.content))
++    }
++
++    #[inline(never)]
++    fn wide<'a>(
++        cached: &'a mut Option<Box<Self>>,
++        message: MessageKey,
++        parts: &[SessionMessageAssistantContentItem],
++    ) -> &'a Self {
++        if cached.as_ref().is_none_or(|index| index.message != message || index.covered > parts.len()) {
++            *cached = Some(Box::new(Self::new(message)));
++        }
++        let index = cached.as_mut().expect("wide live parts are indexed");
++        for (offset, part) in parts[index.covered..].iter().enumerate() {
++            let at = index.covered + offset;
++            match part {
++                SessionMessageAssistantContentItem::Text(_) => index.text += 1,
++                SessionMessageAssistantContentItem::Reasoning(_) => index.reasoning += 1,
++                SessionMessageAssistantContentItem::Tool(tool) => {
++                    index.tools.insert(tool.id.clone(), at);
++                }
++                _ => {}
++            }
++        }
++        index.covered = parts.len();
++        index
++    }
++
++    #[inline(never)]
++    fn find_wide_tool<'a>(
++        cached: &mut Option<Box<Self>>,
++        message: MessageKey,
++        parts: &'a mut [SessionMessageAssistantContentItem],
++        tool: &str,
++    ) -> Option<&'a mut SessionMessageAssistantTool> {
++        let at = *Self::wide(cached, message, parts).tools.get(tool)?;
++        match &mut parts[at] {
++            SessionMessageAssistantContentItem::Tool(part) => Some(part),
++            _ => unreachable!("only tool positions are indexed"),
++        }
++    }
+ }
+ 
+ impl Transcript {
+@@ -286,16 +357,21 @@ impl Transcript {
+ 
+     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut SessionMessageInfo> {
+         let position = self.id_position(id)?;
++        if self.parts.as_ref().is_some_and(|index| index.message == self.keys[position]) {
++            self.parts = None;
++        }
+         self.items.get_mut(position)
+     }
+ 
+     /// The items to change in place: their number and order stay.
+     pub(crate) fn items_mut(&mut self) -> &mut [SessionMessageInfo] {
++        self.parts = None;
+         &mut self.items
+     }
+ 
+     /// Replaces every item. One that was here by ID keeps its key, so its rows stay.
+     pub(crate) fn replace(&mut self, items: Vec<SessionMessageInfo>) {
++        self.parts = None;
+         // A uniquely indexed prefix that stays in order already has the right
+         // keys and positions. Keep those positions occupied: a duplicate in
+         // the incoming suffix must still get a new key.
+@@ -386,6 +462,7 @@ impl Transcript {
+ 
+     /// Keeps the requested IDs with their keys, and gives back the room of the rest.
+     pub(crate) fn retain_ids(&mut self, retained: &HashSet<String>) {
++        self.parts = None;
+         let mut keys = self.keys.iter();
+         self.items.retain(|item| {
+             let key = keys.next();
+@@ -421,6 +498,9 @@ impl Transcript {
+     pub(crate) fn upsert(&mut self, item: SessionMessageInfo) {
+         match self.id_position(item.id()) {
+             Some(position) => {
++                if self.parts.as_ref().is_some_and(|index| index.message == self.keys[position]) {
++                    self.parts = None;
++                }
+                 self.streaming.retain(|(key, _)| *key != self.keys[position]);
+                 self.items[position] = item;
+             }
+@@ -430,8 +510,38 @@ impl Transcript {
+         }
+     }
+ 
++    /// A text-only pending user can update an existing, exactly sized
++    /// transcript buffer without materializing another owned message.
++    #[inline(never)]
++    pub(crate) fn refresh_plain_inbox(&mut self, user: &SessionInboxUser) -> Option<MessageKey> {
++        let payload = &user.payload;
++        if payload.text.len() < 64 * 1024 || payload.files.is_some() || payload.agents.is_some()
++            || payload.skills.is_some() || payload.metadata.is_some()
++        {
++            return None;
++        }
++        let position = self.id_position(user.id.as_str())?;
++        let SessionMessageInfo::User(current) = &mut self.items[position] else { return None };
++        if current.id != user.id || current.id.0.capacity() != user.id.0.len()
++            || current.text.capacity() != payload.text.len() || current.files.is_some()
++            || current.agents.is_some() || current.skills.is_some() || current.metadata.is_some()
++        {
++            return None;
++        }
++        current.time.created = user.time.created;
++        current.text.clone_from(&payload.text);
++        let key = self.keys[position];
++        // The same invalidation as upsert, even when only text/time changed.
++        if self.parts.as_ref().is_some_and(|index| index.message == key) {
++            self.parts = None;
++        }
++        self.streaming.retain(|(stream, _)| *stream != key);
++        Some(key)
++    }
++
+     /// Removes `id` and returns its former position, if present.
+     pub(crate) fn remove(&mut self, id: &str) -> Option<usize> {
++        self.parts = None;
+         let complete = self.index.len() == self.items.len();
+         let key = self.index.remove(id)?;
+         let position = self.position(key)?;
+@@ -463,6 +573,7 @@ impl Transcript {
+ 
+     /// Drops the first `count` items.
+     fn drain_front(&mut self, count: usize) {
++        self.parts = None;
+         for (item, key) in self.items.drain(..count).zip(self.keys.drain(..count)) {
+             self.positions.set(key, u32::MAX);
+             self.index.remove(item.id());
+@@ -474,6 +585,7 @@ impl Transcript {
+ 
+     /// Drops every item from `position` on.
+     pub(crate) fn truncate(&mut self, position: usize) {
++        self.parts = None;
+         for key in self.keys.drain(position..) {
+             self.positions.set(key, u32::MAX);
+         }
+@@ -500,6 +612,7 @@ impl Transcript {
+ 
+     /// The last assistant message that has not completed (`activeAssistant`).
+     pub(crate) fn active_assistant(&mut self) -> Option<&mut SessionMessageAssistant> {
++        self.parts = None;
+         self.items.iter_mut().rev().find_map(|item| match item {
+             SessionMessageInfo::Assistant(assistant) if assistant.time.completed.is_none() => Some(assistant),
+             _ => None,
+@@ -1173,6 +1286,7 @@ impl State {
+         record.cursor_asc &= kept_cursor;
+         record.reattaching = false;
+         let transcript = record.transcript.get_or_insert_default();
++        transcript.parts = None;
+         // Like TS `reconcile`: the same IDs in the same order only update the changed messages.
+         let same = paged
+             && transcript.items.len() == prefix.len() + rest.len()
+@@ -1250,26 +1364,32 @@ impl State {
+     }
+ 
+     /// Edits one loaded assistant message; drops the edit when it is not loaded (`editAssistant`).
++    /// The edit preserves part order, kind and tool IDs. Part starts use `edit_parts` to grow the content.
+     pub(crate) fn edit_assistant(
+         &mut self,
+         session: &(impl AsRef<str> + ?Sized),
+         message: &(impl AsRef<str> + ?Sized),
+         f: impl FnOnce(&mut SessionMessageAssistant),
+     ) {
+-        self.edit_parts(session, message, |assistant, _, _| f(assistant));
++        self.edit_parts(session, message, |assistant, _, _, _| f(assistant));
+     }
+ 
+     fn edit_parts(
+         &mut self,
+         session: &(impl AsRef<str> + ?Sized),
+         message: &(impl AsRef<str> + ?Sized),
+-        f: impl FnOnce(&mut SessionMessageAssistant, MessageKey, &mut HashSet<(MessageKey, StreamPart)>),
++        f: impl FnOnce(
++            &mut SessionMessageAssistant,
++            MessageKey,
++            &mut HashSet<(MessageKey, StreamPart)>,
++            &mut Option<Box<PartIndex>>,
++        ),
+     ) {
+         let Some((key, position)) = self.edited(session.as_ref(), message.as_ref()) else { return };
+         let Some(transcript) = &mut self.sessions[key].transcript else { return };
+         let SessionMessageInfo::Assistant(assistant) = &mut transcript.items[position] else { return };
+         let message = transcript.keys[position];
+-        f(assistant, message, &mut transcript.streaming);
++        f(assistant, message, &mut transcript.streaming, &mut transcript.parts);
+         self.touch_message(key, message);
+     }
+ 
+@@ -1290,7 +1410,7 @@ impl State {
+         Some((key, position))
+     }
+ 
+-    /// Edits the latest tool part with `tool` (`editTool`).
++    /// Edits the latest tool part with `tool` (`editTool`), preserving its ID.
+     fn edit_tool(
+         &mut self,
+         session: &(impl AsRef<str> + ?Sized),
+@@ -1298,11 +1418,17 @@ impl State {
+         tool: &str,
+         f: impl FnOnce(&mut SessionMessageAssistantTool),
+     ) {
+-        self.edit_assistant(session, message, |assistant| {
+-            let part = assistant.content.iter_mut().rev().find_map(|part| match part {
+-                SessionMessageAssistantContentItem::Tool(part) if part.id == tool => Some(part),
+-                _ => None,
+-            });
++        self.edit_parts(session, message, |assistant, key, _, cached| {
++            let wide = assistant.content.len() >= INDEX_PARTS && assistant.time.completed.is_none();
++            let mut parts = assistant.content.iter_mut().rev();
++            let part = match parts.next() {
++                Some(SessionMessageAssistantContentItem::Tool(part)) if part.id == tool => Some(part),
++                _ if wide => PartIndex::find_wide_tool(cached, key, &mut assistant.content, tool),
++                _ => parts.find_map(|part| match part {
++                    SessionMessageAssistantContentItem::Tool(part) if part.id == tool => Some(part),
++                    _ => None,
++                }),
++            };
+             if let Some(part) = part {
+                 f(part);
+             }
+@@ -1364,7 +1490,10 @@ impl State {
+ 
+     pub(crate) fn on_step_ended(&mut self, event: &SessionStepEnded) {
+         let data = &event.data;
+-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
++            if cached.as_ref().is_some_and(|index| index.message == key) {
++                *cached = None;
++            }
+             assistant.time.completed = Some(event.created);
+             assistant.finish = Some(data.finish.clone());
+             assistant.cost = Some(data.cost);
+@@ -1374,7 +1503,10 @@ impl State {
+ 
+     pub(crate) fn on_step_failed(&mut self, event: &SessionStepFailed) {
+         let data = &event.data;
+-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
++            if cached.as_ref().is_some_and(|index| index.message == key) {
++                *cached = None;
++            }
+             assistant.time.completed = Some(event.created);
+             assistant.finish = Some(SessionMessageAssistantFinish::from(data.finish.as_deref().unwrap_or("error")));
+             assistant.error = Some(data.error.clone());
+@@ -1389,13 +1521,16 @@ impl State {
+     /// A start the snapshot already holds (its `ordinal` counts the message's text parts) is skipped, so a replay
+     /// over a fresh page does not show the part twice.
+     pub(crate) fn on_text_started(&mut self, session: &SessionID, message: &SessionMessageID, ordinal: i64) {
+-        self.edit_parts(session, message, |assistant, key, streaming| {
++        self.edit_parts(session, message, |assistant, key, streaming, cached| {
+             streaming.insert((key, StreamPart::Text(ordinal)));
+-            let held = assistant
+-                .content
+-                .iter()
+-                .filter(|part| matches!(part, SessionMessageAssistantContentItem::Text(_)))
+-                .count();
++            let held = match PartIndex::current(cached, key, assistant) {
++                Some(index) => index.text,
++                None => assistant
++                    .content
++                    .iter()
++                    .filter(|part| matches!(part, SessionMessageAssistantContentItem::Text(_)))
++                    .count(),
++            };
+             if held as i64 > ordinal {
+                 return;
+             }
+@@ -1407,7 +1542,7 @@ impl State {
+     }
+ 
+     pub(crate) fn on_text_ended(&mut self, data: &SessionTextEndedData) {
+-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, _| {
+             streaming.remove(&(key, StreamPart::Text(data.ordinal)));
+             if let Some(part) = last_text(assistant) {
+                 settle_text(&mut part.text, &data.text);
+@@ -1417,13 +1552,16 @@ impl State {
+ 
+     pub(crate) fn on_reasoning_started(&mut self, event: &SessionReasoningStarted) {
+         let data = &event.data;
+-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, cached| {
+             streaming.insert((key, StreamPart::Reasoning(data.ordinal)));
+-            let held = assistant
+-                .content
+-                .iter()
+-                .filter(|part| matches!(part, SessionMessageAssistantContentItem::Reasoning(_)))
+-                .count();
++            let held = match PartIndex::current(cached, key, assistant) {
++                Some(index) => index.reasoning,
++                None => assistant
++                    .content
++                    .iter()
++                    .filter(|part| matches!(part, SessionMessageAssistantContentItem::Reasoning(_)))
++                    .count(),
++            };
+             if held as i64 > data.ordinal {
+                 return;
+             }
+@@ -1438,7 +1576,7 @@ impl State {
+ 
+     pub(crate) fn on_reasoning_ended(&mut self, event: &SessionReasoningEnded) {
+         let data = &event.data;
+-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, _| {
+             streaming.remove(&(key, StreamPart::Reasoning(data.ordinal)));
+             let Some(reasoning) = last_reasoning(assistant) else { return };
+             settle_text(&mut reasoning.text, &data.text);
+@@ -1451,12 +1589,15 @@ impl State {
+ 
+     pub(crate) fn on_tool_input_started(&mut self, event: &SessionToolInputStarted) {
+         let data = &event.data;
+-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
+-            if assistant
+-                .content
+-                .iter()
+-                .any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if tool.id == data.id))
+-            {
++        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
++            let exists = match PartIndex::current(cached, key, assistant) {
++                Some(index) => index.tools.contains_key(&data.id),
++                None => assistant
++                    .content
++                    .iter()
++                    .any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if tool.id == data.id)),
++            };
++            if exists {
+                 return;
+             }
+             assistant.content.push(SessionMessageAssistantContentItem::Tool(SessionMessageAssistantTool {
+@@ -1691,10 +1832,13 @@ impl State {
+     pub(crate) fn apply_delta_with(&mut self, delta: Delta<'_>, append: impl FnOnce(&mut String)) {
+         self.event_seq = None;
+         match delta {
++            Delta::Fragment { session, message, part: part @ StreamPart::Text(_), .. } => {
++                self.append_text(session, message, part, append);
++            }
+             Delta::Fragment { session, message, part, .. } => {
+-                self.edit_parts(session, message, |assistant, key, streaming| {
++                self.edit_parts(session, message, |assistant, key, streaming, _| {
+                     let text = match part {
+-                        StreamPart::Text(_) => last_text(assistant).map(|p| &mut p.text),
++                        StreamPart::Text(_) => unreachable!("text deltas have their own branch"),
+                         StreamPart::Reasoning(_) => last_reasoning(assistant).map(|p| &mut p.text),
+                     };
+                     if let Some(text) = text
+@@ -1713,6 +1857,41 @@ impl State {
+         }
+     }
+ 
++    /// The live wide assistant already keeps an exact count of text parts. A nonblank part stays
++    /// visible on an append, so the renderer need not verify the shape of the entire message.
++    fn append_text(&mut self, session: &str, message: &str, part: StreamPart, append: impl FnOnce(&mut String)) {
++        let Some((key, position)) = self.edited(session, message) else { return };
++        let Some(transcript) = &mut self.sessions[key].transcript else { return };
++        let SessionMessageInfo::Assistant(assistant) = &mut transcript.items[position] else { return };
++        let message = transcript.keys[position];
++        let ordinal = if transcript.parts.as_ref().is_some_and(|cached| cached.message == message) {
++            PartIndex::current(&mut transcript.parts, message, assistant)
++                .and_then(|index| index.text.checked_sub(1))
++        } else {
++            None
++        };
++        let mut address = None;
++        if let Some((index, SessionMessageAssistantContentItem::Text(text))) =
++            assistant.content.iter_mut().enumerate().rev().find(|(_, item)|
++                matches!(item, SessionMessageAssistantContentItem::Text(_)))
++            && (!text.text.is_empty() || transcript.streaming.contains(&(message, part)))
++        {
++            if let Some(ordinal) = ordinal
++                && assistant.retry.is_none()
++                && assistant.error.is_none()
++                && !text.text.trim_start().is_empty()
++            {
++                address = Some((index, ordinal));
++            }
++            append(&mut text.text);
++        }
++        if let Some((index, ordinal)) = address {
++            self.touch_text_append(key, message, index, ordinal);
++        } else {
++            self.touch_message(key, message);
++        }
++    }
++
+     fn on_compaction_delta(&mut self, session: &str, append: impl FnOnce(&mut String)) {
+         let Some(transcript) = self.sessions.get_mut(session).and_then(|session| session.transcript.as_mut()) else {
+             return;
+@@ -2505,8 +2684,97 @@ impl State {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn plain_inbox_refresh_keeps_key_and_invalidates_earlier_part_state() {
++        let mut item: SessionInboxInfo = serde_json::from_value(serde_json::json!({
++            "id":"user", "sessionID":"ses", "type":"user", "delivery":"queue",
++            "time":{"created":1}, "payload":{"text":"x".repeat(65536)},
++        })).unwrap();
++        let mut transcript = Transcript::default();
++        transcript.append(crate::inbox::row(&item).unwrap());
++        let key = transcript.key("user").unwrap();
++        transcript.parts = Some(Box::new(PartIndex::new(key)));
++        transcript.streaming.insert((key, StreamPart::Text(0)));
++        let SessionInboxInfo::User(user) = &mut item else { panic!("user fixture") };
++        user.time.created = -0.0;
++        user.payload.text.pop();
++        user.payload.text.push('z');
++        assert_eq!(transcript.refresh_plain_inbox(user), Some(key));
++        assert!(transcript.parts.is_none());
++        assert!(!transcript.streaming.contains(&(key, StreamPart::Text(0))));
++        let Some(SessionMessageInfo::User(current)) = transcript.get("user") else { panic!("user row") };
++        assert_eq!(current.time.created.to_bits(), (-0.0f64).to_bits());
++        assert_eq!(current.text, user.payload.text);
++        // Explicit empty optional fields are not equivalent to absent fields.
++        user.payload.metadata = Some(Default::default());
++        assert_eq!(transcript.refresh_plain_inbox(user), None);
++        assert!(matches!(transcript.get("user"), Some(SessionMessageInfo::User(row)) if row.metadata.is_none()));
++    }
++
+     use super::*;
+ 
++    #[test]
++    fn wide_live_part_index_preserves_duplicates_and_replacement() {
++        use serde_json::{Value, json};
++        let (mut state, session) = (State::default(), SessionID::from("ses_parts"));
++        state.remember(SessionInfo { id: session.clone(), ..Default::default() });
++        let event = |kind: &str, seq: usize, extra: Value| {
++            let mut data = json!({"sessionID":"ses_parts","assistantMessageID":"msg_parts"});
++            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
++            serde_json::from_value::<V2Event>(json!({
++                "id":format!("evt_{seq}"),"created":seq,"type":kind,
++                "durable":{"aggregateID":"ses_parts","seq":seq,"version":1},"data":data
++            })).unwrap()
++        };
++        let mut seq = 1;
++        let mut apply = |state: &mut State, kind: &str, data: Value| {
++            state.apply(&event(kind, seq, data), &mut Vec::new());
++            seq += 1;
++        };
++        apply(&mut state, "session.step.started", json!({
++            "agent":"build","model":{"providerID":"p","id":"m"},"started":1
++        }));
++        for i in 0..INDEX_PARTS+16 {
++            apply(&mut state, "session.tool.input.started", json!({"id":format!("call_{i}"),"name":"read_file"}));
++            apply(&mut state, "session.tool.called", json!({"id":format!("call_{i}"),"input":{},"executed":true}));
++        }
++        apply(&mut state, "session.text.started", json!({"ordinal":0}));
++        apply(&mut state, "session.text.started", json!({"ordinal":0}));
++        apply(&mut state, "session.reasoning.started", json!({"ordinal":0}));
++        apply(&mut state, "session.reasoning.started", json!({"ordinal":0}));
++        let transcript = state.transcript(&session).unwrap();
++        let index = transcript.parts.as_ref().expect("wide live assistant indexed");
++        assert_eq!((index.text, index.reasoning), (1, 1));
++        let SessionMessageInfo::Assistant(assistant) = transcript.get("msg_parts").unwrap() else { panic!() };
++        assert_eq!(assistant.content.len(), INDEX_PARTS + 18);
++        // Snapshot duplicates keep the latest matching tool, even after a same-ID row replacement.
++        let mut replacement = assistant.clone();
++        let SessionMessageAssistantContentItem::Tool(mut duplicate) = replacement.content[0].clone() else { panic!() };
++        duplicate.executed = None;
++        replacement.content.insert(3, SessionMessageAssistantContentItem::Tool(duplicate));
++        state.transcript_mut(&session).upsert(SessionMessageInfo::Assistant(replacement));
++        assert!(state.transcript(&session).unwrap().parts.is_none());
++        apply(&mut state, "session.tool.input.started", json!({"id":"call_0","name":"ignored duplicate"}));
++        apply(&mut state, "session.tool.called", json!({"id":"call_0","input":{"chosen":true},"executed":true}));
++        let transcript = state.transcript(&session).unwrap();
++        let SessionMessageInfo::Assistant(assistant) = transcript.get("msg_parts").unwrap() else { panic!() };
++        assert_eq!(assistant.content.len(), INDEX_PARTS + 19);
++        let SessionMessageAssistantContentItem::Tool(first) = &assistant.content[0] else { panic!() };
++        let SessionMessageAssistantContentItem::Tool(last) = &assistant.content[3] else { panic!() };
++        let SessionMessageAssistantToolState::Running(first) = &first.state else { panic!() };
++        let SessionMessageAssistantToolState::Running(last) = &last.state else { panic!() };
++        assert!(!first.input.contains_key("chosen"));
++        assert_eq!(last.input.get("chosen"), Some(&Value::Bool(true)));
++        assert!(transcript.parts.is_some());
++        apply(&mut state, "session.step.ended", json!({
++            "finish":"stop","cost":0,"tokens":TokenUsageInfo::default()
++        }));
++        assert!(state.transcript(&session).unwrap().parts.is_none());
++        // Late edits to a completed assistant retain the old linear semantics, without indexing it again.
++        apply(&mut state, "session.tool.called", json!({"id":"call_0","input":{},"executed":true}));
++        assert!(state.transcript(&session).unwrap().parts.is_none());
++    }
++
+     /// `End` ends a `Home` still in flight, and a revert that removes the page a window stops at returns it to the
+     /// tail, from a head read.
+     #[test]
+diff --git a/packages/cli-rs/crates/store/src/payload.rs b/packages/cli-rs/crates/store/src/payload.rs
+index d0ebd4d..d5bbb4a 100644
+--- a/packages/cli-rs/crates/store/src/payload.rs
++++ b/packages/cli-rs/crates/store/src/payload.rs
+@@ -1,17 +1,16 @@
+ //! The events as the connection hands them to the store. The connection decodes each event, as the stream's reader
+ //! did, except the streaming deltas, which nothing keeps: a delta that no listener wants, and whose strings have no
+-//! escape, it only checks, through a view that borrows its strings. The store decodes that view again where it applies
+-//! it, which allocates nothing.
++//! escape, it checks once, through a view that borrows its strings, and keeps their locations in the original JSON.
++//! The store reads those slices directly. A listener that arrives meanwhile can still decode the original event.
+ 
+ use std::borrow::Cow;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-use opencode_api::de::Raw;
++use opencode_api::de::{Raw, Str};
+ use opencode_api::events::Event;
+ use opencode_api::generated::*;
+ use opencode_api::sse;
+-use serde::Deserialize;
+ 
+ use crate::core::Delta;
+ use crate::messages::StreamPart;
+@@ -26,7 +25,7 @@ pub struct Payload(pub(crate) Kind, pub(crate) usize);
+ #[allow(clippy::large_enum_variant)]
+ #[derive(Debug)]
+ pub(crate) enum Kind {
+-    Hot(Hot, String),
++    Hot(Hot, Checked),
+     Event(V2Event),
+     // Only edits accepted by a head read become shared. The batch still owns
+     // one reference until its post-flush signal listeners have been checked.
+@@ -76,16 +75,16 @@ impl Wanted {
+ 
+ impl Payload {
+     /// Reads one event's payload, its `data:` text, as the stream's reader decodes it, with the same error when it does
+-    /// not decode. A delta, when `wanted` does not want the deltas and its strings have no escape, is only checked,
+-    /// through the view that borrows its strings.
++    /// not decode. A delta, when `wanted` does not want the deltas and its strings have no escape, is checked once,
++    /// through the view that borrows its strings. Its byte coordinates then outlive that view.
+     pub fn read(text: String, wanted: &Wanted) -> Result<Self, sse::Error> {
+         let hot = Hot::of(&text);
+         if let Some(hot) = hot
+             && !wanted.deltas()
+-            && hot.borrows(&text)
++            && let Some(fields) = hot.checked(&text)
+         {
+             let bytes = text.len();
+-            return Ok(Self(Kind::Hot(hot, text), bytes));
++            return Ok(Self(Kind::Hot(hot, Checked { text, fields }), bytes));
+         }
+         decode(&text, hot).map(|event| Self(Kind::Event(event), text.len()))
+     }
+@@ -93,8 +92,8 @@ impl Payload {
+     /// The event, decoded in place if it is JSON; `None` for JSON that does not decode, which [`Payload::read`] did
+     /// not let through.
+     pub(crate) fn event(&mut self) -> Option<&mut V2Event> {
+-        if let Kind::Hot(hot, text) = &self.0 {
+-            self.0 = Kind::Event(decode(text, Some(*hot)).ok()?);
++        if let Kind::Hot(hot, checked) = &self.0 {
++            self.0 = Kind::Event(decode(&checked.text, Some(*hot)).ok()?);
+         }
+         match &mut self.0 {
+             Kind::Event(event) => Some(event),
+@@ -156,34 +155,142 @@ impl Hot {
+         })
+     }
+ 
+-    /// Whether `text` decodes as its view, which accepts nothing its owned event rejects, with every string borrowed.
+-    fn borrows(self, text: &str) -> bool {
++    /// Validates the same borrowed view as before, retaining only the fields that apply a delta.
++    fn checked(self, text: &str) -> Option<Fields> {
+         match self {
+-            Self::Text => serde_json::from_str(text).is_ok_and(|view: SessionTextDeltaView| view.borrowed()),
+-            Self::Reasoning => serde_json::from_str(text).is_ok_and(|view: SessionReasoningDeltaView| view.borrowed()),
+-            Self::ToolInput => serde_json::from_str(text).is_ok_and(|view: SessionToolInputDeltaView| view.borrowed()),
++            Self::Text => {
++                let view: SessionTextDeltaView = serde_json::from_str(text).ok()?;
++                view.borrowed().then(|| Fields::fragment(text, &view.data)).flatten()
++            }
++            Self::Reasoning => {
++                let view: SessionReasoningDeltaView = serde_json::from_str(text).ok()?;
++                view.borrowed().then(|| Fields::fragment(text, &view.data)).flatten()
++            }
++            Self::ToolInput => {
++                let view: SessionToolInputDeltaView = serde_json::from_str(text).ok()?;
++                if !view.borrowed() {
++                    return None;
++                }
++                Some(Fields::Tool {
++                    session: Span::of(text, &view.data.session_id)?,
++                    message: Span::of(text, &view.data.assistant_message_id)?,
++                    tool: Span::of(text, &view.data.id)?,
++                    delta: Span::of(text, &view.data.delta)?,
++                })
++            }
+             Self::Compaction => {
+-                serde_json::from_str(text).is_ok_and(|view: SessionCompactionDeltaView| view.borrowed())
++                let view: SessionCompactionDeltaView = serde_json::from_str(text).ok()?;
++                if !view.borrowed() {
++                    return None;
++                }
++                Some(Fields::Compaction {
++                    session: Span::of(text, &view.data.session_id)?,
++                    text: Span::of(text, &view.data.text)?,
++                })
+             }
+         }
+     }
+ }
+ 
++/// Byte coordinates of a validated, unescaped JSON string. No reference or pointer outlives the view.
++#[derive(Clone, Copy, Debug)]
++struct Span {
++    start: u32,
++    end: u32,
++}
++
++impl Span {
++    fn of(text: &str, value: &Str<'_>) -> Option<Self> {
++        let Cow::Borrowed(value) = &value.0 else { return None };
++        if value.is_empty() {
++            return Some(Self { start: 0, end: 0 });
++        }
++        let start = (value.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
++        let end = start.checked_add(value.len())?;
++        // Check the range and UTF-8 boundaries before taking its compact byte coordinates.
++        text.get(start..end)?;
++        Some(Self { start: u32::try_from(start).ok()?, end: u32::try_from(end).ok()? })
++    }
++
++    fn get(self, text: &str) -> Option<Str<'_>> {
++        text.get(self.start as usize..self.end as usize).map(|value| Str(Cow::Borrowed(value)))
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++enum Fields {
++    Fragment { session: Span, message: Span, ordinal: i64, delta: Span },
++    Tool { session: Span, message: Span, tool: Span, delta: Span },
++    Compaction { session: Span, text: Span },
++}
++
++impl Fields {
++    fn fragment(text: &str, data: &SessionTextDeltaDataView<'_>) -> Option<Self> {
++        Some(Self::Fragment {
++            session: Span::of(text, &data.session_id)?,
++            message: Span::of(text, &data.assistant_message_id)?,
++            ordinal: data.ordinal,
++            delta: Span::of(text, &data.delta)?,
++        })
++    }
++}
++
++/// Still owns every byte for a delta listener that attached after the reader checked it.
++#[derive(Debug)]
++pub(crate) struct Checked {
++    text: String,
++    fields: Fields,
++}
++
++impl Checked {
++    fn fragment(&self) -> Option<SessionTextDeltaDataView<'_>> {
++        let Fields::Fragment { session, message, ordinal, delta } = self.fields else { return None };
++        Some(SessionTextDeltaDataView {
++            session_id: session.get(&self.text)?,
++            assistant_message_id: message.get(&self.text)?,
++            ordinal,
++            delta: delta.get(&self.text)?,
++        })
++    }
++
++    fn tool(&self) -> Option<SessionToolInputDeltaDataView<'_>> {
++        let Fields::Tool { session, message, tool, delta } = self.fields else { return None };
++        Some(SessionToolInputDeltaDataView {
++            session_id: session.get(&self.text)?,
++            assistant_message_id: message.get(&self.text)?,
++            id: tool.get(&self.text)?,
++            delta: delta.get(&self.text)?,
++        })
++    }
++
++    fn compaction(&self) -> Option<SessionCompactionDeltaDataView<'_>> {
++        let Fields::Compaction { session, text } = self.fields else { return None };
++        Some(SessionCompactionDeltaDataView { session_id: session.get(&self.text)?, text: text.get(&self.text)? })
++    }
++}
++
++fn checked(payload: &Payload) -> Option<&Checked> {
++    match &payload.0 {
++        Kind::Hot(_, checked) => Some(checked),
++        Kind::Event(_) | Kind::Retained(_) | Kind::Moving => None,
++    }
++}
++
+ impl State {
+-    /// Applies adjacent JSON of `hot` through views that borrow their strings. Adjacent
++    /// Applies adjacent checked JSON of `hot` through views that borrow their strings. Adjacent
+     /// deltas of one part append in one store edit, as the connection joins decoded ones.
+     pub(crate) fn apply_borrowed(&mut self, hot: Hot, payloads: &[Payload]) {
+         match hot {
+             Hot::Text => self.apply_fragments(
+-                views::<SessionTextDeltaView>(payloads).map(|view| view.map(|view| view.data)),
++                payloads.iter().map(|payload| checked(payload).and_then(Checked::fragment)),
+                 StreamPart::Text,
+             ),
+             Hot::Reasoning => self.apply_fragments(
+-                views::<SessionReasoningDeltaView>(payloads).map(|view| view.map(|view| view.data)),
++                payloads.iter().map(|payload| checked(payload).and_then(Checked::fragment)),
+                 StreamPart::Reasoning,
+             ),
+             Hot::ToolInput => apply_runs(
+-                views::<SessionToolInputDeltaView>(payloads).map(|view| view.map(|view| view.data)),
++                payloads.iter().map(|payload| checked(payload).and_then(Checked::tool)),
+                 |first, next| {
+                     (&next.session_id, &next.assistant_message_id, &next.id)
+                         == (&first.session_id, &first.assistant_message_id, &first.id)
+@@ -201,7 +308,7 @@ impl State {
+                 },
+             ),
+             Hot::Compaction => {
+-                for SessionCompactionDeltaView { data, .. } in views(payloads).flatten() {
++                for data in payloads.iter().filter_map(|payload| checked(payload).and_then(Checked::compaction)) {
+                     self.apply_delta(Delta::Compaction { session: &data.session_id, text: &data.text });
+                 }
+             }
+@@ -227,14 +334,6 @@ impl State {
+     }
+ }
+ 
+-/// Decode each view once, retaining an unreadable slot as a boundary.
+-fn views<'a, V: Deserialize<'a>>(payloads: &'a [Payload]) -> impl Iterator<Item = Option<V>> {
+-    payloads.iter().map(|payload| match &payload.0 {
+-        Kind::Hot(_, json) => serde_json::from_str(json).ok(),
+-        Kind::Event(_) | Kind::Retained(_) | Kind::Moving => None,
+-    })
+-}
+-
+ /// Whether two text or reasoning deltas continue one part.
+ fn same_text(first: &SessionTextDeltaDataView, next: &SessionTextDeltaDataView) -> bool {
+     (&next.session_id, &next.assistant_message_id, next.ordinal)
+@@ -295,7 +394,95 @@ fn apply_runs<V, I: Iterator<Item = Option<V>>, S: Fn(&V, &V) -> bool>(
+ 
+ #[cfg(test)]
+ mod joined_tests {
+-    use super::apply_runs;
++    use super::*;
++
++    #[test]
++    fn checked_deltas_match_the_generated_views_and_the_owned_event() {
++        let cases = [
++            ("session.text.delta", r#"{"sessionID":"ses_é","assistantMessageID":"msg_α","ordinal":-1,"delta":"日本語"}"#),
++            ("session.reasoning.delta", r#"{"sessionID":"ses_é","assistantMessageID":"msg_α","ordinal":4,"delta":""}"#),
++            ("session.tool.input.delta", r#"{"id":"call_1","sessionID":"ses_é","assistantMessageID":"msg_α","delta":"{}"}"#),
++            ("session.compaction.delta", r#"{"text":"🧭","sessionID":""}"#),
++        ];
++        let wanted = Wanted::default();
++        for (kind, data) in cases {
++            let json = format!(r#"{{"data":{data},"id":"evt_one","created":1,"type":"{kind}","metadata":{{"nested":["x",1]}}}}"#);
++            let original = decode(&json, Hot::of(&json)).unwrap();
++            let mut payload = Payload::read(json.clone(), &wanted).unwrap();
++            assert_eq!(payload.1, json.len());
++            let Kind::Hot(hot, checked) = &payload.0 else { panic!("an unescaped delta stays borrowed") };
++            match hot {
++                Hot::Text | Hot::Reasoning => {
++                    let expected = if *hot == Hot::Text {
++                        serde_json::from_str::<SessionTextDeltaView>(&json).unwrap().data
++                    } else {
++                        serde_json::from_str::<SessionReasoningDeltaView>(&json).unwrap().data
++                    };
++                    let actual = checked.fragment().unwrap();
++                    assert_eq!((actual.session_id, actual.assistant_message_id, actual.ordinal, actual.delta),
++                        (expected.session_id, expected.assistant_message_id, expected.ordinal, expected.delta));
++                }
++                Hot::ToolInput => {
++                    let expected = serde_json::from_str::<SessionToolInputDeltaView>(&json).unwrap().data;
++                    let actual = checked.tool().unwrap();
++                    assert_eq!((actual.session_id, actual.assistant_message_id, actual.id, actual.delta),
++                        (expected.session_id, expected.assistant_message_id, expected.id, expected.delta));
++                }
++                Hot::Compaction => {
++                    let expected = serde_json::from_str::<SessionCompactionDeltaView>(&json).unwrap().data;
++                    let actual = checked.compaction().unwrap();
++                    assert_eq!((actual.session_id, actual.text), (expected.session_id, expected.text));
++                }
++            }
++            // A listener opened after the reader checked the payload sees exactly the same owned event.
++            assert_eq!(&*payload.event().unwrap(), &original);
++        }
++    }
++
++    #[test]
++    fn checked_coordinates_stay_in_the_original_utf8_owner() {
++        let raw = r#"{"id":"evt","created":1,"type":"session.text.delta","metadata":{"same":"old","same":"a\nb"},"data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"日本語"}}"#;
++        let payload = Payload::read(raw.to_owned(), &Wanted::default()).unwrap();
++        let Kind::Hot(_, checked) = &payload.0 else { panic!("escaping metadata does not make the data view owned") };
++        assert_eq!(&*checked.fragment().unwrap().delta, "日本語");
++        let Fields::Fragment { delta, .. } = checked.fields else { panic!("text fields") };
++        assert!(Span { start: delta.start + 1, end: delta.end }.get(&checked.text).is_none());
++        assert!(Span { start: delta.start, end: u32::MAX }.get(&checked.text).is_none());
++        assert_eq!(payload.1, raw.len());
++    }
++
++    #[test]
++    fn escaped_deltas_and_listened_deltas_keep_the_owned_route() {
++        let escaped = r#"{"id":"evt","created":1,"type":"session.text.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"a\nb"}}"#;
++        let plain = escaped.replace(r#"a\nb"#, "ab");
++        let wanted = Wanted::default();
++        assert!(matches!(Payload::read(escaped.to_owned(), &wanted).unwrap().0, Kind::Event(_)));
++        assert!(matches!(Payload::read(plain.clone(), &wanted).unwrap().0, Kind::Hot(..)));
++        wanted.set(true);
++        assert!(matches!(Payload::read(plain, &wanted).unwrap().0, Kind::Event(_)));
++    }
++
++    #[test]
++    fn checked_admission_preserves_errors_and_owned_fallbacks() {
++        let cases = [
++            r#"{"id":"evt","created":1,"type":"session.text.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0}}"#,
++            r#"{"id":"evt","created":1,"type":"session.text.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"a","delta":"b"}}"#,
++            r#"{"id":"evt","created":1,"type":"session.text.delta","type":"session.reasoning.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"x"}}"#,
++            r#"{"id":"evt\u0061","created":1,"type":"session.text.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"x"}}"#,
++            r#"{"id":"evt","created":1,"type":"session.text.delta","location":{"directory":"a\nb"},"data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"x"}}"#,
++            r#"{"id":"evt","created":1,"type":"session.text.delta","data":{"sessionID":"ses","assistantMessageID":"msg","ordinal":0,"delta":"x"}"#,
++        ];
++        let wanted = Wanted::default();
++        for json in cases {
++            let expected = decode(json, Hot::of(json));
++            let actual = Payload::read(json.to_owned(), &wanted);
++            match (expected, actual) {
++                (Ok(expected), Ok(mut actual)) => assert_eq!(&*actual.event().unwrap(), &expected),
++                (Err(expected), Err(actual)) => assert_eq!(actual.to_string(), expected.to_string()),
++                _ => panic!("the checked route changed acceptance of {json}"),
++            }
++        }
++    }
+ 
+     #[test]
+     fn an_unreadable_slot_and_a_skipped_run_do_not_merge_following_runs() {
+diff --git a/packages/cli-rs/crates/store/src/permissions.rs b/packages/cli-rs/crates/store/src/permissions.rs
+index 8f03c35..35bc1cb 100644
+--- a/packages/cli-rs/crates/store/src/permissions.rs
++++ b/packages/cli-rs/crates/store/src/permissions.rs
+@@ -12,6 +12,11 @@ impl State {
+         self.permissions.of(session.as_ref()).map(|item| &item.info).collect()
+     }
+ 
++    /// Does the exact family, including its root, have a pending permission?
++    pub fn family_has_permission(&self, root: &str, members: &[SessionID]) -> bool {
++        self.permissions.any_member(root, members, false)
++    }
++
+     /// Sessions with pending permission requests.
+     pub fn permission_sessions(&self) -> impl Iterator<Item = &str> {
+         self.permissions.sessions().into_iter()
+diff --git a/packages/cli-rs/crates/store/src/sessions.rs b/packages/cli-rs/crates/store/src/sessions.rs
+index 5516ec7..bceb801 100644
+--- a/packages/cli-rs/crates/store/src/sessions.rs
++++ b/packages/cli-rs/crates/store/src/sessions.rs
+@@ -701,13 +701,17 @@ impl State {
+     }
+ 
+     fn edit_info(&mut self, id: &SessionID, f: impl FnOnce(&mut SessionInfo)) {
++        self.edit_info_with(id, Touched::INFO, f);
++    }
++
++    fn edit_info_with(&mut self, id: &SessionID, touched: Touched, f: impl FnOnce(&mut SessionInfo)) {
+         let Some(key) = self.sessions.key(id) else { return };
+         let Some(info) = &mut self.sessions[key].info else { return };
+         f(info);
+-        self.touch_key(key, Touched::INFO);
++        self.touch_key(key, touched);
+         // A child's cost is part of its root's.
+         let root = self.root_key(key);
+-        self.touch_key(root, Touched::INFO);
++        self.touch_key(root, touched);
+     }
+ 
+     /// True when a session read is worth revalidating: its info is loaded or a read is active.
+@@ -746,7 +750,7 @@ impl State {
+     }
+ 
+     pub(crate) fn on_usage_updated(&mut self, data: &SessionUsageUpdatedData) {
+-        self.edit_info(&data.session_id, |info| {
++        self.edit_info_with(&data.session_id, Touched::USAGE, |info| {
+             info.cost = data.cost;
+             info.tokens = data.tokens.clone();
+         });
