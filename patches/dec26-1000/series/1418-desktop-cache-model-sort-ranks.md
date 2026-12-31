@@ -1,0 +1,35 @@
+# 1418 — Desktop cached model-catalog rank sort (V2)
+
+**Gate: PASS — isolated release phase + composed native semantics.** This removes an entire redundant version-family sort when a large explicit saved order already covers the offered model IDs. For plausible but incomplete saved orders, rank extraction is cached while the original version-family fallback remains intact. It is not a whole-app, frame-rate, paired-device, or process-memory measurement.
+
+## Source and equivalence
+
+- Product: Proteus-harness/Proteus-desktop, only `src/ui/settings/providers/picker.rs`. No contract, dependency pin, IPC, visibility, effort selection, or authority changes.
+- Measured source base `c7b0e3d525535edc74eb17daf7a584e51366251c`; rebased from `99b821585326ba74346bda8b8692c87fa73d554e` to current native base `d8be13bd603ce4307ec108d38172403882690790` without changing the implementation. The intervening two commits touch 22 paths, none this file.
+- Numbered patch `patches/dec26-1000/series/1418-desktop-cache-model-sort-ranks.patch`: 6,151 bytes, SHA-256 `cf72bc19d56281247b7e501263ab9aa0b9c5d1f18fdaf0b5963605a29d453963`, blob `3d42c7fd21c561395552c441fdb7eb14bf41457c`, stable patch-id `383464585f44ad624f17b07204fc4362f87942ae` (same as the measured original). Exact three-hunk forward/reverse verification on the original and current preimages; current blob `d00176a8cd0d7fc13f5f5bac01ce6e1d3371dcd0` → `e021d515718e63548575d460368bf137655241a9`. Re-extracted fixture implementation is byte-identical on both source bases: before SHA-256 `3050ddeed6ae27759d419fd9458111ad5224cee733db3bf1966ebcc6f7d83b67`, after `76ebdf0febcf88709749f0546dae1d82989512cc41c153d3ae6fb3269f774c91`.
+- Old path: stable first-seen version-family order including numeric versions, followed by stable explicit rank sort (repeated hash lookup). V2 admits the alternative only for at least 128 offered models when the saved order is at least that long. It builds the original last-wins rank map and proves complete coverage before mutation. A complete rank order makes the family pre-sort redundant; identical IDs have identical version keys and remain stable. On incomplete coverage, the original full-slice family sort still runs first; cached explicit rank keys then preserve unknown-MAX and equal-ID ties. Small, absent and undersized orders use the original path.
+- Both actual call sites remain covered: settings provider model tuples and paired-phone menu Offer rows. Full rows, duplicate IDs, stale IDs, unknown IDs, hidden payloads, family/version ties and Unicode ordering retain exact outputs.
+
+## Historical release phase, independently re-audited
+
+Same-image System A/A+B, balanced triples A/B/A, B/A/A and A/A/B; CPU and wall time per sort. Pair ratios use each B against the geometric mean of its two A controls, then the median of ratios. The A and B columns are separately computed medians, not the ratio estimator. Measurements below are isolated catalog sorting on the original measured base, not a new timing run on the hosted rebased base.
+
+| Input | Desktop CPU A → B | Offer CPU A → B | Median paired B/A (Desktop / Offer) |
+|---|---:|---:|---:|
+| 1,024 fully ranked, saved order 17,378 B | 1,144.12 → 131.79 µs | 1,326.42 → 96.47 µs | 0.111 / 0.080 |
+| 1,024 fully ranked, near-cap 61,496 B | 1,370.19 → 197.16 µs | 1,652.53 → 212.32 µs | 0.156 / 0.128 |
+| 1,024, near-cap 61,451 B, stale-head order | 1,391.48 → 970.65 µs | 1,471.38 → 1,084.88 µs | 0.785 / 0.715 |
+
+Full-rank cases: each B below both controls in all nine triples. Near-cap stale-head: 9/9 paired wins on both row shapes, 8/9 below both controls; this is the previously adverse V1 scenario. At 1,024 fully ranked rows, wall time medians were 1,144.27 → 131.94 µs (Desktop) and 1,326.58 → 96.62 µs (Offer). Requested allocations per sort fell from five to two, and requested additional live peak from 92,176 → 67,600 B (Desktop) and 100,368 → 67,600 B (Offer); no retained delta. These are allocator-accounted phase bytes, not RSS/PSS.
+
+Ordinary controls: 24 two-shape parity inputs, 1,296 primary timing observations, 288 focused repeat observations, and 96 Counting observations. All exact parity results and allocation accounting invariants passed. Combined 21-pair median B/A for the eight repeated ordinary/mismatch scenarios (Desktop / Offer): four absent 0.928 / 0.891, four fully ranked 0.966 / 0.897, sparse 1,024 0.979 / 0.845, near-cap missing-one 0.988 / 0.909. This does not establish ordinary acceleration: mixed triples, baseline drift and near-cap Offer's separate CPU medians (1,438 → 1,576 µs; 10/21 B above both A) warrant caution. Its repeat-only ratio was 1.049 (7/12 B above both), versus 0.720 in the primary run. No stable material adverse shift was established in the combined controls. V1's adverse stale path was retained as a negative result; V2 is not a universal speedup.
+
+Evidence: immutable [phase draft a0e7ec18](https://github.com/Qweasd123tg/proteus-modules-dot/tree/a0e7ec18a5fe305e93b011c3bbcce4ee927f4721/research/architecture-500/findings/20261231-desktop-picker-v2-phase-go). Independent final audit rehashed raw CSV/parity manifests and recomputed all 48 primary and 24 repeat summary rows plus 96 allocator invariants. Published summary CSV uses LF; restoring CRLF reproduces the historical summary checksums. The updated draft head `db6c0b25cf3bc88b1f3b94b63d626d6977835301` adds only the byte-identical numbered patch.
+
+## Current native gate
+
+[Run 53036439957](https://github.com/Qweasd123tg/proteus-modules-dot/actions/runs/53036439957), [job 164225139221](https://github.com/Qweasd123tg/proteus-modules-dot/actions/runs/53036439957/job/164225139221), attempt 1: success. Workflow `56a6ac43e2f5ecd70a3a55cb83b35b88700d3441`, actual Desktop base `d8be13bd603ce4307ec108d38172403882690790`, exact immutable four-patch composition (GIF, effort, provider snapshot, sorter); no product-branch edits. Ubuntu 24.04, Rust 1.100.1, locked dependencies, one serial no-default-features test build, fresh actual `proteus-native` ELF 270,995,568 B, SHA-256 `9a451692003bb0344d00cd44b1ed543bfe6a5719c51c183aa4459cdea8d7d31b`. Contract pin `d897559b8649eb3a775c55ee1622443a9131371e` verified unchanged. Test roster 1,922; all 40 named tests passed, zero failures/ignored. Relevant composed groups: four model-picker, six mobile options/effort, one addressed-window, one suggestions, nine adjacent picker, one shared-model (22 total, not attributed solely to this patch). All ten native raw group logs independently reconstructed from the hosted job log and byte-count/SHA matched. Exact original source restored by reverse apply; current app main unchanged.
+
+## Remaining scope
+
+The actual frequency of full large saved orders is not quantified. The measured win is a deterministic sorting/projection phase on legal catalog/order inputs; it is not evidence of complete mobile transport savings, Desktop PSS/RSS, startup, FPS, GPU behavior or Android/device performance. The native gate checks semantic compatibility on a real locked Desktop binary, not those performance outcomes. No cross-machine timing comparison was made.
