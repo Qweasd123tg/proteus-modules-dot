@@ -1,0 +1,38 @@
+fn wrap(mut node:Node,depth:usize)->Node{
+ for i in 0..depth{
+  let id=format!("container-{i}");
+  node=match if depth>16 {0} else {i%3}{
+   0=>Node::row(vec![node]).with_id(id),
+   1=>Node::scroll(vec![node]).watched("scroll-anchor").with_id(id),
+   _=>Node::list(vec![ListItem{node,estimate:(i+1)as u16}]).watched("list-anchor").with_id(id),
+  };
+ }node
+}
+fn payload(size:usize)->Node{Node::Markdown{id:Some("payload".into()),source:Source::Text("x".repeat(size))}}
+#[test]fn exact_old_new_parity(){
+ for depth in [0,1,2,3,8,24,48]{
+  for size in [0,1,256,65536,262144]{
+   let data=payload(size);
+   let last=wrap(data.clone(),depth.min(4));
+   let keep=Node::Keep{key:"payload".into()};
+   let unknown=Node::Keep{key:"missing".into()};
+   for node in [wrap(data.clone(),depth),wrap(keep.clone(),depth),wrap(unknown,depth),
+      Node::column(vec![wrap(data.clone(),depth),keep.clone()]).with_id("mixed")]{
+    assert_eq!(old::write_out(&node,&last),new::write_out(&node,&last));
+   }
+  }
+ }
+}
+fn memory()->(u64,u64){
+ let s=std::fs::read_to_string("/proc/self/status").unwrap();
+ let value=|key:&str|s.lines().find_map(|line|line.strip_prefix(key)).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+ (value("VmHWM:"),value("VmRSS:"))
+}
+fn main(){
+ let a:Vec<_>=std::env::args().collect();let mode=&a[1];let depth:usize=a[2].parse().unwrap();let size:usize=a[3].parse().unwrap();let scenario=&a[4];let loops:usize=a[5].parse().unwrap();
+ let data=payload(size);let last=wrap(data.clone(),depth.min(4));let node=wrap(if scenario=="keep"{Node::Keep{key:"payload".into()}}else{data},depth);
+ let f=if mode=="old"{old::write_out}else{new::write_out};let base=memory();
+ let t=std::time::Instant::now();for _ in 0..loops{let result=f(std::hint::black_box(&node),std::hint::black_box(&last));std::hint::black_box(result);}
+ let ns=t.elapsed().as_nanos();let after=memory();
+ println!("{ns} {} {} {} {}",base.0,base.1,after.0,after.1);
+}
