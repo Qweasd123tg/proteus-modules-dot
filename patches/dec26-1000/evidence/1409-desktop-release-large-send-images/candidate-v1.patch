@@ -1,0 +1,202 @@
+diff --git a/src/api/mod.rs b/src/api/mod.rs
+index b4b31a3..28f53ca 100644
+--- a/src/api/mod.rs
++++ b/src/api/mod.rs
+@@ -370,6 +370,23 @@ impl Api {
+             .map_err(|error| anyhow!("{path}: {error}"))
+     }
+ 
++    /// The send workers retain their draft/receipt fields, not the temporary
++    /// base64 copy. Consume encoded images only after building the exact HTTP
++    /// body; the caller keeps the original draft for recovery if applicable.
++    pub(crate) fn send_releasing_images(&self, request: &mut SendRequest) -> Result<Value> {
++        if request.images.is_empty() {
++            return self.send(request);
++        }
++        let path = "/send-async";
++        let response = self.command_response_with(path, None, None, |builder| {
++            let body = ureq::SendBody::from_json(request)?;
++            request.images = Vec::new();
++            builder.send(body)
++        })?;
++        proteus_client_common::response::required_command_value(response)
++            .map_err(|error| anyhow!("{path}: {error}"))
++    }
++
+     pub fn cancel(&self, session_dir: &Path, run_id: &str) -> Result<()> {
+         let body = CancelRequest {
+             id: Some(request_id("cancel")),
+@@ -742,6 +759,18 @@ impl Api {
+         session_dir: Option<&Path>,
+         body: &B,
+         timeout: Option<Duration>,
++    ) -> Result<StdioOutput> {
++        self.command_response_with(path, session_dir, timeout, |request| request.send_json(body))
++    }
++
++    fn command_response_with(
++        &self,
++        path: &str,
++        session_dir: Option<&Path>,
++        timeout: Option<Duration>,
++        send: impl FnOnce(
++            ureq::RequestBuilder<ureq::typestate::WithBody>,
++        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+     ) -> Result<StdioOutput> {
+         let _trace = crate::startup_trace::span(path);
+         let mut request = self
+@@ -754,7 +783,7 @@ impl Api {
+         if let Some(timeout) = timeout {
+             request = request.config().timeout_global(Some(timeout)).build();
+         }
+-        let response = request.send_json(body)?;
++        let response = send(request)?;
+         let status = response.status();
+         let text = response.into_body().into_with_config().read_to_string()?;
+         serde_json::from_str(&text).map_err(|_| anyhow!("POST {path} failed with {status}: {text}"))
+diff --git a/src/api/tests.rs b/src/api/tests.rs
+index 4420f0a..f372712 100644
+--- a/src/api/tests.rs
++++ b/src/api/tests.rs
+@@ -412,3 +412,104 @@ fn transport_timeout_is_not_a_remote_rejection() {
+         "/send-async: timeout: global"
+     )));
+ }
++
++#[test]
++fn send_releases_only_encoded_images_after_serializing_the_exact_request() {
++    use proteus_contracts::{app_protocol::http::SendRequest, domain::ImageAttachment};
++
++    for (status, reply, accepted) in [
++        (
++            200,
++            r#"{"type":"response","id":"synthetic","ok":true,"output":{"accepted":true},"error":null}"#,
++            true,
++        ),
++        (
++            200,
++            r#"{"type":"response","id":"synthetic","ok":false,"error":"synthetic rejection"}"#,
++            false,
++        ),
++        (500, "not-json", false),
++    ] {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let origin = format!("http://{}", listener.local_addr().unwrap());
++        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
++        bytes.resize(65536, 48);
++        let mut request = SendRequest {
++            id: Some("synthetic".into()),
++            text: "text\n🦀".into(),
++            images: vec![ImageAttachment::from_bytes("synthetic.png".into(), &bytes).unwrap()],
++            options: Default::default(),
++            session_dir: "/synthetic/session".into(),
++        };
++        let expected = serde_json::to_vec_pretty(&request).unwrap();
++        let server = std::thread::spawn(move || {
++            let (mut socket, _) = listener.accept().unwrap();
++            socket
++                .set_read_timeout(Some(Duration::from_secs(3)))
++                .unwrap();
++            let mut reader = BufReader::new(&socket);
++            let mut line = String::new();
++            reader.read_line(&mut line).unwrap();
++            assert_eq!(line, "POST /send-async HTTP/1.1\r\n");
++            let (mut length, mut content_type) = (None, false);
++            loop {
++                line.clear();
++                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
++                if line == "\r\n" {
++                    break;
++                }
++                if let Some((name, value)) = line.split_once(':') {
++                    if name.eq_ignore_ascii_case("content-length") {
++                        length = Some(value.trim().parse::<usize>().unwrap());
++                    } else if name.eq_ignore_ascii_case("content-type") {
++                        content_type = value.trim() == "application/json; charset=utf-8";
++                    }
++                }
++            }
++            assert!(content_type);
++            assert_eq!(length, Some(expected.len()));
++            let mut body = vec![0; expected.len()];
++            reader.read_exact(&mut body).unwrap();
++            assert_eq!(body, expected);
++            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
++        });
++        let api = Api::new(&origin, "synthetic");
++        let result = api.send_releasing_images(&mut request);
++        assert_eq!(result.is_ok(), accepted);
++        if accepted {
++            assert_eq!(result.unwrap()["accepted"], true);
++        }
++        assert!(request.images.is_empty());
++        assert_eq!(request.images.capacity(), 0);
++        assert_eq!(request.text, "text\n🦀");
++        assert_eq!(request.id.as_deref(), Some("synthetic"));
++        assert_eq!(request.session_dir, Path::new("/synthetic/session"));
++        server.join().unwrap();
++    }
++}
++
++#[cfg(unix)]
++#[test]
++fn failed_image_request_serialization_does_not_consume_the_encoded_images() {
++    use proteus_contracts::{app_protocol::http::SendRequest, domain::ImageAttachment};
++    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
++
++    let mut request = SendRequest {
++        id: Some("synthetic".into()),
++        text: String::new(),
++        images: vec![
++            ImageAttachment::from_bytes("synthetic.png".into(), b"\x89PNG\r\n\x1a\n").unwrap(),
++        ],
++        options: Default::default(),
++        session_dir: OsString::from_vec(vec![255]).into(),
++    };
++    // Non-UTF8 paths cannot be serialized; fail before sending any HTTP.
++    let api = Api::new("http://127.0.0.1:1", "synthetic");
++    let old = api.send(&request).unwrap_err().to_string();
++    let new = api
++        .send_releasing_images(&mut request)
++        .unwrap_err()
++        .to_string();
++    assert_eq!(new, old);
++    assert_eq!(request.images.len(), 1);
++}
+diff --git a/src/ui/chat/actions.rs b/src/ui/chat/actions.rs
+index 7b93b8f..e7ec869 100644
+--- a/src/ui/chat/actions.rs
++++ b/src/ui/chat/actions.rs
+@@ -331,7 +331,7 @@ impl Chat {
+                                 "Не удалось подготовить вложения: {error:#}"
+                             ))
+                         })?;
+-                    let receipt = api.send(&request).map_err(|error| {
++                    let receipt = api.send_releasing_images(&mut request).map_err(|error| {
+                         if crate::api::is_timeout(&error) {
+                             SendFailure::Timeout
+                         } else {
+diff --git a/src/ui/chat/mobile.rs b/src/ui/chat/mobile.rs
+index 615e6b8..dd06c83 100644
+--- a/src/ui/chat/mobile.rs
++++ b/src/ui/chat/mobile.rs
+@@ -534,14 +534,17 @@ impl Backend for Chats {
+                 let (text, images) =
+                     files::prepare(&item.workspace, self.local_files, text, files)?;
+                 permit.check()?;
+-                let request = SendRequest {
++                let mut request = SendRequest {
+                     id: Some(format!("phone-{id}")),
+                     text,
+                     session_dir: dir.clone(),
+                     images,
+                     options: Default::default(),
+                 };
+-                let receipt = self.api.send(&request).map_err(|_| Error::Unavailable)?;
++                let receipt = self
++                    .api
++                    .send_releasing_images(&mut request)
++                    .map_err(|_| Error::Unavailable)?;
+                 if receipt.get("accepted").and_then(serde_json::Value::as_bool) == Some(true)
+                     && self.api.finish_session_draft(&dir)
+                     && let Some(address) = self.catalog.lock().unwrap().sessions.get_mut(&dir)
