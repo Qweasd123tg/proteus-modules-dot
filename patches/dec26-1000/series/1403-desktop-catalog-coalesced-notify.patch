@@ -1,0 +1,208 @@
+diff --git a/src/ui/chats.rs b/src/ui/chats.rs
+--- a/src/ui/chats.rs
++++ b/src/ui/chats.rs
+@@ -140,6 +140,12 @@
+         }
+         self.stale
+     }
++}
++
++enum CatalogAdmission {
++    Unavailable,
++    Coalesced,
++    Started(Api, SessionCatalogReceipt),
+ }
+ 
+ enum CatalogReceipt {
+@@ -892,7 +898,12 @@
+                 }
+             }
+             ChatEvent::CatalogUpdated => {
+-                self.refresh_sessions(cx);
++                // A duplicate signal only marks the same read stale. Pending
++                // receipts are not rendered, and child labels notify on change.
++                // Keep the ordinary admission/unavailable notification.
++                if self.refresh_catalog_for(None, cx) {
++                    return;
++                }
+             }
+             ChatEvent::FirstInput {
+                 session_id,
+@@ -1051,20 +1062,39 @@
+         &mut self,
+         connection: Option<u64>,
+     ) -> Option<(Api, SessionCatalogReceipt)> {
++        match self.admit_catalog_refresh(connection) {
++            CatalogAdmission::Started(api, receipt) => Some((api, receipt)),
++            CatalogAdmission::Unavailable | CatalogAdmission::Coalesced => None,
++        }
++    }
++
++    fn admit_catalog_refresh(&mut self, connection: Option<u64>) -> CatalogAdmission {
+         // A metadata refresh borrows an existing lease, never creates one.
+-        let api = self.current_catalog_api()?;
++        let Some(api) = self.current_catalog_api() else {
++            return CatalogAdmission::Unavailable;
++        };
+         if connection.is_some_and(|connection| connection != api.connection_id()) {
+-            return None;
+-        }
+-        let receipt = self
++            return CatalogAdmission::Unavailable;
++        }
++        match self
+             .session_catalog
+-            .begin(api.connection_id(), self.session_catalog_epoch)?;
+-        Some((api, receipt))
++            .begin(api.connection_id(), self.session_catalog_epoch)
++        {
++            Some(receipt) => CatalogAdmission::Started(api, receipt),
++            None => CatalogAdmission::Coalesced,
++        }
+     }
+ 
+     pub(super) fn refresh_sessions_for(&mut self, connection: Option<u64>, cx: &mut Context<Self>) {
+-        let Some((api, receipt)) = self.begin_session_catalog_refresh(connection) else {
+-            return;
++        self.refresh_catalog_for(connection, cx);
++    }
++
++    /// True only when an existing read on the current lease was marked stale.
++    fn refresh_catalog_for(&mut self, connection: Option<u64>, cx: &mut Context<Self>) -> bool {
++        let (api, receipt) = match self.admit_catalog_refresh(connection) {
++            CatalogAdmission::Started(api, receipt) => (api, receipt),
++            CatalogAdmission::Coalesced => return true,
++            CatalogAdmission::Unavailable => return false,
+         };
+         let read = cx.background_executor().spawn(async move {
+             let sessions = api.sessions().map_err(Arc::new);
+@@ -1080,6 +1110,7 @@
+             .ok();
+         })
+         .detach();
++        false
+     }
+ 
+     /// Returns whether this same connection needs a fresh admission.
+@@ -1379,6 +1410,121 @@
+     }
+ 
+     #[test]
++    fn duplicate_catalog_signals_do_not_redraw_until_catalog_settles() {
++        use super::{Api, AppTranscriptPage, Chat, ChatEvent, Workspace};
++        use gpui_kit::AppContext;
++        use std::{cell::Cell, rc::Rc, sync::Arc};
++
++        let mut app = ::gpui::TestAppContext::single();
++        app.update(|cx| {
++            gpui_kit::init(cx);
++            crate::ui::prefs::init_in_memory(cx);
++        });
++        let visual = app.add_empty_window();
++        let (workspace, chats, api, receipt) = visual.update(|window, cx| {
++            let workspace = cx.new(|cx| Workspace::test_empty(window, cx));
++            let api = Api::new("http://127.0.0.1:1", "synthetic");
++            let mut chats = Vec::new();
++            for n in 0..6 {
++                let dir = PathBuf::from(format!("/synthetic/catalog-{n}"));
++                let chat = cx.new(|cx| {
++                    Chat::from_saved_tail(
++                        workspace.downgrade(),
++                        dir.clone(),
++                        AppTranscriptPage {
++                            revision: "r".into(),
++                            start: 0,
++                            total: 0,
++                            messages: Vec::new(),
++                            base: None,
++                        },
++                        Rc::new(|_, _, _| None),
++                        window,
++                        cx,
++                    )
++                });
++                workspace.update(cx, |workspace, cx| {
++                    workspace.bind_chat(&crate::tabs::chat(&dir), chat.clone(), cx);
++                });
++                chats.push(chat);
++            }
++            let receipt = workspace.update(cx, |workspace, _| {
++                // Hold a receipt without a network request. Until the lease
++                // is installed, the pending identity by itself is insufficient
++                // to prove that a later signal was coalesced.
++                workspace
++                    .session_catalog
++                    .begin(api.connection_id(), workspace.session_catalog_epoch)
++                    .unwrap()
++            });
++            (workspace, chats, api, receipt)
++        });
++        let notifications = Rc::new(Cell::new(0));
++        let _observer = visual.update(|_, cx| {
++            let notifications = notifications.clone();
++            cx.observe(&workspace, move |_, _| {
++                notifications.set(notifications.get() + 1)
++            })
++        });
++        chats[0].update(visual, |_, cx| cx.emit(ChatEvent::CatalogUpdated));
++        assert_eq!(notifications.get(), 1);
++        workspace.update(visual, |workspace, _| {
++            assert!(!workspace.session_catalog.pending.as_ref().unwrap().stale);
++            workspace.test_set_api(api.clone());
++            workspace.test_set_core(api.clone());
++        });
++        notifications.set(0);
++        for chat in &chats {
++            chat.update(visual, |_, cx| cx.emit(ChatEvent::CatalogUpdated));
++            assert_eq!(notifications.get(), 0);
++        }
++        workspace.read_with(visual, |workspace, _| {
++            let pending = workspace.session_catalog.pending.as_ref().unwrap();
++            assert_eq!(pending.receipt, receipt);
++            assert!(pending.stale);
++            assert!(workspace.session_catalog.failure().is_none());
++        });
++        // Child projection can change even while the catalog is pending.
++        // Its own notification must not be suppressed by the no-op guard.
++        chats[0].update(visual, |chat, cx| {
++            chat.session.connected = !chat.session.connected;
++            cx.emit(ChatEvent::CatalogUpdated);
++        });
++        assert_eq!(notifications.get(), 1);
++        notifications.set(0);
++        let row = AppSessionSummary::new(
++            "/synthetic/catalog-0".into(),
++            new_session_id(),
++            "/synthetic".into(),
++            1,
++            None,
++            None,
++        );
++        let stale = workspace.update(visual, |workspace, cx| {
++            workspace.finish_session_catalog_refresh(api.clone(), receipt, Ok(vec![row]), cx)
++        });
++        assert!(stale);
++        assert_eq!(notifications.get(), 1);
++        workspace.read_with(visual, |workspace, _| {
++            assert_eq!(workspace.sessions.len(), 1);
++            assert!(workspace.session_catalog.pending.is_none());
++        });
++        // The existing retry admission and error notification remain intact.
++        notifications.set(0);
++        workspace.update(visual, |workspace, cx| {
++            let retry = workspace.begin_session_catalog_refresh(None).unwrap().1;
++            assert!(!workspace.finish_session_catalog_refresh(
++                api,
++                retry,
++                Err(Arc::new(anyhow::anyhow!("fixture error"))),
++                cx,
++            ));
++            assert!(workspace.session_catalog.failure().is_some());
++        });
++        assert_eq!(notifications.get(), 1);
++    }
++
++    #[test]
+     fn session_list_failure_is_local_to_its_connection() {
+         let mut catalog = super::SessionCatalogRead::default();
+         catalog.failure = Some((7, "unavailable".into()));
