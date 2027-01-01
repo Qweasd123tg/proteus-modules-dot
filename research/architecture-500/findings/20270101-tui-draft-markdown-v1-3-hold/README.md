@@ -1,0 +1,3 @@
+# TUI hosted V1.3 — two completed phases, both HOLD
+
+Native A baseline built and both independent phase runners completed under exact source/pins. Neither candidate is accepted; no native B or numbered product patch. See draft/REPORT.md and markdown/REPORT.md. Each candidate has separate exact patch and phase proof. Large exported summary arrays are stored in compact JSONL chunks, preserving parsed records and sequence; provenance.json records original hashes and each chunk hash. Full original raw evidence: [hosted run 53058115352](https://github.com/Qweasd123tg/proteus-modules-dot/actions/runs/53058115352), artifact 18369290450.
