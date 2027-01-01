@@ -1,0 +1,747 @@
+diff --git a/packages/json-render/src/catalog.rs b/packages/json-render/src/catalog.rs
+index 9773c38c8aa0..ee92acfeacad 100644
+--- a/packages/json-render/src/catalog.rs
++++ b/packages/json-render/src/catalog.rs
+@@ -5,6 +5,7 @@
+ use proteus_extension::ui;
+ use serde_json::{Map, Value};
+ 
++mod composite;
+ mod element_tree;
+ mod svg_size;
+ 
+@@ -17,6 +18,18 @@
+         bail!("visualization source exceeds 256 KiB");
+     }
+     Ok(())
++}
++
++pub(super) struct CompositeSource<'a>(&'a str);
++
++impl<'a> CompositeSource<'a> {
++    pub(super) fn large(source: &'a str) -> Option<Self> {
++        composite::candidate(source).then_some(Self(source))
++    }
++
++    pub(super) fn project(self, table_filters: bool) -> Option<impl serde::Serialize + 'a> {
++        composite::project(self.0, table_filters)
++    }
+ }
+ 
+ pub(super) fn render_json(source: &str, table_filters: bool) -> Result<Value> {
+diff --git a/packages/json-render/src/catalog/composite.rs b/packages/json-render/src/catalog/composite.rs
+new file mode 100644
+index 000000000000..c709c68840ed
+--- /dev/null
++++ b/packages/json-render/src/catalog/composite.rs
+@@ -0,0 +1,345 @@
++//! Borrow a large inline table directly inside a report wrapper. The
++//! ordinary catalog remains the authority for every unproved input/error.
++use super::super::inline_table;
++use super::{MAX_NODES, MAX_SOURCE, Validation, WidgetKind, check, check_depth, properties};
++use proteus_extension::{StringTable, TableField};
++use serde::Deserialize;
++use serde::de::{Error, MapAccess, SeqAccess, Visitor};
++use serde::ser::{Serialize, SerializeMap, Serializer};
++use serde_json::{Map, Value};
++use std::fmt;
++
++const MIN_SOURCE: usize = 16 * 1024 + 1;
++
++enum Child<'a> {
++    Owned(Value),
++    Table(Vec<TableField<'a>>),
++}
++
++impl Serialize for Child<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        match self {
++            Self::Owned(value) => value.serialize(serializer),
++            Self::Table(fields) => StringTable(fields).serialize(serializer),
++        }
++    }
++}
++
++impl<'de> Deserialize<'de> for Child<'de> {
++    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        struct ChildVisitor;
++        impl<'de> Visitor<'de> for ChildVisitor {
++            type Value = Child<'de>;
++
++            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                f.write_str("an inline display object")
++            }
++
++            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
++                let Some((key, value)) = map.next_entry::<String, Value>()? else {
++                    return Ok(Child::Owned(Value::Object(Map::new())));
++                };
++                if key == "type" && value.as_str() == Some("table") {
++                    // No raw range scan or second parse of the table. The
++                    // existing string-table map visitor owns its remaining
++                    // fields; unsupported/duplicate fields fall back.
++                    return inline_table::read_inline_tail(map).map(Child::Table);
++                }
++                // Keep the exact original Value decoder/map semantics for
++                // other children, including nested fields and key order.
++                let mut fields = Map::new();
++                fields.insert(key, value);
++                while let Some((key, value)) = map.next_entry::<String, Value>()? {
++                    fields.insert(key, value);
++                }
++                Ok(Child::Owned(Value::Object(fields)))
++            }
++        }
++        deserializer.deserialize_map(ChildVisitor)
++    }
++}
++
++/// The small wrapper retains its original ordered fields. Only the child
++/// array is held separately; its position is represented by the null slot.
++pub(super) struct Composite<'a> {
++    wrapper: Map<String, Value>,
++    children: Vec<Child<'a>>,
++}
++
++impl Serialize for Composite<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut map = serializer.serialize_map(Some(self.wrapper.len()))?;
++        for (key, value) in &self.wrapper {
++            if key == "children" {
++                map.serialize_entry(key, &self.children)?;
++            } else {
++                map.serialize_entry(key, value)?;
++            }
++        }
++        map.end()
++    }
++}
++
++struct Children<'a>(Vec<Child<'a>>);
++
++impl<'de> Deserialize<'de> for Children<'de> {
++    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        struct ChildrenVisitor;
++        impl<'de> Visitor<'de> for ChildrenVisitor {
++            type Value = Children<'de>;
++
++            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                f.write_str("display children")
++            }
++
++            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
++                let mut children = Vec::new();
++                while let Some(child) = seq.next_element()? {
++                    // The wrapper counts as a widget. The catalog will
++                    // count every nested child with its normal validation.
++                    if children.len() >= MAX_NODES - 1 {
++                        return Err(A::Error::custom("too many display children"));
++                    }
++                    children.push(child);
++                }
++                Ok(Children(children))
++            }
++        }
++        deserializer.deserialize_seq(ChildrenVisitor)
++    }
++}
++
++impl<'de> Deserialize<'de> for Composite<'de> {
++    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        struct CompositeVisitor;
++        impl<'de> Visitor<'de> for CompositeVisitor {
++            type Value = Composite<'de>;
++
++            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                f.write_str("an inline report wrapper")
++            }
++
++            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
++                let mut wrapper = Map::new();
++                let mut children = Vec::new();
++                let Some((key, value)) = map.next_entry::<String, Value>()? else {
++                    return Err(M::Error::custom("missing wrapper type"));
++                };
++                if key != "type" || !matches!(value.as_str(), Some("card" | "stack")) {
++                    return Err(M::Error::custom("not an inline report wrapper"));
++                }
++                wrapper.insert(key, value);
++                while let Some(key) = map.next_key::<String>()? {
++                    if wrapper.contains_key(&key) {
++                        return Err(M::Error::custom("duplicate wrapper field"));
++                    }
++                    let value = if key == "children" {
++                        children = map.next_value::<Children<'de>>()?.0;
++                        Value::Null
++                    } else {
++                        map.next_value()?
++                    };
++                    wrapper.insert(key, value);
++                }
++                Ok(Composite { wrapper, children })
++            }
++        }
++        deserializer.deserialize_map(CompositeVisitor)
++    }
++}
++
++fn space(source: &str) -> &str {
++    source.trim_start_matches([' ', '\n', '\r', '\t'])
++}
++
++pub(super) fn candidate(source: &str) -> bool {
++    if !(MIN_SOURCE..=MAX_SOURCE).contains(&source.len()) {
++        return false;
++    }
++    let Some(rest) = space(source).strip_prefix('{') else {
++        return false;
++    };
++    let Some(rest) = space(rest).strip_prefix("\"type\"") else {
++        return false;
++    };
++    let Some(rest) = space(rest).strip_prefix(':') else {
++        return false;
++    };
++    let rest = space(rest);
++    (rest.starts_with("\"card\"") || rest.starts_with("\"stack\"")) && rest.contains("\"table\"")
++}
++
++pub(super) fn project(source: &str, filters: bool) -> Option<Composite<'_>> {
++    let mut root: Composite<'_> = serde_json::from_str(source).ok()?;
++    let kind = WidgetKind::parse(root.wrapper.get("type")?.as_str()?, false)
++        .ok()?
++        .0;
++    let mut validation = Validation::new(filters, None);
++    // Exactly the existing inline root check, before traversing children.
++    validation.count = 1;
++    properties(kind, &mut root.wrapper, &mut validation).ok()?;
++    for child in &mut root.children {
++        match child {
++            Child::Owned(value) => check(value, 1, &mut validation).ok()?,
++            Child::Table(fields) => {
++                check_depth(1).ok()?;
++                validation.count += 1;
++                if validation.count > MAX_NODES {
++                    return None;
++                }
++                // read_inline_tail already admitted exact string columns,
++                // rectangular string rows and the optional boolean filter.
++                inline_table::filter_fields(fields, filters);
++            }
++        }
++    }
++    // Even a literal "table" in a text sibling may pass the cheap hint.
++    // Its ordinary children were decoded exactly once; publish that valid
++    // wrapper instead of parsing the same document again.
++    Some(root)
++}
++
++#[cfg(test)]
++mod tests {
++    fn render_composite(source: &str, filters: bool) -> Option<super::Composite<'_>> {
++        super::candidate(source)
++            .then(|| super::project(source, filters))
++            .flatten()
++    }
++    use super::*;
++    use crate::catalog::render_json;
++    use serde_json::json;
++
++    fn table(rows: usize) -> Value {
++        json!({"type":"table","rows":(0..rows).map(|i| [format!("row-{i:04}"),"éclair 雪\nline".to_owned()]).collect::<Vec<_>>(),
++            "filterable":true,"columns":["Name","Details"]})
++    }
++
++    #[test]
++    fn direct_report_tables_keep_the_original_wire_and_borrow_cells() {
++        for wrapper in ["card", "stack"] {
++            let root = json!({"type":wrapper,"children":[
++                {"type":"text","text":"Before"},
++                table(1024),
++                {"type":"metric","value":"12","label":"After"},
++                {"type":"tabs","tabs":[{"label":"Nested","children":[{"type":"text","text":"unchanged"}]}]}
++            ]});
++            let source = root.to_string();
++            assert!(source.len() > MIN_SOURCE);
++            for filters in [false, true] {
++                let actual = render_composite(&source, filters).unwrap();
++                assert_eq!(
++                    serde_json::to_vec(&actual).unwrap(),
++                    serde_json::to_vec(&render_json(&source, filters).unwrap()).unwrap()
++                );
++                let Child::Table(fields) = &actual.children[1] else {
++                    panic!("expected borrowed table")
++                };
++                let rows = fields
++                    .iter()
++                    .find_map(|field| {
++                        if let TableField::Rows(rows) = field {
++                            Some(rows)
++                        } else {
++                            None
++                        }
++                    })
++                    .unwrap();
++                assert_eq!(rows.len(), 1024);
++                assert!(matches!(
++                    rows[0][0].0,
++                    std::borrow::Cow::Borrowed("row-0000")
++                ));
++                assert!(
++                    matches!(&rows[0][1].0, std::borrow::Cow::Owned(text) if text == "éclair 雪\nline")
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn composite_preserves_noncanonical_siblings_and_no_table_hint() {
++        let source = json!({"type":"card","title":"table","children":[
++            {"text":"ordinary","type":"text"},
++            {"type":"text","text":"x".repeat(MIN_SOURCE)}
++        ]})
++        .to_string();
++        let actual = render_composite(&source, false).unwrap();
++        assert!(
++            actual
++                .children
++                .iter()
++                .all(|child| matches!(child, Child::Owned(_)))
++        );
++        assert_eq!(
++            serde_json::to_vec(&actual).unwrap(),
++            serde_json::to_vec(&render_json(&source, false).unwrap()).unwrap()
++        );
++    }
++
++    #[test]
++    fn composite_keeps_exact_widget_and_depth_limits_across_siblings() {
++        let make = |children: usize| {
++            let mut rows = vec![table(1024)];
++            rows.extend((1..children).map(|_| json!({"type":"text","text":"sibling"})));
++            json!({"type":"stack","gap":"medium","children":rows}).to_string()
++        };
++        let valid = make(MAX_NODES - 1);
++        let actual = render_composite(&valid, false).unwrap();
++        assert_eq!(
++            serde_json::to_vec(&actual).unwrap(),
++            serde_json::to_vec(&render_json(&valid, false).unwrap()).unwrap()
++        );
++        let invalid = make(MAX_NODES);
++        assert!(render_composite(&invalid, false).is_none());
++        assert_eq!(
++            render_json(&invalid, false).unwrap_err().to_string(),
++            format!("visualization exceeds {MAX_NODES} widgets")
++        );
++        let mut nested = json!({"type":"text","text":"deep"});
++        for _ in 0..24 {
++            nested = json!({"type":"stack","children":[nested]});
++        }
++        let too_deep = json!({"type":"card","children":[table(1024),nested]}).to_string();
++        assert!(render_composite(&too_deep, false).is_none());
++        assert_eq!(
++            render_json(&too_deep, false).unwrap_err().to_string(),
++            "visualization exceeds 24 levels"
++        );
++    }
++
++    #[test]
++    fn composite_rejects_uncertain_input_to_the_existing_catalog() {
++        let root = json!({"type":"card","children":[table(1024),{"type":"text","text":"tail"}]});
++        let source = root.to_string();
++        assert!(render_composite(&source, false).is_some());
++        let bad = [
++            source.replacen(
++                "\"type\":\"card\"",
++                "\"type\":\"stack\",\"type\":\"card\"",
++                1,
++            ),
++            source.replacen(
++                "\"type\":\"table\"",
++                "\"type\":\"table\",\"type\":\"table\"",
++                1,
++            ),
++            source.replacen("\"filterable\":true", "\"filterable\":null", 1),
++            source.replacen(
++                "\"columns\":[\"Name\",\"Details\"]",
++                "\"columns\":[\"Name\"]",
++                1,
++            ),
++            source.replace("\"text\":\"tail\"", "\"text\":17"),
++            format!("{source} null"),
++        ];
++        for candidate in bad {
++            assert!(render_composite(&candidate, false).is_none());
++            // Both valid old duplicate cases and invalid schemas retain the
++            // original owning catalog path; no fast-path diagnostic escapes.
++            let _ = render_json(&candidate, false);
++        }
++        let small = json!({"type":"card","children":[table(1)]}).to_string();
++        assert!(render_composite(&small, false).is_none());
++    }
++}
+diff --git a/packages/json-render/src/inline_table.rs b/packages/json-render/src/inline_table.rs
+index 3b29b22450f6..22ec2c378139 100644
+--- a/packages/json-render/src/inline_table.rs
++++ b/packages/json-render/src/inline_table.rs
+@@ -55,15 +55,19 @@
+             // this point. This is the catalog's exact row-shape diagnostic.
+             anyhow::bail!("table rows must contain one string per column");
+         }
+-        // The PreserveOrder catalog map uses swap_remove for this property.
+-        if !filters
+-            && let Some(index) = fields
+-                .iter()
+-                .position(|f| matches!(f, TableField::Filterable(_)))
+-        {
+-            fields.swap_remove(index);
+-        }
++        filter_fields(&mut fields, filters);
+         Ok(Some(fields))
++    }
++}
++
++pub(super) fn filter_fields(fields: &mut Vec<TableField<'_>>, filters: bool) {
++    // The PreserveOrder catalog map uses swap_remove for this property.
++    if !filters
++        && let Some(index) = fields
++            .iter()
++            .position(|f| matches!(f, TableField::Filterable(_)))
++    {
++        fields.swap_remove(index);
+     }
+ }
+ 
+@@ -288,80 +292,96 @@
+                 f.write_str("an inline string-only table")
+             }
+ 
+-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+-                let mut fields = Vec::with_capacity(4);
+-                let mut seen = 0u8;
+-                let mut width = None;
+-                let mut rows_index = None;
+-                while let Some(key) = map.next_key::<Field>()? {
+-                    let bit = match key {
+-                        Field::Type => 1,
+-                        Field::Columns => 2,
+-                        Field::Rows => 4,
+-                        Field::Filterable => 8,
+-                    };
+-                    if seen & bit != 0 {
+-                        return Err(M::Error::custom("duplicate inline table field"));
+-                    }
+-                    seen |= bit;
+-                    let field = match key {
+-                        Field::Type => {
+-                            if NAMED {
+-                                return Err(M::Error::custom("type belongs on the named element"));
+-                            }
+-                            if map.next_value::<TableText<'de>>()?.0 != "table" {
+-                                return Err(M::Error::custom("not a table"));
+-                            }
+-                            TableField::Type
+-                        }
+-                        Field::Columns => {
+-                            let columns: Vec<TableText<'de>> = map.next_value()?;
+-                            width = Some(columns.len());
+-                            TableField::Columns(columns)
+-                        }
+-                        Field::Rows => {
+-                            rows_index = Some(fields.len());
+-                            // Cover the rows that otherwise grow from eight to
+-                            // sixteen cells with substantial unused space.
+-                            // A late columns field can still benefit from
+-                            // observing actual single-cell rows.
+-                            let rows = if NAMED {
+-                                let capacity = width.map_or(RowCapacity::TightSingle, |width| {
+-                                    RowCapacity::Reserve(if width <= 12 { width } else { 0 })
+-                                });
+-                                map.next_value_seed(SizedRows::<true>(capacity))?
+-                            } else if let Some(width) = width.filter(|n| (9..=12).contains(n)) {
+-                                map.next_value_seed(SizedRows::<false>(RowCapacity::Reserve(
+-                                    width,
+-                                )))?
+-                            } else if matches!(width, None | Some(1)) {
+-                                map.next_value_seed(SizedRows::<false>(RowCapacity::TightSingle))?
+-                            } else {
+-                                map.next_value()?
+-                            };
+-                            TableField::Rows(rows)
+-                        }
+-                        Field::Filterable => TableField::Filterable(map.next_value()?),
+-                    };
+-                    fields.push(field);
++            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
++                read_table::<M, NAMED>(map, Vec::with_capacity(4), 0)
++            }
++        }
++        deserializer.deserialize_map(TableVisitor::<NAMED>)
++    }
++}
++
++fn read_table<'de, M: MapAccess<'de>, const NAMED: bool>(
++    mut map: M,
++    mut fields: Vec<TableField<'de>>,
++    mut seen: u8,
++) -> Result<Table<'de, NAMED>, M::Error> {
++    let mut width = None;
++    let mut rows_index = None;
++    while let Some(key) = map.next_key::<Field>()? {
++        let bit = match key {
++            Field::Type => 1,
++            Field::Columns => 2,
++            Field::Rows => 4,
++            Field::Filterable => 8,
++        };
++        if seen & bit != 0 {
++            return Err(M::Error::custom("duplicate inline table field"));
++        }
++        seen |= bit;
++        let field = match key {
++            Field::Type => {
++                if NAMED {
++                    return Err(M::Error::custom("type belongs on the named element"));
+                 }
+-                let rectangular = width.zip(rows_index).map(|(width, i)| {
+-                    matches!(&fields[i], TableField::Rows(rows) if rows.iter().all(|row| row.len() == width))
+-                });
+-                let Some(rectangular) = rectangular else {
+-                    return Err(M::Error::custom("incomplete table"));
++                if map.next_value::<TableText<'de>>()?.0 != "table" {
++                    return Err(M::Error::custom("not a table"));
++                }
++                TableField::Type
++            }
++            Field::Columns => {
++                let columns: Vec<TableText<'de>> = map.next_value()?;
++                width = Some(columns.len());
++                TableField::Columns(columns)
++            }
++            Field::Rows => {
++                rows_index = Some(fields.len());
++                // Cover the rows that otherwise grow from eight to
++                // sixteen cells with substantial unused space.
++                // A late columns field can still benefit from
++                // observing actual single-cell rows.
++                let rows = if NAMED {
++                    let capacity = width.map_or(RowCapacity::TightSingle, |width| {
++                        RowCapacity::Reserve(if width <= 12 { width } else { 0 })
++                    });
++                    map.next_value_seed(SizedRows::<true>(capacity))?
++                } else if let Some(width) = width.filter(|n| (9..=12).contains(n)) {
++                    map.next_value_seed(SizedRows::<false>(RowCapacity::Reserve(
++                        width,
++                    )))?
++                } else if matches!(width, None | Some(1)) {
++                    map.next_value_seed(SizedRows::<false>(RowCapacity::TightSingle))?
++                } else {
++                    map.next_value()?
+                 };
+-                if !NAMED && (seen & 1 == 0 || !rectangular) {
+-                    return Err(M::Error::custom("not a rectangular table"));
+-                }
+-                if NAMED {
+-                    fields.push(TableField::Type);
+-                }
+-                Ok(Table(fields, !rectangular))
+-            }
+-        }
+-        deserializer.deserialize_map(TableVisitor::<NAMED>)
+-    }
++                TableField::Rows(rows)
++            }
++            Field::Filterable => TableField::Filterable(map.next_value()?),
++        };
++        fields.push(field);
++    }
++    let rectangular = width.zip(rows_index).map(|(width, i)| {
++        matches!(&fields[i], TableField::Rows(rows) if rows.iter().all(|row| row.len() == width))
++    });
++    let Some(rectangular) = rectangular else {
++        return Err(M::Error::custom("incomplete table"));
++    };
++    if !NAMED && (seen & 1 == 0 || !rectangular) {
++        return Err(M::Error::custom("not a rectangular table"));
++    }
++    if NAMED {
++        fields.push(TableField::Type);
++    }
++    Ok(Table(fields, !rectangular))
++}
++
++/// A composite child has already read and proved the first canonical
++/// type field on the same map access. Reuse the direct table decoder.
++pub(super) fn read_inline_tail<'de, M: MapAccess<'de>>(
++    map: M,
++) -> Result<Vec<TableField<'de>>, M::Error> {
++    let mut fields = Vec::with_capacity(4);
++    fields.push(TableField::Type);
++    read_table::<M, false>(map, fields, 1).map(|table| table.0)
+ }
+ 
+ #[cfg(test)]
+diff --git a/packages/json-render/src/main.rs b/packages/json-render/src/main.rs
+index 1de6b6c5279d..ea7680cdec3a 100644
+--- a/packages/json-render/src/main.rs
++++ b/packages/json-render/src/main.rs
+@@ -266,6 +266,16 @@
+                     catalog::check_source(source)?;
+                     if let Some(table) = table.project(filters)?
+                         && host.show_content_table(view, &table)
++                    {
++                        return Ok(());
++                    }
++                }
++                if let Some(report) = catalog::CompositeSource::large(source) {
++                    // Release the previous small memo before parsing a large
++                    // report, as on the existing direct-table route.
++                    self.last_json = None;
++                    if let Some(root) = report.project(filters)
++                        && host.show_content_serialized(view, &root)
+                     {
+                         return Ok(());
+                     }
+diff --git a/packages/json-render/tests/process.rs b/packages/json-render/tests/process.rs
+index 63a0ed5a9071..bd563b6a48cd 100644
+--- a/packages/json-render/tests/process.rs
++++ b/packages/json-render/tests/process.rs
+@@ -78,6 +78,47 @@
+ }
+ 
+ #[test]
++fn large_report_table_keeps_exact_content_revision_filters_and_error_fallback() {
++    let rows: Vec<_> = (0..1024)
++        .map(|n| [format!("Row {n:04}"), "雪\nline".into()])
++        .collect();
++    let report = json!({"type":"card","title":"Report","children":[
++        {"type":"text","text":"Intro"},
++        {"type":"table","columns":["Name","Details"],"rows":rows,"filterable":true},
++        {"type":"metric","label":"Done","value":"7"}
++    ]});
++    let source = report.to_string();
++    assert!(source.len() > 16 * 1024);
++    for filters in [false, true] {
++        let features: &[&str] = if filters {
++            &["surfaces.content.v1", "widgets.table.filterable.v1"]
++        } else {
++            &["surfaces.content.v1"]
++        };
++        let mut ext = Fixture::with_features(env!("CARGO_BIN_EXE_json-render"), features);
++        let mut expected = report.clone();
++        if !filters {
++            expected["children"][1]
++                .as_object_mut()
++                .unwrap()
++                .remove("filterable");
++        }
++        for revision in [1, 2] {
++            ext.send(render("report", revision, "json-render", &source));
++            let frame = ext.read(|f| f["view"] == "report" && f["source_revision"] == revision);
++            assert_eq!(frame["root"].to_string(), expected.to_string());
++        }
++        let bad = source.replace("\"value\":\"7\"", "\"value\":17");
++        ext.send(render("report", 3, "json-render", &bad));
++        let error = ext.read(|f| f["view"] == "report" && f["source_revision"] == 3);
++        assert_eq!(error["type"], "content_error");
++        ext.send(render("report", 4, "json-render", &source));
++        let frame = ext.read(|f| f["view"] == "report" && f["source_revision"] == 4);
++        assert_eq!(frame["root"].to_string(), expected.to_string());
++    }
++}
++
++#[test]
+ fn many_mounted_svgs_keep_exact_viewports_after_cache_eviction_and_rebind() {
+     let mut ext = Fixture::with_features(
+         env!("CARGO_BIN_EXE_json-render"),
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index 77a62e0447ea..39c7cd867e78 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -42,7 +42,7 @@
+ #[doc(hidden)]
+ pub use views::SharedTabbedTree;
+ #[doc(hidden)]
+-pub use views::{TableField, TableText};
++pub use views::{StringTable, TableField, TableText};
+ mod visual_preferences;
+ use scopes::{Scope, SessionContext};
+ use session_settings::PendingSettings;
+diff --git a/sdk/src/host/views.rs b/sdk/src/host/views.rs
+index 214f22a465f4..0faf550b5434 100644
+--- a/sdk/src/host/views.rs
++++ b/sdk/src/host/views.rs
+@@ -113,7 +113,8 @@
+     Filterable(bool),
+ }
+ 
+-struct StringTable<'a>(&'a [TableField<'a>]);
++#[doc(hidden)]
++pub struct StringTable<'a>(pub &'a [TableField<'a>]);
+ 
+ impl Serialize for StringTable<'_> {
+     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+@@ -361,15 +362,16 @@
+     /// Emit a validated string table for a Content view without an owned JSON tree.
+     #[doc(hidden)]
+     pub fn show_content_table(&mut self, view: &str, fields: &[TableField<'_>]) -> bool {
++        self.show_content_serialized(view, &StringTable(fields))
++    }
++
++    /// Emit an already validated content root without retaining an owned tree.
++    #[doc(hidden)]
++    pub fn show_content_serialized(&mut self, view: &str, root: &impl Serialize) -> bool {
+         if self.surface(view) != Some(crate::Surface::Content) {
+             return false;
+         }
+-        self.send_view(
+-            view,
+-            &StringTable(fields),
+-            None,
+-            Some(serde_json::json!({})),
+-        );
++        self.send_view(view, root, None, Some(serde_json::json!({})));
+         if let Some(route) = self.routes.get_mut(view) {
+             route.background_panel_root.set(false);
+             route.publication.replace(None);
+@@ -448,6 +450,27 @@
+             host.sent.borrow().last().unwrap()["root"]["children"][1],
+             ui::text("keep me")
+         );
++    }
++
++    #[test]
++    fn serialized_content_keeps_exact_delivery_and_never_retains_a_root() {
++        let mut host = Host::default();
++        host.fixture_view("v", Surface::Content);
++        let root = Arc::new(json!({"type":"card","children":[ui::text("sample")]}));
++        let weak = Arc::downgrade(&root);
++        host.show_shared_root("v", Arc::clone(&root));
++        assert!(host.show_content_serialized("v", &*root));
++        assert_eq!(Arc::strong_count(&root), 1);
++        drop(root);
++        assert!(weak.upgrade().is_none());
++        assert!(host.is_shown("v"));
++        assert!(host.last_root("v").is_none());
++        assert_eq!(host.sent.borrow()[0].to_string(), host.sent.borrow()[1].to_string());
++        host.fixture_view("p", Surface::Preview);
++        assert!(!host.show_content_serialized("p", &json!({"type":"text"})));
++        assert_eq!(host.sent.borrow().len(), 2);
++        host.failed("v", "failed");
++        assert_eq!(host.sent.borrow()[2]["type"], "content_error");
+     }
+ 
+     #[test]
+diff --git a/sdk/src/lib.rs b/sdk/src/lib.rs
+index 3043ce9af154..b55f8d06931e 100644
+--- a/sdk/src/lib.rs
++++ b/sdk/src/lib.rs
+@@ -29,7 +29,7 @@
+ pub use host::background_http::{HTTP_POLL, HttpPending, PendingHttp};
+ pub use host::{ApiError, Content, Host, Server, ViewReaders, run};
+ #[doc(hidden)]
+-pub use host::{TableField, TableText};
++pub use host::{StringTable, TableField, TableText};
+ pub use preferences::Preferences;
+ pub use serde_json::{Map, Value, json};
+ pub use value::ValueExt;
