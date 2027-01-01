@@ -1,0 +1,433 @@
+diff --git a/sdk/src/host/api.rs b/sdk/src/host/api.rs
+index b4af9ca92362..a030f4262dac 100644
+--- a/sdk/src/host/api.rs
++++ b/sdk/src/host/api.rs
+@@ -49,6 +49,20 @@
+         timeout: Option<Duration>,
+         inspector: bool,
+     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
++        let request = self.prepare_http_body(path, query, body, timeout, inspector)?;
++        Ok(move || request().and_then(decode_json))
++    }
++
++    // Deferred GETs may lose their last consumer while the socket is being
++    // drained. Keep the completed body separate from its JSON projection.
++    pub(super) fn prepare_http_body(
++        &self,
++        path: impl AsRef<str> + Send + 'static,
++        query: &[(&str, &str)],
++        body: Option<Value>,
++        timeout: Option<Duration>,
++        inspector: bool,
++    ) -> Result<impl FnOnce() -> Result<String> + Send + 'static> {
+         let server = self.connected_server()?.clone();
+         let agent = self.http.agent.clone();
+         // The prepared request owns its final URL, not a second copy of its
+@@ -59,9 +73,7 @@
+             query.iter().copied(),
+             self.session.as_deref(),
+         );
+-        Ok(move || {
+-            Self::send_http(&agent, &server, &url, body, timeout, inspector).and_then(decode_json)
+-        })
++        Ok(move || Self::send_http(&agent, &server, &url, body, timeout, inspector))
+     }
+ 
+     /// GET для выбранной сессии (`None` — без `session_dir`).
+@@ -285,7 +297,7 @@
+     }
+ }
+ 
+-fn decode_json(text: String) -> Result<Value> {
++pub(super) fn decode_json(text: String) -> Result<Value> {
+     Ok(serde_json::from_str(&text)?)
+ }
+ 
+diff --git a/sdk/src/host/background_http.rs b/sdk/src/host/background_http.rs
+index f26166d7f6ce..67014d37ccf8 100644
+--- a/sdk/src/host/background_http.rs
++++ b/sdk/src/host/background_http.rs
+@@ -175,9 +175,14 @@
+ 
+ impl ReadTransfer {
+     fn start_read(
+-        request: impl FnOnce() -> Result<Value> + Send + 'static,
++        request: impl FnOnce() -> Result<String> + Send + 'static,
+     ) -> Result<Option<Self>> {
+-        Self::start_read_accounted(&IN_FLIGHT, request, Self::response_bytes)
++        Self::start_read_accounted(
++            &IN_FLIGHT,
++            request,
++            super::api::decode_json,
++            Self::response_bytes,
++        )
+     }
+ 
+     fn response_bytes(value: &Value) -> Result<usize> {
+@@ -199,15 +204,23 @@
+ 
+     fn start_read_accounted(
+         in_flight: &'static AtomicUsize,
+-        request: impl FnOnce() -> Result<Value> + Send + 'static,
++        request: impl FnOnce() -> Result<String> + Send + 'static,
++        decode: impl FnOnce(String) -> Result<Value> + Send + 'static,
+         account: impl FnOnce(&Value) -> Result<usize> + Send + 'static,
+     ) -> Result<Option<Self>> {
+         Self::start_with_discard(in_flight, move |discarded| {
+             let owner = Arc::clone(discarded);
+             move || {
+-                let value = request()?;
+-                // A close/invalidation may retire this GET while HTTP is in
+-                // flight. There is no next cache to charge in that case.
++                // Complete the same HTTP body read, including its status and
++                // transport checks. Only an already retired transfer may
++                // skip the owned JSON tree; its receiver is gone for good.
++                let body = request()?;
++                if owner.load(Ordering::Acquire) {
++                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
++                }
++                let value = decode(body)?;
++                // A close/invalidation may also retire this GET while JSON is
++                // being decoded. There is no next cache to charge in that case.
+                 if owner.load(Ordering::Acquire) {
+                     return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                 }
+@@ -557,7 +570,8 @@
+         self.requests.retain(|_, entry| !entry.expired(now));
+         if self.requests.len() < MAX_READS
+             && let Some(pending) = {
+-                let request = host.prepare_http(path.to_owned(), query, None, None, inspector)?;
++                let request =
++                    host.prepare_http_body(path.to_owned(), query, None, None, inspector)?;
+                 ReadTransfer::start_read(request)?
+             }
+         {
+@@ -765,19 +779,27 @@
+ 
+         for abandoned in [false, true] {
+             let (measured, measurement) = mpsc::channel();
++            let (decoded, decoding) = mpsc::channel();
+             let request = host
+-                .prepare_http("/fixture", &[], None, None, false)
++                .prepare_http_body("/fixture", &[], None, None, false)
+                 .unwrap();
+-            let lease =
+-                ReadTransfer::start_read_accounted(&TEST_IN_FLIGHT, request, move |value| {
++            let lease = ReadTransfer::start_read_accounted(
++                &TEST_IN_FLIGHT,
++                request,
++                move |body| {
++                    decoded.send(body.len()).unwrap();
++                    super::super::api::decode_json(body)
++                },
++                move |value| {
+                     let bytes = ReadTransfer::response_bytes(value)?;
+                     measured
+                         .send((value.as_array().unwrap().len(), bytes))
+                         .unwrap();
+                     Ok(bytes)
+-                })
+-                .unwrap()
+-                .expect("read worker slot");
++                },
++            )
++            .unwrap()
++            .expect("read worker slot");
+             let (mut stream, _) = listener.accept().unwrap();
+             assert!(read_request(&mut stream).starts_with("GET /fixture "));
+             let mut live = Some(lease);
+@@ -788,13 +810,16 @@
+             reply(&mut stream, &body);
+             drop(stream);
+             let observed = measurement.recv_timeout(Duration::from_secs(4));
++            let decoded = decoding.recv_timeout(Duration::from_secs(4));
+             if abandoned {
++                assert_eq!(decoded, Err(mpsc::RecvTimeoutError::Disconnected));
+                 assert_eq!(
+                     observed,
+                     Err(mpsc::RecvTimeoutError::Disconnected),
+-                    "an abandoned response must not count 50,001 decoded entries"
++                    "an abandoned response must not decode or count 50,001 entries"
+                 );
+             } else {
++                assert_eq!(decoded, Ok(body.len()));
+                 assert_eq!(observed, Ok((50_001, body.len())));
+                 let live = live.unwrap();
+                 let (value, bytes) = live
+@@ -805,6 +830,276 @@
+                 assert_eq!(value.as_array().unwrap().len(), 50_001);
+                 assert_eq!(bytes, body.len());
+             }
++        }
++    }
++
++    #[test]
++    fn retired_large_workspace_gets_skip_json_only_after_the_last_owner_leaves() {
++        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let mut host = Host::default();
++        host.server = Some(super::super::Server {
++            origin: format!("http://{}", listener.local_addr().unwrap()),
++            token: "fixture".into(),
++        });
++        host.session = Some("/fixture".into());
++
++        // The Core /workspace/file producer admits a regular UTF-8 file
++        // of at most 512 KiB and emits these four fields. Include escapes
++        // that actually require the JSON string decoder to allocate.
++        let mut source = "let path = \"abc\\\\def\";\n".repeat(20_000);
++        assert!(source.len() <= 512 * 1024);
++        source.push_str(&"x".repeat(512 * 1024 - source.len()));
++        let payload = serde_json::json!({
++            "path":"wide.rs","size":source.len(),"kind":"text","text":source
++        });
++        let body = payload.to_string();
++        assert!(body.len() > 512 * 1024);
++
++        for retirement in ["live", "sibling", "last", "invalidate", "unscoped"] {
++            let (decoded, decoding) = mpsc::channel();
++            let (charged, charging) = mpsc::channel();
++            let request = host
++                .prepare_http_body("/workspace/file", &[("path", "wide.rs")], None, None, false)
++                .unwrap();
++            let pending = ReadTransfer::start_read_accounted(
++                &TEST_IN_FLIGHT,
++                request,
++                move |body| {
++                    decoded.send(body.len()).unwrap();
++                    super::super::api::decode_json(body)
++                },
++                move |value| {
++                    let bytes = ReadTransfer::response_bytes(value)?;
++                    charged.send(bytes).unwrap();
++                    Ok(bytes)
++                },
++            )
++            .unwrap()
++            .expect("read worker slot");
++
++            let mut reads = Reads::default();
++            let wake = Wake::default();
++            wake.without_view
++                .store(retirement == "unscoped", Ordering::Relaxed);
++            let cancelled = Arc::clone(&pending.discarded);
++            reads.requests.insert(
++                ReadKey {
++                    revision: None,
++                    inspector: false,
++                    session: Some("/fixture".into()),
++                    workspace: None,
++                    path: "/workspace/file".into(),
++                    query: vec![("path".into(), "wide.rs".into())],
++                },
++                ReadEntry::Pending(pending, Arc::clone(&wake)),
++            );
++            for view in ["first", "sibling"] {
++                reads
++                    .waiting_views
++                    .insert(view.into(), vec![Arc::clone(&wake)]);
++            }
++
++            let (mut socket, _) = listener.accept().unwrap();
++            socket
++                .set_write_timeout(Some(Duration::from_secs(4)))
++                .unwrap();
++            assert!(
++                read_request(&mut socket)
++                    .starts_with("GET /workspace/file?path=wide.rs&session_dir=%2Ffixture ")
++            );
++            // Keep the body incomplete while exercising the real final
++            // subscriber and session retirement paths.
++            write!(
++                socket,
++                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                body.len()
++            )
++            .unwrap();
++            socket.write_all(&body.as_bytes()[..1024]).unwrap();
++            match retirement {
++                "live" => {}
++                "sibling" => reads.retire_view("first"),
++                "last" | "unscoped" => {
++                    reads.retire_view("first");
++                    assert!(!cancelled.load(Ordering::Acquire));
++                    reads.retire_view("sibling");
++                }
++                "invalidate" => reads.invalidate(Some("/fixture")),
++                _ => unreachable!(),
++            }
++            let abandoned = matches!(retirement, "last" | "invalidate");
++            assert_eq!(cancelled.load(Ordering::Acquire), abandoned);
++            // No early socket abort: the remainder must still drain.
++            socket.write_all(&body.as_bytes()[1024..]).unwrap();
++            drop(socket);
++
++            if abandoned {
++                assert!(!reads.pending());
++                assert_eq!(
++                    decoding.recv_timeout(Duration::from_secs(4)),
++                    Err(mpsc::RecvTimeoutError::Disconnected),
++                    "{retirement}: the retired response must never enter JSON"
++                );
++                assert_eq!(
++                    charging.recv_timeout(Duration::from_secs(4)),
++                    Err(mpsc::RecvTimeoutError::Disconnected)
++                );
++            } else {
++                assert_eq!(
++                    decoding.recv_timeout(Duration::from_secs(4)),
++                    Ok(body.len())
++                );
++                assert_eq!(
++                    charging.recv_timeout(Duration::from_secs(4)),
++                    Ok(body.len())
++                );
++                let ReadEntry::Pending(pending, _) =
++                    reads.requests.values().next().expect("live transfer")
++                else {
++                    panic!("pending response");
++                };
++                let (value, bytes) = pending
++                    .response
++                    .recv_timeout(Duration::from_secs(4))
++                    .unwrap()
++                    .unwrap();
++                assert_eq!(value, payload);
++                assert_eq!(bytes, body.len());
++            }
++            let deadline = Instant::now() + Duration::from_secs(4);
++            while TEST_IN_FLIGHT.load(Ordering::Acquire) != 0 {
++                assert!(Instant::now() < deadline);
++                std::thread::sleep(Duration::from_millis(1));
++            }
++        }
++    }
++
++    #[test]
++    fn live_deferred_get_keeps_body_and_json_error_precedence() {
++        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let mut host = Host::default();
++        host.server = Some(super::super::Server {
++            origin: format!("http://{}", listener.local_addr().unwrap()),
++            token: "fixture".into(),
++        });
++
++        for case in ["valid", "syntax", "status", "lossy", "strict", "short"] {
++            let (status, mime, content): (u16, &str, &[u8]) = match case {
++                "valid" => (200, "application/json", br#"{"text":"\u96ea","text":"ok"}"#),
++                "syntax" => (200, "application/json", b"{bad"),
++                "status" => (409, "application/json", br#"{"error":"not ready"}"#),
++                "lossy" => (200, "text/plain", b"{\"text\":\"\xff\"}"),
++                "strict" => (200, "application/json", b"{\"text\":\"\xff\"}"),
++                "short" => (200, "application/json", b"{}"),
++                _ => unreachable!(),
++            };
++            let (decoded, decoding) = mpsc::channel();
++            let (charged, charging) = mpsc::channel();
++            let request = host
++                .prepare_http_body("/fixture", &[], None, None, false)
++                .unwrap();
++            let lease = ReadTransfer::start_read_accounted(
++                &TEST_IN_FLIGHT,
++                request,
++                move |body| {
++                    decoded.send(()).unwrap();
++                    super::super::api::decode_json(body)
++                },
++                move |value| {
++                    charged.send(()).unwrap();
++                    ReadTransfer::response_bytes(value)
++                },
++            )
++            .unwrap()
++            .expect("read worker slot");
++            let (mut socket, _) = listener.accept().unwrap();
++            assert!(read_request(&mut socket).starts_with("GET /fixture "));
++            write!(
++                socket,
++                "HTTP/1.1 {status} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                content.len() + usize::from(case == "short")
++            )
++            .unwrap();
++            socket.write_all(content).unwrap();
++            drop(socket);
++
++            let result = lease.response.recv_timeout(Duration::from_secs(4)).unwrap();
++            let did_decode = matches!(case, "valid" | "syntax" | "lossy");
++            let did_charge = matches!(case, "valid" | "lossy");
++            assert_eq!(
++                decoding.recv_timeout(Duration::from_secs(4)),
++                if did_decode {
++                    Ok(())
++                } else {
++                    Err(mpsc::RecvTimeoutError::Disconnected)
++                }
++            );
++            assert_eq!(
++                charging.recv_timeout(Duration::from_secs(4)),
++                if did_charge {
++                    Ok(())
++                } else {
++                    Err(mpsc::RecvTimeoutError::Disconnected)
++                }
++            );
++            match case {
++                "valid" | "lossy" => {
++                    let (value, bytes) = result.unwrap();
++                    assert_eq!(value["text"], if case == "valid" { "ok" } else { "?" });
++                    assert_eq!(bytes, value.to_string().len());
++                }
++                "syntax" => assert!(result.unwrap_err().is::<serde_json::Error>()),
++                "status" => {
++                    let error = result.unwrap_err();
++                    let error = error.downcast_ref::<ApiError>().unwrap();
++                    assert_eq!(error.status, 409);
++                    assert_eq!(error.message, "not ready");
++                }
++                "strict" | "short" => assert!(result.unwrap_err().is::<ureq::Error>()),
++                _ => unreachable!(),
++            }
++            let deadline = Instant::now() + Duration::from_secs(4);
++            while TEST_IN_FLIGHT.load(Ordering::Acquire) != 0 {
++                assert!(Instant::now() < deadline);
++                std::thread::sleep(Duration::from_millis(1));
++            }
++        }
++    }
++
++    #[test]
++    fn a_get_retired_during_json_decode_still_skips_cache_accounting() {
++        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
++        let (entered, decoding) = mpsc::channel();
++        let (resume, ready) = mpsc::channel();
++        let (accounted, accounting) = mpsc::channel();
++        let lease = ReadTransfer::start_read_accounted(
++            &TEST_IN_FLIGHT,
++            || Ok(r#"{"text":"already decoding"}"#.to_owned()),
++            move |body| {
++                entered.send(()).unwrap();
++                ready.recv_timeout(Duration::from_secs(4)).unwrap();
++                super::super::api::decode_json(body)
++            },
++            move |value| {
++                accounted.send(()).unwrap();
++                ReadTransfer::response_bytes(value)
++            },
++        )
++        .unwrap()
++        .expect("read worker slot");
++        decoding.recv_timeout(Duration::from_secs(4)).unwrap();
++        drop(lease);
++        resume.send(()).unwrap();
++        assert_eq!(
++            accounting.recv_timeout(Duration::from_secs(4)),
++            Err(mpsc::RecvTimeoutError::Disconnected)
++        );
++        let deadline = Instant::now() + Duration::from_secs(4);
++        while TEST_IN_FLIGHT.load(Ordering::Acquire) != 0 {
++            assert!(Instant::now() < deadline);
++            std::thread::sleep(Duration::from_millis(1));
+         }
+     }
+ 
