@@ -1,0 +1,934 @@
+diff --git a/sdk/src/host.rs b/sdk/src/host.rs
+index 77a62e0447eab960377ae8a49ebf7816e717e38a..6d8e16655977753a84b9383e9c21f1d3cf0e63f7 100644
+--- a/sdk/src/host.rs
++++ b/sdk/src/host.rs
+@@ -46,7 +46,7 @@
+ mod visual_preferences;
+ use scopes::{Scope, SessionContext};
+ use session_settings::PendingSettings;
+-use views::OnContent::{Release, Retain};
++use views::OnContent::{Release, Retain, RetainFileSource};
+ use views::{CodeSource, Fill, Publication, Shown};
+ 
+ /// Адрес и токен HTTP API сервера из `hello`.
+@@ -129,7 +129,8 @@
+     // A rehost moves the entire route; closing it drops the source as well.
+     content: Option<Arc<Content>>,
+     publication: Publication,
+-    background_panel_root: Cell<bool>,
++    // Reusable root witness; a file source requires a successful frame write.
++    background_root_clean: Cell<bool>,
+ }
+ 
+ impl ViewRoute {
+@@ -146,6 +147,7 @@
+ // immediate action redraw belong to the same synchronous callback.
+ enum Callback {
+     Render(Arc<str>),
++    NavigationRender(Arc<str>),
+     Addressed(Arc<str>),
+     Action { view: Arc<str>, visual_write: bool },
+ }
+@@ -153,7 +155,10 @@
+ impl Callback {
+     fn view(&self) -> &Arc<str> {
+         match self {
+-            Self::Render(view) | Self::Addressed(view) | Self::Action { view, .. } => view,
++            Self::Render(view)
++            | Self::NavigationRender(view)
++            | Self::Addressed(view)
++            | Self::Action { view, .. } => view,
+         }
+     }
+ }
+@@ -186,6 +191,9 @@
+     pub command_error: Option<String>,
+     poll_render: bool,
+     background_render: bool,
++    // A failed JSON frame can leave an unterminated prefix in this process's
++    // output. A subsequent successful write is not proof that prefix decoded.
++    transport_write_failed: Cell<bool>,
+     // The public SDK can show before a route arrives. Move this fallback
+     // into the route on its first mount; it cannot admit actions or closes.
+     unbound_roots: HashMap<String, Shown>,
+@@ -211,16 +219,15 @@
+     sent: std::cell::RefCell<Vec<Value>>,
+ }
+ 
+-fn write_frame(out: impl std::io::Write, message: &impl Serialize) {
++fn write_frame(out: impl std::io::Write, message: &impl Serialize) -> bool {
+     use std::io::Write as _;
+     // JSON escaping writes many short fragments; buffer them without keeping a whole frame.
+     let mut out = std::io::BufWriter::with_capacity(8 * 1024, out);
+-    if serde_json::to_writer(&mut out, message).is_ok() {
+-        let _ = out.write_all(b"\n");
+-    }
+-    let _ = out.flush();
++    let complete = serde_json::to_writer(&mut out, message).is_ok() && out.write_all(b"\n").is_ok();
++    let flushed = out.flush().is_ok();
+     // Don't retry buffered output on drop after a failed explicit flush.
+     let _ = out.into_parts();
++    complete && flushed
+ }
+ 
+ #[cfg(test)]
+@@ -233,6 +240,7 @@
+         fail_at: Option<usize>,
+         failed_writes: usize,
+         flushes: usize,
++        fail_flush: bool,
+     }
+ 
+     impl std::io::Write for Probe {
+@@ -251,7 +259,11 @@
+ 
+         fn flush(&mut self) -> std::io::Result<()> {
+             self.flushes += 1;
+-            Ok(())
++            if self.fail_flush {
++                Err(std::io::Error::other("fixture flush failure"))
++            } else {
++                Ok(())
++            }
+         }
+     }
+ 
+@@ -260,21 +272,28 @@
+         let value = json!({"fixture": "Ж\n\\abc"});
+         let bytes = (value.to_string() + "\n").into_bytes();
+         let mut probe = Probe::default();
+-        write_frame(&mut probe, &value);
++        assert!(write_frame(&mut probe, &value));
+         assert_eq!(probe.bytes, bytes);
+         assert_eq!((probe.failed_writes, probe.flushes), (0, 1));
+         let mut probe = Probe {
+             fail_at: Some(9),
+             ..Probe::default()
+         };
+-        write_frame(&mut probe, &value);
++        assert!(!write_frame(&mut probe, &value));
+         assert_eq!(probe.bytes, bytes[..9]);
+         assert_eq!((probe.failed_writes, probe.flushes), (1, 0));
++        let mut probe = Probe {
++            fail_flush: true,
++            ..Probe::default()
++        };
++        assert!(!write_frame(&mut probe, &value));
++        assert_eq!(probe.bytes, bytes);
++        assert_eq!((probe.failed_writes, probe.flushes), (0, 1));
+     }
+ 
+     #[test]
+     fn serialization_failure_flushes_prefix_without_a_delimiter() {
+-        struct Fail;
++        struct Fail(bool);
+         impl Serialize for Fail {
+             fn serialize<S: serde::Serializer>(
+                 &self,
+@@ -283,13 +302,52 @@
+                 use serde::ser::SerializeMap;
+                 let mut fields = serializer.serialize_map(None)?;
+                 fields.serialize_entry("fixture", "prefix")?;
++                if self.0 {
++                    panic!("fixture serializer panic");
++                }
+                 Err(serde::ser::Error::custom("fixture serializer"))
+             }
+         }
+         let mut probe = Probe::default();
+-        write_frame(&mut probe, &Fail);
++        let host = Host::default();
++        assert!(!host.remember_write_status(|| write_frame(&mut probe, &Fail(false))));
+         assert_eq!(probe.bytes, br#"{"fixture":"prefix""#);
+         assert_eq!(probe.flushes, 1);
++        assert!(host.transport_write_failed.get());
++        let next = json!({"next":1});
++        assert!(host.remember_write_status(|| write_frame(&mut probe, &next)));
++        // The later complete write still belongs to the malformed prior line.
++        assert_eq!(
++            probe.bytes,
++            [
++                br#"{"fixture":"prefix""#.as_slice(),
++                br#"{"next":1}"#.as_slice(),
++                b"\n"
++            ]
++            .concat()
++        );
++        assert_eq!(probe.flushes, 2);
++        assert!(host.transport_write_failed.get());
++
++        let healthy = Host::default();
++        assert!(healthy.remember_write_status(|| write_frame(&mut Probe::default(), &next)));
++        assert!(!healthy.transport_write_failed.get());
++        // guard() also catches renderer panics; a serializer unwinding after
++        // a partial write must not re-enable navigation reuse on recovery.
++        let panic = catch_unwind(AssertUnwindSafe(|| {
++            healthy.remember_write_status(|| write_frame(&mut Probe::default(), &Fail(true)))
++        }));
++        assert!(panic.is_err());
++        assert!(healthy.transport_write_failed.get());
++        assert!(healthy.remember_write_status(|| write_frame(&mut Probe::default(), &next)));
++        assert!(healthy.transport_write_failed.get());
++
++        let nested = Host::default();
++        assert!(nested.remember_write_status(|| {
++            assert!(!nested.remember_write_status(|| false));
++            true
++        }));
++        assert!(nested.transport_write_failed.get());
+     }
+ }
+ 
+@@ -415,23 +473,60 @@
+         let kind = message.str("type");
+         if matches!(kind, "view" | "content_error")
+             && let Some(view) = message.opt_str("view")
+-            && self.content_render_enabled(view)
+         {
+-            let render = self.record_content_output(view, kind == "content_error");
+-            message["content_render"] =
+-                serde_json::to_value(render).expect("content render metadata");
++            // Raw output can replace the last displayed document without
++            // updating the typed publication. Never reuse its old witness.
++            if let Some(route) = self.routes.get(view)
++                && route.surface == Some(Surface::Document)
++            {
++                route.background_root_clean.set(false);
++            }
++            if self.content_render_enabled(view) {
++                let render = self.record_content_output(view, kind == "content_error");
++                message["content_render"] =
++                    serde_json::to_value(render).expect("content render metadata");
++            }
+         }
+         self.send_ref(&message);
+     }
+ 
+     fn send_ref(&self, message: &impl Serialize) {
+-        #[cfg(test)]
+-        {
+-            let sent = serde_json::to_value(message).expect("serializing a wire message");
+-            self.sent.borrow_mut().push(sent);
+-        }
+-        #[cfg(not(test))]
+-        write_frame(std::io::stdout().lock(), message);
++        let _ = self.send_ref_status(message);
++    }
++
++    fn send_ref_status(&self, message: &impl Serialize) -> bool {
++        self.remember_write_status(|| {
++            #[cfg(test)]
++            {
++                let sent = serde_json::to_value(message).expect("serializing a wire message");
++                self.sent.borrow_mut().push(sent);
++                true
++            }
++            #[cfg(not(test))]
++            write_frame(std::io::stdout().lock(), message)
++        })
++    }
++
++    fn remember_write_status(&self, send: impl FnOnce() -> bool) -> bool {
++        struct Witness<'a> {
++            failed: &'a Cell<bool>,
++            complete: bool,
++        }
++        impl Drop for Witness<'_> {
++            fn drop(&mut self) {
++                // Also retain failure if the serializer unwinds. A later
++                // complete frame may have completed the wrong NDJSON line.
++                if !self.complete {
++                    self.failed.set(true);
++                }
++            }
++        }
++        let mut witness = Witness {
++            failed: &self.transport_write_failed,
++            complete: false,
++        };
++        witness.complete = send();
++        witness.complete
+     }
+ 
+     /// Monotonic input counters, independent of redraws and surface opens.
+@@ -652,15 +747,19 @@
+     ) {
+         // Even if a caller violates the known file-reply shape, the body is
+         // always projected to a code widget, never published as raw metadata.
++        let source = CodeSource {
++            children,
++            field: "text",
++            language,
++            wrap: None,
++        };
++        if self.reuse_navigation_file_source(view, &source) {
++            return;
++        }
+         self.show_root(
+             view,
+-            Shown::CodeSource(CodeSource {
+-                children,
+-                field: "text",
+-                language,
+-                wrap: None,
+-            }),
+-            Retain,
++            Shown::CodeSource(source),
++            RetainFileSource,
+             None,
+             Some(json!({})),
+         );
+@@ -851,7 +950,7 @@
+     /// Only a render may claim a content request or subscribe to an HTTP read.
+     fn rendering_address(&self) -> Option<&Arc<str>> {
+         match &self.callback {
+-            Some(Callback::Render(view)) => Some(view),
++            Some(Callback::Render(view) | Callback::NavigationRender(view)) => Some(view),
+             _ => None,
+         }
+     }
+@@ -876,6 +975,15 @@
+     /// Render only the requested surface. A retained heavy document must
+     /// never delay opening an unrelated panel or picker.
+     fn render_view(&mut self, extension: &mut dyn Extension, view: &str) {
++        self.render_view_with_origin(extension, view, false);
++    }
++
++    fn render_view_with_origin(
++        &mut self,
++        extension: &mut dyn Extension,
++        view: &str,
++        navigation: bool,
++    ) {
+         #[cfg(feature = "http-api")]
+         self.http_reads.get_mut().forget_view(view);
+         let Some((id, route)) = self
+@@ -897,7 +1005,12 @@
+             return;
+         }
+         let argument = argument.as_deref().map(String::as_str);
+-        self.with_callback(Some(Callback::Render(id)), |host| {
++        let callback = if navigation {
++            Callback::NavigationRender(id)
++        } else {
++            Callback::Render(id)
++        };
++        self.with_callback(Some(callback), |host| {
+             if let Err(error) = guard(|| extension.render(host, view, surface, argument)) {
+                 if surface == Surface::Badge {
+                     host.badge(view, "Ошибка расширения", vec![error], None);
+@@ -1291,7 +1404,13 @@
+                     self.change_session(extension, session);
+                 }
+                 extension.event(self, &event);
+-                self.render_all(extension);
++                if event == "navigation_changed" {
++                    self.render_navigation_views(extension, |host, route| {
++                        host.route_session_key(route) == &host.session
++                    });
++                } else {
++                    self.render_all(extension);
++                }
+             }
+             "action" => {
+                 let view = take_text(&mut message, "view").unwrap_or_default();
+@@ -1302,6 +1421,11 @@
+                 });
+                 if let Some(route) = self.routes.get_mut(view.as_str()) {
+                     route.sequence = message.at("sequence").as_u64().unwrap_or(0);
++                    // A presentation write can defer its redraw. Navigation must
++                    // not substitute an old clean root for that action sequence.
++                    if route.surface == Some(Surface::Document) {
++                        route.background_root_clean.set(false);
++                    }
+                 }
+                 let result = guard(|| {
+                     extension.action(self, &view, message.str("action"), message.at("value"))
+diff --git a/sdk/src/host/views.rs b/sdk/src/host/views.rs
+index 214f22a465f40cfc94ec0fae497a1a795604735f..8a22c37ed7430ffb16c9423d642417e59c1c5f44 100644
+--- a/sdk/src/host/views.rs
++++ b/sdk/src/host/views.rs
+@@ -9,7 +9,7 @@
+ use serde::{Deserialize, Serialize};
+ use serde_json::Value;
+ 
+-use super::{Host, ViewRoute};
++use super::{Callback, Host, ViewRoute};
+ use crate::Extension;
+ use crate::widget_primitives::{Node as _, SharedColumn, button, row, text};
+ 
+@@ -17,6 +17,7 @@
+ // shared publication needs the SDK to keep that root alive after delivery.
+ pub(super) enum OnContent {
+     Retain,
++    RetainFileSource,
+     Release,
+ }
+ 
+@@ -207,6 +208,24 @@
+         first: Option<&str>,
+         matches: impl Fn(&Self, &super::ViewRoute) -> bool,
+     ) {
++        self.render_matching_views_with_origin(extension, first, false, matches);
++    }
++
++    pub(super) fn render_navigation_views(
++        &mut self,
++        extension: &mut dyn Extension,
++        matches: impl Fn(&Self, &super::ViewRoute) -> bool,
++    ) {
++        self.render_matching_views_with_origin(extension, None, true, matches);
++    }
++
++    fn render_matching_views_with_origin(
++        &mut self,
++        extension: &mut dyn Extension,
++        first: Option<&str>,
++        navigation: bool,
++        matches: impl Fn(&Self, &super::ViewRoute) -> bool,
++    ) {
+         // Callbacks can change the active scope. Freeze only membership and
+         // order here; render_view still resolves the live view and context.
+         // The caller already owns the preferred ID. Keep it only if it
+@@ -225,10 +244,10 @@
+             }
+         }
+         if let Some(view) = preferred {
+-            self.render_view(extension, view);
++            self.render_view_with_origin(extension, view, navigation);
+         }
+         for view in others {
+-            self.render_view(extension, &view);
++            self.render_view_with_origin(extension, &view, navigation);
+         }
+     }
+ 
+@@ -239,7 +258,7 @@
+         if self.is_background_render()
+             && self.routes.get(view).is_some_and(|route| {
+                 route.surface == Some(crate::Surface::Panel)
+-                    && route.background_panel_root.get()
++                    && route.background_root_clean.get()
+                     && matches!(route.publication.root(), Some(Shown::Owned(previous))
+                         if Self::same_render_key(previous, &root))
+             })
+@@ -250,7 +269,7 @@
+         if let Some(route) = self.routes.get(view)
+             && route.surface == Some(crate::Surface::Panel)
+         {
+-            route.background_panel_root.set(true);
++            route.background_root_clean.set(true);
+         }
+     }
+ 
+@@ -290,7 +309,7 @@
+         if self.is_background_render()
+             && let Some(route) = self.routes.get_mut(view)
+             && route.surface == Some(crate::Surface::Panel)
+-            && route.background_panel_root.get()
++            && route.background_root_clean.get()
+             && let Publication::Retained(root) = &mut route.publication
+             && let Shown::TabbedTree(previous) = root.as_mut()
+             && previous.same_display(&panel, Self::same_render_key)
+@@ -308,8 +327,68 @@
+             Some(serde_json::json!({})),
+         );
+         if let Some(route) = self.routes.get_mut(view) {
+-            route.background_panel_root.set(true);
+-        }
++            route.background_root_clean.set(true);
++        }
++    }
++
++    /// A navigation event has no action sequence of its own. An inactive
++    /// wide plain file already owns the exact displayed source; only its
++    /// active sibling needs a navigation refresh. No direct reply is omitted.
++    pub(super) fn reuse_navigation_file_source(&self, view: &str, next: &CodeSource) -> bool {
++        if !matches!(&self.callback, Some(Callback::NavigationRender(id)) if id.as_ref() == view)
++            || self.transport_write_failed.get()
++            || self.visual_preferences_error().is_some()
++        {
++            return false;
++        }
++        let Some(route) = self.routes.get(view) else {
++            return false;
++        };
++        if route.surface != Some(crate::Surface::Document)
++            || route.hidden
++            || !route.background_root_clean.get()
++            || self.current_context.as_ref() != Some(&route.context)
++            || self.route_session_key(route) != &self.session
++            || self.session.as_deref().is_none_or(str::is_empty)
++        {
++            return false;
++        }
++        let Some(path) = route.argument.as_deref().map(String::as_str) else {
++            return false;
++        };
++        let Some(active) = self.active_document.as_ref().and_then(Value::as_str) else {
++            return false;
++        };
++        if path.is_empty() || active.is_empty() || active == path {
++            return false;
++        }
++        let Some(Shown::CodeSource(previous)) = route.publication.root() else {
++            return false;
++        };
++        let ([body], [old_body]) = (next.children.as_slice(), previous.children.as_slice()) else {
++            return false;
++        };
++        if next.field != "text"
++            || previous.field != next.field
++            || next.language == "markdown"
++            || next.language != previous.language
++            || next.wrap.is_some()
++            || previous.wrap != next.wrap
++            || !Arc::ptr_eq(body, old_body)
++        {
++            return false;
++        }
++        // The current Files producer admits this exact Core record. Small,
++        // arbitrary widget roots, headers, Markdown, diff, loading and errors
++        // keep the ordinary publication path.
++        let Some(text) = body.get("text").and_then(Value::as_str) else {
++            return false;
++        };
++        (64 * 1024..=512 * 1024).contains(&text.len())
++            && body.as_object().is_some_and(|fields| fields.len() == 4)
++            && body.get("kind").and_then(Value::as_str) == Some("text")
++            && body.get("path").and_then(Value::as_str) == Some(path)
++            && body.get("size").and_then(Value::as_u64) == u64::try_from(text.len()).ok()
+     }
+ 
+     pub(super) fn show_root(
+@@ -320,10 +399,18 @@
+         title: Option<&str>,
+         keys: Option<Value>,
+     ) {
+-        self.send_view(view, &root, title, keys);
++        let file_source = matches!(on_content, OnContent::RetainFileSource)
++            && self.rendering_view() == Some(view)
++            && self.routes.get(view).is_some_and(|route| {
++                self.current_context.as_ref() == Some(&route.context)
++                    && self.route_session_key(route) == &self.session
++            });
++        let published = self.send_view(view, &root, title, keys);
+         if let Some(route) = self.routes.get_mut(view) {
+-            route.background_panel_root.set(false);
+-            let keep = matches!(on_content, OnContent::Retain)
++            route
++                .background_root_clean
++                .set(published && file_source && route.surface == Some(crate::Surface::Document));
++            let keep = matches!(on_content, OnContent::Retain | OnContent::RetainFileSource)
+                 || route.surface != Some(crate::Surface::Content);
+             route.publication.replace(keep.then_some(root));
+         } else if let Some(previous) = self.unbound_roots.get_mut(view) {
+@@ -339,14 +426,14 @@
+         root: &impl Serialize,
+         title: Option<&str>,
+         keys: Option<Value>,
+-    ) {
++    ) -> bool {
+         // Typed roots always count as delivered; only Content gets ACK metadata.
+         let delivery = self.record_content_output(view, false);
+         let route = self.routes.get(view);
+         let content_render = (self.content_requests.enabled
+             && route.is_some_and(|route| route.surface == Some(crate::Surface::Content)))
+         .then_some(delivery);
+-        self.send_ref(&View {
++        self.send_ref_status(&View {
+             session_dir: self.session.as_deref(),
+             view,
+             root,
+@@ -355,7 +442,7 @@
+             source_revision: route.and_then(ViewRoute::source_revision),
+             content_render,
+             keys,
+-        });
++        })
+     }
+ 
+     /// Emit a validated string table for a Content view without an owned JSON tree.
+@@ -371,7 +458,7 @@
+             Some(serde_json::json!({})),
+         );
+         if let Some(route) = self.routes.get_mut(view) {
+-            route.background_panel_root.set(false);
++            route.background_root_clean.set(false);
+             route.publication.replace(None);
+         }
+         true
+@@ -389,7 +476,7 @@
+         let route = self.routes.get(view);
+         if let Some(route) = route {
+             // The error is drawn over the saved root, not replaced in it.
+-            route.background_panel_root.set(false);
++            route.background_root_clean.set(false);
+         }
+         if let Some(route) = route.filter(|route| route.surface == Some(crate::Surface::Content)) {
+             self.send_content_error(view, route, error);
+@@ -422,6 +509,262 @@
+     use super::*;
+     use crate::{Surface, json, ui};
+     use std::sync::Arc;
++
++    #[test]
++    fn navigation_reuses_only_a_clean_inactive_file_source_and_never_an_action_reply() {
++        use std::collections::HashMap;
++
++        struct Files {
++            records: HashMap<&'static str, Arc<Value>>,
++            header: bool,
++            language: &'static str,
++            events: usize,
++        }
++        impl Extension for Files {
++            fn render(
++                &mut self,
++                host: &mut Host,
++                view: &str,
++                _: Surface,
++                argument: Option<&str>,
++            ) -> crate::Result {
++                let path = argument.unwrap();
++                let mut children = Vec::new();
++                if view == "hidden" && self.header {
++                    children.push(Arc::new(ui::note("header")));
++                }
++                children.push(self.records[path].clone());
++                host.show_shared_file_source(
++                    view,
++                    children,
++                    if view == "hidden" {
++                        self.language
++                    } else {
++                        "rust"
++                    },
++                );
++                Ok(())
++            }
++            fn action(
++                &mut self,
++                host: &mut Host,
++                _: &str,
++                action: &str,
++                value: &Value,
++            ) -> crate::Result {
++                match action {
++                    "fail" => anyhow::bail!("temporary failure"),
++                    "defer" => host.set_visual_preference("fixture", Some(value.clone())),
++                    _ => Ok(()),
++                }
++            }
++            fn event(&mut self, _: &mut Host, event: &str) {
++                if event == "navigation_changed" {
++                    self.events += 1;
++                }
++            }
++        }
++        fn record(path: &str, text: String) -> Arc<Value> {
++            Arc::new(json!({"kind":"text","path":path,"size":text.len(),"text":text}))
++        }
++        fn send(host: &mut Host, files: &mut Files, message: Value) -> Vec<Value> {
++            host.handle(files, message).unwrap();
++            host.sent.borrow_mut().drain(..).collect()
++        }
++        fn opened(window: &str, view: &str, path: &str) -> Value {
++            json!({"type":"render","context":window,"session_dir":"/same",
++                "surface":"document","view":view,"argument":path})
++        }
++        fn navigation(window: &str, path: &str) -> Value {
++            json!({"type":"event","context":window,"session_dir":"/same",
++                "event":"navigation_changed","document":path})
++        }
++        fn frame<'a>(frames: &'a [Value], view: &str) -> Option<&'a Value> {
++            frames
++                .iter()
++                .find(|frame| frame["type"] == "view" && frame["view"] == view)
++        }
++
++        let mut host = Host::default();
++        host.features.insert("preferences.visual.v1".into());
++        let mut files = Files {
++            records: [
++                (
++                    "hidden.rs",
++                    record("hidden.rs", "fn large() {} // \\\"\n".repeat(4096)),
++                ),
++                ("visible.rs", record("visible.rs", "small".into())),
++                ("peer.rs", record("peer.rs", "other window".into())),
++            ]
++            .into_iter()
++            .collect(),
++            header: false,
++            language: "rust",
++            events: 0,
++        };
++        for window in ["left", "right"] {
++            send(
++                &mut host,
++                &mut files,
++                json!({"type":"context","context":window,
++                "session_dir":"/same","workspace":"/fixture",
++                "window_visual":{"revision":1,"preferences":{}}}),
++            );
++        }
++        let direct = opened("left", "hidden", "hidden.rs");
++        let initial = send(&mut host, &mut files, direct.clone());
++        let expected = frame(&initial, "hidden").unwrap()["root"].clone();
++        assert!(host.routes["hidden"].background_root_clean.get());
++        send(
++            &mut host,
++            &mut files,
++            opened("left", "visible", "visible.rs"),
++        );
++        send(&mut host, &mut files, opened("right", "peer", "peer.rs"));
++        send(&mut host, &mut files, navigation("right", "peer.rs"));
++        let nav = navigation("left", "visible.rs");
++        let again = send(&mut host, &mut files, nav.clone());
++        assert!(frame(&again, "hidden").is_none());
++        assert!(frame(&again, "visible").is_some());
++        assert!(frame(&again, "peer").is_some());
++        assert_eq!(files.events, 2);
++        assert_eq!(
++            serde_json::to_value(host.last_root("hidden").unwrap()).unwrap(),
++            expected
++        );
++
++        let explicit = send(&mut host, &mut files, direct.clone());
++        assert_eq!(frame(&explicit, "hidden").unwrap()["root"], expected);
++        let action = |name, sequence| {
++            json!({"type":"action","view":"hidden",
++            "action":name,"sequence":sequence,"value":"new"})
++        };
++        let reply = send(&mut host, &mut files, action("noop", 7));
++        assert_eq!(frame(&reply, "hidden").unwrap()["sequence"], 7);
++        assert_eq!(frame(&reply, "hidden").unwrap()["root"], expected);
++        let deferred = send(&mut host, &mut files, action("defer", 8));
++        assert!(frame(&deferred, "hidden").is_none());
++        assert!(!host.routes["hidden"].background_root_clean.get());
++        let write = deferred
++            .iter()
++            .find(|value| value["type"] == "set_visual_preferences")
++            .unwrap();
++        let reply = send(&mut host, &mut files, nav.clone());
++        assert_eq!(frame(&reply, "hidden").unwrap()["sequence"], 8);
++        assert_eq!(frame(&reply, "hidden").unwrap()["root"], expected);
++        let applied = send(
++            &mut host,
++            &mut files,
++            json!({"type":"visual_preferences_result",
++            "context":"left","id":write["id"],"revision":2,"values":{"fixture":"new"},"error":null}),
++        );
++        assert_eq!(frame(&applied, "hidden").unwrap()["sequence"], 8);
++        assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_none());
++
++        let fail = send(&mut host, &mut files, action("fail", 9));
++        assert_eq!(
++            frame(&fail, "hidden").unwrap()["root"]["children"][1],
++            expected
++        );
++        assert!(!host.routes["hidden"].background_root_clean.get());
++        let recover = send(&mut host, &mut files, nav.clone());
++        assert_eq!(frame(&recover, "hidden").unwrap()["sequence"], 9);
++        assert_eq!(frame(&recover, "hidden").unwrap()["root"], expected);
++        assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_none());
++
++        host.send(
++            json!({"type":"view","view":"hidden","session_dir":"/same","sequence":9,
++            "root":ui::note("raw replacement")}),
++        );
++        assert!(!host.routes["hidden"].background_root_clean.get());
++        host.sent.borrow_mut().clear();
++        let recover = send(&mut host, &mut files, nav.clone());
++        assert_eq!(frame(&recover, "hidden").unwrap()["root"], expected);
++
++        let replacement = Arc::new((*files.records["hidden.rs"]).clone());
++        let old = files.records.insert("hidden.rs", replacement).unwrap();
++        let equal = send(&mut host, &mut files, nav.clone());
++        assert_eq!(frame(&equal, "hidden").unwrap()["root"], expected);
++        assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_none());
++
++        files.header = true;
++        for _ in 0..2 {
++            let reply = send(&mut host, &mut files, nav.clone());
++            assert_eq!(
++                frame(&reply, "hidden").unwrap()["root"]["children"]
++                    .as_array()
++                    .unwrap()
++                    .len(),
++                2
++            );
++        }
++        files.header = false;
++        files.language = "text";
++        let changed = send(&mut host, &mut files, nav.clone());
++        assert!(frame(&changed, "hidden").is_some());
++        files.language = "rust";
++        let changed = send(&mut host, &mut files, nav.clone());
++        assert_eq!(frame(&changed, "hidden").unwrap()["root"], expected);
++
++        files
++            .records
++            .insert("hidden.rs", record("hidden.rs", "short".into()));
++        for _ in 0..2 {
++            assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_some());
++        }
++        let mut invalid = (*old).clone();
++        invalid["size"] = json!(7);
++        files.records.insert("hidden.rs", Arc::new(invalid));
++        for _ in 0..2 {
++            assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_some());
++        }
++        files
++            .records
++            .insert("hidden.rs", record("hidden.rs", "x".repeat(512 * 1024 + 1)));
++        for _ in 0..2 {
++            assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_some());
++        }
++        files.records.insert("hidden.rs", old);
++        send(&mut host, &mut files, direct.clone());
++        let no_active = json!({"type":"event","context":"left","session_dir":"/same",
++            "event":"navigation_changed","document":null});
++        assert!(frame(&send(&mut host, &mut files, no_active), "hidden").is_some());
++        let active = send(&mut host, &mut files, navigation("left", "hidden.rs"));
++        assert_eq!(frame(&active, "hidden").unwrap()["root"], expected);
++        assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_none());
++        let settled = json!({"type":"event","context":"left","session_dir":"/same",
++            "event":"run_settled","document":"visible.rs"});
++        assert_eq!(
++            frame(&send(&mut host, &mut files, settled), "hidden").unwrap()["root"],
++            expected
++        );
++
++        let moved = send(
++            &mut host,
++            &mut files,
++            json!({"type":"rehost","view":"hidden","context":"right"}),
++        );
++        assert_eq!(frame(&moved, "hidden").unwrap()["root"], expected);
++        assert!(frame(&send(&mut host, &mut files, nav.clone()), "hidden").is_none());
++        send(
++            &mut host,
++            &mut files,
++            json!({"type":"close","view":"hidden"}),
++        );
++        assert!(!host.routes.contains_key("hidden"));
++        let reopened = send(&mut host, &mut files, direct);
++        assert_eq!(frame(&reopened, "hidden").unwrap()["root"], expected);
++        assert_eq!(frame(&reopened, "hidden").unwrap()["sequence"], 0);
++
++        // A failed earlier frame (including a different surface) makes the
++        // successful-write witness insufficient for this process lifetime.
++        assert!(!host.remember_write_status(|| false));
++        for _ in 0..2 {
++            let reply = send(&mut host, &mut files, nav.clone());
++            assert_eq!(frame(&reply, "hidden").unwrap()["root"], expected);
++            assert!(host.transport_write_failed.get());
++        }
++    }
+ 
+     #[test]
+     fn owned_content_remembers_delivery_without_retaining_its_tree() {
+diff --git a/packages/files/tests/refresh.rs b/packages/files/tests/refresh.rs
+index a1115b3cb6df889eac7b4dcb715413a47f2ffe5d..f8d9ec91dc6eb7f7c77e684d1feb54468dd06d13 100644
+--- a/packages/files/tests/refresh.rs
++++ b/packages/files/tests/refresh.rs
+@@ -83,6 +83,97 @@
+     answer(&ext, &[10], "after");
+     ext.read(|f| f["view"] == "tab-10" && f.to_string().contains("after file-10.rs"));
+     ext.no_request(Duration::from_millis(250));
++}
++
++#[test]
++fn navigating_past_an_inactive_wide_plain_file_keeps_its_published_source() {
++    use gated_extension::{Fixture, reply};
++
++    let mut ext = Fixture::start(env!("CARGO_BIN_EXE_files"));
++    let wide = "let s = \"value\"; // line\n".repeat(4096);
++    assert!((64 * 1024..=512 * 1024).contains(&wide.len()));
++    let small = "fn main() {}\n";
++    let render = |view: &str, path: &str| {
++        json!({"type":"render","context":"window","session_dir":"/a",
++        "surface":"document","view":view,"argument":path})
++    };
++    let mount = |ext: &mut Fixture, view: &str, path: &str, text: &str, first: bool| {
++        ext.send(render(view, path));
++        let expected = format!("/workspace/file?path={path}&session_dir=%2Fa");
++        let deadline = Instant::now() + Duration::from_secs(3);
++        // Git and the file body are independently deferred; drain both first
++        // requests in whichever order they arrive before measuring navigation.
++        let (mut got_file, mut got_git) = (false, !first);
++        while !got_file || !got_git {
++            let (url, request) = ext
++                .requests
++                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
++                .expect("file preview");
++            if url.starts_with("/workspace/changes") {
++                reply(
++                    request,
++                    "200 OK",
++                    r#"{"repository":true,"entries":[{"path":"active.rs","status":"modified"}]}"#,
++                );
++                got_git = true;
++            } else {
++                assert_eq!(url, expected);
++                assert!(!got_file);
++                let record = json!({"kind":"text","path":path,"size":text.len(),"text":text});
++                reply(request, "200 OK", &record.to_string());
++                got_file = true;
++            }
++        }
++        ext.read(|frame| {
++            frame["view"] == view
++                && frame["root"]["children"]
++                    .as_array()
++                    .is_some_and(|children| {
++                        // The active file's change button is an observable witness
++                        // that the independent Git status completion was applied.
++                        children.len() == (if first { 1 } else { 2 })
++                            && children.last().is_some_and(|body| body["text"] == text)
++                    })
++        })
++    };
++    let before = mount(&mut ext, "inactive", "inactive.rs", &wide, true);
++    let active = mount(&mut ext, "active", "active.rs", small, false);
++    assert_eq!(before["root"]["children"][0]["type"], "code");
++    assert_eq!(before["root"]["children"].as_array().unwrap().len(), 1);
++
++    // Fence all earlier output with a fresh, ordinary explicit render, then
++    // retire just that sibling before sending the navigation event.
++    ext.send(render("before-navigation", "active.rs"));
++    let fenced = ext.read(|frame| frame["view"] == "before-navigation");
++    assert_eq!(fenced["root"], active["root"]);
++    ext.send(json!({"type":"close","view":"before-navigation"}));
++
++    // The newly mounted third view is a FIFO fence, not a navigation
++    // recipient. It uses the same selected path and no different source.
++    ext.send(json!({"type":"event","context":"window","session_dir":"/a",
++        "event":"navigation_changed","document":"active.rs"}));
++    ext.send(render("after-navigation", "active.rs"));
++    let (mut hidden, mut active_frame) = (false, false);
++    ext.read(|frame| {
++        hidden |= frame["view"] == "inactive";
++        active_frame |= frame["view"] == "active";
++        frame["view"] == "after-navigation"
++    });
++    assert!(
++        !hidden,
++        "navigation must not resend the inactive retained code source"
++    );
++    assert!(
++        active_frame,
++        "the ordinary visible file still receives its root"
++    );
++
++    ext.send(render("inactive", "inactive.rs"));
++    let explicit = ext.read(|frame| frame["view"] == "inactive");
++    assert_eq!(
++        explicit, before,
++        "a direct render still replies with the original full frame"
++    );
+ }
+ 
+ #[test]
