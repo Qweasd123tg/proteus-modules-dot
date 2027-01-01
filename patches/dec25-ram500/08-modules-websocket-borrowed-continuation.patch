@@ -1,0 +1,162 @@
+diff --git a/model/model-pack/src/adapters/openai/websocket.rs b/model/model-pack/src/adapters/openai/websocket.rs
+index 3823f9b2f68ba6bbd89d89b393cd67ada37d2451..4c640eacfc698e72989b4b25f962e06a108b66e4 100644
+--- a/model/model-pack/src/adapters/openai/websocket.rs
++++ b/model/model-pack/src/adapters/openai/websocket.rs
+@@ -283,14 +283,18 @@ impl Socket {
+         let idle = client.stream_idle_timeout.duration();
+         body.as_object_mut().unwrap().remove("stream");
+         body["type"] = json!("response.create");
+-        let (prefix, delta) = Prefix::build(&body, self.prefix.take())?;
+-        let send = serde_json::to_string(delta.as_ref().unwrap_or(&body))?;
++        let (prefix, delta) = Prefix::build(&body, self.prefix.take());
++        let (send, referenced) = match delta {
++            Some(view) => (serde_json::to_string(&view)?, true),
++            None => (serde_json::to_string(&body)?, false),
++        };
++        // A full send cannot receive a missing-reference retry. Release its source
++        // before the socket allocates the frame buffer; keep the original for deltas.
++        let mut full = referenced.then_some(body);
+         self.wire
+             .send(Message::Text(send.into()))
+             .await
+             .map_err(|_| pool.disconnected(Disconnect::Other("send failed")))?;
+-        // Keep the original only until we know the server recognized the reference.
+-        let mut full = delta.map(|_| body);
+         let events = async_stream::stream! {
+             let mut state = OpenAiStreamState::default();
+             loop {
+diff --git a/model/model-pack/src/adapters/openai/websocket/prefix.rs b/model/model-pack/src/adapters/openai/websocket/prefix.rs
+index ab0e40c473a1612ef69befe4a709799ccbcde23d..480bc33d15d29f9d90ff1504c291e90ea68e2c09 100644
+--- a/model/model-pack/src/adapters/openai/websocket/prefix.rs
++++ b/model/model-pack/src/adapters/openai/websocket/prefix.rs
+@@ -1,8 +1,8 @@
+ //! Retain only a running digest, never a second copy of the conversation.
+ use crate::model_standard::CanonicalModelResponse;
+-use anyhow::Result;
+ use blake3::Hasher;
+-use serde_json::{Value, json};
++use serde::{Serialize, Serializer, ser::SerializeMap};
++use serde_json::{Map, Value};
+ 
+ // This digest never leaves the socket. Frame values by type and length,
+ // including object keys, so large strings can be hashed directly without
+@@ -49,8 +49,39 @@ pub(super) struct Prefix {
+     response_id: String,
+ }
+ 
++/// A view of the same request held for a possible first-frame reference miss.
++pub(super) struct Continuation<'a> {
++    fields: &'a Map<String, Value>,
++    tail: &'a [Value],
++    response_id: String,
++}
++
++impl Serialize for Continuation<'_> {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        // Preserve the old envelope order for either serde_json::Map backend.
++        // Copy only its field names; input images, tools and metadata stay borrowed.
++        let keys: Map<String, Value> = self
++            .fields
++            .keys()
++            .map(String::as_str)
++            .filter(|&k| k != "input")
++            .chain(["input", "previous_response_id"])
++            .map(|k| (k.to_owned(), Value::Null))
++            .collect();
++        let mut out = serializer.serialize_map(Some(keys.len()))?;
++        for key in keys.keys() {
++            match key.as_str() {
++                "input" => out.serialize_entry(key, self.tail)?,
++                "previous_response_id" => out.serialize_entry(key, &self.response_id)?,
++                _ => out.serialize_entry(key, &self.fields[key])?,
++            }
++        }
++        out.end()
++    }
++}
++
+ impl Prefix {
+-    pub fn build(body: &Value, previous: Option<Self>) -> Result<(Self, Option<Value>)> {
++    pub fn build(body: &Value, previous: Option<Self>) -> (Self, Option<Continuation<'_>>) {
+         let mut hash = Hash(Hasher::new());
+         let items = body["input"].as_array().expect("Responses input array");
+         for (key, v) in body.as_object().unwrap() {
+@@ -73,26 +104,22 @@ impl Prefix {
+                 && i == prev.count
+                 && hash.0.finalize() == prev.hash.0.finalize()
+             {
+-                let mut map = serde_json::Map::new();
+-                for (key, v) in body.as_object().unwrap() {
+-                    if key != "input" {
+-                        map.insert(key.clone(), v.clone());
+-                    }
+-                }
+-                map.insert("input".into(), Value::Array(items[i..].to_vec()));
+-                map.insert("previous_response_id".into(), json!(prev.response_id));
+-                delta = Some(Value::Object(map));
++                delta = Some(Continuation {
++                    fields: body.as_object().unwrap(),
++                    tail: &items[i..],
++                    response_id: prev.response_id.clone(),
++                });
+             }
+             hash.push(item);
+         }
+-        Ok((
++        (
+             Self {
+                 hash,
+                 count: items.len(),
+                 response_id: String::new(),
+             },
+             delta,
+-        ))
++        )
+     }
+ 
+     pub fn completed(mut self, response: &mut CanonicalModelResponse) -> Option<Self> {
+@@ -141,6 +168,44 @@ impl Prefix {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn continuation_has_the_old_wire_bytes_without_owning_tail_or_options() {
++        let initial = json!({"tools":[{"meta":"déjà"}],"input":["premier"],"client_metadata":{"turn_id":"first"}});
++        let (mut base, none) = Prefix::build(&initial, None);
++        assert!(none.is_none());
++        base.response_id = "réponse-1".into();
++        let mut edited = initial.clone();
++        edited["client_metadata"]["turn_id"] = json!("second");
++        edited["input"]
++            .as_array_mut()
++            .unwrap()
++            .extend([json!({"text":"quotes: \""}), json!(["é"])]);
++
++        let (_, delta) = Prefix::build(&edited, Some(base));
++        let view = delta.expect("same prefix");
++        assert!(std::ptr::eq(view.fields, edited.as_object().unwrap()));
++        assert!(std::ptr::eq(
++            view.tail,
++            &edited["input"].as_array().unwrap()[1..]
++        ));
++        let mut old = Map::new();
++        for (k, v) in edited.as_object().unwrap() {
++            if k != "input" {
++                old.insert(k.clone(), v.clone());
++            }
++        }
++        old.insert(
++            "input".into(),
++            Value::Array(edited["input"].as_array().unwrap()[1..].to_vec()),
++        );
++        old.insert("previous_response_id".into(), json!("réponse-1"));
++        assert_eq!(
++            serde_json::to_vec(&view).unwrap(),
++            serde_json::to_vec(&old).unwrap()
++        );
++    }
+ 
+     #[test]
+     fn socket_prefix_distinguishes_types_boundaries_and_nested_content() {
